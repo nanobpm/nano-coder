@@ -3690,10 +3690,15 @@ string modeListing(AgentMode current) pure
 
 /// The `/context` line for `max_tokens`: the value a reply may use and
 /// where it came from (the model's, the provider's or the top-level key,
-/// else the model's own limit).
-string maxTokensReport(imported!"nano.config".MaxTokensSetting configured, long effective) pure
+/// else the model's own limit). When a cap learned from a provider error
+/// is what binds, says so instead of blaming the configured source.
+string maxTokensReport(imported!"nano.config".MaxTokensSetting configured, long effective, bool learnedCap = false) pure
 {
     import nano.config : MaxTokensSource;
+    if (learnedCap)
+        return configured.value > 0
+            ? format("%s (learned from a provider error; configured %s)", effective, configured.value)
+            : format("%s (learned from a provider error)", effective);
     final switch (configured.source)
     {
         case MaxTokensSource.model: return format("%s (model max_tokens)", effective);
@@ -3708,6 +3713,9 @@ unittest
     import nano.config : MaxTokensSetting, MaxTokensSource;
     assert(maxTokensReport(MaxTokensSetting(49_152, MaxTokensSource.model), 49_152) == "49152 (model max_tokens)");
     assert(maxTokensReport(MaxTokensSetting(0, MaxTokensSource.unset), 32_000) == "32000 (unset: the model's limit)");
+    assert(maxTokensReport(MaxTokensSetting(64_000, MaxTokensSource.config), 32_000, true)
+        == "32000 (learned from a provider error; configured 64000)");
+    assert(maxTokensReport(MaxTokensSetting(0, MaxTokensSource.unset), 16_000, true) == "16000 (learned from a provider error)");
 }
 
 string contextReport(Agent agent)
@@ -3726,7 +3734,7 @@ string contextReport(Agent agent)
     out_ ~= format("Messages:     %s", agent.messages.length);
     out_ ~= "Temperature:  " ~ agent.temperatureNow.describe;
     out_ ~= "Thinking:     " ~ agent.thinking().describe;
-    out_ ~= "Max tokens:   " ~ maxTokensReport(agent.configuredMaxTokens(), agent.effectiveMaxTokens);
+    out_ ~= "Max tokens:   " ~ maxTokensReport(agent.configuredMaxTokens(), agent.effectiveMaxTokens, agent.learnedCapBinding);
     auto vision = agent.vision;
     out_ ~= "Vision:       " ~ (vision.isNull ? "no" : format("yes (up to %s image(s), %s bytes each)", vision.get.maxImages, vision.get.maxImageBytes));
     auto loaded = agent.instructions.match!(pi => pi.loadedPaths, () => string[].init);
