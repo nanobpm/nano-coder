@@ -237,6 +237,11 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         if (trace) stdErr.writefln("test start %s", all[i].name);
         scope (exit) if (trace) stdErr.writefln("test end %s", all[i].name);
         const start = monoNow;
+        bool ok = true;
+        string reason;
+        {
+        // Inner scope: the module leaves `running` before calibration below,
+        // so the watchdog cannot report it hung while only calibrate() runs.
         immutable entry = immutable Running(all[i].name, hardLimitOf(limits, all[i].name), start);
         running.update((ref immutable(Running)[] r) { r ~= entry; });
         scope (exit) running.update((ref immutable(Running)[] r) {
@@ -245,8 +250,6 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             import std.algorithm : filter;
             r = r.filter!(x => x != entry).array;
         });
-        bool ok = true;
-        string reason;
         try all[i].run();
         catch (Throwable t) // a failed assert is an Error: report it like druntime and run the rest
         {
@@ -254,6 +257,7 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             ok = false;
             stdErr.writeln(t.toString);
             reason = format("%s at %s(%s)", typeid(t).name.findLastDot, t.file, t.line);
+        }
         }
         const took = since(start).total!"msecs";
         // Over its plain budget: measure the load now, while whatever slowed
