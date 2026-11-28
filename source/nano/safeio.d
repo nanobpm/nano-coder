@@ -441,7 +441,17 @@ unittest
 {
     version (OSX) assert(darwinUserTempDir().length > 1);
     else assert(darwinUserTempDir() is null);
-    processIsSandboxed(); // links and runs on every platform
+    version (OSX)
+    {
+        // Cross-check against the effect the answer predicts: sandbox-exec
+        // can only apply a profile when we are not already sandboxed. This
+        // fails an always-true (or always-false) detector in either setting.
+        import std.process : execute;
+        immutable r = execute(["/usr/bin/sandbox-exec", "-p",
+            "(version 1)(allow default)", "/usr/bin/true"]);
+        assert(processIsSandboxed() == (r.status != 0), r.output);
+    }
+    else assert(!processIsSandboxed());
 }
 
 /// OR `bit` into the flags read with `get` and written with `set` (an
