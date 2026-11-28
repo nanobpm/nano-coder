@@ -450,9 +450,17 @@ version (unittest)
     {
         import std.file : getcwd;
         import nano.safeio : stdErr;
+        import nano.safeio : darwinUserTempDir;
         auto cwd = canonicalize(getcwd);
-        foreach (root; ["/tmp", "/var/tmp", tempDirectory()])
+        // The macOS per-user temp/cache root (.../T's parent) is granted
+        // whatever TMPDIR says, so a checkout under it is writable too.
+        string darwinRoot;
+        if (auto t = canonicalize(darwinUserTempDir()))
+            if (t.endsWith("/T"))
+                if (auto p = parentOf(t)) darwinRoot = p;
+        foreach (root; ["/tmp", "/var/tmp", tempDirectory(), darwinRoot])
         {
+            if (root.length == 0) continue;
             auto r = canonicalize(root);
             if (r is null || cwd is null || !within(cwd, r)) continue;
             stdErr.writefln("note: skipped %s: the checkout (%s) is under %s, which the sandbox always grants",

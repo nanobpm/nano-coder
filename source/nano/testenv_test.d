@@ -256,9 +256,9 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             reason = format("%s at %s(%s)", typeid(t).name.findLastDot, t.file, t.line);
         }
         const took = since(start).total!"msecs";
-        // Over its plain budget (the hard limit's share): measure the load
-        // now, while whatever slowed it is likely still running.
-        const loadMs = took > hardLimitOf(limits, all[i].name) / (maxLoadFactor * 2) ? calibrate() : 0;
+        // Over its plain budget: measure the load now, while whatever slowed
+        // it is likely still running.
+        const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
         results.put(ModuleRun(all[i].name, took, ok, reason, loadMs));
     }
 }
@@ -283,13 +283,15 @@ immutable(HardLimit)[] hardLimits(double scale)
     import std.conv : to;
     HardLimit[] r;
     long hard(long budget) { const h = cast(long)(budget * scale * maxLoadFactor * 2); return h > minHardLimitMs ? h : minHardLimitMs; }
-    foreach (name, rest; listedModules("scripts/slow-tests")) r ~= HardLimit(name, hard(rest.split[0].to!long));
-    r ~= HardLimit("", hard(defaultBudgetMs));
+    HardLimit limit(string name, long budget) { return HardLimit(name, hard(budget), cast(long)(budget * scale)); }
+    foreach (name, rest; listedModules("scripts/slow-tests")) r ~= limit(name, rest.split[0].to!long);
+    r ~= limit("", defaultBudgetMs);
     return r.idup;
 }
 
-/// A module's hard limit (`""`: the default).
-struct HardLimit { string name; long ms; }
+/// A module's hard limit (`""`: the default) and its plain (scaled) budget,
+/// which `checkBudgets` compares against.
+struct HardLimit { string name; long ms; long plainMs; }
 
 /// `module`'s hard limit in `limits`, else the default entry's.
 long hardLimitOf(const HardLimit[] limits, string module_) pure
@@ -299,6 +301,20 @@ long hardLimitOf(const HardLimit[] limits, string module_) pure
     {
         if (l.name == module_) return l.ms;
         if (l.name == "") fallback = l.ms;
+    }
+    return fallback;
+}
+
+/// `module`'s plain scaled budget in `limits`, else the default entry's: past
+/// it, `runQueue` samples the load (not derived from the hard limit, whose
+/// `minHardLimitMs` floor would raise it for small budgets).
+long plainLimitOf(const HardLimit[] limits, string module_) pure
+{
+    long fallback = defaultBudgetMs;
+    foreach (l; limits)
+    {
+        if (l.name == module_) return l.plainMs;
+        if (l.name == "") fallback = l.plainMs;
     }
     return fallback;
 }
@@ -324,6 +340,10 @@ unittest
     assert(hardLimitOf(hardLimits(1.0), "nano.nonesuch") >= minHardLimitMs);
     assert(hardLimitOf([HardLimit("x", 20_000), HardLimit("", 12_000)], "x") == 20_000);
     assert(hardLimitOf([HardLimit("x", 20_000), HardLimit("", 12_000)], "y") == 12_000);
+    // The plain budget is the scaled one, not the floored hard limit's share.
+    assert(plainLimitOf(hardLimits(0.3), "nano.nonesuch") == 300);
+    assert(plainLimitOf([HardLimit("x", 20_000, 700), HardLimit("", 12_000, 300)], "x") == 700);
+    assert(plainLimitOf([HardLimit("x", 20_000, 700), HardLimit("", 12_000, 300)], "y") == 300);
 }
 
 /// Ends the run when a module's tests outlive their hard limit: a test that
