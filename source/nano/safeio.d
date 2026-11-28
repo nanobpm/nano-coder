@@ -396,6 +396,54 @@ version (OSX)
     private extern (C) pragma(mangle, "proc_pidinfo") int procPidinfo(int, int, ulong, void*, int) nothrow @nogc @system;
 }
 
+version (OSX)
+{
+    // confstr writes at most `len` bytes (NUL included) at `buf`.
+    private extern (C) size_t confstr(int name, char* buf, size_t len) nothrow @nogc @system;
+    // sandbox_check reads no memory of ours when `operation` is null.
+    private extern (C) int sandbox_check(int pid, const(char)* operation, int type) nothrow @nogc @system;
+    private enum csDarwinUserTempDir = 65537; // _CS_DARWIN_USER_TEMP_DIR
+}
+
+/// macOS's per-user temp directory (`/var/folders/…/T/`), or null elsewhere
+/// or when unknown. Apple tools (sips, the xcrun shim behind /usr/bin/git)
+/// write there (and to its sibling cache dir) whatever TMPDIR says, so the
+/// sandbox grants it even when TMPDIR points elsewhere (issue #406).
+string darwinUserTempDir() @trusted nothrow
+{
+    version (OSX)
+    {
+        // confstr writes at most buf.length bytes into buf and returns the
+        // size it needs (NUL included); 0 means unknown.
+        char[1024] buf;
+        immutable n = confstr(csDarwinUserTempDir, buf.ptr, buf.length);
+        if (n <= 1 || n > buf.length) return null;
+        return buf[0 .. n - 1].idup;
+    }
+    else return null;
+}
+
+/// Whether this process already runs inside a macOS sandbox (seatbelt), where
+/// a nested `sandbox-exec` can't apply. Always false elsewhere.
+bool processIsSandboxed() @trusted nothrow @nogc
+{
+    version (OSX)
+    {
+        import core.sys.posix.unistd : getpid;
+        // A null operation with SANDBOX_FILTER_NONE (0) only asks whether the
+        // process is sandboxed; nothing is read or written through a pointer.
+        return sandbox_check(getpid(), null, 0) != 0;
+    }
+    else return false;
+}
+
+unittest
+{
+    version (OSX) assert(darwinUserTempDir().length > 1);
+    else assert(darwinUserTempDir() is null);
+    processIsSandboxed(); // links and runs on every platform
+}
+
 /// OR `bit` into the flags read with `get` and written with `set` (an
 /// F_GETFD/F_SETFD or F_GETFL/F_SETFL pair); false if fcntl fails.
 private bool addFdFlag(int fd, int get, int set, int bit) nothrow @nogc

@@ -1421,13 +1421,22 @@ unittest // unrepresentable_timeout_fails_closed_instead_of_panicking; new sessi
     auto h = cmd(Event.preToolUse, "echo hi");
     h.timeout = timeoutOf(ulong.max);
     assert(with_([h], dir).runPreToolUse("bash", j(`{"command": "ls"}`), "t1").denies);
-    auto s = cmd(Event.preToolUse, `echo "$$ $(ps -o sess= -p $$ | tr -d ' ') $(ps -o pgid= -p $$ | tr -d ' ')"`);
+    // perl reports its parent (the hook shell) and its process group, which
+    // it shares with the hook: setuid `ps` is denied inside a macOS sandbox
+    // such as a Nano Workforce worker's (issue #406).
+    auto s = cmd(Event.preToolUse, `perl -e 'print getppid(), " ", getpgrp(0)'; true`);
     auto run = execute(s, "{}", dir);
     assert(run.launchError is null);
     auto parts = run.stdout_.strip.split(' ');
-    assert(parts.length >= 3 && parts[0] == parts[2], "the hook leads its own process group: " ~ run.stdout_);
+    assert(parts.length == 2 && parts[0] == parts[1], "the hook leads its own process group: " ~ run.stdout_);
     // macOS `ps` reports no session id; Linux shows the hook leads its own session.
-    version (linux) assert(parts[0] == parts[1], "setsid makes the hook its own session leader: " ~ run.stdout_);
+    version (linux)
+    {
+        auto sess = cmd(Event.preToolUse, `echo "$$ $(ps -o sess= -p $$ | tr -d ' ')"`);
+        auto l = execute(sess, "{}", dir);
+        auto ls = l.stdout_.strip.split(' ');
+        assert(ls.length == 2 && ls[0] == ls[1], "setsid makes the hook its own session leader: " ~ l.stdout_);
+    }
 }
 
 // rust: claude_hooks.rs::blank_if_filter_is_normalized_to_none
@@ -1528,6 +1537,7 @@ version (OSX) unittest
     import std.file : mkdirRecurse, rmdirRecurse, exists, getcwd;
     import std.process : thisProcessID;
     if (imported!"nano.sandbox".skipUnderTempRoot("claude_hooks sandbox test")) return;
+    if (imported!"nano.sandbox".skipInsideOsSandbox("claude_hooks sandbox test")) return;
     auto base = getcwd ~ format("/.dub/hook-sbx-%s", thisProcessID);
     auto ws = base ~ "/ws", outside = base ~ "/out";
     mkdirRecurse(ws);

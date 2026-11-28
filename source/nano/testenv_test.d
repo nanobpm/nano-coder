@@ -80,6 +80,10 @@ struct ModuleRun
     bool passed;
     /// Why it failed (the thrown error, or the time limit); null when it passed.
     string reason;
+    /// A calibration (msecs) taken right after a module that ran long, so a
+    /// load spike during it counts, not only the load at the start and end
+    /// of the run (issue #406); 0 when not measured.
+    long loadMs;
 }
 
 /// A module's unittest function, as druntime lists it.
@@ -251,7 +255,11 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             stdErr.writeln(t.toString);
             reason = format("%s at %s(%s)", typeid(t).name.findLastDot, t.file, t.line);
         }
-        results.put(ModuleRun(all[i].name, since(start).total!"msecs", ok, reason));
+        const took = since(start).total!"msecs";
+        // Over its plain budget (the hard limit's share): measure the load
+        // now, while whatever slowed it is likely still running.
+        const loadMs = took > hardLimitOf(limits, all[i].name) / (maxLoadFactor * 2) ? calibrate() : 0;
+        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs));
     }
 }
 
@@ -444,7 +452,7 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
                 stdErr.writefln("host under load: test limits scaled by %.2f (calibration %s ms, %s ms idle)",
                     load, startLoad > now ? startLoad : now, calibrationIdleMs);
         }
-        const limit = cast(long)(base * load);
+        const limit = cast(long)(base * (r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load));
         if (r.msecs <= limit) continue;
         r.passed = false;
         import std.format : format;
@@ -471,7 +479,11 @@ unittest // a module over its limit fails; listed modules get theirs
 /// msecs; a slower or busier host scales the limits by its ratio to this.
 enum calibrationIdleMs = 40;
 /// The most a busy host can stretch a limit: a module far over it fails anyway.
-enum maxLoadFactor = 3.0;
+/// A Nano Workforce worker shares its Mac with local LLM inference and runs
+/// at background priority: its calibration measures 10-30x idle, and its
+/// process-spawning modules ran 4-7x their budgets, so a 3x cap failed them
+/// there and only there (issue #406). An idle host still gets factor 1.
+enum maxLoadFactor = 8.0;
 
 /// The limit multiplier for a calibration that took `msecs`: 1 at or below
 /// the idle time, growing with it, capped at `maxLoadFactor`.
@@ -560,6 +572,12 @@ unittest
     runs = [ModuleRun("nano.nonesuch", cast(long)(defaultBudgetMs * loadFactor(loaded)), true)];
     checkBudgets(runs, 1.0, false, 0, () => loaded);
     assert(runs[0].passed);
+    // A spike measured right after a module counts though the run's start
+    // and end were idle (issue #406); it doesn't lift other modules.
+    runs = [ModuleRun("nano.nonesuch", defaultBudgetMs * 3, true, null, calibrationIdleMs * 4),
+        ModuleRun("nano.nonesuch2", defaultBudgetMs * 3, true)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2);
+    assert(runs[0].passed && !runs[1].passed);
 }
 
 /// `module rest-of-line` entries of a scripts/ list (`#` comments, blank

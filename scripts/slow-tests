@@ -4,7 +4,7 @@
 # processes, sockets or timeouts; say why. Shorten the waits before raising a
 # limit: make the timeout or grace period a parameter, or use nano.clock's
 # FakeClock. NANO_TEST_BUDGET_SCALE multiplies every limit (slow machines); a
-# loaded host scales them too, up to 3x (calibrate in testenv_test.d).
+# loaded host scales them too, up to 8x (calibrate in testenv_test.d).
 nano.claude_hooks 4000 real hook processes run into their timeouts
 nano.http 3000 real sockets: refused, stalled and redirected connections
 nano.providers.anthropic_test 2500 scripted streaming server with drip delays

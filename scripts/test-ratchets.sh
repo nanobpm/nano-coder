@@ -12,7 +12,8 @@ set -eu
 cd "$(dirname "$0")/.."
 # shellcheck disable=SC2046 # one name per word
 unset $(git rev-parse --local-env-vars)
-tmp=$(mktemp -d)
+# An explicit template: macOS mktemp ignores TMPDIR without one (#406).
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/nano-ratchets.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/repo"
 # A fresh repository holding the working tree's files (a clone of a partial

@@ -71,6 +71,10 @@ write only to:
   `~/Library/Caches`, `~/.gradle`, `~/go/pkg/mod`, ...) and `writable` paths
 - `read-only`: temp directories and `writable` paths
 
+Temp directories are `$TMPDIR`, `/tmp`, `/var/tmp` and, on macOS, the per-user
+`/var/folders/…` temp and cache directories even when `TMPDIR` points elsewhere: Apple tools
+such as `sips` and the `/usr/bin/git` shim write there regardless.
+
 `write_file`, `edit_file` and `apply_patch` are held to the same directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
 If the sandbox is enabled but cannot be applied, commands fail instead of running
