@@ -356,7 +356,7 @@ string[] relocatedCredentialPaths(string home, string launchCwd, scope string de
     {
         string text;
         if (collectException(readText(cfg), text) is null) // a missing or unreadable config names no store file
-            foreach (f; credentialStoreFiles(text, home)) add(f);
+            foreach (f; credentialStoreFiles(text, home)) add(resolveExisting(f));
     }
     return paths;
 }
@@ -1590,6 +1590,7 @@ unittest
 unittest
 {
     import std.file : mkdirRecurse, write, symlink;
+    import std.conv : to;
     import nano.safeio : realPath;
     alias canonicalize = realPath;
     string[string] env;
@@ -1612,6 +1613,15 @@ unittest
     env["GIT_CONFIG_GLOBAL"] = "link/../gc";
     auto g = relocatedCredentialPaths("/h", dir ~ "/launch", get);
     assert(g.canFind("/s/viaLink") && !g.canFind("/s/wrong"));
+    // a store --file path through a symlink then `..` (absolute and `~/`)
+    mkdirRecurse(dir ~ "/home");
+    symlink(dir ~ "/srv/nested", dir ~ "/home/hl");
+    write(dir ~ "/srv/sc", "[credential]\n\thelper = store --file " ~ dir ~ "/launch/link/../creds\n"
+        ~ "[credential \"x\"]\n\thelper = store --file ~/hl/../hcreds\n");
+    env["GIT_CONFIG_GLOBAL"] = dir ~ "/srv/sc";
+    auto st = relocatedCredentialPaths(dir ~ "/home", null, get);
+    assert(st.canFind(real_ ~ "/srv/creds") && !st.canFind(dir ~ "/launch/creds"), st.to!string);
+    assert(st.canFind(real_ ~ "/srv/hcreds"), st.to!string);
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u
