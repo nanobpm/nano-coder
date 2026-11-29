@@ -63,8 +63,7 @@ nothing inspects that. The boundary is the OS sandbox, plus credentials: don't g
 production database URLs or broadly scoped tokens.
 
 **Sandbox** (`--sandbox workspace`; on by default for headless runs, off interactively) runs each shell command under Seatbelt
-(`sandbox-exec`) on macOS or Landlock on Linux (6.2+). Commands can read everywhere, but
-write only to:
+(`sandbox-exec`) on macOS or Landlock on Linux (6.2+). Writes are limited to:
 
 - `workspace`: the working directory, its git directories (including a worktree's shared
   one), temp directories, package-manager caches (`~/.cargo/registry`, `~/.npm`, `~/.cache`,
@@ -75,7 +74,16 @@ Temp directories are `$TMPDIR`, `/tmp`, `/var/tmp` and, on macOS, the per-user
 `/var/folders/…` temp and cache directories even when `TMPDIR` points elsewhere: Apple tools
 such as `sips` and the `/usr/bin/git` shim write there regardless.
 
-`write_file`, `edit_file` and `apply_patch` are held to the same directories. `network = false` blocks
+`read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
+`secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,
+`~/.netrc`, `~/.git-credentials`, `~/.cargo/credentials`, nano-coder's own config, shell
+history, browser profiles, …) plus `deny_read`. `workspace` allows reads only of the
+workspace, system and toolchain directories, caches and `readable` paths. `off` restores
+the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, and the
+read side of `apply_patch`) are held to the same deny list. The agent process itself is
+not confined: only sandboxed commands and those tools are.
+
+`write_file`, `edit_file` and `apply_patch` are held to the same write directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
 If the sandbox is enabled but cannot be applied, commands fail instead of running
 unsandboxed. When a sandboxed command fails with a permission error, the result tells the
@@ -93,3 +101,7 @@ startup with the opt-out spelled out rather than running unsandboxed.
 **Breaking change for fleet operators:** headless workers that write outside the
 workspace (other repositories, `~/.config/...`) now need `[sandbox] writable` grants or an
 explicit opt-out (`--sandbox off`, `NANO_CODER_SANDBOX=off` or `[sandbox] mode = "off"`).
+With the default `read_confine = "secrets"`, a headless worker also cannot read
+`~/.config/gh`, `~/.ssh` or `~/.git-credentials` from a sandboxed command, so `gh` and
+git-over-ssh fail unless the worker sets `read_confine = "off"` (or grants the needed
+paths another way). The harness process itself can still read those files.
