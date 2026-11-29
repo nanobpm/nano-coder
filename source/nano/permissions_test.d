@@ -2228,3 +2228,15 @@ unittest
     assert(run("rm -rf link/*") !is null, "link/* expands through the symlink");
     assert(run("rm -rf real/*") is null, "a wildcard inside the workspace is fine");
 }
+
+// issue #412: a reconstructed scan compares normalized absolute paths, so a
+// relative or unnormalized denied path still hides the entries under it.
+unittest
+{
+    ReadDenyScan scan;
+    assert(readDenyScanFrom("/w", [literalDenyMark ~ "cfg/./gh/", literalDenyMark ~ "/a/../b"], scan));
+    assert(scan.denied("/w/cfg/gh/hosts.yml"));
+    assert(scan.denied("cfg/gh"));
+    assert(scan.denied("/b/x"));
+    assert(!scan.denied("/w/cfg/other"));
+}
