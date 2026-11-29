@@ -95,6 +95,10 @@ inside a writable directory (a `deny_read` entry inside the workspace, or runnin
 are refused with an error naming the path. Move the secret out of the workspace, run from
 a directory that doesn't contain it, or set `read_confine = "off"`. macOS is not affected.
 
+Also on Linux, in `secrets` mode the ancestors of denied paths are not listable: `ls ~`,
+`ls ~/.config` or `ls /etc` fail and shell globs can't enumerate those directories, though
+their other children stay readable by full path.
+
 `write_file`, `edit_file` and `apply_patch` are held to the same write directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
 If the sandbox is enabled but cannot be applied, commands fail instead of running
@@ -115,5 +119,7 @@ workspace (other repositories, `~/.config/...`) now need `[sandbox] writable` gr
 explicit opt-out (`--sandbox off`, `NANO_CODER_SANDBOX=off` or `[sandbox] mode = "off"`).
 With the default `read_confine = "secrets"`, a headless worker also cannot read
 `~/.config/gh`, `~/.ssh` or `~/.git-credentials` from a sandboxed command, so `gh` and
-git-over-ssh fail unless the worker sets `read_confine = "off"` (or grants the needed
-paths another way). The harness process itself can still read those files.
+git-over-ssh fail when they need those files. `readable` and `writable` grants don't
+override these denials, so either authenticate without reading the files (e.g. `GH_TOKEN`
+in the environment, or an ssh agent socket) or set `read_confine = "off"`. The harness
+process itself can still read those files.
