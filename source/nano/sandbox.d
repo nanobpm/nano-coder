@@ -233,7 +233,9 @@ string[] credentialStoreFiles(string text, string home) pure
         if (!inCredential || key != "helper") continue;
         auto value = gitConfigValue(line[eq + 1 .. $]);
         auto words = value.splitWords;
-        if (!words.length || (words[0] != "store" && words[0] != "git-credential-store")) continue;
+        // git also runs an absolute helper path, e.g. `/usr/lib/git-core/git-credential-store`.
+        if (!words.length || (words[0] != "store" && words[0] != "git-credential-store"
+                && !(words[0].startsWith("/") && words[0].endsWith("/git-credential-store")))) continue;
         string file;
         foreach (i, w; words)
         {
@@ -656,6 +658,15 @@ struct SandboxConfig
     /// the plan needs them, so one command computes them once (issue #410).
     ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots) const
     {
+        import std.process : environment;
+        return readPlanWith(cwd, roots, (k) => environment.get(k));
+    }
+
+    /// `readPlanWith` with the environment read through `getEnv`, so tests can
+    /// supply relocated credential variables without touching the process.
+    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots,
+        scope string delegate(string) @safe getEnv) const
+    {
         ReadPlan p;
         if (!confinesReads) return p;
         p.confine = readConfine;
@@ -675,9 +686,11 @@ struct SandboxConfig
         }
         if (home.length) foreach (d; defaultDenyRead) addTo(p.denied, joinPath(home, d), true);
         {
-            import std.process : environment;
-            foreach (d; existingPaths(relocatedCredentialPaths(home, launchCwd, (k) => environment.get(k))))
-                addTo(p.denied, d, true);
+            // Children inherit relative credential variables and resolve them
+            // against their own cwd, which ACP can move away from the launch dir.
+            foreach (base; [launchCwd, cwd])
+                foreach (d; existingPaths(relocatedCredentialPaths(home, base, getEnv)))
+                    addTo(p.denied, d, true);
         }
         foreach (d; systemDenyRead) addTo(p.denied, d, true);
         foreach (d; denyRead) addTo(p.denied, expand(d), true);
@@ -1552,6 +1565,10 @@ unittest
         ~ "[Credential \"https://h\"]\n\thelper = \"store --file=~/b\"\n[credential]\n\thelper = osxkeychain\n"
         ~ "\thelper = store --file rel\n";
     assert(credentialStoreFiles(cfg, "/home/u") == ["/a/creds", "/home/u/b"]);
+    // An absolute path to the store helper is the same helper.
+    assert(credentialStoreFiles("[credential]\n\thelper = /usr/lib/git-core/git-credential-store --file /srv/token\n", "/h")
+        == ["/srv/token"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = /bin/not-git-credential-store --file /n\n", "/h") is null);
     // Git escapes inside a quoted value, shell quoting/escaping inside the helper, comments.
     auto esc = "[credential]\n\thelper = \"store --file=\\\"/srv/private creds\\\"\"\n"
         ~ "\thelper = store --file /x\\\\ y # note\n\thelper = store --file='/q r' ; c\n";
@@ -1669,6 +1686,20 @@ unittest
     auto st = relocatedCredentialPaths(dir ~ "/home", null, get);
     assert(st.canFind(real_ ~ "/srv/creds") && !st.canFind(dir ~ "/launch/creds"), st.to!string);
     assert(st.canFind(real_ ~ "/srv/hcreds"), st.to!string);
+}
+
+// A relative credential variable is also resolved against the current cwd,
+// which ACP can move away from the launch directory.
+unittest
+{
+    import std.file : mkdirRecurse;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, readConfine: ReadConfine.secrets };
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    mkdirRecurse(ws ~ "/gh");
+    string getEnv(string k) { return k == "GH_CONFIG_DIR" ? "gh" : null; }
+    auto plan = c.readPlanWith(ws, () => c.writableRoots(ws), &getEnv);
+    assert(plan.denied.canFind(ws ~ "/gh") || plan.denied.canFind(canonicalize(ws ~ "/gh")), plan.denied.join(" "));
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u
