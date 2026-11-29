@@ -298,24 +298,32 @@ private string[] splitWords(string s) pure
 /// `XDG_CONFIG_HOME/gh`, `XDG_CONFIG_HOME/git/credentials`, and every
 /// `credential.helper = store --file` file named in the global git config
 /// (`GIT_CONFIG_GLOBAL`, `~/.gitconfig`, `XDG_CONFIG_HOME/git/config`).
-/// `getEnv` returns null for an unset variable.
-string[] relocatedCredentialPaths(string home, scope string delegate(string) @safe getEnv)
+/// `getEnv` returns null for an unset variable. A relative value is
+/// resolved against `launchCwd`, the directory nano-coder was started in
+/// (issue #412): gh and git started from there read it, so skipping it
+/// would leave the token readable.
+string[] relocatedCredentialPaths(string home, string launchCwd, scope string delegate(string) @safe getEnv)
 {
     import std.exception : collectException;
     import std.file : readText;
     string[] paths;
+    string absolute(string v)
+    {
+        if (!v.length) return null;
+        if (v.startsWith("/")) return normalize(v);
+        return launchCwd.startsWith("/") ? normalize(joinPath(launchCwd, v)) : null;
+    }
     void add(string p) { if (p.length && p.startsWith("/") && !paths.canFind(p)) paths ~= p; }
-    auto ghDir = getEnv("GH_CONFIG_DIR");
-    if (ghDir.length) add(ghDir);
-    auto xdg = getEnv("XDG_CONFIG_HOME");
-    if (!xdg.startsWith("/")) xdg = home.length ? joinPath(home, ".config") : null;
+    add(absolute(getEnv("GH_CONFIG_DIR")));
+    auto xdg = absolute(getEnv("XDG_CONFIG_HOME"));
+    if (!xdg.length) xdg = home.length ? joinPath(home, ".config") : null;
     if (xdg.length)
     {
         add(joinPath(xdg, "gh"));
         add(joinPath(xdg, "git/credentials"));
     }
     string[] configs;
-    auto global = getEnv("GIT_CONFIG_GLOBAL");
+    auto global = absolute(getEnv("GIT_CONFIG_GLOBAL"));
     if (global.length) configs ~= global;
     else
     {
@@ -341,6 +349,19 @@ string[] existingPaths(const string[] paths)
     string[] result;
     foreach (p; paths) if (exists(p)) result ~= p;
     return result;
+}
+
+/// The directory nano-coder was started in, captured once before anything
+/// can change it; relative credential locations resolve against it.
+immutable string launchCwd;
+
+shared static this()
+{
+    import std.exception : collectException;
+    import std.file : getcwd;
+    string d;
+    // No cwd (deleted directory): relative credential paths then can't be pinned and stay unresolved.
+    if (collectException(getcwd(), d) is null) launchCwd = d;
 }
 
 /// Absolute system paths never readable (root-only on most systems anyway).
@@ -586,7 +607,7 @@ struct SandboxConfig
         if (home.length) foreach (d; defaultDenyRead) addTo(p.denied, joinPath(home, d), true);
         {
             import std.process : environment;
-            foreach (d; existingPaths(relocatedCredentialPaths(home, (k) => environment.get(k))))
+            foreach (d; existingPaths(relocatedCredentialPaths(home, launchCwd, (k) => environment.get(k))))
                 addTo(p.denied, d, true);
         }
         foreach (d; systemDenyRead) addTo(p.denied, d, true);
@@ -1468,29 +1489,56 @@ unittest
     write(dir ~ "/global", "[credential]\n\thelper = store --file ~/s/global\n");
     string[string] env;
     auto get = (string k) @safe => env.get(k, null);
-    auto none = relocatedCredentialPaths(home, get);
+    auto none = relocatedCredentialPaths(home, "/launch", get);
     foreach (p; [home ~ "/.config/gh", home ~ "/.config/git/credentials", "/s/home", "/s/xdgdefault"])
         assert(none.canFind(p), p);
     env["GH_CONFIG_DIR"] = dir ~ "/ghc";
     env["XDG_CONFIG_HOME"] = dir ~ "/xdg";
-    auto xdg = relocatedCredentialPaths(home, get);
+    auto xdg = relocatedCredentialPaths(home, "/launch", get);
     foreach (p; [dir ~ "/ghc", dir ~ "/xdg/gh", dir ~ "/xdg/git/credentials", "/s/home", "/s/xdg"])
         assert(xdg.canFind(p), p);
     assert(!xdg.canFind("/s/xdgdefault"), "XDG_CONFIG_HOME replaces ~/.config");
     env["GIT_CONFIG_GLOBAL"] = dir ~ "/global";
-    auto global = relocatedCredentialPaths(home, get);
+    auto global = relocatedCredentialPaths(home, "/launch", get);
     assert(global.canFind(home ~ "/s/global"));
     assert(!global.canFind("/s/home") && !global.canFind("/s/xdg"), "GIT_CONFIG_GLOBAL replaces the global files");
     env["XDG_CONFIG_HOME"] = "relative";
-    assert(relocatedCredentialPaths(home, get).canFind(home ~ "/.config/gh"), "a relative XDG_CONFIG_HOME is ignored");
+    auto rel = relocatedCredentialPaths(home, "/launch", get);
+    assert(rel.canFind("/launch/relative/gh") && rel.canFind("/launch/relative/git/credentials"),
+        "a relative XDG_CONFIG_HOME resolves against the launch cwd (issue #412)");
     // An absent relocated path (XDG_CONFIG_HOME inside a writable root) is not denied,
     // so the Linux overlap check does not refuse every command.
     env["XDG_CONFIG_HOME"] = dir ~ "/xdg";
-    auto kept = existingPaths(relocatedCredentialPaths(home, get));
+    auto kept = existingPaths(relocatedCredentialPaths(home, "/launch", get));
     assert(!kept.canFind(dir ~ "/xdg/gh") && !kept.canFind(dir ~ "/ghc"));
     assert(deniedInsideWritable([dir], kept) is null);
     mkdirRecurse(dir ~ "/ghc");
-    assert(existingPaths(relocatedCredentialPaths(home, get)).canFind(dir ~ "/ghc"), "an existing one stays denied");
+    assert(existingPaths(relocatedCredentialPaths(home, "/launch", get)).canFind(dir ~ "/ghc"), "an existing one stays denied");
+}
+
+// issue #412: each relocation variable with a relative value resolves against the launch cwd
+unittest
+{
+    string[string] env;
+    auto get = (string k) @safe => env.get(k, null);
+    env["GH_CONFIG_DIR"] = "cfg/../ghdir";
+    assert(relocatedCredentialPaths("/h", "/start", get).canFind("/start/ghdir"));
+    env.remove("GH_CONFIG_DIR");
+    env["XDG_CONFIG_HOME"] = "./x";
+    auto x = relocatedCredentialPaths("/h", "/start", get);
+    assert(x.canFind("/start/x/gh") && x.canFind("/start/x/git/credentials"));
+    assert(!x.canFind("/h/.config/gh"));
+    env.remove("XDG_CONFIG_HOME");
+    import std.file : mkdirRecurse, write;
+    auto dir = outsideDir();
+    scope (exit) rmTree(dir);
+    mkdirRecurse(dir ~ "/sub");
+    write(dir ~ "/sub/gc", "[credential]\n\thelper = store --file /s/rel\n");
+    env["GIT_CONFIG_GLOBAL"] = "sub/gc";
+    assert(relocatedCredentialPaths("/h", dir, get).canFind("/s/rel"), "a relative GIT_CONFIG_GLOBAL is read");
+    // No usable launch cwd: a relative value can't be pinned and adds nothing.
+    env["GH_CONFIG_DIR"] = "ghdir";
+    assert(!relocatedCredentialPaths("/h", null, get).any!(p => !p.startsWith("/")));
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u

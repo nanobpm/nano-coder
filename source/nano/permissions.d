@@ -458,7 +458,8 @@ struct Policy
             if (r.subject == Subject.path && r.appliesTo("read_file")) scan.rules ~= r;
         // The sandbox's denied paths for *this* cwd (#333): generated per
         // search, so a cwd change (ACP) can't leave them aimed at the old one.
-        scan.literal = sandbox.readDeniedPaths(cwd);
+        // Compared as normalized absolute paths (#412), like the walked entries.
+        foreach (d; sandbox.readDeniedPaths(cwd)) scan.literal ~= normalize(joinPath(cwd, d));
         if (!scan.rules.length && !scan.literal.length) return false;
         scan.cwdNormalized = scan.rootNormalized = normalize(cwd);
         scan.cwdResolved = scan.rootResolved = resolveSymlinks(cwd);
@@ -661,10 +662,17 @@ bool readDenyScanFrom(string cwd, const(string)[] sources, out ReadDenyScan scan
     Policy p;
     string[] literal;
     foreach (src; sources)
-        if (src.startsWith(literalDenyMark)) literal ~= src[literalDenyMark.length .. $];
+        if (src.startsWith(literalDenyMark)) literal ~= normalize(joinPath(cwd, src[literalDenyMark.length .. $]));
         else p.deny ~= parseRule(src);
     p.readDenyScan(cwd, scan);
     scan.literal ~= literal;
+    // With only literal paths `readDenyScan` returned early: still judge
+    // relative entries against `cwd` (#412).
+    if (!scan.cwdNormalized.length && literal.length)
+    {
+        scan.cwdNormalized = scan.rootNormalized = normalize(cwd);
+        scan.cwdResolved = scan.rootResolved = resolveSymlinks(cwd);
+    }
     return scan.rules.length || scan.literal.length;
 }
 
