@@ -622,7 +622,9 @@ def run_one(args, index, case, model, mode, repeat, work_root):
     result = {"case": case["name"], "model": model, "mode": mode, "repeat": repeat, "tools": args.tools,
               "question": case["question"], "expect": case["expect"], "forbid": case["forbid"], "session": str(session_dir / f"{session_id}.jsonl")}
     started = time.monotonic()
-    argv = [args.bin, "--acp", "--config", str(config), "--model", model]
+    # The config sits in a writable temp dir, which Linux read confinement
+    # refuses (issue #333); the eval measures compaction, not the sandbox.
+    argv = [args.bin, "--acp", "--config", str(config), "--model", model, "--sandbox", "off"]
     if args.tools == "history":
         argv += [a for tool in WORK_TOOLS for a in ("--deny", tool)]
     acp = Acp(argv, cwd, run_dir / "stderr.txt", args.timeout)
