@@ -282,11 +282,24 @@ private string[] gitLogicalLines(string text) pure
     string[] lines;
     string cur;
     bool continuing;
+    bool quoted; // quoting carries across a continuation, as in git
     foreach (raw; text.splitLines)
     {
-        size_t n;
-        while (n < raw.length && raw[$ - 1 - n] == '\\') n++;
-        const cont = n % 2 == 1;
+        if (!continuing) quoted = false;
+        // A trailing backslash continues the line only outside a comment:
+        // git stops reading at an unquoted `#`/`;` (fail closed otherwise).
+        bool cont;
+        for (size_t i = 0; i < raw.length; i++)
+        {
+            const c = raw[i];
+            if (c == '\\')
+            {
+                if (i + 1 == raw.length) { cont = true; break; }
+                i++;
+            }
+            else if (c == '"') quoted = !quoted;
+            else if (!quoted && (c == '#' || c == ';')) break;
+        }
         auto part = cont ? raw[0 .. $ - 1] : raw;
         cur = continuing ? cur ~ part : part;
         continuing = cont;
@@ -1525,6 +1538,9 @@ unittest
     assert(credentialStoreFiles("[credential]\n\thelper = store \\\n--file /srv/creds\n", "/h") == ["/srv/creds"]);
     assert(credentialStoreFiles("[credential]\n\thelper = \"store --file=/vault/creds\\\\ \"  \n", "/h") == ["/vault/creds "]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file=/a  # c\n", "/h") == ["/a"]);
+    // A backslash ending a comment does not continue the line (git stops at the comment).
+    assert(credentialStoreFiles("[credential]\n# note \\\n\thelper = store --file /secret\n", "/h") == ["/secret"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file /a ; c \\\n\thelper = store --file /secret\n", "/h") == ["/a", "/secret"]);
 }
 
 // issue #333: relocated gh and git credentials are denied in secrets mode
