@@ -63,8 +63,7 @@ nothing inspects that. The boundary is the OS sandbox, plus credentials: don't g
 production database URLs or broadly scoped tokens.
 
 **Sandbox** (`--sandbox workspace`; on by default for headless runs, off interactively) runs each shell command under Seatbelt
-(`sandbox-exec`) on macOS or Landlock on Linux (6.2+). Commands can read everywhere, but
-write only to:
+(`sandbox-exec`) on macOS or Landlock on Linux (6.2+). Writes are limited to:
 
 - `workspace`: the working directory, its git directories (including a worktree's shared
   one), temp directories, package-manager caches (`~/.cargo/registry`, `~/.npm`, `~/.cache`,
@@ -75,7 +74,32 @@ Temp directories are `$TMPDIR`, `/tmp`, `/var/tmp` and, on macOS, the per-user
 `/var/folders/…` temp and cache directories even when `TMPDIR` points elsewhere: Apple tools
 such as `sips` and the `/usr/bin/git` shim write there regardless.
 
-`write_file`, `edit_file` and `apply_patch` are held to the same directories. `network = false` blocks
+`read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
+`secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,
+`~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.cargo/credentials`, nano-coder's own config, shell
+history, browser profiles, …) plus `deny_read`. It follows credentials the environment
+moves: `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `$XDG_CONFIG_HOME/git/credentials`, and any
+`credential.helper = store --file <path>` file named in the global git config
+(`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`); a relocated path is denied only when it
+exists when the command starts. Files pulled in through git's `[include]` and `[includeIf]`
+are not followed: name a store file kept there in `deny_read`. `workspace` allows reads only of the
+workspace, system and toolchain directories, caches and `readable` paths. `off` restores
+the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, and the
+read side of `apply_patch`) are held to the same deny list. The agent process itself is
+not confined: only sandboxed commands and those tools are.
+
+On Linux, Landlock denies reads by path and can't stop a command from hard-linking a
+denied file to a new name in the same writable directory. So when a denied path lies
+inside a writable directory (a `deny_read` entry inside the workspace, or running from
+`$HOME` or another ancestor of a default-denied path such as `~/.ssh`), sandboxed commands
+are refused with an error naming the path. Move the secret out of the workspace, run from
+a directory that doesn't contain it, or set `read_confine = "off"`. macOS is not affected.
+
+Also on Linux, in `secrets` mode the ancestors of denied paths are not listable: `ls ~`,
+`ls ~/.config` or `ls /etc` fail and shell globs can't enumerate those directories, though
+their other children stay readable by full path.
+
+`write_file`, `edit_file` and `apply_patch` are held to the same write directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
 If the sandbox is enabled but cannot be applied, commands fail instead of running
 unsandboxed. When a sandboxed command fails with a permission error, the result tells the
@@ -93,3 +117,12 @@ startup with the opt-out spelled out rather than running unsandboxed.
 **Breaking change for fleet operators:** headless workers that write outside the
 workspace (other repositories, `~/.config/...`) now need `[sandbox] writable` grants or an
 explicit opt-out (`--sandbox off`, `NANO_CODER_SANDBOX=off` or `[sandbox] mode = "off"`).
+With the default `read_confine = "secrets"`, a headless worker also cannot read
+`~/.config/gh`, `~/.ssh` or `~/.git-credentials` from a sandboxed command, so `gh` and
+git-over-ssh fail when they need those files. `readable` and `writable` grants don't
+override these denials, so either authenticate without reading the files (e.g. git over
+HTTPS with `GH_TOKEN` in the environment) or set `read_confine = "off"`. An ssh agent
+alone is not enough: ssh also reads `~/.ssh/known_hosts` and `~/.ssh/config`, which are
+denied, so host-key verification fails unless you also point ssh at a known_hosts file
+outside `~/.ssh` (e.g. `GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/path/known_hosts'`). The harness
+process itself can still read those files.
