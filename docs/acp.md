@@ -22,6 +22,12 @@ sandbox mode is set explicitly (`--sandbox off` restores unsandboxed runs). At s
 the effective mode and its source go to stderr (`nano-coder: sandbox workspace
 (default-headless)`), and the `/settings` reply carries `sandbox` and `sandbox_source`.
 
+When a job worker starts nano-coder (any mode) with `AGENT_JOB_TYPE` set but
+`AGENT_WORKSPACE` unset, in an empty working directory, it exits with status 2 and
+`nano-coder: worker job … has no provisioned workspace` on stderr before contacting
+the model: the worker's checkout failed or was skipped, and failing the job lets the
+engine retry it or raise an incident instead of the agent running in an empty directory.
+
 Inter-session messages are off in ACP mode whatever `session_messages` says; pass
 `--session-messages` (or set `acp_session_messages = true`) to make the session reachable
 (see [Inter-session messages](messaging.md#inter-session-messages)).
