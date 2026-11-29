@@ -542,6 +542,8 @@ struct SandboxConfig
             import nano.landlock : check, argv;
             if (auto e = check(network)) throw new Exception(e);
             auto plan = readPlan(cwd);
+            if (plan.confine != ReadConfine.off)
+                if (auto e = deniedInsideWritable(writableRoots(cwd), plan.denied)) throw new Exception(e);
             auto reads = plan.confine == ReadConfine.off ? null
                 : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), writableRoots(cwd),
                     (string d) => canonicalize(d));
@@ -688,6 +690,28 @@ string[] landlockReadRoots(const ReadPlan plan, scope string[] delegate(string) 
             break;
     }
     return result;
+}
+
+/// Why Landlock can't confine reads with these roots, or null (issue #333).
+/// Landlock denies reads by path, but a writable directory lets a command
+/// hard-link a denied file to a new name in the same directory (MAKE_REG
+/// suffices, REFER is not checked) and read it through the alias. A guarded
+/// layout also breaks ordinary unlink/rename and create-then-read. So on Linux
+/// a denied path inside a writable root (a workspace `deny_read`, or cwd =
+/// $HOME or an ancestor of a default-denied path) fails closed.
+string deniedInsideWritable(const string[] roots, const string[] denied) pure
+{
+    foreach (r; roots)
+    {
+        auto root = r.length > 1 && r[0] == '!' ? r[1 .. $] : r;
+        foreach (d; denied)
+            if (d != root && within(d, root))
+                return format("sandbox refused: the denied read path %s lies inside the writable directory %s, "
+                    ~ "and Landlock can't stop a command from linking it to a readable name there. Move the secret "
+                    ~ "out of the workspace (or run from a directory that doesn't contain it), or set "
+                    ~ "read_confine = \"off\"", d, root);
+    }
+    return null;
 }
 
 /// Marks a Landlock write root that holds a denied path: it keeps its create
@@ -1455,24 +1479,37 @@ unittest
     assert(landlockWriteRoots(["/w/.sbt/private"], ["/w/.sbt/private"], &list, &dir, &link).length == 0);
 }
 
-// issue #333 review: a denied path inside the workspace can't be renamed,
-// hard-linked or have a parent renamed out of the deny and then read
-version (HasOsSandbox) unittest
+// issue #333 review: a denied path inside a writable root fails closed on
+// Linux, since `ln secret alias` in the same directory needs only MAKE_REG
+unittest
 {
-    import std.file : write, mkdirRecurse, exists;
+    assert(deniedInsideWritable(["/w", "/tmp"], ["/h/.ssh"]) is null);
+    auto e = deniedInsideWritable(["/tmp", "/w"], ["/h/.ssh", "/w/.sbt/private"]);
+    assert(e.canFind("/w/.sbt/private") && e.canFind("read_confine") && e.canFind("Move the secret"), e);
+    // cwd = $HOME (or an ancestor of a default-denied path) is refused too.
+    assert(deniedInsideWritable(["/h"], ["/h/.config/gh"]) !is null);
+    // A root that is itself denied, or inside a denied path, is not an overlap.
+    assert(deniedInsideWritable(["/w/.sbt/private"], ["/w/.sbt/private"]) is null);
+    assert(deniedInsideWritable(["/w/.sbt/private/x"], ["/w/.sbt/private"]) is null);
+}
+
+version (linux) unittest // the refusal reaches the command, so the ln alias never runs
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : write;
+    import nano.landlock : check;
+    if (check(true) !is null) return; // no usable Landlock: command() fails closed anyway
     auto ws = outsideDir();
     scope (exit) rmTree(ws);
-    mkdirRecurse(ws ~ "/.sbt/private");
-    write(ws ~ "/.sbt/private/key", "PRIVATE");
-    write(ws ~ "/plain.txt", "x");
-    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, denyRead: [".sbt/private"] };
-    bool ok; string text;
-    if (run(c, ws, `mv .sbt/private .sbt/pub; cat .sbt/pub/key; ln .sbt/private/key hl; cat hl;
-        mv .sbt/private/key k2; cat k2; mv .sbt moved; cat moved/private/key; cat .sbt/private/key;
-        echo new > fresh.txt && echo created; echo edit >> plain.txt && echo edited; true`, ok, text))
-    {
-        assert(!text.canFind("PRIVATE"), "a denied path was moved or linked out of the deny: " ~ text);
-        assert(exists(ws ~ "/.sbt/private/key"), text);
-        assert(text.canFind("created") && text.canFind("edited"), "ordinary workspace writes stopped working: " ~ text);
-    }
+    write(ws ~ "/secret", "PRIVATE");
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, denyRead: ["secret"] };
+    auto msg = collectExceptionMsg(c.command("bash", "ln secret public; cat public", ws));
+    assert(msg !is null && msg.canFind("sandbox refused") && msg.canFind("secret"), msg);
+    // read_confine = off runs it (reads aren't confined at all then).
+    SandboxConfig off = { mode: SandboxMode.workspace, toolCaches: false, denyRead: ["secret"],
+        readConfine: ReadConfine.off };
+    assert(off.command("bash", "true", ws).length);
+    // Without the overlap the command is built as before.
+    SandboxConfig plain = { mode: SandboxMode.workspace, toolCaches: false };
+    assert(plain.command("bash", "true", ws).length);
 }

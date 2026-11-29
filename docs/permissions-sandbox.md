@@ -83,6 +83,13 @@ the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, an
 read side of `apply_patch`) are held to the same deny list. The agent process itself is
 not confined: only sandboxed commands and those tools are.
 
+On Linux, Landlock denies reads by path and can't stop a command from hard-linking a
+denied file to a new name in the same writable directory. So when a denied path lies
+inside a writable directory (a `deny_read` entry inside the workspace, or running from
+`$HOME` or another ancestor of a default-denied path such as `~/.ssh`), sandboxed commands
+are refused with an error naming the path. Move the secret out of the workspace, run from
+a directory that doesn't contain it, or set `read_confine = "off"`. macOS is not affected.
+
 `write_file`, `edit_file` and `apply_patch` are held to the same write directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
 If the sandbox is enabled but cannot be applied, commands fail instead of running
