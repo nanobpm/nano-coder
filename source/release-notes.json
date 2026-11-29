@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.39.2", "date": "2026-11-29", "items": [
+      {"type":"fix","scope":"headless","title":"fail a worker job started in an empty, unprovisioned workspace","pr":409}
+    ]},
     {"version": "1.39.1", "date": "2026-11-29", "items": [
       {"type":"fix","scope":"test","title":"make dub test pass in sandboxed worker checkouts","pr":407}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.60.1", "date": "2026-11-05", "items": [
       {"type":"fix","scope":"question","title":"render multi-line and markdown questions above the picker","pr":168}
-    ]},
-    {"version": "0.60.0", "date": "2026-11-04", "items": [
-      {"type":"feat","scope":"memory","title":"recall relevant memories from tool calls","pr":167}
     ]}
   ]
 }
