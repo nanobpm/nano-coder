@@ -77,7 +77,10 @@ such as `sips` and the `/usr/bin/git` shim write there regardless.
 `read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
 `secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,
 `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.cargo/credentials`, nano-coder's own config, shell
-history, browser profiles, …) plus `deny_read`. `workspace` allows reads only of the
+history, browser profiles, …) plus `deny_read`. It follows credentials the environment
+moves: `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `$XDG_CONFIG_HOME/git/credentials`, and any
+`credential.helper = store --file <path>` file named in the global git config
+(`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`). `workspace` allows reads only of the
 workspace, system and toolchain directories, caches and `readable` paths. `off` restores
 the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, and the
 read side of `apply_patch`) are held to the same deny list. The agent process itself is

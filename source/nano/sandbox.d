@@ -206,6 +206,99 @@ immutable string[] defaultDenyRead = [
     ".python_history", ".node_repl_history", ".psql_history", ".mysql_history", ".sqlite_history", ".lesshst",
 ];
 
+/// Paths of `git credential-store` files named by `credential.helper =
+/// store --file <path>` in the git config text `text` (issue #333): a store
+/// file outside `~/.git-credentials` must be hidden too. `~/` expands to
+/// `home`; relative paths are ignored (git resolves them against the
+/// unknowable cwd of the caller, so they can't be pinned down here).
+string[] credentialStoreFiles(string text, string home) pure
+{
+    import std.string : toLower, indexOf;
+    string[] files;
+    bool inCredential;
+    foreach (raw; text.splitLines)
+    {
+        auto line = raw.strip;
+        if (line.startsWith("["))
+        {
+            auto name = line[1 .. $].strip.toLower;
+            inCredential = name.startsWith("credential") && (name.length == 10 || name[10] == ' ' || name[10] == '"' || name[10] == '.' || name[10] == ']');
+            continue;
+        }
+        auto eq = line.indexOf('=');
+        if (eq < 0) continue;
+        auto key = line[0 .. eq].strip.toLower;
+        if (!inCredential || key != "helper") continue;
+        auto value = line[eq + 1 .. $].strip;
+        if (value.length >= 2 && value[0] == '"' && value[$ - 1] == '"') value = value[1 .. $ - 1];
+        auto words = value.splitWords;
+        if (!words.length || (words[0] != "store" && words[0] != "git-credential-store")) continue;
+        string file;
+        foreach (i, w; words)
+        {
+            if (w.startsWith("--file=")) file = w["--file=".length .. $];
+            else if (w == "--file" && i + 1 < words.length) file = words[i + 1];
+        }
+        if (file.startsWith("~/") && home.length) file = joinPath(home, file[2 .. $]);
+        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+    }
+    return files;
+}
+
+private string[] splitWords(string s) pure
+{
+    string[] words;
+    string cur;
+    char quote = 0;
+    foreach (c; s)
+    {
+        if (quote) { if (c == quote) quote = 0; else cur ~= c; }
+        else if (c == '\'' || c == '"') quote = c;
+        else if (c == ' ' || c == '\t') { if (cur.length) words ~= cur; cur = null; }
+        else cur ~= c;
+    }
+    if (cur.length) words ~= cur;
+    return words;
+}
+
+/// Credential paths that the environment the sandbox launches with moves
+/// away from their `$HOME` defaults (issue #333): `GH_CONFIG_DIR`,
+/// `XDG_CONFIG_HOME/gh`, `XDG_CONFIG_HOME/git/credentials`, and every
+/// `credential.helper = store --file` file named in the global git config
+/// (`GIT_CONFIG_GLOBAL`, `~/.gitconfig`, `XDG_CONFIG_HOME/git/config`).
+/// `getEnv` returns null for an unset variable.
+string[] relocatedCredentialPaths(string home, scope string delegate(string) @safe getEnv)
+{
+    import std.exception : collectException;
+    import std.file : readText;
+    string[] paths;
+    void add(string p) { if (p.length && p.startsWith("/") && !paths.canFind(p)) paths ~= p; }
+    auto ghDir = getEnv("GH_CONFIG_DIR");
+    if (ghDir.length) add(ghDir);
+    auto xdg = getEnv("XDG_CONFIG_HOME");
+    if (!xdg.startsWith("/")) xdg = home.length ? joinPath(home, ".config") : null;
+    if (xdg.length)
+    {
+        add(joinPath(xdg, "gh"));
+        add(joinPath(xdg, "git/credentials"));
+    }
+    string[] configs;
+    auto global = getEnv("GIT_CONFIG_GLOBAL");
+    if (global.length) configs ~= global;
+    else
+    {
+        if (home.length) configs ~= joinPath(home, ".gitconfig");
+        if (xdg.length) configs ~= joinPath(xdg, "git/config");
+    }
+    foreach (cfg; configs)
+    {
+        string text;
+        if (collectException(readText(cfg), text) is null) // a missing or unreadable config names no store file
+            foreach (f; credentialStoreFiles(text, home)) add(f);
+    }
+    return paths;
+}
+
 /// Absolute system paths never readable (root-only on most systems anyway).
 immutable string[] systemDenyRead = ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/master.passwd"];
 
@@ -447,6 +540,10 @@ struct SandboxConfig
             return joinPath(cwd, x);
         }
         if (home.length) foreach (d; defaultDenyRead) addTo(p.denied, joinPath(home, d), true);
+        {
+            import std.process : environment;
+            foreach (d; relocatedCredentialPaths(home, (k) => environment.get(k))) addTo(p.denied, d, true);
+        }
         foreach (d; systemDenyRead) addTo(p.denied, d, true);
         foreach (d; denyRead) addTo(p.denied, expand(d), true);
         if (readConfine == ReadConfine.workspace)
@@ -1282,6 +1379,47 @@ unittest
     mkdirRecurse(ws ~ "/private");
     symlink(ws ~ "/private", ws ~ "/link");
     assert(c.readRefusal(ws ~ "/link/key", ws) !is null);
+}
+
+// issue #333: credential store files named by git config are found
+unittest
+{
+    auto cfg = "[user]\n\tname = x\n\thelper = store --file /no\n[credential]\n\thelper = store --file /a/creds\n"
+        ~ "[Credential \"https://h\"]\n\thelper = \"store --file=~/b\"\n[credential]\n\thelper = osxkeychain\n"
+        ~ "\thelper = store --file rel\n";
+    assert(credentialStoreFiles(cfg, "/home/u") == ["/a/creds", "/home/u/b"]);
+}
+
+// issue #333: relocated gh and git credentials are denied in secrets mode
+unittest
+{
+    import std.file : write, mkdirRecurse;
+    auto dir = outsideDir();
+    scope (exit) rmTree(dir);
+    auto home = dir ~ "/home";
+    mkdirRecurse(home ~ "/.config/git");
+    mkdirRecurse(dir ~ "/xdg/git");
+    write(home ~ "/.gitconfig", "[credential]\n\thelper = store --file /s/home\n");
+    write(home ~ "/.config/git/config", "[credential]\n\thelper = store --file=/s/xdgdefault\n");
+    write(dir ~ "/xdg/git/config", "[credential]\n\thelper = store --file /s/xdg\n");
+    write(dir ~ "/global", "[credential]\n\thelper = store --file ~/s/global\n");
+    string[string] env;
+    auto get = (string k) @safe => env.get(k, null);
+    auto none = relocatedCredentialPaths(home, get);
+    foreach (p; [home ~ "/.config/gh", home ~ "/.config/git/credentials", "/s/home", "/s/xdgdefault"])
+        assert(none.canFind(p), p);
+    env["GH_CONFIG_DIR"] = dir ~ "/ghc";
+    env["XDG_CONFIG_HOME"] = dir ~ "/xdg";
+    auto xdg = relocatedCredentialPaths(home, get);
+    foreach (p; [dir ~ "/ghc", dir ~ "/xdg/gh", dir ~ "/xdg/git/credentials", "/s/home", "/s/xdg"])
+        assert(xdg.canFind(p), p);
+    assert(!xdg.canFind("/s/xdgdefault"), "XDG_CONFIG_HOME replaces ~/.config");
+    env["GIT_CONFIG_GLOBAL"] = dir ~ "/global";
+    auto global = relocatedCredentialPaths(home, get);
+    assert(global.canFind(home ~ "/s/global"));
+    assert(!global.canFind("/s/home") && !global.canFind("/s/xdg"), "GIT_CONFIG_GLOBAL replaces the global files");
+    env["XDG_CONFIG_HOME"] = "relative";
+    assert(relocatedCredentialPaths(home, get).canFind(home ~ "/.config/gh"), "a relative XDG_CONFIG_HOME is ignored");
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u
