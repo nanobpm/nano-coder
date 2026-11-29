@@ -80,7 +80,9 @@ such as `sips` and the `/usr/bin/git` shim write there regardless.
 history, browser profiles, …) plus `deny_read`. It follows credentials the environment
 moves: `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `$XDG_CONFIG_HOME/git/credentials`, and any
 `credential.helper = store --file <path>` file named in the global git config
-(`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`). `workspace` allows reads only of the
+(`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`); a relocated path is denied only when it
+exists when the command starts. Files pulled in through git's `[include]` and `[includeIf]`
+are not followed: name a store file kept there in `deny_read`. `workspace` allows reads only of the
 workspace, system and toolchain directories, caches and `readable` paths. `off` restores
 the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, and the
 read side of `apply_patch`) are held to the same deny list. The agent process itself is

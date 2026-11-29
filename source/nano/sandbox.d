@@ -299,6 +299,18 @@ string[] relocatedCredentialPaths(string home, scope string delegate(string) @sa
     return paths;
 }
 
+/// `paths` without the ones that do not exist. A relocated credential path
+/// that is absent holds no secret, and denying it anyway would make Linux
+/// refuse every command when it sits inside a writable root (e.g. an
+/// `XDG_CONFIG_HOME` under `/tmp` in CI).
+string[] existingPaths(const string[] paths)
+{
+    import std.file : exists;
+    string[] result;
+    foreach (p; paths) if (exists(p)) result ~= p;
+    return result;
+}
+
 /// Absolute system paths never readable (root-only on most systems anyway).
 immutable string[] systemDenyRead = ["/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/etc/master.passwd"];
 
@@ -542,7 +554,8 @@ struct SandboxConfig
         if (home.length) foreach (d; defaultDenyRead) addTo(p.denied, joinPath(home, d), true);
         {
             import std.process : environment;
-            foreach (d; relocatedCredentialPaths(home, (k) => environment.get(k))) addTo(p.denied, d, true);
+            foreach (d; existingPaths(relocatedCredentialPaths(home, (k) => environment.get(k))))
+                addTo(p.denied, d, true);
         }
         foreach (d; systemDenyRead) addTo(p.denied, d, true);
         foreach (d; denyRead) addTo(p.denied, expand(d), true);
@@ -1420,6 +1433,14 @@ unittest
     assert(!global.canFind("/s/home") && !global.canFind("/s/xdg"), "GIT_CONFIG_GLOBAL replaces the global files");
     env["XDG_CONFIG_HOME"] = "relative";
     assert(relocatedCredentialPaths(home, get).canFind(home ~ "/.config/gh"), "a relative XDG_CONFIG_HOME is ignored");
+    // An absent relocated path (XDG_CONFIG_HOME inside a writable root) is not denied,
+    // so the Linux overlap check does not refuse every command.
+    env["XDG_CONFIG_HOME"] = dir ~ "/xdg";
+    auto kept = existingPaths(relocatedCredentialPaths(home, get));
+    assert(!kept.canFind(dir ~ "/xdg/gh") && !kept.canFind(dir ~ "/ghc"));
+    assert(deniedInsideWritable([dir], kept) is null);
+    mkdirRecurse(dir ~ "/ghc");
+    assert(existingPaths(relocatedCredentialPaths(home, get)).canFind(dir ~ "/ghc"), "an existing one stays denied");
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u
