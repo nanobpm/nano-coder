@@ -76,7 +76,7 @@ such as `sips` and the `/usr/bin/git` shim write there regardless.
 
 `read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
 `secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,
-`~/.netrc`, `~/.git-credentials`, `~/.cargo/credentials`, nano-coder's own config, shell
+`~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.cargo/credentials`, nano-coder's own config, shell
 history, browser profiles, …) plus `deny_read`. `workspace` allows reads only of the
 workspace, system and toolchain directories, caches and `readable` paths. `off` restores
 the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, and the

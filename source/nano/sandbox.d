@@ -196,6 +196,7 @@ ReadConfine parseReadConfine(string s) pure
 /// nano-coder's own config (API keys, `api_key_command`).
 immutable string[] defaultDenyRead = [
     ".ssh", ".gnupg", ".aws", ".azure", ".config/gcloud", ".config/gh", ".config/hub", ".netrc", ".git-credentials",
+    ".config/git/credentials",
     ".docker/config.json", ".kube", ".password-store", ".pypirc", ".cargo/credentials", ".cargo/credentials.toml",
     ".local/share/keyrings", "Library/Keychains", "Library/Cookies", "Library/Safari",
     "Library/Application Support/Google/Chrome", "Library/Application Support/Firefox",
@@ -1236,7 +1237,7 @@ unittest
     SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, denyRead: ["private"] };
     auto plan = c.readPlan(ws);
     assert(plan.confine == ReadConfine.secrets && !plan.readable.length);
-    foreach (d; [".ssh", ".aws", ".config/gh", ".netrc", ".config/nano-coder", "Library/Keychains", ".bash_history"])
+    foreach (d; [".ssh", ".aws", ".config/gh", ".git-credentials", ".config/git/credentials", ".netrc", ".config/nano-coder", "Library/Keychains", ".bash_history"])
         assert(plan.denied.canFind(normalize(joinPath(home, d))), d);
     assert(plan.denied.canFind(ws ~ "/private"), "a relative deny_read names a workspace path");
     assert(c.readRefusal(joinPath(home, ".ssh/id_ed25519"), ws).canFind("outside what the workspace sandbox may read"));
