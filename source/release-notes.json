@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.40.0", "date": "2026-11-29", "items": [
+      {"type":"feat","scope":"sandbox","title":"confine reads — keep sandboxed commands and file tools out of credentials","pr":339}
+    ]},
     {"version": "1.39.2", "date": "2026-11-29", "items": [
       {"type":"fix","scope":"headless","title":"fail a worker job started in an empty, unprovisioned workspace","pr":409}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.61.0", "date": "2026-11-05", "items": [
       {"type":"feat","scope":"providers","title":"per-model hosts, curated model lists and disabled providers","pr":170}
-    ]},
-    {"version": "0.60.1", "date": "2026-11-05", "items": [
-      {"type":"fix","scope":"question","title":"render multi-line and markdown questions above the picker","pr":168}
     ]}
   ]
 }
