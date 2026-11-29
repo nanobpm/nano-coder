@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.39.1", "date": "2026-11-29", "items": [
+      {"type":"fix","scope":"test","title":"make dub test pass in sandboxed worker checkouts","pr":407}
+    ]},
     {"version": "1.39.0", "date": "2026-11-28", "items": [
       {"type":"feat","scope":"config","title":"per-provider and per-model max_tokens and per-model context_window","pr":404}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.60.0", "date": "2026-11-04", "items": [
       {"type":"feat","scope":"memory","title":"recall relevant memories from tool calls","pr":167}
-    ]},
-    {"version": "0.59.0", "date": "2026-11-04", "items": [
-      {"type":"feat","scope":"permissions","title":"unroll literal-list shell loops and ask instead of hard-blocking","pr":165}
     ]}
   ]
 }
