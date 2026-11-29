@@ -120,6 +120,9 @@ explicit opt-out (`--sandbox off`, `NANO_CODER_SANDBOX=off` or `[sandbox] mode =
 With the default `read_confine = "secrets"`, a headless worker also cannot read
 `~/.config/gh`, `~/.ssh` or `~/.git-credentials` from a sandboxed command, so `gh` and
 git-over-ssh fail when they need those files. `readable` and `writable` grants don't
-override these denials, so either authenticate without reading the files (e.g. `GH_TOKEN`
-in the environment, or an ssh agent socket) or set `read_confine = "off"`. The harness
+override these denials, so either authenticate without reading the files (e.g. git over
+HTTPS with `GH_TOKEN` in the environment) or set `read_confine = "off"`. An ssh agent
+alone is not enough: ssh also reads `~/.ssh/known_hosts` and `~/.ssh/config`, which are
+denied, so host-key verification fails unless you also point ssh at a known_hosts file
+outside `~/.ssh` (e.g. `GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/path/known_hosts'`). The harness
 process itself can still read those files.
