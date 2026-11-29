@@ -229,8 +229,7 @@ string[] credentialStoreFiles(string text, string home) pure
         if (eq < 0) continue;
         auto key = line[0 .. eq].strip.toLower;
         if (!inCredential || key != "helper") continue;
-        auto value = line[eq + 1 .. $].strip;
-        if (value.length >= 2 && value[0] == '"' && value[$ - 1] == '"') value = value[1 .. $ - 1];
+        auto value = gitConfigValue(line[eq + 1 .. $]);
         auto words = value.splitWords;
         if (!words.length || (words[0] != "store" && words[0] != "git-credential-store")) continue;
         string file;
@@ -245,19 +244,50 @@ string[] credentialStoreFiles(string text, string home) pure
     return files;
 }
 
+/// Decode a git config value as git does: `"` toggles quoting, `\\`
+/// escapes (`\"`, `\\`, `\n`, `\t`, `\b`) are decoded, and an
+/// unquoted `#` or `;` starts a comment. Without this an escaped quoted
+/// path keeps its backslashes and is missed (issue #333).
+private string gitConfigValue(string s) pure
+{
+    string v;
+    bool quoted;
+    for (size_t i = 0; i < s.length; i++)
+    {
+        const c = s[i];
+        if (c == '\\' && i + 1 < s.length)
+        {
+            const n = s[++i];
+            v ~= n == 'n' ? '\n' : n == 't' ? '\t' : n == 'b' ? '\b' : n;
+        }
+        else if (c == '"') quoted = !quoted;
+        else if (!quoted && (c == '#' || c == ';')) break;
+        else v ~= c;
+    }
+    return v.strip;
+}
+
+/// Split a helper command into words as `sh` would: single and double
+/// quotes group, and a backslash escapes the next character (inside double
+/// quotes only before `"`, `\\`, `$` or a backtick).
 private string[] splitWords(string s) pure
 {
     string[] words;
     string cur;
+    bool inWord;
     char quote = 0;
-    foreach (c; s)
+    for (size_t i = 0; i < s.length; i++)
     {
+        const c = s[i];
+        if (c == '\\' && quote != '\'' && i + 1 < s.length
+            && (!quote || s[i + 1] == '"' || s[i + 1] == '\\' || s[i + 1] == '$' || s[i + 1] == '`'))
+        { cur ~= s[++i]; inWord = true; continue; }
         if (quote) { if (c == quote) quote = 0; else cur ~= c; }
-        else if (c == '\'' || c == '"') quote = c;
-        else if (c == ' ' || c == '\t') { if (cur.length) words ~= cur; cur = null; }
-        else cur ~= c;
+        else if (c == '\'' || c == '"') { quote = c; inWord = true; }
+        else if (c == ' ' || c == '\t') { if (inWord) words ~= cur; cur = null; inWord = false; }
+        else { cur ~= c; inWord = true; }
     }
-    if (cur.length) words ~= cur;
+    if (inWord) words ~= cur;
     return words;
 }
 
@@ -1401,6 +1431,10 @@ unittest
         ~ "[Credential \"https://h\"]\n\thelper = \"store --file=~/b\"\n[credential]\n\thelper = osxkeychain\n"
         ~ "\thelper = store --file rel\n";
     assert(credentialStoreFiles(cfg, "/home/u") == ["/a/creds", "/home/u/b"]);
+    // Git escapes inside a quoted value, shell quoting/escaping inside the helper, comments.
+    auto esc = "[credential]\n\thelper = \"store --file=\\\"/srv/private creds\\\"\"\n"
+        ~ "\thelper = store --file /x\\\\ y # note\n\thelper = store --file='/q r' ; c\n";
+    assert(credentialStoreFiles(esc, "/h") == ["/srv/private creds", "/x y", "/q r"]);
 }
 
 // issue #333: relocated gh and git credentials are denied in secrets mode
