@@ -218,7 +218,7 @@ string[] credentialStoreFiles(string text, string home) pure
     import std.string : toLower, indexOf;
     string[] files;
     bool inCredential;
-    foreach (raw; text.splitLines)
+    foreach (raw; gitLogicalLines(text))
     {
         auto line = raw.strip;
         if (line.startsWith("["))
@@ -253,6 +253,7 @@ string[] credentialStoreFiles(string text, string home) pure
 private string gitConfigValue(string s) pure
 {
     string v;
+    size_t keep; // v[0 .. keep] ends at the last significant character
     bool quoted;
     for (size_t i = 0; i < s.length; i++)
     {
@@ -261,12 +262,38 @@ private string gitConfigValue(string s) pure
         {
             const n = s[++i];
             v ~= n == 'n' ? '\n' : n == 't' ? '\t' : n == 'b' ? '\b' : n;
+            keep = v.length;
         }
         else if (c == '"') quoted = !quoted;
         else if (!quoted && (c == '#' || c == ';')) break;
-        else v ~= c;
+        else if (!quoted && (c == ' ' || c == '\t'))
+        {
+            if (v.length) v ~= c; // unquoted whitespace: kept only if followed by significant text
+        }
+        else { v ~= c; keep = v.length; }
     }
-    return v.strip;
+    return v[0 .. keep];
+}
+
+/// The logical lines of git config `text`: a line ending in an unescaped
+/// backslash continues on the next one, as git reads it (issue #412).
+private string[] gitLogicalLines(string text) pure
+{
+    string[] lines;
+    string cur;
+    bool continuing;
+    foreach (raw; text.splitLines)
+    {
+        size_t n;
+        while (n < raw.length && raw[$ - 1 - n] == '\\') n++;
+        const cont = n % 2 == 1;
+        auto part = cont ? raw[0 .. $ - 1] : raw;
+        cur = continuing ? cur ~ part : part;
+        continuing = cont;
+        if (!cont) { lines ~= cur; cur = null; }
+    }
+    if (continuing) lines ~= cur;
+    return lines;
 }
 
 /// Split a helper command into words as `sh` would: single and double
@@ -1494,6 +1521,10 @@ unittest
     auto esc = "[credential]\n\thelper = \"store --file=\\\"/srv/private creds\\\"\"\n"
         ~ "\thelper = store --file /x\\\\ y # note\n\thelper = store --file='/q r' ; c\n";
     assert(credentialStoreFiles(esc, "/h") == ["/srv/private creds", "/x y", "/q r"]);
+    // issue #412: continued lines and quoted trailing whitespace
+    assert(credentialStoreFiles("[credential]\n\thelper = store \\\n--file /srv/creds\n", "/h") == ["/srv/creds"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = \"store --file=/vault/creds\\\\ \"  \n", "/h") == ["/vault/creds "]);
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file=/a  # c\n", "/h") == ["/a"]);
 }
 
 // issue #333: relocated gh and git credentials are denied in secrets mode
