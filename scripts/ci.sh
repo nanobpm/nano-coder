@@ -149,7 +149,7 @@ test_() {
         exit 1
     fi
     step "compaction eval self-test (fake model)"
-    out=$(mktemp -d)
+    out=$(mktemp -d "${TMPDIR:-/tmp}/nano-compaction-eval.XXXXXX") # macOS mktemp ignores TMPDIR without a template
     python3 eval/compaction/run.py --self-test --seeds 1 --filler-turns 4 --modes standard,smart,extract --bin ./nano-coder --out "$out"
     rm -rf "$out"
     step "npm launcher syntax"

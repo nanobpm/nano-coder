@@ -885,6 +885,24 @@ version (OSX) unittest
     import std.path : buildPath, dirName;
     import std.process : execute, thisProcessID;
     if (!exists_("/usr/bin/sips")) return;
+    {
+        // sips writes scratch files to the per-user temp dir whatever TMPDIR
+        // says; an outer sandbox (an agent's or a worker's, before #406) that
+        // denies it makes this test meaningless, so say so instead of failing.
+        import nano.safeio : darwinUserTempDir, processIsSandboxed, stdErr;
+        auto probe = buildPath(darwinUserTempDir(), format("nano-att-probe-%s", thisProcessID));
+        import std.exception : collectException;
+        if (auto e = collectException(write(probe, "x")))
+        {
+            // Outside a sandbox a failed write (full disk, bad permissions)
+            // is a real failure, not a reason to skip.
+            if (!processIsSandboxed()) throw e;
+            stdErr.writefln("note: skipped the sips orientation test: sips can't write its temp dir (%s): %s",
+                darwinUserTempDir(), e.msg);
+            return;
+        }
+        remove(probe);
+    }
     auto root = __FILE_FULL_PATH__.dirName.dirName.dirName;
     ImageLimits pngLim = {acceptedMediaTypes: ["image/png"], maxDimension: 16};
     ImageLimits jpegLim = {acceptedMediaTypes: ["image/jpeg"], maxDimension: 16};

@@ -1135,7 +1135,9 @@ unittest
     auto root = buildPath(base, "repo");
     auto outside = buildPath(base, "secret.txt");
     put(outside, "SECRET");
-    put(buildPath(root, "CLAUDE.md"), format("@%1$s\n@%1$s\n@%1$s", outside));
+    // Relative: an absolute `@path` stops at the first space, and the temp
+    // dir of a checkout under "Application Support" has one (issue #406).
+    put(buildPath(root, "CLAUDE.md"), "@../secret.txt\n@../secret.txt\n@../secret.txt");
     auto p = find(root);
     assert(p.warnings.filter!(w => w.canFind("skipped import")).count == 1, p.warnings.to!string);
     assert(!p.render.canFind("SECRET"));

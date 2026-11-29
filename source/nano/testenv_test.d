@@ -80,6 +80,10 @@ struct ModuleRun
     bool passed;
     /// Why it failed (the thrown error, or the time limit); null when it passed.
     string reason;
+    /// A calibration (msecs) taken right after a module that ran long, so a
+    /// load spike during it counts, not only the load at the start and end
+    /// of the run (issue #406); 0 when not measured.
+    long loadMs;
 }
 
 /// A module's unittest function, as druntime lists it.
@@ -233,6 +237,11 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         if (trace) stdErr.writefln("test start %s", all[i].name);
         scope (exit) if (trace) stdErr.writefln("test end %s", all[i].name);
         const start = monoNow;
+        bool ok = true;
+        string reason;
+        {
+        // Inner scope: the module leaves `running` before calibration below,
+        // so the watchdog cannot report it hung while only calibrate() runs.
         immutable entry = immutable Running(all[i].name, hardLimitOf(limits, all[i].name), start);
         running.update((ref immutable(Running)[] r) { r ~= entry; });
         scope (exit) running.update((ref immutable(Running)[] r) {
@@ -241,8 +250,6 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             import std.algorithm : filter;
             r = r.filter!(x => x != entry).array;
         });
-        bool ok = true;
-        string reason;
         try all[i].run();
         catch (Throwable t) // a failed assert is an Error: report it like druntime and run the rest
         {
@@ -251,7 +258,12 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             stdErr.writeln(t.toString);
             reason = format("%s at %s(%s)", typeid(t).name.findLastDot, t.file, t.line);
         }
-        results.put(ModuleRun(all[i].name, since(start).total!"msecs", ok, reason));
+        }
+        const took = since(start).total!"msecs";
+        // Over its plain budget: measure the load now, while whatever slowed
+        // it is likely still running.
+        const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
+        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs));
     }
 }
 
@@ -275,13 +287,15 @@ immutable(HardLimit)[] hardLimits(double scale)
     import std.conv : to;
     HardLimit[] r;
     long hard(long budget) { const h = cast(long)(budget * scale * maxLoadFactor * 2); return h > minHardLimitMs ? h : minHardLimitMs; }
-    foreach (name, rest; listedModules("scripts/slow-tests")) r ~= HardLimit(name, hard(rest.split[0].to!long));
-    r ~= HardLimit("", hard(defaultBudgetMs));
+    HardLimit limit(string name, long budget) { return HardLimit(name, hard(budget), cast(long)(budget * scale)); }
+    foreach (name, rest; listedModules("scripts/slow-tests")) r ~= limit(name, rest.split[0].to!long);
+    r ~= limit("", defaultBudgetMs);
     return r.idup;
 }
 
-/// A module's hard limit (`""`: the default).
-struct HardLimit { string name; long ms; }
+/// A module's hard limit (`""`: the default) and its plain (scaled) budget,
+/// which `checkBudgets` compares against.
+struct HardLimit { string name; long ms; long plainMs; }
 
 /// `module`'s hard limit in `limits`, else the default entry's.
 long hardLimitOf(const HardLimit[] limits, string module_) pure
@@ -291,6 +305,20 @@ long hardLimitOf(const HardLimit[] limits, string module_) pure
     {
         if (l.name == module_) return l.ms;
         if (l.name == "") fallback = l.ms;
+    }
+    return fallback;
+}
+
+/// `module`'s plain scaled budget in `limits`, else the default entry's: past
+/// it, `runQueue` samples the load (not derived from the hard limit, whose
+/// `minHardLimitMs` floor would raise it for small budgets).
+long plainLimitOf(const HardLimit[] limits, string module_) pure
+{
+    long fallback = defaultBudgetMs;
+    foreach (l; limits)
+    {
+        if (l.name == module_) return l.plainMs;
+        if (l.name == "") fallback = l.plainMs;
     }
     return fallback;
 }
@@ -316,6 +344,10 @@ unittest
     assert(hardLimitOf(hardLimits(1.0), "nano.nonesuch") >= minHardLimitMs);
     assert(hardLimitOf([HardLimit("x", 20_000), HardLimit("", 12_000)], "x") == 20_000);
     assert(hardLimitOf([HardLimit("x", 20_000), HardLimit("", 12_000)], "y") == 12_000);
+    // The plain budget is the scaled one, not the floored hard limit's share.
+    assert(plainLimitOf(hardLimits(0.3), "nano.nonesuch") == 300);
+    assert(plainLimitOf([HardLimit("x", 20_000, 700), HardLimit("", 12_000, 300)], "x") == 700);
+    assert(plainLimitOf([HardLimit("x", 20_000, 700), HardLimit("", 12_000, 300)], "y") == 300);
 }
 
 /// Ends the run when a module's tests outlive their hard limit: a test that
@@ -444,7 +476,7 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
                 stdErr.writefln("host under load: test limits scaled by %.2f (calibration %s ms, %s ms idle)",
                     load, startLoad > now ? startLoad : now, calibrationIdleMs);
         }
-        const limit = cast(long)(base * load);
+        const limit = cast(long)(base * (r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load));
         if (r.msecs <= limit) continue;
         r.passed = false;
         import std.format : format;
@@ -471,7 +503,11 @@ unittest // a module over its limit fails; listed modules get theirs
 /// msecs; a slower or busier host scales the limits by its ratio to this.
 enum calibrationIdleMs = 40;
 /// The most a busy host can stretch a limit: a module far over it fails anyway.
-enum maxLoadFactor = 3.0;
+/// A Nano Workforce worker shares its Mac with local LLM inference and runs
+/// at background priority: its calibration measures 10-30x idle, and its
+/// process-spawning modules ran 4-7x their budgets, so a 3x cap failed them
+/// there and only there (issue #406). An idle host still gets factor 1.
+enum maxLoadFactor = 8.0;
 
 /// The limit multiplier for a calibration that took `msecs`: 1 at or below
 /// the idle time, growing with it, capped at `maxLoadFactor`.
@@ -560,6 +596,12 @@ unittest
     runs = [ModuleRun("nano.nonesuch", cast(long)(defaultBudgetMs * loadFactor(loaded)), true)];
     checkBudgets(runs, 1.0, false, 0, () => loaded);
     assert(runs[0].passed);
+    // A spike measured right after a module counts though the run's start
+    // and end were idle (issue #406); it doesn't lift other modules.
+    runs = [ModuleRun("nano.nonesuch", defaultBudgetMs * 3, true, null, calibrationIdleMs * 4),
+        ModuleRun("nano.nonesuch2", defaultBudgetMs * 3, true)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2);
+    assert(runs[0].passed && !runs[1].passed);
 }
 
 /// `module rest-of-line` entries of a scripts/ list (`#` comments, blank

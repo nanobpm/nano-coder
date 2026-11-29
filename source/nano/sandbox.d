@@ -235,6 +235,16 @@ struct SandboxConfig
         if (auto t = canonicalize(temp))
             if (t.endsWith("/T"))
                 if (auto p = parentOf(t)) add(p);
+        // Apple tools (sips, the xcrun shim behind /usr/bin/git) use the
+        // per-user temp and cache dirs whatever TMPDIR says: grant them when
+        // TMPDIR points elsewhere too (issue #406), or sips fails and every
+        // git call pays an uncached xcrun lookup.
+        {
+            import nano.safeio : darwinUserTempDir;
+            if (auto t = canonicalize(darwinUserTempDir()))
+                if (t.endsWith("/T"))
+                    if (auto p = parentOf(t)) add(p);
+        }
         add("/tmp");
         add("/var/tmp");
         foreach (d; deviceNodes) add(d);
@@ -440,9 +450,17 @@ version (unittest)
     {
         import std.file : getcwd;
         import nano.safeio : stdErr;
+        import nano.safeio : darwinUserTempDir;
         auto cwd = canonicalize(getcwd);
-        foreach (root; ["/tmp", "/var/tmp", tempDirectory()])
+        // The macOS per-user temp/cache root (.../T's parent) is granted
+        // whatever TMPDIR says, so a checkout under it is writable too.
+        string darwinRoot;
+        if (auto t = canonicalize(darwinUserTempDir()))
+            if (t.endsWith("/T"))
+                if (auto p = parentOf(t)) darwinRoot = p;
+        foreach (root; ["/tmp", "/var/tmp", tempDirectory(), darwinRoot])
         {
+            if (root.length == 0) continue;
             auto r = canonicalize(root);
             if (r is null || cwd is null || !within(cwd, r)) continue;
             stdErr.writefln("note: skipped %s: the checkout (%s) is under %s, which the sandbox always grants",
@@ -450,6 +468,17 @@ version (unittest)
             return true;
         }
         return false;
+    }
+
+    /// Whether this process already runs inside an OS sandbox (an agent's
+    /// tool call, a Nano Workforce worker), where a nested one can't apply:
+    /// tests that need one skip, saying why (#406).
+    public bool skipInsideOsSandbox(string test)
+    {
+        import nano.safeio : processIsSandboxed, stdErr;
+        if (!processIsSandboxed()) return false;
+        stdErr.writefln("note: skipped %s: this process already runs inside an OS sandbox, which can't nest", test);
+        return true;
     }
 
     /// A fresh directory outside the temp roots (which are always writable);
@@ -475,10 +504,13 @@ version (unittest)
         ok = r.status == 0;
         if (text.canFind("sandbox_apply: Operation not permitted"))
         {
-            import nano.safeio : stdErr;
-            if (environment.get("NANO_SKIP_UNAVAILABLE_SANDBOX_TESTS") is null)
+            import nano.safeio : processIsSandboxed, stdErr;
+            // Only a process the OS confirms is sandboxed (an agent's tool
+            // call, a Nano Workforce worker) skips on its own (issue #406);
+            // anywhere else a refused sandbox is a real failure.
+            if (environment.get("NANO_SKIP_UNAVAILABLE_SANDBOX_TESTS") is null && !processIsSandboxed())
                 assert(false, "OS sandbox cannot be applied inside an already-sandboxed process; containment assertions could not run");
-            stdErr.writeln("SKIP sandbox test: OS sandbox unavailable");
+            stdErr.writeln("SKIP sandbox test: this process already runs inside an OS sandbox, which can't nest");
             return false;
         }
         return true;
@@ -717,6 +749,16 @@ unittest // a root cwd is never a writable root
     SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
     assert(!c.writableRoots("/").canFind("/"));
     assert(!c.allowsWrite("/etc/hosts", "/"));
+}
+
+unittest // macOS's per-user temp dir is granted even when TMPDIR points elsewhere (#406)
+{
+    import nano.safeio : darwinUserTempDir;
+    auto t = canonicalize(darwinUserTempDir());
+    if (t is null || !t.endsWith("/T")) return; // not macOS
+    SandboxConfig c = { mode: SandboxMode.readOnly };
+    assert(c.allowsWrite(t ~ "/sips-scratch", "/"), c.writableRoots("/").join(" "));
+    assert(c.allowsWrite(parentOf(t) ~ "/C/xcrun_db", "/"), c.writableRoots("/").join(" "));
 }
 
 unittest // network = false denies outbound except localhost
