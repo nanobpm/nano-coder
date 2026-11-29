@@ -213,7 +213,96 @@ immutable string[] defaultDenyRead = [
 /// file outside `~/.git-credentials` must be hidden too. `~/` expands to
 /// `home`; relative paths are ignored (git resolves them against the
 /// unknowable cwd of the caller, so they can't be pinned down here).
-string[] credentialStoreFiles(string text, string home) pure
+/// git runs the helper through the shell, so `$VAR` and `${VAR}` expand
+/// from `env` (an unset name expands to nothing) and a leading `~`
+/// expands to `home` (issue #412); `credentialStoreVarNames` lists the
+/// names to put in `env`.
+string[] credentialStoreFiles(string text, string home, const string[string] env = null) pure
+{
+    string[] files;
+    foreach (raw; credentialStoreRawFiles(text))
+    {
+        auto file = expandStorePath(raw, home, env);
+        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+    }
+    return files;
+}
+
+/// The environment variable names the store paths in git config `text`
+/// refer to (`$NAME` or `${NAME}`), so the caller can look them up.
+string[] credentialStoreVarNames(string text) pure
+{
+    string[] names;
+    foreach (raw; credentialStoreRawFiles(text))
+        foreach (n; shellVarRefs(raw)) if (!names.canFind(n)) names ~= n;
+    return names;
+}
+
+private bool isVarStart(char c) pure nothrow @nogc { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+private bool isVarChar(char c) pure nothrow @nogc { return isVarStart(c) || (c >= '0' && c <= '9'); }
+
+/// The `$NAME`/`${NAME}` references in `s`, in order.
+private string[] shellVarRefs(string s) pure
+{
+    string[] names;
+    for (size_t i = 0; i < s.length; i++)
+    {
+        if (s[i] != '$' || i + 1 >= s.length) continue;
+        if (s[i + 1] == '{')
+        {
+            size_t j = i + 2;
+            while (j < s.length && s[j] != '}') j++;
+            if (j < s.length) { names ~= s[i + 2 .. j]; i = j; }
+        }
+        else if (isVarStart(s[i + 1]))
+        {
+            size_t j = i + 1;
+            while (j < s.length && isVarChar(s[j])) j++;
+            names ~= s[i + 1 .. j];
+            i = j - 1;
+        }
+    }
+    return names;
+}
+
+/// Expand a store path as the shell git runs the helper with would: a
+/// leading `~` or `~/` becomes `home` (`$HOME` from `env` when given), and
+/// `$NAME`/`${NAME}` become their `env` value or nothing.
+private string expandStorePath(string file, string home, const string[string] env) pure
+{
+    auto h = ("HOME" in env) ? env["HOME"] : home;
+    if (file == "~") file = h;
+    else if (file.startsWith("~/")) { if (!h.length) return null; file = joinPath(h, file[2 .. $]); }
+    string r;
+    for (size_t i = 0; i < file.length; i++)
+    {
+        if (file[i] == '$' && i + 1 < file.length && file[i + 1] == '{')
+        {
+            size_t j = i + 2;
+            while (j < file.length && file[j] != '}') j++;
+            if (j < file.length)
+            {
+                auto n = file[i + 2 .. j];
+                if (auto v = n in env) r ~= *v;
+                i = j;
+                continue;
+            }
+        }
+        else if (file[i] == '$' && i + 1 < file.length && isVarStart(file[i + 1]))
+        {
+            size_t j = i + 1;
+            while (j < file.length && isVarChar(file[j])) j++;
+            if (auto v = file[i + 1 .. j] in env) r ~= *v;
+            i = j - 1;
+            continue;
+        }
+        r ~= file[i];
+    }
+    return r;
+}
+
+/// The unexpanded `--file` arguments of the credential-store helpers in `text`.
+private string[] credentialStoreRawFiles(string text) pure
 {
     import std.string : toLower, indexOf;
     string[] files;
@@ -242,8 +331,7 @@ string[] credentialStoreFiles(string text, string home) pure
             if (w.startsWith("--file=")) file = w["--file=".length .. $];
             else if (w == "--file" && i + 1 < words.length) file = words[i + 1];
         }
-        if (file.startsWith("~/") && home.length) file = joinPath(home, file[2 .. $]);
-        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+        if (file.length) files ~= file;
     }
     return files;
 }
@@ -398,7 +486,16 @@ string[] relocatedCredentialPaths(string home, string launchCwd, scope string de
     {
         string text;
         if (collectException(readText(cfg), text) is null) // a missing or unreadable config names no store file
-            foreach (f; credentialStoreFiles(text, home)) add(resolveExisting(f));
+        {
+            string[string] env;
+            foreach (n; credentialStoreVarNames(text))
+            {
+                auto v = getEnv(n);
+                if (v !is null) env[n] = v;
+            }
+            if ("HOME" !in env && home.length) env["HOME"] = home;
+            foreach (f; credentialStoreFiles(text, home, env)) add(resolveExisting(f));
+        }
     }
     return paths;
 }
@@ -1554,6 +1651,13 @@ unittest
     assert(credentialStoreFiles("[credential]\n\thelper = store \\\n--file /srv/creds\n", "/h") == ["/srv/creds"]);
     assert(credentialStoreFiles("[credential]\n\thelper = \"store --file=/vault/creds\\\\ \"  \n", "/h") == ["/vault/creds "]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file=/a  # c\n", "/h") == ["/a"]);
+    // issue #412: shell expansion of $VAR, ${VAR} and ~ as git's helper shell does
+    auto envCfg = "[credential]\n\thelper = store --file=$HOME/a\n\thelper = store --file ${XDG_CONFIG_HOME}/b\n"
+        ~ "\thelper = store --file=~/c\n\thelper = store --file $UNSET/d\n\thelper = store --file=$REL/e\n";
+    assert(credentialStoreVarNames(envCfg) == ["HOME", "XDG_CONFIG_HOME", "UNSET", "REL"]);
+    assert(credentialStoreFiles(envCfg, "/h", ["HOME": "/e/home", "XDG_CONFIG_HOME": "/x", "REL": "r"])
+        == ["/e/home/a", "/x/b", "/e/home/c", "/d"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file=~/c\n", "/h") == ["/h/c"]);
     // A backslash ending a comment does not continue the line (git stops at the comment).
     assert(credentialStoreFiles("[credential]\n# note \\\n\thelper = store --file /secret\n", "/h") == ["/secret"]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file /a ; c \\\n\thelper = store --file /secret\n", "/h") == ["/a", "/secret"]);
@@ -1621,6 +1725,14 @@ unittest
     write(dir ~ "/sub/gc", "[credential]\n\thelper = store --file /s/rel\n");
     env["GIT_CONFIG_GLOBAL"] = "sub/gc";
     assert(relocatedCredentialPaths("/h", dir, get).canFind("/s/rel"), "a relative GIT_CONFIG_GLOBAL is read");
+    // issue #412: store paths expand $VAR, ${VAR} and ~ from the launch environment
+    write(dir ~ "/sub/ge", "[credential]\n\thelper = store --file=$VAULT/a\n\thelper = store --file ${VAULT}/b\n"
+        ~ "\thelper = store --file ~/c\n\thelper = store --file=$HOME/d\n");
+    env["GIT_CONFIG_GLOBAL"] = "sub/ge";
+    env["VAULT"] = "/v";
+    auto ex = relocatedCredentialPaths("/h", dir, get);
+    foreach (p; ["/v/a", "/v/b", "/h/c", "/h/d"]) assert(ex.canFind(p), p);
+    env.remove("VAULT");
     // No usable launch cwd: a relative value can't be pinned and adds nothing.
     env["GH_CONFIG_DIR"] = "ghdir";
     assert(!relocatedCredentialPaths("/h", null, get).any!(p => !p.startsWith("/")));
