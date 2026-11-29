@@ -3952,6 +3952,15 @@ int runMain(string[] args)
     // building the startup client (issue #297): a disabled or failing default
     // provider must not block resuming a session whose own provider is usable.
     auto cwd = getcwd();
+    {
+        // A worker job started in an empty, unprovisioned directory fails
+        // fast so the worker fails the job instead of the agent escalating (#408).
+        import nano.jobguard : isEmptyDir, unprovisionedReason;
+        immutable jobType = environment.get("AGENT_JOB_TYPE", "");
+        if (jobType.length)
+            unprovisionedReason(jobType, environment.get("AGENT_WORKSPACE", ""), isEmptyDir(cwd))
+                .ifSome((string why) { die(why); });
+    }
     string resumePath;
     string startupSavedModel;
     string startupModelFallbackNote;
