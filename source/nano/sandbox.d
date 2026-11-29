@@ -142,7 +142,9 @@ string applyFailure(const SandboxConfig c, string cwd)
 {
     if (auto why = unavailableReason(c.network)) return why;
     import std.process : execute, Config;
-    // command() only throws when the backend is missing, ruled out above.
+    // A denied path inside a writable root makes command() refuse: report it.
+    if (auto why = c.overlapRefusal(cwd)) return why;
+    // Otherwise command() only throws when the backend is missing, ruled out above.
     auto r = execute(c.command("/bin/sh", "exit 0", cwd), null, Config.none, 4096, cwd);
     return probeFailure(r.status, r.output);
 }
@@ -666,6 +668,21 @@ struct SandboxConfig
             network ? "" : "; outbound network is blocked", reads);
     }
 
+    /// Why `command` refuses to run in `cwd` on Linux because a denied path
+    /// sits inside a writable root (issue #333), or null. Shared with
+    /// `applyFailure` so the startup probe reports it instead of throwing.
+    string overlapRefusal(string cwd) const
+    {
+        version (linux)
+        {
+            auto plan = readPlan(cwd);
+            if (plan.confine == ReadConfine.off) return null;
+            return deniedInsideWritable(writableRoots(cwd), plan.denied);
+        }
+        else
+            return null;
+    }
+
     /// The argv that runs `shell -c script` inside the sandbox; throws when the
     /// sandbox can't be applied here (fail closed).
     string[] command(string shell, string script, string cwd) const
@@ -681,9 +698,8 @@ struct SandboxConfig
         {
             import nano.landlock : check, argv;
             if (auto e = check(network)) throw new Exception(e);
+            if (auto e = overlapRefusal(cwd)) throw new Exception(e);
             auto plan = readPlan(cwd);
-            if (plan.confine != ReadConfine.off)
-                if (auto e = deniedInsideWritable(writableRoots(cwd), plan.denied)) throw new Exception(e);
             auto reads = plan.confine == ReadConfine.off ? null
                 : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), writableRoots(cwd),
                     (string d) => canonicalize(d));
@@ -1705,4 +1721,8 @@ version (linux) unittest // the refusal reaches the command, so the ln alias nev
     // Without the overlap the command is built as before.
     SandboxConfig plain = { mode: SandboxMode.workspace, toolCaches: false };
     assert(plain.command("bash", "true", ws).length);
+    // The startup probe returns the refusal instead of throwing (review of #339).
+    auto why = applyFailure(c, ws);
+    assert(why !is null && why.canFind("sandbox refused"), why);
+    assert(off.overlapRefusal(ws) is null && plain.overlapRefusal(ws) is null);
 }
