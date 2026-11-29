@@ -249,8 +249,12 @@ int helperMain(string[] args) @trusted
     return 126;
 }
 
+import core.attribute : standalone;
+
 // Run the helper before `main` (or the unittest runner) does anything else.
-shared static this() @trusted
+// @standalone: it needs no other module's constructor, so it is ordered
+// first and stays out of cycles (sandbox, which imports this, has one too).
+@standalone shared static this() @trusted
 {
     import core.runtime : Runtime;
     import core.stdc.stdlib : exit;
