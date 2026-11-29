@@ -22,7 +22,7 @@ import std.algorithm : canFind, any, filter, count;
 import std.array : join;
 import std.format : format;
 import std.json;
-import std.string : startsWith, endsWith, replace, strip, splitLines;
+import std.string : startsWith, endsWith, replace, strip, splitLines, lastIndexOf;
 
 import nano.paths : canonicalize, homeDir, isDir, isSymlink, joinPath, normalize;
 
@@ -293,6 +293,28 @@ private string[] splitWords(string s) pure
     return words;
 }
 
+/// `path` (absolute, uncollapsed) with symlinks resolved before `..` is
+/// collapsed, as the kernel does: the longest existing prefix goes through
+/// `realpath`, and only the missing tail is normalized lexically (a missing
+/// component cannot be a symlink). Collapsing first would turn
+/// `link/../gh` into the wrong directory and leave the real one readable.
+private string resolveExisting(string path)
+{
+    import nano.safeio : realPath;
+    for (auto base = path;;)
+    {
+        if (auto r = realPath(base))
+        {
+            auto rest = path[base.length .. $];
+            while (rest.startsWith("/")) rest = rest[1 .. $];
+            return rest.length ? normalize(joinPath(r, rest)) : r;
+        }
+        auto cut = base.lastIndexOf('/');
+        if (cut <= 0) return normalize(path);
+        base = base[0 .. cut];
+    }
+}
+
 /// Credential paths that the environment the sandbox launches with moves
 /// away from their `$HOME` defaults (issue #333): `GH_CONFIG_DIR`,
 /// `XDG_CONFIG_HOME/gh`, `XDG_CONFIG_HOME/git/credentials`, and every
@@ -310,8 +332,8 @@ string[] relocatedCredentialPaths(string home, string launchCwd, scope string de
     string absolute(string v)
     {
         if (!v.length) return null;
-        if (v.startsWith("/")) return normalize(v);
-        return launchCwd.startsWith("/") ? normalize(joinPath(launchCwd, v)) : null;
+        if (v.startsWith("/")) return resolveExisting(v);
+        return launchCwd.startsWith("/") ? resolveExisting(joinPath(launchCwd, v)) : null;
     }
     void add(string p) { if (p.length && p.startsWith("/") && !paths.canFind(p)) paths ~= p; }
     add(absolute(getEnv("GH_CONFIG_DIR")));
@@ -1539,6 +1561,35 @@ unittest
     // No usable launch cwd: a relative value can't be pinned and adds nothing.
     env["GH_CONFIG_DIR"] = "ghdir";
     assert(!relocatedCredentialPaths("/h", null, get).any!(p => !p.startsWith("/")));
+}
+
+// A symlink followed by `..` resolves through the link, as gh and git do,
+// for both a relative and an absolute value and for GIT_CONFIG_GLOBAL.
+unittest
+{
+    import std.file : mkdirRecurse, write, symlink;
+    import nano.safeio : realPath;
+    alias canonicalize = realPath;
+    string[string] env;
+    auto get = (string k) @safe => env.get(k, null);
+    auto dir = outsideDir();
+    scope (exit) rmTree(dir);
+    mkdirRecurse(dir ~ "/launch");
+    mkdirRecurse(dir ~ "/srv/nested");
+    mkdirRecurse(dir ~ "/srv/gh");
+    symlink(dir ~ "/srv/nested", dir ~ "/launch/link");
+    auto real_ = canonicalize(dir);
+    env["GH_CONFIG_DIR"] = "link/../gh";
+    auto rel = relocatedCredentialPaths("/h", dir ~ "/launch", get);
+    assert(rel.canFind(real_ ~ "/srv/gh") && !rel.canFind(dir ~ "/launch/gh"));
+    env["GH_CONFIG_DIR"] = dir ~ "/launch/link/../gh";
+    assert(relocatedCredentialPaths("/h", null, get).canFind(real_ ~ "/srv/gh"));
+    env.remove("GH_CONFIG_DIR");
+    write(dir ~ "/srv/gc", "[credential]\n\thelper = store --file /s/viaLink\n");
+    write(dir ~ "/launch/gc", "[credential]\n\thelper = store --file /s/wrong\n");
+    env["GIT_CONFIG_GLOBAL"] = "link/../gc";
+    auto g = relocatedCredentialPaths("/h", dir ~ "/launch", get);
+    assert(g.canFind("/s/viaLink") && !g.canFind("/s/wrong"));
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u
