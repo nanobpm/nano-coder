@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.40.3", "date": "2026-11-30", "items": [
+      {"type":"fix","scope":"sandbox","title":"grant cargo lock files as files, never create them as directories","pr":417}
+    ]},
     {"version": "1.40.2", "date": "2026-11-30", "items": [
       {"type":"fix","scope":"sandbox","title":"resolve relative credential-dir variables against the launch cwd","pr":413}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.62.2", "date": "2026-11-05", "items": [
       {"type":"fix","scope":"","title":"send path-leading prompts to the model instead of rejecting them","pr":175}
-    ]},
-    {"version": "0.62.1", "date": "2026-11-05", "items": [
-      {"type":"fix","scope":"update","title":"detect npm installs launched through the global bin symlink on macOS","pr":172}
     ]}
   ]
 }
