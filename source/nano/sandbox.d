@@ -233,6 +233,10 @@ string[] credentialStoreFiles(string text, string home, const string[string] env
 /// Stand-ins `splitWords` puts for a quoted or escaped `$` and `~`, which
 /// the shell leaves literal; `expandStorePath` turns them back unexpanded.
 private enum char literalDollar = '\x01', literalTilde = '\x02';
+/// Marker `splitWords` puts where a quote or backslash sits inside a
+/// `${...}`: the shell's quoting there makes pattern characters literal,
+/// which `removePattern` can't express, so a pattern holding it fails closed.
+private enum char quotedInBrace = '\x03';
 
 /// The environment variable names the store paths in git config `text`
 /// refer to (`$NAME` or `${NAME}`), so the caller can look them up.
@@ -322,6 +326,7 @@ private string expandShellVars(string s, ref string[string] env, string home, re
             i = j - 1;
             continue;
         }
+        if (s[i] == quotedInBrace) continue;
         r ~= s[i] == literalDollar ? '$' : s[i] == literalTilde ? '~' : s[i];
     }
     return r;
@@ -359,9 +364,12 @@ private string expandBraced(string body, ref string[string] env, string home, re
     if (!colon && o.length && (o[0] == '#' || o[0] == '%'))
     {
         const longest = o.length > 1 && o[1] == o[0];
+        import std.algorithm.searching : canFind;
+        // Quoting inside the pattern makes `*`, `?`, `[` literal; globMatch
+        // has no escape for that, so fail closed instead of over-matching.
+        if (o.canFind(quotedInBrace)) { unsupported = true; return null; }
         auto pat = expandShellVars(o[longest ? 2 : 1 .. $], env, home, unsupported);
         // std.path.globMatch knows `{a,b}`, which a shell pattern does not.
-        import std.algorithm.searching : canFind;
         if (unsupported || pat.canFind('{') || pat.canFind('\\')) { unsupported = true; return null; }
         return removePattern(v ? *v : null, pat, o[0] == '#', longest);
     }
@@ -527,16 +535,22 @@ private string[] gitLogicalLines(string text) pure
 /// quotes only before `"`, `\\`, `$` or a backtick). A `$` the shell
 /// would not expand (single-quoted or escaped) becomes `literalDollar`, and
 /// a quoted or escaped `~` becomes `literalTilde`, so expansion later
-/// follows each segment's own quoting.
+/// follows each segment's own quoting. A quote or backslash inside `${...}`
+/// leaves a `quotedInBrace` marker.
 private string[] splitWords(string s) pure
 {
     string[] words;
     string cur;
     bool inWord;
     char quote = 0;
+    size_t depth; // open `${` count
     for (size_t i = 0; i < s.length; i++)
     {
         const c = s[i];
+        if (quote != '\'' && c == '$' && i + 1 < s.length && s[i + 1] == '{') depth++;
+        else if (quote != '\'' && c == '}' && depth) depth--;
+        if (depth && (c == '\\' || c == '"' || c == '\''))
+            cur ~= quotedInBrace;
         if (c == '\\' && quote != '\'' && i + 1 < s.length
             && (!quote || s[i + 1] == '"' || s[i + 1] == '\\' || s[i + 1] == '$' || s[i + 1] == '`'))
         {
@@ -2254,6 +2268,13 @@ unittest
     assert(f(`"/s/${V#*/}/t"`, ["V": "a/b/c"]) == ["/s/b/c/t"]);
     assert(f(`"/s/${V##*/}/t"`, ["V": "a/b/c"]) == ["/s/c/t"]);
     assert(f("/s/${V%z}/t", ["V": "a"]) == ["/s/a/t"]);
+    // A quoted or escaped pattern character is literal to the shell: fail closed.
+    assert(f("/srv/${V%%'*'}/token", ["V": "private"]) == ["/"]);
+    assert(f(`"/srv/${V%%'*'}/token"`, ["V": "private"]) == ["/"]);
+    assert(f(`\"/srv/${V%%\"*\"}/token\"`, ["V": "private"]) == ["/"]);
+    assert(f(`/srv/${V%%\\*}/token`, ["V": "private"]) == ["/"]);
+    // Quotes inside a default word still expand.
+    assert(f(`${V:-'/srv/a'}/t`) == ["/srv/a/t"]);
     assert(f(`"/srv/${#VAULT}/t"`, ["VAULT": "abc"]) == ["/srv/3/t"]);
     assert(credentialStoreVarNames("[credential]\n\thelper = store --file=\"/${#VAULT}\"\n") == ["VAULT"]);
     // Any other form could name anything: fail closed by denying `/`.

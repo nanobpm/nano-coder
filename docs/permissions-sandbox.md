@@ -83,7 +83,7 @@ moves: `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `$XDG_CONFIG_HOME/git/credential
 (`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`). The store path's `~`, `$VAR`,
 `${VAR}`, `${#VAR}`, `${VAR:-default}`-style (including `:=` assignment and a leading `~` in
 the default) and `${VAR%pattern}`/`${VAR#pattern}`-style references expand as git's shell would.
-Any other `${...}` form could name any path, so the sandbox then denies reads of `/`
+A pattern with quotes or backslashes, or any other `${...}` form, could name any path, so the sandbox then denies reads of `/`
 (fails closed); name the store with a plain path to avoid that. A relative value of these variables is resolved against the
 directory nano-coder was started in. A relocated path is denied only when it
 exists when the command starts. Files pulled in through git's `[include]` and `[includeIf]`
