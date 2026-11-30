@@ -233,10 +233,15 @@ string[] credentialStoreFiles(string text, string home, const string[string] env
         {
             const eqForm = w.startsWith("--file=");
             bool rejected;
-            auto e = expandStorePath(eqForm ? w["--file=".length .. $] : w, home, env, rejected);
-            if (!rejected && !eqForm && !e.length && w.length && !keepsEmptyWord(w)) continue;
-            words ~= eqForm ? "--file=" ~ e : e;
-            bad ~= rejected;
+            string[] extra;
+            auto e = expandStorePath(eqForm ? w["--file=".length .. $] : w, home, env, rejected, extra);
+            if (!(!rejected && !eqForm && !e.length && w.length && !keepsEmptyWord(w) && !extra.length))
+            {
+                words ~= eqForm ? "--file=" ~ e : e;
+                bad ~= rejected;
+            }
+            // Later fields of an unquoted expansion are separate arguments.
+            foreach (x; extra) { words ~= x; bad ~= false; }
         }
         string file;
         bool fileBad;
@@ -320,12 +325,14 @@ private string[] shellVarRefs(string s) pure
 ///   escaped `$`/`~` (`literalDollar`/`literalTilde`, kept literal), and
 ///   `$NAME`/`${NAME}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`), which become
 ///   their `env` value or nothing; an unquoted one is field-split on
-///   default IFS and the word ends at the first field boundary;
+///   default IFS: the first field is returned and every later field goes
+///   to `extra`, since the shell passes them to the helper as separate
+///   arguments (`$S` = `/a --file=/b` makes git read `/b`);
 /// - rejected (returns null, so the path is not denied): any other unquoted
 ///   `$` form (`$(cmd)`, `${A:-x}`, `$1`, `$$`, a trailing `$`) and any
 ///   backtick. These need a real shell to evaluate; the sandbox does not
 ///   try to, and REVIEW.md lists them as not caught.
-private string expandStorePath(string file, string home, const string[string] env, out bool rejected) pure
+private string expandStorePath(string file, string home, const string[string] env, out bool rejected, out string[] extra) pure
 {
     auto h = ("HOME" in env) ? env["HOME"] : home;
     // HOME's value is inserted after the variable loop: the shell does not
@@ -358,14 +365,15 @@ private string expandStorePath(string file, string home, const string[string] en
         else if (isDollar || file[i] == '`') { rejected = true; return null; } // outside the allow-list
         else
         {
-            r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
+            const char c = file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
+            if (extra.length) extra[$ - 1] ~= c; else r ~= c;
             started = true;
             continue;
         }
         auto v = (name in env) ? env[name] : null;
         if (quotedRef)
         {
-            r ~= v;
+            if (extra.length) extra[$ - 1] ~= v; else r ~= v;
             started = true;
             continue;
         }
@@ -373,13 +381,25 @@ private string expandStorePath(string file, string home, const string[string] en
         // before any text is dropped; the first field boundary after text
         // ends the word, and git-credential-store reads that first field.
         size_t k;
-        if (!started) while (k < v.length && isIfs(v[k])) k++;
-        size_t e = k;
-        while (e < v.length && !isIfs(v[e])) e++;
-        r ~= v[k .. e];
-        if (e > k) started = true;
-        if (e < v.length && started) break; // a field boundary ends the word
+        while (k < v.length)
+        {
+            if (isIfs(v[k]))
+            {
+                while (k < v.length && isIfs(v[k])) k++;
+                if (started) { extra ~= null; started = false; } // a field boundary
+                continue;
+            }
+            size_t e = k;
+            while (e < v.length && !isIfs(v[e])) e++;
+            if (extra.length) extra[$ - 1] ~= v[k .. e];
+            else r ~= v[k .. e];
+            started = true;
+            k = e;
+        }
     }
+    // Text after the last boundary belongs to the last field; a trailing
+    // boundary with nothing after it makes no field.
+    if (extra.length && !started) extra = extra[0 .. $ - 1];
     if (!tilde) return r;
     // Concatenate, not joinPath: `~/$X` with X=/etc stays under HOME.
     if (!r.length) return h;
@@ -602,6 +622,10 @@ string[] relocatedCredentialPaths(string home, string launchCwd, scope string de
                 if (v !is null) env[n] = v;
             }
             if ("HOME" !in env && home.length) env["HOME"] = home;
+            // The helper's shell resets an inherited PWD that does not name
+            // its cwd, so `$PWD` is the directory of this pass, not a stale
+            // value inherited from before ACP moved the cwd.
+            if (launchCwd.startsWith("/")) env["PWD"] = launchCwd;
             foreach (f; credentialStoreFiles(text, home, env)) add(resolveExisting(f));
         }
     }
@@ -1790,6 +1814,12 @@ unittest
         auto line = form.startsWith("--") ? form : "--file " ~ form;
         assert(credentialStoreFiles("[credential]\n\thelper = store " ~ line ~ "\n", "/h", sp) == [want], form);
     }
+    // Later fields of an unquoted expansion are separate arguments, so an
+    // option they introduce is honoured (`$S` = `/srv/a --file=/srv/secret`).
+    auto multi = ["S": "/srv/a --file=/srv/secret", "T": "/srv/a --file", "U": " x --file /srv/u ", "Q": "/q"];
+    foreach (form, want; ["--file $S": "/srv/secret", "--file=$S": "/srv/secret", "--file $T /srv/t": "/srv/t",
+            "$U": "/srv/u", "--file $T $Q": "/q", "--file \\\"$S\\\"": "/srv/a --file=/srv/secret"])
+        assert(credentialStoreFiles("[credential]\n\thelper = store " ~ form ~ "\n", "/h", multi) == [want], form);
     // Unquoted words that expand to nothing are removed before the `--file`
     // operand is picked; quoted empty words stay.
     foreach (form, want; ["--file $UNSET /srv/token": "/srv/token", "--file ${UNSET} $UNSET /srv/t2": "/srv/t2",
@@ -1866,6 +1896,14 @@ unittest
     write(dir ~ "/sub/gc", "[credential]\n\thelper = store --file /s/rel\n");
     env["GIT_CONFIG_GLOBAL"] = "sub/gc";
     assert(relocatedCredentialPaths("/h", dir, get).canFind("/s/rel"), "a relative GIT_CONFIG_GLOBAL is read");
+    // A stale inherited PWD is replaced by the pass's own directory, as the helper's shell does.
+    write(dir ~ "/sub/gp", "[credential]\n\thelper = store --file $PWD/token-store\n");
+    env["GIT_CONFIG_GLOBAL"] = dir ~ "/sub/gp";
+    env["PWD"] = "/stale";
+    auto pw = relocatedCredentialPaths("/h", "/start", get);
+    assert(pw.canFind("/start/token-store") && !pw.canFind("/stale/token-store"));
+    env.remove("PWD");
+    env["GIT_CONFIG_GLOBAL"] = "sub/gc";
     // issue #412: store paths expand $VAR, ${VAR} and ~ from the launch environment
     write(dir ~ "/sub/ge", "[credential]\n\thelper = store --file=$VAULT/a\n\thelper = store --file ${VAULT}/b\n"
         ~ "\thelper = store --file ~/c\n\thelper = store --file=$HOME/d\n");
