@@ -19,7 +19,7 @@
 module nano.sandbox;
 
 import std.algorithm : canFind, any, filter, count;
-import std.array : join;
+import std.array : join, split;
 import std.format : format;
 import std.json;
 import std.string : startsWith, endsWith, replace, strip, splitLines, lastIndexOf;
@@ -222,12 +222,41 @@ immutable string[] defaultDenyRead = [
 string[] credentialStoreFiles(string text, string home, const string[string] env = null) pure
 {
     string[] files;
-    foreach (raw; credentialStoreRawFiles(text))
+    foreach (args; credentialStoreRawArgs(text))
     {
-        auto file = expandStorePath(raw, home, env);
-        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+        // Expand every word first, then drop the unquoted ones that expand
+        // to nothing, as the shell does, and only then pick the `--file`
+        // operand: `--file $UNSET /srv/token` reads `/srv/token`.
+        string[] words;
+        bool[] bad;
+        foreach (w; args)
+        {
+            const eqForm = w.startsWith("--file=");
+            bool rejected;
+            auto e = expandStorePath(eqForm ? w["--file=".length .. $] : w, home, env, rejected);
+            if (!rejected && !eqForm && !e.length && w.length && !keepsEmptyWord(w)) continue;
+            words ~= eqForm ? "--file=" ~ e : e;
+            bad ~= rejected;
+        }
+        string file;
+        bool fileBad;
+        foreach (i, w; words)
+        {
+            if (w.startsWith("--file=")) { file = w["--file=".length .. $]; fileBad = bad[i]; }
+            else if (w == "--file" && !bad[i] && i + 1 < words.length) { file = words[i + 1]; fileBad = bad[i + 1]; }
+        }
+        if (!fileBad && file.startsWith("/") && !files.canFind(file)) files ~= file;
     }
     return files;
+}
+
+/// Whether the raw (split) word `w` survives as an argument even when it
+/// expands to nothing: a double-quoted `$` or a `~` keeps it. An empty
+/// raw word (`''`, `""`) is kept by the caller's `w.length` test.
+private bool keepsEmptyWord(string w) pure nothrow @nogc
+{
+    foreach (c; w) if (c == quotedDollar || c == '~') return true;
+    return false;
 }
 
 /// Stand-ins `splitWords` puts for a quoted or escaped `$` and `~`, which
@@ -244,8 +273,9 @@ private bool isIfs(char c) pure nothrow @nogc { return c == ' ' || c == '\t' || 
 string[] credentialStoreVarNames(string text) pure
 {
     string[] names;
-    foreach (raw; credentialStoreRawFiles(text))
-        foreach (n; shellVarRefs(raw)) if (!names.canFind(n)) names ~= n;
+    foreach (args; credentialStoreRawArgs(text))
+        foreach (raw; args)
+            foreach (n; shellVarRefs(raw)) if (!names.canFind(n)) names ~= n;
     return names;
 }
 
@@ -295,14 +325,14 @@ private string[] shellVarRefs(string s) pure
 ///   `$` form (`$(cmd)`, `${A:-x}`, `$1`, `$$`, a trailing `$`) and any
 ///   backtick. These need a real shell to evaluate; the sandbox does not
 ///   try to, and REVIEW.md lists them as not caught.
-private string expandStorePath(string file, string home, const string[string] env) pure
+private string expandStorePath(string file, string home, const string[string] env, out bool rejected) pure
 {
     auto h = ("HOME" in env) ? env["HOME"] : home;
     // HOME's value is inserted after the variable loop: the shell does not
     // re-expand a `$` that came from a substitution.
     bool tilde;
     if (file == "~") { tilde = true; file = null; }
-    else if (file.startsWith("~/")) { if (!h.length) return null; tilde = true; file = file[2 .. $]; }
+    else if (file.startsWith("~/")) { if (!h.length) { rejected = true; return null; } tilde = true; file = file[2 .. $]; }
     string r;
     bool started = tilde; // the word already has text (a field boundary now ends it)
     for (size_t i = 0; i < file.length; i++)
@@ -315,7 +345,7 @@ private string expandStorePath(string file, string home, const string[string] en
             size_t j = i + 2;
             while (j < file.length && file[j] != '}') j++;
             name = file[i + 2 .. j < file.length ? j : $];
-            if (j >= file.length || !isVarName(name)) return null; // `${A:-x}`, `${}`, unclosed
+            if (j >= file.length || !isVarName(name)) { rejected = true; return null; } // `${A:-x}`, `${}`, unclosed
             i = j;
         }
         else if (isDollar && i + 1 < file.length && isVarStart(file[i + 1]))
@@ -325,7 +355,7 @@ private string expandStorePath(string file, string home, const string[string] en
             name = file[i + 1 .. j];
             i = j - 1;
         }
-        else if (isDollar || file[i] == '`') return null; // outside the allow-list
+        else if (isDollar || file[i] == '`') { rejected = true; return null; } // outside the allow-list
         else
         {
             r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
@@ -356,11 +386,12 @@ private string expandStorePath(string file, string home, const string[string] en
     return h ~ (h[$ - 1] == '/' ? "" : "/") ~ r;
 }
 
-/// The unexpanded `--file` arguments of the credential-store helpers in `text`.
-private string[] credentialStoreRawFiles(string text) pure
+/// The unexpanded arguments (after the helper name) of each
+/// credential-store helper in `text`.
+private string[][] credentialStoreRawArgs(string text) pure
 {
     import std.string : toLower, indexOf;
-    string[] files;
+    string[][] files;
     bool inCredential;
     foreach (raw; gitLogicalLines(text))
     {
@@ -380,13 +411,7 @@ private string[] credentialStoreRawFiles(string text) pure
         // git also runs an absolute helper path, e.g. `/usr/lib/git-core/git-credential-store`.
         if (!words.length || (words[0] != "store" && words[0] != "git-credential-store"
                 && !(words[0].startsWith("/") && words[0].endsWith("/git-credential-store")))) continue;
-        string file;
-        foreach (i, w; words)
-        {
-            if (w.startsWith("--file=")) file = w["--file=".length .. $];
-            else if (w == "--file" && i + 1 < words.length) file = words[i + 1];
-        }
-        if (file.length) files ~= file;
+        files ~= words[1 .. $];
     }
     return files;
 }
@@ -515,10 +540,15 @@ private string resolveExisting(string path)
         {
             auto rest = path[base.length .. $];
             while (rest.startsWith("/")) rest = rest[1 .. $];
+            // `..` after a missing component fails in the kernel, so the
+            // path names nothing: collapsing it would deny an unrelated
+            // existing directory (`missing/../real`).
+            if (rest.split('/').canFind(".."))
+                return null;
             return rest.length ? normalize(joinPath(r, rest)) : r;
         }
         auto cut = base.lastIndexOf('/');
-        if (cut <= 0) return normalize(path);
+        if (cut <= 0) return path.split('/').canFind("..") ? null : normalize(path);
         base = base[0 .. cut];
     }
 }
@@ -1760,6 +1790,15 @@ unittest
         auto line = form.startsWith("--") ? form : "--file " ~ form;
         assert(credentialStoreFiles("[credential]\n\thelper = store " ~ line ~ "\n", "/h", sp) == [want], form);
     }
+    // Unquoted words that expand to nothing are removed before the `--file`
+    // operand is picked; quoted empty words stay.
+    foreach (form, want; ["--file $UNSET /srv/token": "/srv/token", "--file ${UNSET} $UNSET /srv/t2": "/srv/t2",
+            "$UNSET --file /srv/t3": "/srv/t3", "--file $E$UNSET /srv/t4": "/srv/t4"])
+        assert(credentialStoreFiles("[credential]\n\thelper = store " ~ form ~ "\n", "/h", ["E": ""]) == [want], form);
+    foreach (form; ["--file \\\"$UNSET\\\" /srv/no", "--file '' /srv/no", "--file \\\"\\\" /srv/no"])
+        assert(credentialStoreFiles("[credential]\n\thelper = store " ~ form ~ "\n", "/h") is null, form);
+    // A rejected form as the operand is not replaced by the next word.
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file $(id) /srv/no\n", "/h") is null);
     // A backslash ending a comment does not continue the line (git stops at the comment).
     assert(credentialStoreFiles("[credential]\n# note \\\n\thelper = store --file /secret\n", "/h") == ["/secret"]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file /a ; c \\\n\thelper = store --file /secret\n", "/h") == ["/a", "/secret"]);
@@ -1812,7 +1851,7 @@ unittest
 {
     string[string] env;
     auto get = (string k) @safe => env.get(k, null);
-    env["GH_CONFIG_DIR"] = "cfg/../ghdir";
+    env["GH_CONFIG_DIR"] = "./ghdir";
     assert(relocatedCredentialPaths("/h", "/start", get).canFind("/start/ghdir"));
     env.remove("GH_CONFIG_DIR");
     env["XDG_CONFIG_HOME"] = "./x";
@@ -1862,6 +1901,14 @@ unittest
     assert(rel.canFind(real_ ~ "/srv/gh") && !rel.canFind(dir ~ "/launch/gh"));
     env["GH_CONFIG_DIR"] = dir ~ "/launch/link/../gh";
     assert(relocatedCredentialPaths("/h", null, get).canFind(real_ ~ "/srv/gh"));
+    // `..` after a missing component fails in the kernel: no denial, and
+    // in particular not of the existing `real` it would collapse to.
+    mkdirRecurse(dir ~ "/launch/real");
+    foreach (v; ["missing/../real", dir ~ "/launch/missing/../real", "missing/deeper/../../real"])
+    {
+        env["GH_CONFIG_DIR"] = v;
+        assert(!relocatedCredentialPaths("/h", dir ~ "/launch", get).canFind(real_ ~ "/launch/real"), v);
+    }
     env.remove("GH_CONFIG_DIR");
     write(dir ~ "/srv/gc", "[credential]\n\thelper = store --file /s/viaLink\n");
     write(dir ~ "/launch/gc", "[credential]\n\thelper = store --file /s/wrong\n");
