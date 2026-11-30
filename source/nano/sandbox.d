@@ -250,6 +250,10 @@ string[] credentialStoreFiles(string text, string home, const string[string] env
             if (w.startsWith("--file=")) { file = w["--file=".length .. $]; fileBad = bad[i]; }
             else if (w == "--file" && !bad[i] && i + 1 < words.length) { file = words[i + 1]; fileBad = bad[i + 1]; }
         }
+        // Fail closed on leading whitespace (quoted, or from a quoted
+        // expansion): strip it before matching, so ` /srv/secret` is still
+        // denied rather than slipping past as a relative path.
+        while (file.length && isIfs(file[0])) file = file[1 .. $];
         if (!fileBad && file.startsWith("/") && !files.canFind(file)) files ~= file;
     }
     return files;
@@ -1790,6 +1794,11 @@ unittest
     assert(credentialStoreFiles(envCfg, "/h", ["HOME": "/e/home", "XDG_CONFIG_HOME": "/x", "REL": "r"])
         == ["/e/home/a", "/x/b", "/e/home/c", "/d"]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file=~/c\n", "/h") == ["/h/c"]);
+    // Leading whitespace in an equals-form (or separate) operand can't defeat the deny list.
+    auto ws = ["S": " \t/srv/ws", "Q": "  /srv/q"];
+    foreach (form, want; ["\\\"--file= /srv/lit\\\"": "/srv/lit", "--file=\\\"$S\\\"": "/srv/ws",
+            "--file=$Q": "/srv/q", "--file \\\" /srv/sep\\\"": "/srv/sep", "\\\"--file=\t/srv/tab\\\"": "/srv/tab"])
+        assert(credentialStoreFiles("[credential]\n\thelper = \"store " ~ form ~ "\"\n", "/h", ws) == [want], form);
     // issue #414: the expansion allow-list. Accepted forms expand; anything else is skipped.
     auto ok = ["V": "/v"];
     foreach (form, want; ["/lit/a": "/lit/a", "~/b": "/h/b", "~": "/h", "$V/c": "/v/c", "${V}/d": "/v/d",
