@@ -216,14 +216,16 @@ immutable string[] defaultDenyRead = [
 /// git runs the helper through the shell, so `$VAR` and `${VAR}` expand
 /// from `env` (an unset name expands to nothing) and a leading `~`
 /// expands to `home` (issue #412); `credentialStoreVarNames` lists the
-/// names to put in `env`.
+/// names to put in `env`. Quoting is lost in tokenisation, so the
+/// unexpanded path (`'/vault/$TOKEN'` names a literal `$TOKEN`) is listed
+/// too: denying both is fail-closed whichever way the shell reads it.
 string[] credentialStoreFiles(string text, string home, const string[string] env = null) pure
 {
     string[] files;
     foreach (raw; credentialStoreRawFiles(text))
     {
-        auto file = expandStorePath(raw, home, env);
-        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+        foreach (file; [expandStorePath(raw, home, env), expandStorePath(raw, home, env, false)])
+            if (file.startsWith("/") && !files.canFind(file)) files ~= file;
     }
     return files;
 }
@@ -268,11 +270,13 @@ private string[] shellVarRefs(string s) pure
 /// Expand a store path as the shell git runs the helper with would: a
 /// leading `~` or `~/` becomes `home` (`$HOME` from `env` when given), and
 /// `$NAME`/`${NAME}` become their `env` value or nothing.
-private string expandStorePath(string file, string home, const string[string] env) pure
+/// With `vars` false only the `~` is expanded (the quoted reading).
+private string expandStorePath(string file, string home, const string[string] env, bool vars = true) pure
 {
     auto h = ("HOME" in env) ? env["HOME"] : home;
     if (file == "~") file = h;
     else if (file.startsWith("~/")) { if (!h.length) return null; file = joinPath(h, file[2 .. $]); }
+    if (!vars) return file;
     string r;
     for (size_t i = 0; i < file.length; i++)
     {
@@ -2023,4 +2027,15 @@ version (linux) unittest // the refusal reaches the command, so the ln alias nev
     auto why = applyFailure(c, ws);
     assert(why !is null && why.canFind("sandbox refused"), why);
     assert(off.overlapRefusal(ws) is null && plain.overlapRefusal(ws) is null);
+}
+
+// issue #412: a single-quoted or escaped `$` stays literal in the shell, and
+// tokenising drops the quotes, so both readings of the path are denied.
+unittest
+{
+    auto env = ["TOKEN": "expanded"];
+    auto q = credentialStoreFiles("[credential]\n\thelper = store --file='/vault/$TOKEN'\n", "/h", env);
+    assert(q.canFind("/vault/$TOKEN") && q.canFind("/vault/expanded"));
+    auto e = credentialStoreFiles("[credential]\n\thelper = store --file=/vault/\\\\$TOKEN\n", "/h", env);
+    assert(e.canFind("/vault/$TOKEN"), "escaped dollar keeps the literal path");
 }
