@@ -1401,8 +1401,10 @@ string resolveDeepest(string full)
 
 void ensureDir(string path)
 {
-    // A lock file created as a directory breaks the tool for good (#416).
-    if (!isKnownCacheFile(path)) ensurePath(path, false);
+    // A lock file created as a directory breaks the tool for good (#416), so a
+    // known cache file (even one named by an explicit `writable` grant) is
+    // created as a file.
+    ensurePath(path, isKnownCacheFile(path));
 }
 
 /// Create `path` as an empty file (and its parent dirs) when absent.
@@ -1410,14 +1412,16 @@ void ensureFile(string path) { ensurePath(path, true); }
 
 void ensurePath(string path, bool file)
 {
-    import std.file : exists, mkdirRecurse, write;
+    import std.file : exists, mkdirRecurse;
     import std.path : dirName;
+    import std.stdio : File;
     try
     {
         if (exists(path)) return;
         if (!file) return mkdirRecurse(path);
         mkdirRecurse(dirName(path));
-        write(path, "");
+        // "wx" fails if another process created it meanwhile: never truncate.
+        File(path, "wx").close();
     }
     catch (Exception) {} // the sandbox profile still lists the path; a missing one just can't be written
 }
@@ -1705,6 +1709,20 @@ unittest // cargo lock files are granted as files, never created as directories 
         assert(roots.canFind(canonicalize(p)), p);
     }
     assert(isDir(home ~ "/.cargo/registry"));
+
+    // An explicit grant with automatic caches off still gets a file root.
+    auto home2 = outsideDir();
+    scope (exit) rmTree(home2);
+    SandboxConfig off = { mode: SandboxMode.workspace, toolCaches: false, writable: ["~/.cargo/.package-cache"] };
+    auto p2 = home2 ~ "/.cargo/.package-cache";
+    assert(off.writableRootsIn(ws, home2).canFind(canonicalize(p2)), p2);
+    assert(isFile(p2));
+
+    // An existing cache is never truncated.
+    import std.file : readText, write;
+    write(home2 ~ "/.cargo/.global-cache", "db");
+    ensureFile(home2 ~ "/.cargo/.global-cache");
+    assert(readText(home2 ~ "/.cargo/.global-cache") == "db");
 }
 
 // rust: sandbox.rs::read_only_mode_does_not_grant_device_directories
