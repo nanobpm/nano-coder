@@ -213,15 +213,16 @@ string npmPlatformPackage(string exe) pure
 /// `exe` itself, then for each `PATH` directory the npm platform binary under
 /// that directory's prefix (when `exe` came from one) and the launcher `name`
 /// in it. A moved install is then found where the user's shell finds it.
+/// An empty `PATH` entry means the current directory, as it does for the shell.
 string[] relaunchCandidates(string exe, string name, const string[] pathDirs) pure
 {
     import std.path : buildPath, dirName;
     string[] out_;
     if (exe.length) out_ ~= exe;
     auto pkg = npmPlatformPackage(exe);
-    foreach (d; pathDirs)
+    foreach (entry; pathDirs)
     {
-        if (!d.length) continue;
+        immutable d = entry.length ? entry : ".";
         if (pkg.length)
             out_ ~= buildPath(dirName(d), "lib", "node_modules", "@nanobpm", "nano-coder", "node_modules",
                 "@nanobpm", pkg, "bin", "nano-coder");
@@ -282,7 +283,9 @@ unittest
     // Only the launcher on PATH.
     assert(chooseRelaunchExe(orig, "nano-coder", dirs, (string p) => p == "/usr/bin/nano-coder") == "/usr/bin/nano-coder");
     // Not an npm install: only PATH entries.
-    assert(relaunchCandidates("/opt/x/nano-coder", "nano-coder", ["/a", ""]) == ["/opt/x/nano-coder", "/a/nano-coder"]);
+    // An empty PATH entry is the current directory, as for the shell.
+    assert(relaunchCandidates("/opt/x/nano-coder", "nano-coder", ["/a", ""]) == ["/opt/x/nano-coder", "/a/nano-coder", "./nano-coder"]);
+    assert(chooseRelaunchExe(orig, "nano-coder", ["", "/usr/bin"], (string p) => p == "./nano-coder" || p == "/usr/bin/nano-coder") == "./nano-coder");
     // Nothing found.
     assert(chooseRelaunchExe(orig, "nano-coder", dirs, (string p) => false) is null);
     assert(chooseRelaunchExe(null, "nano-coder", [], (string p) => true) is null);
