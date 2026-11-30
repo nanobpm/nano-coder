@@ -439,12 +439,45 @@ struct SandboxConfig
 
     bool active() const pure nothrow { return mode != SandboxMode.off; }
 
-    /// Canonical paths commands may write to when run in `cwd`.
+    /// Canonical paths commands may write to when run in `cwd`: the cached
+    /// discovery (`rootsCache`), so a command doesn't re-run git and the cache
+    /// setup for every check (issue #410).
     string[] writableRoots(string cwd) const
     {
+        auto key = RootsKey.of(this, cwd);
+        if (rootsCache.valid && rootsCache.key == key && rootsStillValid(rootsCache))
+            return rootsCache.roots.dup;
+        ++rootsDiscoveries;
+        // Discovery isn't atomic: a change landing after it read a path but
+        // before the validation snapshot would pair the old grant with the new
+        // state, and every later hit would keep the stale grant. So learn the
+        // inputs, snapshot them, discover again, and cache only when nothing
+        // moved across the second discovery (fail closed: otherwise return
+        // the fresh roots uncached, and the next call recomputes).
+        string[] probes1;
+        discoverRoots(cwd, probes1);
+        auto before = resolveAll(probes1);
+        auto beforeStamps = backpointerStamps(probes1);
+        string[] probes;
+        auto roots = discoverRoots(cwd, probes);
+        auto entry = RootsCache(true, key, roots.idup, resolveAll(roots), backpointerStamps(roots ~ probes),
+            probes.idup, resolveAll(probes));
+        bool stable = RootsKey.of(this, cwd) == key && probes == probes1 && entry.probesResolved == before
+            && backpointerStamps(probes) == beforeStamps;
+        rootsCache = stable ? entry : RootsCache.init;
+        return roots;
+    }
+
+    /// Discovers the writable roots afresh (runs git, creates cache dirs).
+    /// `probes` receives every path whose resolution decided a grant
+    /// (including ones missing now), so the cache can tell when one changes.
+    string[] discoverRoots(string cwd, ref string[] probes) const
+    {
+        scope (exit) if (discoveryHook !is null) discoveryHook();
         string[] roots;
         void add(string path)
         {
+            probes ~= path;
             // Never grant `/` (e.g. TMPDIR=/ or a symlink resolving there).
             auto r = canonicalize(path);
             if (r !is null && r != "/" && !roots.canFind(r)) roots ~= r;
@@ -455,7 +488,9 @@ struct SandboxConfig
         if (mode == SandboxMode.workspace)
         {
             if (cwd != "/") add(cwd);
-            foreach (d; trustedGitDirs(cwd)) add(d);
+            // Every git candidate, granted or rejected, and its backpointer's
+            // parent are probes (see `trustedGitDirs`).
+            foreach (d; trustedGitDirs(cwd, probes)) add(d);
             if (toolCaches && home.length)
             {
                 auto homeReal = canonicalize(home);
@@ -463,6 +498,7 @@ struct SandboxConfig
                 {
                     auto path = joinPath(home, cache);
                     ensureDir(path);
+                    probes ~= path;
                     // A cache symlinked outside home would widen the grant.
                     auto r = canonicalize(path);
                     if (r !is null && r != "/" && homeReal !is null && within(r, homeReal)) add(r);
@@ -481,6 +517,7 @@ struct SandboxConfig
         // git call pays an uncached xcrun lookup.
         {
             import nano.safeio : darwinUserTempDir;
+            probes ~= darwinUserTempDir();
             if (auto t = canonicalize(darwinUserTempDir()))
                 if (t.endsWith("/T"))
                     if (auto p = parentOf(t)) add(p);
@@ -495,6 +532,7 @@ struct SandboxConfig
             bool relative = !tilde && !extra.startsWith("/");
             auto path = tilde ? joinPath(home, extra[2 .. $]) : joinPath(cwd, extra);
             ensureDir(path);
+            probes ~= path;
             if (relative)
             {
                 // A relative extra names a workspace subdirectory; a symlink
@@ -543,11 +581,24 @@ struct SandboxConfig
     /// back to this worktree qualify. Used for both write and read grants.
     static string[] trustedGitDirs(string cwd)
     {
+        string[] probes;
+        return trustedGitDirs(cwd, probes);
+    }
+
+    /// As above, also appending to `probes` every candidate, granted or
+    /// rejected, and its worktree backpointer's parent: rewriting a `gitdir`
+    /// file or retargeting a symlink in its parent must rediscover.
+    static string[] trustedGitDirs(string cwd, ref string[] probes)
+    {
         auto cwdReal = canonicalize(cwd);
         if (cwdReal is null) cwdReal = cwd;
         string[] real_;
         foreach (d; gitDirs(cwd))
+        {
+            probes ~= d;
+            if (auto bp = backpointerParent(d)) probes ~= bp;
             if (auto r = canonicalize(d)) real_ ~= r;
+        }
         bool worktreeOfCwd;
         foreach (r; real_) worktreeOfCwd = worktreeOfCwd || worktreeBackpointerWithin(r, cwdReal);
         string[] result;
@@ -1006,6 +1057,278 @@ string resolveDeepest(string full)
     return cur;
 }
 
+/// Everything writable-root discovery depends on; a change in any part
+/// (workspace, config, environment, the workspace's `.git`) rediscovers.
+struct RootsKey
+{
+    string cwd, home, tmpdir;
+    /// Git's discovery variables, which steer `git rev-parse` in `gitDirs`.
+    immutable(string)[] gitEnv;
+    long gitStamp;
+    SandboxMode mode;
+    bool toolCaches;
+    immutable(string)[] writable;
+
+    /// The key for `c` run in `cwd`, read from the environment now.
+    static RootsKey of(const ref SandboxConfig c, string cwd)
+    {
+        import std.process : environment;
+        RootsKey k;
+        k.cwd = cwd;
+        k.home = homeDir();
+        k.tmpdir = environment.get("TMPDIR");
+        foreach (name; gitEnvVars) k.gitEnv ~= environment.get(name);
+        // GIT_CONFIG_KEY_<n>/VALUE_<n> can set core.worktree; a value can
+        // change while the count stays the same.
+        import std.format : format;
+        // A malformed count makes git ignore the pairs; the raw value is still keyed.
+        size_t count;
+        foreach (ch; environment.get("GIT_CONFIG_COUNT", ""))
+        {
+            if (ch < '0' || ch > '9' || count > 64) { count = ch < '0' || ch > '9' ? 0 : count; break; }
+            count = count * 10 + (ch - '0');
+        }
+        foreach (i; 0 .. count < 64 ? count : 64)
+        {
+            k.gitEnv ~= environment.get(format("GIT_CONFIG_KEY_%s", i));
+            k.gitEnv ~= environment.get(format("GIT_CONFIG_VALUE_%s", i));
+        }
+        k.gitStamp = .gitStamp(cwd);
+        k.mode = c.mode;
+        k.toolCaches = c.toolCaches;
+        k.writable = c.writable.idup;
+        return k;
+    }
+}
+
+/// Environment variables that change which repository git discovers.
+immutable string[] gitEnvVars = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
+
+/// Identifies the state of `.git` in `cwd` and every ancestor (absent, or its
+/// mtime), so a `git init` there or a rewritten worktree pointer invalidates
+/// the cache: git discovery walks up from `cwd`.
+long gitStamp(string cwd)
+{
+    import std.datetime.systime : SysTime;
+    import std.file : timeLastModified;
+    long h = 17;
+    for (string d = cwd; d !is null; d = parentOf(d))
+        // The overload with a default returns it for a missing path instead of throwing.
+        // `.git` itself, plus its config (`core.worktree`) and `commondir`,
+        // which can be rewritten in place without touching the dir's mtime.
+        foreach (f; [".git", ".git/config", ".git/commondir"])
+            h = h * 1_000_003 + timeLastModified(joinPath(d, f), SysTime.min).stdTime;
+    return h;
+}
+
+/// The mtime of each root's `gitdir` file (a linked worktree's backpointer,
+/// which `worktreeBackpointerWithin` trusts), so rewriting one rediscovers.
+immutable(long)[] backpointerStamps(const string[] roots)
+{
+    import std.datetime.systime : SysTime;
+    import std.file : timeLastModified;
+    immutable(long)[] stamps;
+    foreach (r; roots) stamps ~= timeLastModified(joinPath(r, "gitdir"), SysTime.min).stdTime;
+    return stamps;
+}
+
+/// What each root canonicalizes to now (device nodes such as `/dev/stdout`
+/// aren't fixed points, so the cache compares against this, not the root).
+immutable(string)[] resolveAll(const string[] roots)
+{
+    immutable(string)[] out_;
+    foreach (r; roots) out_ ~= canonicalize(r);
+    return out_;
+}
+
+/// Whether every cached root and every discovery input path still resolves
+/// as it did at discovery (no directory was swapped for an escaping symlink,
+/// no configured symlink was retargeted, no missing candidate such as TMPDIR
+/// appeared) and no worktree backpointer changed.
+bool rootsStillValid(const ref RootsCache c)
+{
+    return resolveAll(c.roots) == c.resolved && backpointerStamps(c.roots ~ c.probes) == c.stamps
+        && resolveAll(c.probes) == c.probesResolved;
+}
+
+/// The last discovery, one entry per thread (module variables are
+/// thread-local), so its size stays bounded for the session.
+struct RootsCache
+{
+    bool valid;
+    RootsKey key;
+    immutable(string)[] roots;
+    immutable(string)[] resolved;
+    immutable(long)[] stamps;
+    /// Discovery input paths and what each resolved to (null when missing).
+    immutable(string)[] probes;
+    immutable(string)[] probesResolved;
+}
+
+RootsCache rootsCache;
+/// Test hook run at the end of each discovery, to change the filesystem or
+/// environment mid-population and check no stale grant gets cached.
+void delegate() @safe discoveryHook;
+/// How many cache misses (discoveries) ran on this thread (for tests and overhead reports).
+size_t rootsDiscoveries;
+
+/// Drops the cached writable roots, forcing the next lookup to rediscover.
+void resetRootsCache() nothrow { rootsCache = RootsCache.init; }
+
+unittest // discovery runs once per workspace and env, not per check (#410)
+{
+    import std.process : environment;
+    import std.file : getcwd;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    auto ws = getcwd();
+    resetRootsCache();
+    auto before = rootsDiscoveries;
+    auto first = c.writableRoots(ws);
+    import std.exception : collectException;
+    // On a host without a backend this throws after the lookup, which still counts.
+    collectException(c.command("bash", "true", ws));
+    c.allowsWrite("x", ws);
+    c.describe(ws);
+    assert(c.writableRoots(ws) == first);
+    assert(rootsDiscoveries == before + 1);
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, rename, symlink;
+    auto other = joinPath(tempDir, "nano-sandbox-410-test");
+    auto sub = joinPath(other, "sub");
+    mkdirRecurse(sub);
+    scope (exit) rmdirRecurse(other);
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == before + 2);
+    c.writable = ["extra"];
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == before + 3);
+    // A `.git` appearing in an ancestor changes what git discovers.
+    mkdirRecurse(joinPath(other, ".git"));
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == before + 4);
+    // A git discovery variable is part of the key.
+    auto oldCeil = environment.get("GIT_CEILING_DIRECTORIES");
+    environment["GIT_CEILING_DIRECTORIES"] = other;
+    scope (exit) { if (oldCeil is null) environment.remove("GIT_CEILING_DIRECTORIES"); else environment["GIT_CEILING_DIRECTORIES"] = oldCeil; }
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == before + 5);
+    // A cached root swapped for an escaping symlink is rediscovered, not reused.
+    auto extra = joinPath(sub, "extra");
+    auto extraReal = canonicalize(extra);
+    assert(c.writableRoots(sub).canFind(extraReal));
+    rename(extra, joinPath(other, "moved"));
+    symlink("/usr", extra);
+    auto again = c.writableRoots(sub);
+    assert(rootsDiscoveries == before + 6);
+    assert(!again.canFind(extraReal) && !again.canFind("/usr"));
+    auto old = environment.get("TMPDIR");
+    environment["TMPDIR"] = "/var/tmp";
+    scope (exit) { if (old is null) environment.remove("TMPDIR"); else environment["TMPDIR"] = old; }
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == before + 7);
+    // A writable symlink retargeted while its old target still exists is
+    // rediscovered: the new target is granted, the old one no longer.
+    auto a = joinPath(other, "ta"), b = joinPath(other, "tb"), link = joinPath(other, "lnk");
+    mkdirRecurse(a); mkdirRecurse(b);
+    symlink(a, link);
+    c.writable = [link];
+    assert(c.writableRoots(sub).canFind(canonicalize(a)));
+    auto n = rootsDiscoveries;
+    import std.file : remove;
+    remove(link);
+    symlink(b, link);
+    auto re = c.writableRoots(sub);
+    assert(rootsDiscoveries == n + 1);
+    assert(re.canFind(canonicalize(b)) && !re.canFind(canonicalize(a)));
+    // A TMPDIR missing at discovery and created later is rediscovered.
+    auto lateTmp = joinPath(other, "late-tmp");
+    environment["TMPDIR"] = lateTmp;
+    c.writableRoots(sub);
+    n = rootsDiscoveries;
+    mkdirRecurse(lateTmp);
+    assert(c.writableRoots(sub).canFind(canonicalize(lateTmp)));
+    assert(rootsDiscoveries == n + 1);
+}
+
+unittest // the cache never keeps a grant from a change racing discovery, or a stale env/config key
+{
+    import std.process : environment;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, symlink, remove, write;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    auto other = joinPath(tempDir, "nano-sandbox-410-race");
+    auto sub = joinPath(other, "sub");
+    auto a = joinPath(other, "ta"), b = joinPath(other, "tb"), link = joinPath(other, "lnk");
+    mkdirRecurse(sub); mkdirRecurse(a); mkdirRecurse(b);
+    scope (exit) rmdirRecurse(other);
+    scope (exit) discoveryHook = null;
+    symlink(a, link);
+    c.writable = [link];
+    resetRootsCache();
+    void retarget(string to) { remove(link); symlink(to, link); }
+    // The link moves to b during the first discovery: the result (and what
+    // is cached) must grant b, never a.
+    size_t calls;
+    discoveryHook = () { if (++calls == 1) retarget(b); };
+    auto got = c.writableRoots(sub);
+    assert(got.canFind(canonicalize(b)) && !got.canFind(canonicalize(a)));
+    discoveryHook = null;
+    auto n = rootsDiscoveries;
+    got = c.writableRoots(sub);
+    assert(rootsDiscoveries == n && !got.canFind(canonicalize(a)));
+    // A change during the second discovery leaves nothing cached: the next
+    // call recomputes and grants the new target.
+    resetRootsCache();
+    calls = 0;
+    discoveryHook = () { if (++calls == 2) retarget(a); };
+    c.writableRoots(sub);
+    discoveryHook = null;
+    assert(!rootsCache.valid);
+    n = rootsDiscoveries;
+    got = c.writableRoots(sub);
+    assert(rootsDiscoveries == n + 1 && got.canFind(canonicalize(a)) && !got.canFind(canonicalize(b)));
+    // An env change racing discovery (key moved) is not cached either.
+    resetRootsCache();
+    auto oldWt = environment.get("GIT_WORK_TREE");
+    scope (exit) { if (oldWt is null) environment.remove("GIT_WORK_TREE"); else environment["GIT_WORK_TREE"] = oldWt; }
+    discoveryHook = () { environment["GIT_WORK_TREE"] = other; };
+    c.writableRoots(sub);
+    discoveryHook = null;
+    assert(!rootsCache.valid);
+    // git config env (count unchanged, value changed) rediscovers.
+    auto saved = [environment.get("GIT_CONFIG_COUNT"), environment.get("GIT_CONFIG_KEY_0"),
+        environment.get("GIT_CONFIG_VALUE_0")];
+    scope (exit) foreach (i, name; ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"])
+        { if (saved[i] is null) environment.remove(name); else environment[name] = saved[i]; }
+    environment["GIT_CONFIG_COUNT"] = "1";
+    environment["GIT_CONFIG_KEY_0"] = "core.worktree";
+    environment["GIT_CONFIG_VALUE_0"] = a;
+    c.writableRoots(sub);
+    n = rootsDiscoveries;
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == n);
+    environment["GIT_CONFIG_VALUE_0"] = b;
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == n + 1);
+    // Rewriting a repo's `.git/config` (e.g. core.worktree) in place, with
+    // the `.git` dir's own mtime unchanged, rediscovers.
+    import std.datetime.systime : SysTime;
+    import std.file : setTimes;
+    import std.datetime.systime : unixTimeToStdTime;
+    auto dotGit = joinPath(other, ".git"), cfg = joinPath(dotGit, "config");
+    mkdirRecurse(dotGit);
+    write(cfg, "[core]\n");
+    setTimes(cfg, SysTime(unixTimeToStdTime(1_000_000)), SysTime(unixTimeToStdTime(1_000_000)));
+    setTimes(dotGit, SysTime(unixTimeToStdTime(5_000_000)), SysTime(unixTimeToStdTime(5_000_000)));
+    c.writableRoots(sub);
+    n = rootsDiscoveries;
+    write(cfg, "[core]\n\tbare = false\n");
+    setTimes(cfg, SysTime(unixTimeToStdTime(2_000_000)), SysTime(unixTimeToStdTime(2_000_000)));
+    setTimes(dotGit, SysTime(unixTimeToStdTime(5_000_000)), SysTime(unixTimeToStdTime(5_000_000)));
+    c.writableRoots(sub);
+    assert(rootsDiscoveries == n + 1);
+}
+
 void ensureDir(string path)
 {
     import std.file : exists, mkdirRecurse;
@@ -1045,15 +1368,19 @@ string[] gitDirs(string cwd) nothrow
 
 /// Whether `gitDir` is the per-worktree git directory of the worktree rooted
 /// at `cwdReal` (its `gitdir` back-pointer resolves into it).
-bool worktreeBackpointerWithin(string gitDir, string cwdReal) nothrow
+bool worktreeBackpointerWithin(string gitDir, string cwdReal)
+{
+    auto parent = backpointerParent(gitDir);
+    return parent !is null && canonicalize(parent) == cwdReal;
+}
+
+/// The directory a linked worktree's `gitdir` backpointer names (its
+/// parent), uncanonicalized, or null when there is no readable backpointer.
+string backpointerParent(string gitDir) nothrow
 {
     import std.file : readText;
-    try
-    {
-        auto parent = parentOf(readText(joinPath(gitDir, "gitdir")).strip);
-        return parent !is null && canonicalize(parent) == cwdReal;
-    }
-    catch (Exception) return false; // an unreadable gitdir file: not a linked worktree of this repo
+    try return parentOf(readText(joinPath(gitDir, "gitdir")).strip);
+    catch (Exception) return null; // an unreadable gitdir file: not a linked worktree of this repo
 }
 
 version (unittest)
@@ -1344,6 +1671,45 @@ unittest // a linked worktree's git dirs are granted
     SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
     auto common = canonicalize(main ~ "/.git");
     assert(c.writableRoots(wt).any!(r => within(r, common)), c.writableRoots(wt).join(" "));
+}
+
+unittest // the cache rediscovers when a worktree backpointer's target changes, both ways
+{
+    import std.file : write, mkdirRecurse, readText, symlink, remove;
+    import std.process : execute, Config;
+    if (skipUnderTempRoot("sandbox escape test")) return;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto main = base ~ "/main", wt = base ~ "/wt", decoy = base ~ "/decoy";
+    mkdirRecurse(main);
+    mkdirRecurse(decoy ~ "/wt");
+    void git(string[] args, string dir)
+    {
+        auto r = execute(["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"] ~ args,
+            null, Config.none, size_t.max, dir);
+        assert(r.status == 0, r.output);
+    }
+    git(["init", "-q", "-b", "main"], main);
+    write(main ~ "/seed", "x");
+    git(["add", "-A"], main);
+    git(["commit", "-qm", "seed", "--no-verify"], main);
+    git(["worktree", "add", "-q", wt], main);
+    auto common = canonicalize(main ~ "/.git");
+    auto wtGit = canonicalize(wt ~ "/../main/.git/worktrees/wt");
+    auto bpFile = wtGit ~ "/gitdir";
+    // The backpointer reaches the worktree through a symlinked parent.
+    symlink(base, base ~ "/link");
+    write(bpFile, base ~ "/link/wt/.git\n");
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    bool granted() { return c.writableRoots(wt).any!(r => within(r, common)); }
+    assert(granted());
+    // Retarget the symlink without rewriting gitdir: no longer this worktree.
+    remove(base ~ "/link");
+    symlink(decoy, base ~ "/link");
+    assert(!granted(), "a retargeted backpointer parent kept the grant");
+    // Correct the rejected backpointer: granted again.
+    write(bpFile, wt ~ "/.git\n");
+    assert(granted(), "a corrected backpointer stayed denied");
 }
 
 version (HasOsSandbox) unittest // the OS sandbox contains what the static guard can't see
