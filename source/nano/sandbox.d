@@ -247,7 +247,8 @@ string[] credentialStoreVarNames(string text) pure
 private bool isVarStart(char c) pure nothrow @nogc { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 private bool isVarChar(char c) pure nothrow @nogc { return isVarStart(c) || (c >= '0' && c <= '9'); }
 
-/// The `$NAME`/`${NAME}` references in `s`, in order.
+/// The variable names `s` refers to (`$NAME`, `${NAME}` and the names in
+/// `${NAME:-word}`-style defaults), in order.
 private string[] shellVarRefs(string s) pure
 {
     string[] names;
@@ -256,9 +257,14 @@ private string[] shellVarRefs(string s) pure
         if (s[i] != '$' || i + 1 >= s.length) continue;
         if (s[i + 1] == '{')
         {
-            size_t j = i + 2;
-            while (j < s.length && s[j] != '}') j++;
-            if (j < s.length) { names ~= s[i + 2 .. j]; i = j; }
+            const j = closingBrace(s, i + 2);
+            if (j >= s.length) continue;
+            auto body = s[i + 2 .. j];
+            size_t k;
+            while (k < body.length && isVarChar(body[k])) k++;
+            if (k) names ~= body[0 .. k];
+            names ~= shellVarRefs(body[k .. $]);
+            i = j;
         }
         else if (isVarStart(s[i + 1]))
         {
@@ -271,9 +277,74 @@ private string[] shellVarRefs(string s) pure
     return names;
 }
 
+/// Index of the `}` closing a `${` whose body starts at `from`, counting
+/// nested `${...}`; `s.length` when unclosed.
+private size_t closingBrace(string s, size_t from) pure nothrow @nogc
+{
+    size_t depth = 1;
+    for (size_t j = from; j < s.length; j++)
+    {
+        if (s[j] == '$' && j + 1 < s.length && s[j + 1] == '{') { depth++; j++; }
+        else if (s[j] == '}' && --depth == 0) return j;
+    }
+    return s.length;
+}
+
+/// Expand `$NAME`, `${NAME}` and the default/alternative forms
+/// `${NAME:-w}`, `${NAME-w}`, `${NAME:=w}`, `${NAME=w}`, `${NAME:+w}` and
+/// `${NAME+w}` in `s` from `env`, as the shell does (issue #412). Any other
+/// `${...}` form (`${#X}`, `${X%p}`, ...) sets `unsupported`: the result
+/// is then not the path the shell would use.
+private string expandShellVars(string s, const string[string] env, ref bool unsupported) pure
+{
+    string r;
+    for (size_t i = 0; i < s.length; i++)
+    {
+        if (s[i] == '$' && i + 1 < s.length && s[i + 1] == '{')
+        {
+            const j = closingBrace(s, i + 2);
+            if (j < s.length)
+            {
+                auto body = s[i + 2 .. j];
+                size_t k;
+                while (k < body.length && isVarChar(body[k])) k++;
+                auto name = body[0 .. k], op = body[k .. $];
+                auto v = name in env;
+                if (!k || !isVarStart(name[0])) unsupported = true;
+                else if (!op.length) { if (v) r ~= *v; }
+                else
+                {
+                    const colon = op[0] == ':';
+                    auto o = colon ? op[1 .. $] : op;
+                    const set = v !is null && (!colon || (*v).length);
+                    if (o.length && (o[0] == '-' || o[0] == '='))
+                        r ~= set ? *v : expandShellVars(o[1 .. $], env, unsupported);
+                    else if (o.length && o[0] == '+')
+                        r ~= set ? expandShellVars(o[1 .. $], env, unsupported) : "";
+                    else unsupported = true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        else if (s[i] == '$' && i + 1 < s.length && isVarStart(s[i + 1]))
+        {
+            size_t j = i + 1;
+            while (j < s.length && isVarChar(s[j])) j++;
+            if (auto v = s[i + 1 .. j] in env) r ~= *v;
+            i = j - 1;
+            continue;
+        }
+        r ~= s[i] == literalDollar ? '$' : s[i] == literalTilde ? '~' : s[i];
+    }
+    return r;
+}
+
 /// Expand a store path as the shell git runs the helper with would: a
 /// leading `~` or `~/` becomes `home` (`$HOME` from `env` when given), and
-/// `$NAME`/`${NAME}` become their `env` value or nothing.
+/// `$NAME`/`${NAME}` (with `:-`/`-`/`:=`/`=`/`:+`/`+` defaults) become
+/// their `env` value or nothing; another `${...}` form fails closed to the
+/// literal directory before it (or nothing, when that is `/` or relative).
 /// Quoted `$`/`~` (`literalDollar`/`literalTilde`) stay literal.
 private string expandStorePath(string file, string home, const string[string] env) pure
 {
@@ -283,30 +354,17 @@ private string expandStorePath(string file, string home, const string[string] en
     bool tilde;
     if (file == "~") { tilde = true; file = null; }
     else if (file.startsWith("~/")) { if (!h.length) return null; tilde = true; file = file[2 .. $]; }
-    string r;
-    for (size_t i = 0; i < file.length; i++)
+    bool unsupported;
+    auto r = expandShellVars(file, env, unsupported);
+    // An expansion form we can't evaluate names an unknown path: fail
+    // closed by protecting the literal directory before it instead.
+    if (unsupported)
     {
-        if (file[i] == '$' && i + 1 < file.length && file[i + 1] == '{')
-        {
-            size_t j = i + 2;
-            while (j < file.length && file[j] != '}') j++;
-            if (j < file.length)
-            {
-                auto n = file[i + 2 .. j];
-                if (auto v = n in env) r ~= *v;
-                i = j;
-                continue;
-            }
-        }
-        else if (file[i] == '$' && i + 1 < file.length && isVarStart(file[i + 1]))
-        {
-            size_t j = i + 1;
-            while (j < file.length && isVarChar(file[j])) j++;
-            if (auto v = file[i + 1 .. j] in env) r ~= *v;
-            i = j - 1;
-            continue;
-        }
-        r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
+        import std.string : indexOf, lastIndexOf;
+        auto pre = file[0 .. file.indexOf('$')];
+        auto slash = pre.lastIndexOf('/');
+        if (slash <= 0) return null;
+        r = expandShellVars(pre[0 .. slash], env, unsupported);
     }
     if (!tilde) return r;
     // Concatenate, not joinPath: `~/$X` with X=/etc stays under HOME.
@@ -2117,4 +2175,27 @@ unittest
     // A variable with an absolute value stays under HOME (`~/$X` -> $HOME//etc/creds).
     assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/$X\n", "/h", ["HOME": "/h", "X": "/etc/creds"])
         .canFind("/h//etc/creds"));
+}
+
+// issue #412: `${NAME:-word}`-style defaults expand as the shell does, and an
+// unsupported `${...}` form fails closed to the literal directory before it.
+unittest
+{
+    string[] f(string v, string[string] env = null)
+    {
+        return credentialStoreFiles("[credential]\n\thelper = store --file=" ~ v ~ "\n", "/h", env);
+    }
+    assert(f("${VAULT:-/srv/private}/token") == ["/srv/private/token"]);
+    assert(f("${VAULT:-/srv/private}/token", ["VAULT": "/v"]) == ["/v/token"]);
+    assert(f("${VAULT:-/srv/private}/token", ["VAULT": ""]) == ["/srv/private/token"]);
+    assert(f("${VAULT-/srv/private}/token", ["VAULT": ""]) == ["/token"]);
+    assert(f("${VAULT:=/srv/x}/t") == ["/srv/x/t"]);
+    assert(f("${VAULT=/srv/x}/t") == ["/srv/x/t"]);
+    assert(f("/a${VAULT:+/set}/t", ["VAULT": "y"]) == ["/a/set/t"]);
+    assert(f("/a${VAULT+/set}/t") == ["/a/t"]);
+    assert(f("${VAULT:-${ALT:-/d}}/t", ["ALT": "/alt"]) == ["/alt/t"]);
+    assert(credentialStoreVarNames("[credential]\n\thelper = store --file=${VAULT:-$ALT}/t\n") == ["VAULT", "ALT"]);
+    assert(f("/srv/keys/${VAULT%x}/t", ["VAULT": "ax"]) == ["/srv/keys"]);
+    assert(f(`"/srv/${#VAULT}/t"`) == ["/srv"]);
+    assert(f("${VAULT%x}/t").length == 0, "no literal directory to protect");
 }
