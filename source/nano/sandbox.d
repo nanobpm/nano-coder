@@ -309,7 +309,9 @@ private string expandStorePath(string file, string home, const string[string] en
         r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
     }
     if (!tilde) return r;
-    return r.length ? joinPath(h, r) : h;
+    // Concatenate, not joinPath: `~/$X` with X=/etc stays under HOME.
+    if (!r.length) return h;
+    return h ~ (h[$ - 1] == '/' ? "" : "/") ~ r;
 }
 
 /// The unexpanded `--file` arguments of the credential-store helpers in `text`.
@@ -2078,4 +2080,7 @@ unittest
         .canFind("/h/${v}"));
     assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/$S/c\n", "/h", ["HOME": "/h$", "S": "s"])
         .canFind("/h$/s/c"));
+    // A variable with an absolute value stays under HOME (`~/$X` -> $HOME//etc/creds).
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/$X\n", "/h", ["HOME": "/h", "X": "/etc/creds"])
+        .canFind("/h//etc/creds"));
 }
