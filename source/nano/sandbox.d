@@ -293,8 +293,8 @@ private size_t closingBrace(string s, size_t from) pure nothrow @nogc
 /// Expand `$NAME`, `${NAME}` and the default/alternative forms
 /// `${NAME:-w}`, `${NAME-w}`, `${NAME:=w}`, `${NAME=w}`, `${NAME:+w}` and
 /// `${NAME+w}` in `s` from `env`, as the shell does (issue #412). Any other
-/// `${...}` form (`${#X}`, `${X%p}`, ...) sets `unsupported`: the result
-/// is then not the path the shell would use.
+/// `${...}` form (`${#X}`, `${X%p}`, ...) sets `unsupported` and stops
+/// there: the result is then the expansion of the text before that form.
 private string expandShellVars(string s, const string[string] env, ref bool unsupported) pure
 {
     string r;
@@ -310,7 +310,7 @@ private string expandShellVars(string s, const string[string] env, ref bool unsu
                 while (k < body.length && isVarChar(body[k])) k++;
                 auto name = body[0 .. k], op = body[k .. $];
                 auto v = name in env;
-                if (!k || !isVarStart(name[0])) unsupported = true;
+                if (!k || !isVarStart(name[0])) { unsupported = true; return r; }
                 else if (!op.length) { if (v) r ~= *v; }
                 else
                 {
@@ -322,6 +322,9 @@ private string expandShellVars(string s, const string[string] env, ref bool unsu
                     else if (o.length && o[0] == '+')
                         r ~= set ? expandShellVars(o[1 .. $], env, unsupported) : "";
                     else unsupported = true;
+                    // Stop at the first form we can't evaluate: `r` is then
+                    // the expansion of everything before it.
+                    if (unsupported) return r;
                 }
                 i = j;
                 continue;
@@ -357,14 +360,15 @@ private string expandStorePath(string file, string home, const string[string] en
     bool unsupported;
     auto r = expandShellVars(file, env, unsupported);
     // An expansion form we can't evaluate names an unknown path: fail
-    // closed by protecting the literal directory before it instead.
+    // closed by protecting the expanded directory before it instead
+    // (expandShellVars stops at that form).
     if (unsupported)
     {
-        import std.string : indexOf, lastIndexOf;
-        auto pre = file[0 .. file.indexOf('$')];
-        auto slash = pre.lastIndexOf('/');
-        if (slash <= 0) return null;
-        r = expandShellVars(pre[0 .. slash], env, unsupported);
+        import std.string : lastIndexOf;
+        const slash = r.lastIndexOf('/');
+        if (tilde) r = slash < 0 ? null : r[0 .. slash];
+        else if (slash <= 0) return null;
+        else r = r[0 .. slash];
     }
     if (!tilde) return r;
     // Concatenate, not joinPath: `~/$X` with X=/etc stays under HOME.
@@ -2178,7 +2182,7 @@ unittest
 }
 
 // issue #412: `${NAME:-word}`-style defaults expand as the shell does, and an
-// unsupported `${...}` form fails closed to the literal directory before it.
+// unsupported `${...}` form fails closed to the expanded directory before it.
 unittest
 {
     string[] f(string v, string[string] env = null)
@@ -2198,4 +2202,10 @@ unittest
     assert(f("/srv/keys/${VAULT%x}/t", ["VAULT": "ax"]) == ["/srv/keys"]);
     assert(f(`"/srv/${#VAULT}/t"`) == ["/srv"]);
     assert(f("${VAULT%x}/t").length == 0, "no literal directory to protect");
+    // A supported variable before the unsupported form is still expanded.
+    assert(f("$D/keys/${X%y}/t", ["D": "/srv"]) == ["/srv/keys"]);
+    assert(f("${VAULT:-/srv}/k/${X%p}") == ["/srv/k"]);
+    assert(f("~/${X%y}/t") == ["/h"]);
+    assert(f("~/keys/${X%y}/t") == ["/h/keys"]);
+    assert(f("${V:-/a/${X%y}}/t") == ["/a"]);
 }
