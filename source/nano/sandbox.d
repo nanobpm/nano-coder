@@ -483,6 +483,10 @@ struct SandboxConfig
             if (r !is null && r != "/" && !roots.canFind(r)) roots ~= r;
         }
         auto home = homeDir();
+        // `cwd` and `home` bound the relative-extra and tool-cache grants:
+        // retargeting either (a symlink) must rediscover.
+        probes ~= cwd;
+        if (home.length) probes ~= home;
         auto cwdReal = canonicalize(cwd);
         if (cwdReal is null) cwdReal = cwd;
         if (mode == SandboxMode.workspace)
@@ -1123,15 +1127,74 @@ long gitStamp(string cwd)
     return h;
 }
 
-/// The mtime of each root's `gitdir` file (a linked worktree's backpointer,
-/// which `worktreeBackpointerWithin` trusts), so rewriting one rediscovers.
+/// The mtimes of each root's `gitdir` (a linked worktree's backpointer,
+/// which `worktreeBackpointerWithin` trusts), `commondir` and `config`
+/// files, which steer what git discovers: rewriting any in place rediscovers.
 immutable(long)[] backpointerStamps(const string[] roots)
 {
     import std.datetime.systime : SysTime;
     import std.file : timeLastModified;
     immutable(long)[] stamps;
-    foreach (r; roots) stamps ~= timeLastModified(joinPath(r, "gitdir"), SysTime.min).stdTime;
+    foreach (r; roots)
+        foreach (f; ["gitdir", "commondir", "config"])
+            stamps ~= timeLastModified(joinPath(r, f), SysTime.min).stdTime;
     return stamps;
+}
+
+unittest // a linked worktree's `commondir` or `config` rewritten in place changes the stamps (#411 review)
+{
+    import std.datetime.systime : SysTime, unixTimeToStdTime;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write, setTimes;
+    auto g = joinPath(tempDir, "nano-sandbox-411-stamps");
+    mkdirRecurse(g);
+    scope (exit) rmdirRecurse(g);
+    foreach (f; ["commondir", "config"])
+    {
+        auto p = joinPath(g, f);
+        write(p, "x");
+        setTimes(p, SysTime(unixTimeToStdTime(1_000_000)), SysTime(unixTimeToStdTime(1_000_000)));
+        auto before = backpointerStamps([g]);
+        setTimes(p, SysTime(unixTimeToStdTime(2_000_000)), SysTime(unixTimeToStdTime(2_000_000)));
+        assert(backpointerStamps([g]) != before, f);
+    }
+}
+
+unittest // retargeting a symlinked cwd or HOME rediscovers (#411 review)
+{
+    import std.process : environment;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, symlink, remove;
+    auto t = joinPath(tempDir, "nano-sandbox-411-links");
+    auto a = joinPath(t, "a"), b = joinPath(t, "b"), link = joinPath(t, "lnk");
+    mkdirRecurse(joinPath(a, "extra")); mkdirRecurse(b);
+    scope (exit) rmdirRecurse(t);
+    symlink(joinPath(a, "extra"), joinPath(b, "extra"));
+    // Read-only mode, relative extra: cwd lnk -> a, then lnk -> b where
+    // b/extra points back at a/extra (outside b): the grant must go.
+    SandboxConfig c = { mode: SandboxMode.readOnly, toolCaches: false };
+    c.writable = ["extra"];
+    symlink(a, link);
+    resetRootsCache();
+    assert(c.writableRoots(link).canFind(canonicalize(joinPath(a, "extra"))));
+    remove(link); symlink(b, link);
+    assert(!c.writableRoots(link).canFind(canonicalize(joinPath(a, "extra"))));
+    // HOME lnk -> a, a's cache dir granted; then HOME lnk -> b whose cache
+    // dir points back at a's: the grant must go.
+    auto oldHome = environment.get("HOME");
+    scope (exit) { if (oldHome is null) environment.remove("HOME"); else environment["HOME"] = oldHome; }
+    auto cache = toolCacheDirs[0];
+    mkdirRecurse(joinPath(a, cache));
+    auto bCache = joinPath(b, cache);
+    if (auto p = parentOf(bCache)) mkdirRecurse(p);
+    symlink(joinPath(a, cache), bCache);
+    remove(link); symlink(a, link);
+    environment["HOME"] = link;
+    auto ws = joinPath(t, "ws");
+    mkdirRecurse(ws);
+    SandboxConfig w = { mode: SandboxMode.workspace, toolCaches: true };
+    resetRootsCache();
+    assert(w.writableRoots(ws).canFind(canonicalize(joinPath(a, cache))));
+    remove(link); symlink(b, link);
+    assert(!w.writableRoots(ws).canFind(canonicalize(joinPath(a, cache))));
 }
 
 /// What each root canonicalizes to now (device nodes such as `/dev/stdout`
