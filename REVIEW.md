@@ -218,8 +218,10 @@ Bugs found:
 Sandbox credential-store discovery (`credentialStoreFiles` in `sandbox.d`,
 issue #414) has a bounded contract instead of trying to reject every shell
 bypass form. It expands an allow-list: literal text, quoted or escaped `$`
-and `~` (kept literal), a leading `~`/`~/`, and unquoted `$NAME`/`${NAME}`.
-Any other form (`$(cmd)`, backticks, `${NAME:-x}`, `$1`, `$$`, a trailing
+and `~` (kept literal), a leading `~`/`~/`, and `$NAME`/`${NAME}`. A bare
+`$NAME` keeps its boundary through quote removal (`$V'x'` is `${V}x`), and
+an unquoted expansion is field-split on default IFS (the first field is the
+path), as the shell does. Any other form (`$(cmd)`, backticks, `${NAME:-x}`, `$1`, `$$`, a trailing
 `$`) is not caught: the path is skipped, documented in
 `docs/permissions-sandbox.md`, and the user names it in `deny_read`. Neither
 are `[include]`d configs. The unit tests enumerate both lists.

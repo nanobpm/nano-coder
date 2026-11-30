@@ -233,6 +233,11 @@ string[] credentialStoreFiles(string text, string home, const string[string] env
 /// Stand-ins `splitWords` puts for a quoted or escaped `$` and `~`, which
 /// the shell leaves literal; `expandStorePath` turns them back unexpanded.
 private enum char literalDollar = '\x01', literalTilde = '\x02';
+/// A `$` inside double quotes: expanded, but not field-split (`splitWords`).
+private enum char quotedDollar = '\x03';
+
+/// Whether `c` is a default-IFS character the shell splits unquoted expansions on.
+private bool isIfs(char c) pure nothrow @nogc { return c == ' ' || c == '\t' || c == '\n'; }
 
 /// The environment variable names the store paths in git config `text`
 /// refer to (`$NAME` or `${NAME}`), so the caller can look them up.
@@ -259,7 +264,7 @@ private string[] shellVarRefs(string s) pure
     string[] names;
     for (size_t i = 0; i < s.length; i++)
     {
-        if (s[i] != '$' || i + 1 >= s.length) continue;
+        if ((s[i] != '$' && s[i] != quotedDollar) || i + 1 >= s.length) continue;
         if (s[i + 1] == '{')
         {
             size_t j = i + 2;
@@ -283,8 +288,9 @@ private string[] shellVarRefs(string s) pure
 /// - accepted: an optional leading `~` or `~/` (becomes `home`, or `$HOME`
 ///   from `env` when given), then any mix of literal characters, quoted or
 ///   escaped `$`/`~` (`literalDollar`/`literalTilde`, kept literal), and
-///   unquoted `$NAME`/`${NAME}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`), which
-///   become their `env` value or nothing;
+///   `$NAME`/`${NAME}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`), which become
+///   their `env` value or nothing; an unquoted one is field-split on
+///   default IFS and the word ends at the first field boundary;
 /// - rejected (returns null, so the path is not denied): any other unquoted
 ///   `$` form (`$(cmd)`, `${A:-x}`, `$1`, `$$`, a trailing `$`) and any
 ///   backtick. These need a real shell to evaluate; the sandbox does not
@@ -298,28 +304,51 @@ private string expandStorePath(string file, string home, const string[string] en
     if (file == "~") { tilde = true; file = null; }
     else if (file.startsWith("~/")) { if (!h.length) return null; tilde = true; file = file[2 .. $]; }
     string r;
+    bool started = tilde; // the word already has text (a field boundary now ends it)
     for (size_t i = 0; i < file.length; i++)
     {
-        if (file[i] == '$' && i + 1 < file.length && file[i + 1] == '{')
+        const isDollar = file[i] == '$' || file[i] == quotedDollar;
+        const quotedRef = file[i] == quotedDollar;
+        string name;
+        if (isDollar && i + 1 < file.length && file[i + 1] == '{')
         {
             size_t j = i + 2;
             while (j < file.length && file[j] != '}') j++;
-            auto n = file[i + 2 .. j < file.length ? j : $];
-            if (j >= file.length || !isVarName(n)) return null; // `${A:-x}`, `${}`, unclosed
-            if (auto v = n in env) r ~= *v;
+            name = file[i + 2 .. j < file.length ? j : $];
+            if (j >= file.length || !isVarName(name)) return null; // `${A:-x}`, `${}`, unclosed
             i = j;
-            continue;
         }
-        else if (file[i] == '$' && i + 1 < file.length && isVarStart(file[i + 1]))
+        else if (isDollar && i + 1 < file.length && isVarStart(file[i + 1]))
         {
             size_t j = i + 1;
             while (j < file.length && isVarChar(file[j])) j++;
-            if (auto v = file[i + 1 .. j] in env) r ~= *v;
+            name = file[i + 1 .. j];
             i = j - 1;
+        }
+        else if (isDollar || file[i] == '`') return null; // outside the allow-list
+        else
+        {
+            r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
+            started = true;
             continue;
         }
-        else if (file[i] == '$' || file[i] == '`') return null; // outside the allow-list
-        r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
+        auto v = (name in env) ? env[name] : null;
+        if (quotedRef)
+        {
+            r ~= v;
+            started = true;
+            continue;
+        }
+        // Unquoted: the shell field-splits the value on IFS. Leading IFS
+        // before any text is dropped; the first field boundary after text
+        // ends the word, and git-credential-store reads that first field.
+        size_t k;
+        if (!started) while (k < v.length && isIfs(v[k])) k++;
+        size_t e = k;
+        while (e < v.length && !isIfs(v[e])) e++;
+        r ~= v[k .. e];
+        if (e > k) started = true;
+        if (e < v.length && started) break; // a field boundary ends the word
     }
     if (!tilde) return r;
     // Concatenate, not joinPath: `~/$X` with X=/etc stays under HOME.
@@ -448,10 +477,21 @@ private string[] splitWords(string s) pure
             inWord = true;
             continue;
         }
+        if (c == '$' && quote != '\'' && i + 1 < s.length && isVarStart(s[i + 1]))
+        {
+            // Brace a bare `$NAME` so a later quote removal cannot merge it
+            // with following text (`$V'ault'` is `${V}ault`, not `$Vault`).
+            size_t j = i + 1;
+            while (j < s.length && isVarChar(s[j])) j++;
+            cur ~= (quote ? quotedDollar : '$') ~ "{" ~ s[i + 1 .. j] ~ "}";
+            i = j - 1;
+            inWord = true;
+            continue;
+        }
         if (quote)
         {
             if (c == quote) quote = 0;
-            else cur ~= (c == '$' && quote == '\'') ? literalDollar : c == '~' ? literalTilde : c;
+            else cur ~= (c == '$' && quote == '\'') ? literalDollar : c == '$' ? quotedDollar : c == '~' ? literalTilde : c;
         }
         else if (c == '\'' || c == '"') { quote = c; inWord = true; }
         else if (c == ' ' || c == '\t') { if (inWord) words ~= cur; cur = null; inWord = false; }
@@ -1707,6 +1747,19 @@ unittest
     foreach (form; ["$(cat /x)", "/a/$(id)", "`id`", "/a/`id`", "${V:-/z}", "${}", "${V", "$1/a", "$$/a", "/a/$",
             "\"/a/$(id)\"", "'/a/`q`'"])
         assert(credentialStoreFiles("[credential]\n\thelper = store --file " ~ form ~ "\n", "/h", ok) is null, form);
+    // Variable boundaries survive quote removal: `$V'ault'` is `${V}ault`, not `$Vault`.
+    foreach (form; ["--file=$V'ault'", "--file=$V\\\"ault\\\"", "--file=${V}'ault'"])
+        assert(credentialStoreFiles("[credential]\n\thelper = store " ~ form ~ "\n", "/h", ["V": "/srv/token"])
+            == ["/srv/tokenault"], form);
+    assert(credentialStoreVarNames("[credential]\n\thelper = store --file=$V'ault'\n") == ["V"]);
+    // Unquoted expansions are field-split on IFS; double-quoted ones are not.
+    auto sp = ["S": "/srv/token ", "L": "  /srv/lead", "M": "/srv/a b", "W": "  "];
+    foreach (form, want; ["$S": "/srv/token", "--file=$S": "/srv/token", "$L": "/srv/lead", "$M": "/srv/a",
+            "$W/x": "/x", "\\\"$S\\\"": "/srv/token ", "\\\"$M\\\"": "/srv/a b"])
+    {
+        auto line = form.startsWith("--") ? form : "--file " ~ form;
+        assert(credentialStoreFiles("[credential]\n\thelper = store " ~ line ~ "\n", "/h", sp) == [want], form);
+    }
     // A backslash ending a comment does not continue the line (git stops at the comment).
     assert(credentialStoreFiles("[credential]\n# note \\\n\thelper = store --file /secret\n", "/h") == ["/secret"]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file /a ; c \\\n\thelper = store --file /secret\n", "/h") == ["/a", "/secret"]);
