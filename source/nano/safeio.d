@@ -159,6 +159,21 @@ bool accessWritable(string path) @trusted nothrow
     return access(path.toStringz, W_OK) == 0;
 }
 
+/// Whether `path` is a regular file the real user may execute (issue #418),
+/// so `/relaunch` never execs a missing or unusable binary. `@trusted`: the
+/// path is copied into a NUL-terminated buffer and `st` is a local the
+/// kernel fills.
+bool isExecutableFile(string path) @trusted nothrow
+{
+    import core.sys.posix.unistd : access, X_OK;
+    import core.sys.posix.sys.stat : stat, stat_t, S_ISREG;
+    import std.string : toStringz;
+    if (!path.length) return false;
+    auto z = path.toStringz;
+    stat_t st;
+    return stat(z, &st) == 0 && S_ISREG(st.st_mode) && access(z, X_OK) == 0;
+}
+
 /// `chmod(2)`; returns 0 or -1.
 int chmodPath(string path, uint mode) @trusted nothrow
 {
