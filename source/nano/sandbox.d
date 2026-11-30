@@ -22,7 +22,7 @@ import std.algorithm : canFind, any, filter, count;
 import std.array : join;
 import std.format : format;
 import std.json;
-import std.string : startsWith, endsWith, replace, strip, splitLines;
+import std.string : startsWith, endsWith, replace, strip, splitLines, lastIndexOf;
 
 import nano.paths : canonicalize, homeDir, isDir, isSymlink, joinPath, normalize;
 
@@ -213,12 +213,232 @@ immutable string[] defaultDenyRead = [
 /// file outside `~/.git-credentials` must be hidden too. `~/` expands to
 /// `home`; relative paths are ignored (git resolves them against the
 /// unknowable cwd of the caller, so they can't be pinned down here).
-string[] credentialStoreFiles(string text, string home) pure
+/// git runs the helper through the shell, so `$VAR` and `${VAR}` expand
+/// from `env` (an unset name expands to nothing) and a leading `~`
+/// expands to `home` (issue #412); `credentialStoreVarNames` lists the
+/// names to put in `env`. Tokenising keeps each `$` and `~`'s quote state
+/// (`literalDollar`/`literalTilde`), so only the references the shell would
+/// expand are expanded: `'/vault/$A'/$B` names `/vault/$A/<B>`.
+string[] credentialStoreFiles(string text, string home, const string[string] env = null) pure
+{
+    string[] files;
+    foreach (raw; credentialStoreRawFiles(text))
+    {
+        auto file = expandStorePath(raw, home, env);
+        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+    }
+    return files;
+}
+
+/// Stand-ins `splitWords` puts for a quoted or escaped `$` and `~`, which
+/// the shell leaves literal; `expandStorePath` turns them back unexpanded.
+private enum char literalDollar = '\x01', literalTilde = '\x02';
+/// Marker `splitWords` puts where a quote or backslash sits inside a
+/// `${...}`: the shell's quoting there makes pattern characters literal,
+/// which `removePattern` can't express, so a pattern holding it fails closed.
+private enum char quotedInBrace = '\x03';
+
+/// The environment variable names the store paths in git config `text`
+/// refer to (`$NAME` or `${NAME}`), so the caller can look them up.
+string[] credentialStoreVarNames(string text) pure
+{
+    string[] names;
+    foreach (raw; credentialStoreRawFiles(text))
+        foreach (n; shellVarRefs(raw)) if (!names.canFind(n)) names ~= n;
+    return names;
+}
+
+private bool isVarStart(char c) pure nothrow @nogc { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+private bool isVarChar(char c) pure nothrow @nogc { return isVarStart(c) || (c >= '0' && c <= '9'); }
+
+/// The variable names `s` refers to (`$NAME`, `${NAME}` and the names in
+/// `${NAME:-word}`-style defaults), in order.
+private string[] shellVarRefs(string s) pure
+{
+    string[] names;
+    for (size_t i = 0; i < s.length; i++)
+    {
+        if (s[i] != '$' || i + 1 >= s.length) continue;
+        if (s[i + 1] == '{')
+        {
+            const j = closingBrace(s, i + 2);
+            if (j >= s.length) continue;
+            auto body = s[i + 2 .. j];
+            if (body.length > 1 && body[0] == '#') body = body[1 .. $]; // `${#NAME}`
+            size_t k;
+            while (k < body.length && isVarChar(body[k])) k++;
+            if (k) names ~= body[0 .. k];
+            names ~= shellVarRefs(body[k .. $]);
+            i = j;
+        }
+        else if (isVarStart(s[i + 1]))
+        {
+            size_t j = i + 1;
+            while (j < s.length && isVarChar(s[j])) j++;
+            names ~= s[i + 1 .. j];
+            i = j - 1;
+        }
+    }
+    return names;
+}
+
+/// Index of the `}` closing a `${` whose body starts at `from`, counting
+/// nested `${...}`; `s.length` when unclosed.
+private size_t closingBrace(string s, size_t from) pure nothrow @nogc
+{
+    size_t depth = 1;
+    for (size_t j = from; j < s.length; j++)
+    {
+        if (s[j] == '$' && j + 1 < s.length && s[j + 1] == '{') { depth++; j++; }
+        else if (s[j] == '}' && --depth == 0) return j;
+    }
+    return s.length;
+}
+
+/// Expand `$NAME`, `${NAME}`, `${#NAME}`, the default/alternative forms
+/// `${NAME:-w}`, `${NAME-w}`, `${NAME:=w}`, `${NAME=w}`, `${NAME:+w}`,
+/// `${NAME+w}` and the pattern removals `${NAME#p}`, `${NAME##p}`,
+/// `${NAME%p}`, `${NAME%%p}` in `s` from `env`, as the shell does (issue
+/// #412). `=`/`:=` assign into `env`, so a later reference in the same
+/// helper sees the default; a leading unquoted `~` of a selected word
+/// expands to `home`. Any other form sets `unsupported`: its result could
+/// be anything (even `..`), so the caller must fail closed.
+private string expandShellVars(string s, ref string[string] env, string home, ref bool unsupported) pure
+{
+    string r;
+    for (size_t i = 0; i < s.length && !unsupported; i++)
+    {
+        if (s[i] == '$' && i + 1 < s.length && s[i + 1] == '{')
+        {
+            const j = closingBrace(s, i + 2);
+            if (j < s.length)
+            {
+                r ~= expandBraced(s[i + 2 .. j], env, home, unsupported);
+                i = j;
+                continue;
+            }
+        }
+        else if (s[i] == '$' && i + 1 < s.length && isVarStart(s[i + 1]))
+        {
+            size_t j = i + 1;
+            while (j < s.length && isVarChar(s[j])) j++;
+            if (auto v = s[i + 1 .. j] in env) r ~= *v;
+            i = j - 1;
+            continue;
+        }
+        if (s[i] == quotedInBrace) continue;
+        r ~= s[i] == literalDollar ? '$' : s[i] == literalTilde ? '~' : s[i];
+    }
+    return r;
+}
+
+/// Expand the body of one `${...}` (see `expandShellVars`).
+private string expandBraced(string body, ref string[string] env, string home, ref bool unsupported) pure
+{
+    import std.conv : to;
+    if (body.length > 1 && body[0] == '#' && isVarStart(body[1]))
+    {
+        size_t k = 1;
+        while (k < body.length && isVarChar(body[k])) k++;
+        if (k != body.length) { unsupported = true; return null; }
+        auto v = body[1 .. $] in env;
+        return (v ? (*v).length : 0).to!string;
+    }
+    size_t k;
+    while (k < body.length && isVarChar(body[k])) k++;
+    if (!k || !isVarStart(body[0])) { unsupported = true; return null; }
+    auto name = body[0 .. k], op = body[k .. $];
+    auto v = name in env;
+    if (!op.length) return v ? *v : null;
+    const colon = op[0] == ':';
+    auto o = colon ? op[1 .. $] : op;
+    const set = v !is null && (!colon || (*v).length);
+    if (o.length && (o[0] == '-' || o[0] == '='))
+    {
+        if (set) return *v;
+        auto w = expandWord(o[1 .. $], env, home, unsupported);
+        if (o[0] == '=') env[name] = w;
+        return w;
+    }
+    if (o.length && o[0] == '+') return set ? expandWord(o[1 .. $], env, home, unsupported) : null;
+    if (!colon && o.length && (o[0] == '#' || o[0] == '%'))
+    {
+        const longest = o.length > 1 && o[1] == o[0];
+        import std.algorithm.searching : canFind;
+        // Quoting inside the pattern makes `*`, `?`, `[` literal; globMatch
+        // has no escape for that, so fail closed instead of over-matching.
+        if (o.canFind(quotedInBrace)) { unsupported = true; return null; }
+        auto pat = expandShellVars(o[longest ? 2 : 1 .. $], env, home, unsupported);
+        // std.path.globMatch knows `{a,b}`, which a shell pattern does not.
+        if (unsupported || pat.canFind('{') || pat.canFind('\\')) { unsupported = true; return null; }
+        return removePattern(v ? *v : null, pat, o[0] == '#', longest);
+    }
+    unsupported = true;
+    return null;
+}
+
+/// A default/alternative word: a leading unquoted `~` (alone or before
+/// `/`) is `home`, as the shell expands it; `~user` is unsupported.
+private string expandWord(string w, ref string[string] env, string home, ref bool unsupported) pure
+{
+    if (w.length && w[0] == '~')
+    {
+        if (w.length > 1 && w[1] != '/') { unsupported = true; return null; }
+        auto h = ("HOME" in env) ? env["HOME"] : home;
+        return h ~ expandShellVars(w[1 .. $], env, home, unsupported);
+    }
+    return expandShellVars(w, env, home, unsupported);
+}
+
+/// `value` with the shortest (or `longest`) prefix (`front`) or suffix
+/// matching the shell pattern `pat` removed.
+private string removePattern(string value, string pat, bool front, bool longest) pure
+{
+    import std.path : globMatch;
+    // An empty pattern removes nothing; globMatch rejects it.
+    if (!pat.length) return value;
+    foreach (step; 0 .. value.length + 1)
+    {
+        const n = longest ? value.length - step : step;
+        auto part = front ? value[0 .. n] : value[$ - n .. $];
+        if ((part.length || pat == "*") && globMatch(part, pat))
+            return front ? value[n .. $] : value[0 .. $ - n];
+    }
+    return value;
+}
+
+/// Expand a store path as the shell git runs the helper with would: a
+/// leading `~` or `~/` becomes `home` (`$HOME` from `env` when given), and
+/// the `expandShellVars` forms become their value. A form it can't evaluate
+/// names an unknowable path, which `..` could move anywhere, so it fails
+/// closed to `/` (deny all reads). Quoted `$`/`~` (`literalDollar`/
+/// `literalTilde`) stay literal.
+private string expandStorePath(string file, string home, const string[string] env) pure
+{
+    string[string] vars; // the helper's own copy: `${X:=w}` assigns into it
+    foreach (k, v; env) vars[k] = v;
+    auto h = ("HOME" in vars) ? vars["HOME"] : home;
+    // HOME's value is inserted after the variable loop: the shell does not
+    // re-expand a `$` that came from a substitution.
+    bool tilde;
+    if (file == "~") { tilde = true; file = null; }
+    else if (file.startsWith("~/")) { if (!h.length) return null; tilde = true; file = file[2 .. $]; }
+    bool unsupported;
+    auto r = expandShellVars(file, vars, home, unsupported);
+    if (unsupported) return "/";
+    if (!tilde) return r;
+    // Concatenate, not joinPath: `~/$X` with X=/etc stays under HOME.
+    if (!r.length) return h;
+    return h ~ (h[$ - 1] == '/' ? "" : "/") ~ r;
+}
+
+/// The unexpanded `--file` arguments of the credential-store helpers in `text`.
+private string[] credentialStoreRawFiles(string text) pure
 {
     import std.string : toLower, indexOf;
     string[] files;
     bool inCredential;
-    foreach (raw; text.splitLines)
+    foreach (raw; gitLogicalLines(text))
     {
         auto line = raw.strip;
         if (line.startsWith("["))
@@ -233,15 +453,16 @@ string[] credentialStoreFiles(string text, string home) pure
         if (!inCredential || key != "helper") continue;
         auto value = gitConfigValue(line[eq + 1 .. $]);
         auto words = value.splitWords;
-        if (!words.length || (words[0] != "store" && words[0] != "git-credential-store")) continue;
+        // git also runs an absolute helper path, e.g. `/usr/lib/git-core/git-credential-store`.
+        if (!words.length || (words[0] != "store" && words[0] != "git-credential-store"
+                && !(words[0].startsWith("/") && words[0].endsWith("/git-credential-store")))) continue;
         string file;
         foreach (i, w; words)
         {
             if (w.startsWith("--file=")) file = w["--file=".length .. $];
             else if (w == "--file" && i + 1 < words.length) file = words[i + 1];
         }
-        if (file.startsWith("~/") && home.length) file = joinPath(home, file[2 .. $]);
-        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+        if (file.length) files ~= file;
     }
     return files;
 }
@@ -253,6 +474,7 @@ string[] credentialStoreFiles(string text, string home) pure
 private string gitConfigValue(string s) pure
 {
     string v;
+    size_t keep; // v[0 .. keep] ends at the last significant character
     bool quoted;
     for (size_t i = 0; i < s.length; i++)
     {
@@ -261,30 +483,87 @@ private string gitConfigValue(string s) pure
         {
             const n = s[++i];
             v ~= n == 'n' ? '\n' : n == 't' ? '\t' : n == 'b' ? '\b' : n;
+            keep = v.length;
         }
         else if (c == '"') quoted = !quoted;
         else if (!quoted && (c == '#' || c == ';')) break;
-        else v ~= c;
+        else if (!quoted && (c == ' ' || c == '\t'))
+        {
+            if (v.length) v ~= c; // unquoted whitespace: kept only if followed by significant text
+        }
+        else { v ~= c; keep = v.length; }
     }
-    return v.strip;
+    return v[0 .. keep];
+}
+
+/// The logical lines of git config `text`: a line ending in an unescaped
+/// backslash continues on the next one, as git reads it (issue #412).
+private string[] gitLogicalLines(string text) pure
+{
+    string[] lines;
+    string cur;
+    bool continuing;
+    bool quoted; // quoting carries across a continuation, as in git
+    foreach (raw; text.splitLines)
+    {
+        if (!continuing) quoted = false;
+        // A trailing backslash continues the line only outside a comment:
+        // git stops reading at an unquoted `#`/`;` (fail closed otherwise).
+        bool cont;
+        for (size_t i = 0; i < raw.length; i++)
+        {
+            const c = raw[i];
+            if (c == '\\')
+            {
+                if (i + 1 == raw.length) { cont = true; break; }
+                i++;
+            }
+            else if (c == '"') quoted = !quoted;
+            else if (!quoted && (c == '#' || c == ';')) break;
+        }
+        auto part = cont ? raw[0 .. $ - 1] : raw;
+        cur = continuing ? cur ~ part : part;
+        continuing = cont;
+        if (!cont) { lines ~= cur; cur = null; }
+    }
+    if (continuing) lines ~= cur;
+    return lines;
 }
 
 /// Split a helper command into words as `sh` would: single and double
 /// quotes group, and a backslash escapes the next character (inside double
-/// quotes only before `"`, `\\`, `$` or a backtick).
+/// quotes only before `"`, `\\`, `$` or a backtick). A `$` the shell
+/// would not expand (single-quoted or escaped) becomes `literalDollar`, and
+/// a quoted or escaped `~` becomes `literalTilde`, so expansion later
+/// follows each segment's own quoting. A quote or backslash inside `${...}`
+/// leaves a `quotedInBrace` marker.
 private string[] splitWords(string s) pure
 {
     string[] words;
     string cur;
     bool inWord;
     char quote = 0;
+    size_t depth; // open `${` count
     for (size_t i = 0; i < s.length; i++)
     {
         const c = s[i];
+        if (quote != '\'' && c == '$' && i + 1 < s.length && s[i + 1] == '{') depth++;
+        else if (quote != '\'' && c == '}' && depth) depth--;
+        if (depth && (c == '\\' || c == '"' || c == '\''))
+            cur ~= quotedInBrace;
         if (c == '\\' && quote != '\'' && i + 1 < s.length
             && (!quote || s[i + 1] == '"' || s[i + 1] == '\\' || s[i + 1] == '$' || s[i + 1] == '`'))
-        { cur ~= s[++i]; inWord = true; continue; }
-        if (quote) { if (c == quote) quote = 0; else cur ~= c; }
+        {
+            const n = s[++i];
+            cur ~= n == '$' ? literalDollar : n == '~' ? literalTilde : n;
+            inWord = true;
+            continue;
+        }
+        if (quote)
+        {
+            if (c == quote) quote = 0;
+            else cur ~= (c == '$' && quote == '\'') ? literalDollar : c == '~' ? literalTilde : c;
+        }
         else if (c == '\'' || c == '"') { quote = c; inWord = true; }
         else if (c == ' ' || c == '\t') { if (inWord) words ~= cur; cur = null; inWord = false; }
         else { cur ~= c; inWord = true; }
@@ -293,29 +572,59 @@ private string[] splitWords(string s) pure
     return words;
 }
 
+/// `path` (absolute, uncollapsed) with symlinks resolved before `..` is
+/// collapsed, as the kernel does: the longest existing prefix goes through
+/// `realpath`, and only the missing tail is normalized lexically (a missing
+/// component cannot be a symlink). Collapsing first would turn
+/// `link/../gh` into the wrong directory and leave the real one readable.
+private string resolveExisting(string path)
+{
+    import nano.safeio : realPath;
+    for (auto base = path;;)
+    {
+        if (auto r = realPath(base))
+        {
+            auto rest = path[base.length .. $];
+            while (rest.startsWith("/")) rest = rest[1 .. $];
+            return rest.length ? normalize(joinPath(r, rest)) : r;
+        }
+        auto cut = base.lastIndexOf('/');
+        if (cut <= 0) return normalize(path);
+        base = base[0 .. cut];
+    }
+}
+
 /// Credential paths that the environment the sandbox launches with moves
 /// away from their `$HOME` defaults (issue #333): `GH_CONFIG_DIR`,
 /// `XDG_CONFIG_HOME/gh`, `XDG_CONFIG_HOME/git/credentials`, and every
 /// `credential.helper = store --file` file named in the global git config
 /// (`GIT_CONFIG_GLOBAL`, `~/.gitconfig`, `XDG_CONFIG_HOME/git/config`).
-/// `getEnv` returns null for an unset variable.
-string[] relocatedCredentialPaths(string home, scope string delegate(string) @safe getEnv)
+/// `getEnv` returns null for an unset variable. A relative value is
+/// resolved against `launchCwd`, the directory nano-coder was started in
+/// (issue #412): gh and git started from there read it, so skipping it
+/// would leave the token readable.
+string[] relocatedCredentialPaths(string home, string launchCwd, scope string delegate(string) @safe getEnv)
 {
     import std.exception : collectException;
     import std.file : readText;
     string[] paths;
+    string absolute(string v)
+    {
+        if (!v.length) return null;
+        if (v.startsWith("/")) return resolveExisting(v);
+        return launchCwd.startsWith("/") ? resolveExisting(joinPath(launchCwd, v)) : null;
+    }
     void add(string p) { if (p.length && p.startsWith("/") && !paths.canFind(p)) paths ~= p; }
-    auto ghDir = getEnv("GH_CONFIG_DIR");
-    if (ghDir.length) add(ghDir);
-    auto xdg = getEnv("XDG_CONFIG_HOME");
-    if (!xdg.startsWith("/")) xdg = home.length ? joinPath(home, ".config") : null;
+    add(absolute(getEnv("GH_CONFIG_DIR")));
+    auto xdg = absolute(getEnv("XDG_CONFIG_HOME"));
+    if (!xdg.length) xdg = home.length ? joinPath(home, ".config") : null;
     if (xdg.length)
     {
         add(joinPath(xdg, "gh"));
         add(joinPath(xdg, "git/credentials"));
     }
     string[] configs;
-    auto global = getEnv("GIT_CONFIG_GLOBAL");
+    auto global = absolute(getEnv("GIT_CONFIG_GLOBAL"));
     if (global.length) configs ~= global;
     else
     {
@@ -326,7 +635,16 @@ string[] relocatedCredentialPaths(string home, scope string delegate(string) @sa
     {
         string text;
         if (collectException(readText(cfg), text) is null) // a missing or unreadable config names no store file
-            foreach (f; credentialStoreFiles(text, home)) add(f);
+        {
+            string[string] env;
+            foreach (n; credentialStoreVarNames(text))
+            {
+                auto v = getEnv(n);
+                if (v !is null) env[n] = v;
+            }
+            if ("HOME" !in env && home.length) env["HOME"] = home;
+            foreach (f; credentialStoreFiles(text, home, env)) add(resolveExisting(f));
+        }
     }
     return paths;
 }
@@ -341,6 +659,19 @@ string[] existingPaths(const string[] paths)
     string[] result;
     foreach (p; paths) if (exists(p)) result ~= p;
     return result;
+}
+
+/// The directory nano-coder was started in, captured once before anything
+/// can change it; relative credential locations resolve against it.
+immutable string launchCwd;
+
+shared static this()
+{
+    import std.exception : collectException;
+    import std.file : getcwd;
+    string d;
+    // No cwd (deleted directory): relative credential paths then can't be pinned and stay unresolved.
+    if (collectException(getcwd(), d) is null) launchCwd = d;
 }
 
 /// Absolute system paths never readable (root-only on most systems anyway).
@@ -573,6 +904,15 @@ struct SandboxConfig
     /// the plan needs them, so one command computes them once (issue #410).
     ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots) const
     {
+        import std.process : environment;
+        return readPlanWith(cwd, roots, (k) => environment.get(k));
+    }
+
+    /// `readPlanWith` with the environment read through `getEnv`, so tests can
+    /// supply relocated credential variables without touching the process.
+    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots,
+        scope string delegate(string) @safe getEnv) const
+    {
         ReadPlan p;
         if (!confinesReads) return p;
         p.confine = readConfine;
@@ -592,9 +932,11 @@ struct SandboxConfig
         }
         if (home.length) foreach (d; defaultDenyRead) addTo(p.denied, joinPath(home, d), true);
         {
-            import std.process : environment;
-            foreach (d; existingPaths(relocatedCredentialPaths(home, (k) => environment.get(k))))
-                addTo(p.denied, d, true);
+            // Children inherit relative credential variables and resolve them
+            // against their own cwd, which ACP can move away from the launch dir.
+            foreach (base; [launchCwd, cwd])
+                foreach (d; existingPaths(relocatedCredentialPaths(home, base, getEnv)))
+                    addTo(p.denied, d, true);
         }
         foreach (d; systemDenyRead) addTo(p.denied, d, true);
         foreach (d; denyRead) addTo(p.denied, expand(d), true);
@@ -1469,10 +1811,28 @@ unittest
         ~ "[Credential \"https://h\"]\n\thelper = \"store --file=~/b\"\n[credential]\n\thelper = osxkeychain\n"
         ~ "\thelper = store --file rel\n";
     assert(credentialStoreFiles(cfg, "/home/u") == ["/a/creds", "/home/u/b"]);
+    // An absolute path to the store helper is the same helper.
+    assert(credentialStoreFiles("[credential]\n\thelper = /usr/lib/git-core/git-credential-store --file /srv/token\n", "/h")
+        == ["/srv/token"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = /bin/not-git-credential-store --file /n\n", "/h") is null);
     // Git escapes inside a quoted value, shell quoting/escaping inside the helper, comments.
     auto esc = "[credential]\n\thelper = \"store --file=\\\"/srv/private creds\\\"\"\n"
         ~ "\thelper = store --file /x\\\\ y # note\n\thelper = store --file='/q r' ; c\n";
     assert(credentialStoreFiles(esc, "/h") == ["/srv/private creds", "/x y", "/q r"]);
+    // issue #412: continued lines and quoted trailing whitespace
+    assert(credentialStoreFiles("[credential]\n\thelper = store \\\n--file /srv/creds\n", "/h") == ["/srv/creds"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = \"store --file=/vault/creds\\\\ \"  \n", "/h") == ["/vault/creds "]);
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file=/a  # c\n", "/h") == ["/a"]);
+    // issue #412: shell expansion of $VAR, ${VAR} and ~ as git's helper shell does
+    auto envCfg = "[credential]\n\thelper = store --file=$HOME/a\n\thelper = store --file ${XDG_CONFIG_HOME}/b\n"
+        ~ "\thelper = store --file=~/c\n\thelper = store --file $UNSET/d\n\thelper = store --file=$REL/e\n";
+    assert(credentialStoreVarNames(envCfg) == ["HOME", "XDG_CONFIG_HOME", "UNSET", "REL"]);
+    assert(credentialStoreFiles(envCfg, "/h", ["HOME": "/e/home", "XDG_CONFIG_HOME": "/x", "REL": "r"])
+        == ["/e/home/a", "/x/b", "/e/home/c", "/d"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file=~/c\n", "/h") == ["/h/c"]);
+    // A backslash ending a comment does not continue the line (git stops at the comment).
+    assert(credentialStoreFiles("[credential]\n# note \\\n\thelper = store --file /secret\n", "/h") == ["/secret"]);
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file /a ; c \\\n\thelper = store --file /secret\n", "/h") == ["/a", "/secret"]);
 }
 
 // issue #333: relocated gh and git credentials are denied in secrets mode
@@ -1490,29 +1850,117 @@ unittest
     write(dir ~ "/global", "[credential]\n\thelper = store --file ~/s/global\n");
     string[string] env;
     auto get = (string k) @safe => env.get(k, null);
-    auto none = relocatedCredentialPaths(home, get);
+    auto none = relocatedCredentialPaths(home, "/launch", get);
     foreach (p; [home ~ "/.config/gh", home ~ "/.config/git/credentials", "/s/home", "/s/xdgdefault"])
         assert(none.canFind(p), p);
     env["GH_CONFIG_DIR"] = dir ~ "/ghc";
     env["XDG_CONFIG_HOME"] = dir ~ "/xdg";
-    auto xdg = relocatedCredentialPaths(home, get);
+    auto xdg = relocatedCredentialPaths(home, "/launch", get);
     foreach (p; [dir ~ "/ghc", dir ~ "/xdg/gh", dir ~ "/xdg/git/credentials", "/s/home", "/s/xdg"])
         assert(xdg.canFind(p), p);
     assert(!xdg.canFind("/s/xdgdefault"), "XDG_CONFIG_HOME replaces ~/.config");
     env["GIT_CONFIG_GLOBAL"] = dir ~ "/global";
-    auto global = relocatedCredentialPaths(home, get);
+    auto global = relocatedCredentialPaths(home, "/launch", get);
     assert(global.canFind(home ~ "/s/global"));
     assert(!global.canFind("/s/home") && !global.canFind("/s/xdg"), "GIT_CONFIG_GLOBAL replaces the global files");
     env["XDG_CONFIG_HOME"] = "relative";
-    assert(relocatedCredentialPaths(home, get).canFind(home ~ "/.config/gh"), "a relative XDG_CONFIG_HOME is ignored");
+    auto rel = relocatedCredentialPaths(home, "/launch", get);
+    assert(rel.canFind("/launch/relative/gh") && rel.canFind("/launch/relative/git/credentials"),
+        "a relative XDG_CONFIG_HOME resolves against the launch cwd (issue #412)");
     // An absent relocated path (XDG_CONFIG_HOME inside a writable root) is not denied,
     // so the Linux overlap check does not refuse every command.
     env["XDG_CONFIG_HOME"] = dir ~ "/xdg";
-    auto kept = existingPaths(relocatedCredentialPaths(home, get));
+    auto kept = existingPaths(relocatedCredentialPaths(home, "/launch", get));
     assert(!kept.canFind(dir ~ "/xdg/gh") && !kept.canFind(dir ~ "/ghc"));
     assert(deniedInsideWritable([dir], kept) is null);
     mkdirRecurse(dir ~ "/ghc");
-    assert(existingPaths(relocatedCredentialPaths(home, get)).canFind(dir ~ "/ghc"), "an existing one stays denied");
+    assert(existingPaths(relocatedCredentialPaths(home, "/launch", get)).canFind(dir ~ "/ghc"), "an existing one stays denied");
+}
+
+// issue #412: each relocation variable with a relative value resolves against the launch cwd
+unittest
+{
+    string[string] env;
+    auto get = (string k) @safe => env.get(k, null);
+    env["GH_CONFIG_DIR"] = "cfg/../ghdir";
+    assert(relocatedCredentialPaths("/h", "/start", get).canFind("/start/ghdir"));
+    env.remove("GH_CONFIG_DIR");
+    env["XDG_CONFIG_HOME"] = "./x";
+    auto x = relocatedCredentialPaths("/h", "/start", get);
+    assert(x.canFind("/start/x/gh") && x.canFind("/start/x/git/credentials"));
+    assert(!x.canFind("/h/.config/gh"));
+    env.remove("XDG_CONFIG_HOME");
+    import std.file : mkdirRecurse, write;
+    auto dir = outsideDir();
+    scope (exit) rmTree(dir);
+    mkdirRecurse(dir ~ "/sub");
+    write(dir ~ "/sub/gc", "[credential]\n\thelper = store --file /s/rel\n");
+    env["GIT_CONFIG_GLOBAL"] = "sub/gc";
+    assert(relocatedCredentialPaths("/h", dir, get).canFind("/s/rel"), "a relative GIT_CONFIG_GLOBAL is read");
+    // issue #412: store paths expand $VAR, ${VAR} and ~ from the launch environment
+    write(dir ~ "/sub/ge", "[credential]\n\thelper = store --file=$VAULT/a\n\thelper = store --file ${VAULT}/b\n"
+        ~ "\thelper = store --file ~/c\n\thelper = store --file=$HOME/d\n");
+    env["GIT_CONFIG_GLOBAL"] = "sub/ge";
+    env["VAULT"] = "/v";
+    auto ex = relocatedCredentialPaths("/h", dir, get);
+    foreach (p; ["/v/a", "/v/b", "/h/c", "/h/d"]) assert(ex.canFind(p), p);
+    env.remove("VAULT");
+    // No usable launch cwd: a relative value can't be pinned and adds nothing.
+    env["GH_CONFIG_DIR"] = "ghdir";
+    assert(!relocatedCredentialPaths("/h", null, get).any!(p => !p.startsWith("/")));
+}
+
+// A symlink followed by `..` resolves through the link, as gh and git do,
+// for both a relative and an absolute value and for GIT_CONFIG_GLOBAL.
+unittest
+{
+    import std.file : mkdirRecurse, write, symlink;
+    import std.conv : to;
+    import nano.safeio : realPath;
+    alias canonicalize = realPath;
+    string[string] env;
+    auto get = (string k) @safe => env.get(k, null);
+    auto dir = outsideDir();
+    scope (exit) rmTree(dir);
+    mkdirRecurse(dir ~ "/launch");
+    mkdirRecurse(dir ~ "/srv/nested");
+    mkdirRecurse(dir ~ "/srv/gh");
+    symlink(dir ~ "/srv/nested", dir ~ "/launch/link");
+    auto real_ = canonicalize(dir);
+    env["GH_CONFIG_DIR"] = "link/../gh";
+    auto rel = relocatedCredentialPaths("/h", dir ~ "/launch", get);
+    assert(rel.canFind(real_ ~ "/srv/gh") && !rel.canFind(dir ~ "/launch/gh"));
+    env["GH_CONFIG_DIR"] = dir ~ "/launch/link/../gh";
+    assert(relocatedCredentialPaths("/h", null, get).canFind(real_ ~ "/srv/gh"));
+    env.remove("GH_CONFIG_DIR");
+    write(dir ~ "/srv/gc", "[credential]\n\thelper = store --file /s/viaLink\n");
+    write(dir ~ "/launch/gc", "[credential]\n\thelper = store --file /s/wrong\n");
+    env["GIT_CONFIG_GLOBAL"] = "link/../gc";
+    auto g = relocatedCredentialPaths("/h", dir ~ "/launch", get);
+    assert(g.canFind("/s/viaLink") && !g.canFind("/s/wrong"));
+    // a store --file path through a symlink then `..` (absolute and `~/`)
+    mkdirRecurse(dir ~ "/home");
+    symlink(dir ~ "/srv/nested", dir ~ "/home/hl");
+    write(dir ~ "/srv/sc", "[credential]\n\thelper = store --file " ~ dir ~ "/launch/link/../creds\n"
+        ~ "[credential \"x\"]\n\thelper = store --file ~/hl/../hcreds\n");
+    env["GIT_CONFIG_GLOBAL"] = dir ~ "/srv/sc";
+    auto st = relocatedCredentialPaths(dir ~ "/home", null, get);
+    assert(st.canFind(real_ ~ "/srv/creds") && !st.canFind(dir ~ "/launch/creds"), st.to!string);
+    assert(st.canFind(real_ ~ "/srv/hcreds"), st.to!string);
+}
+
+// A relative credential variable is also resolved against the current cwd,
+// which ACP can move away from the launch directory.
+unittest
+{
+    import std.file : mkdirRecurse;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, readConfine: ReadConfine.secrets };
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    mkdirRecurse(ws ~ "/gh");
+    string getEnv(string k) { return k == "GH_CONFIG_DIR" ? "gh" : null; }
+    auto plan = c.readPlanWith(ws, () => c.writableRoots(ws), &getEnv);
+    assert(plan.denied.canFind(ws ~ "/gh") || plan.denied.canFind(canonicalize(ws ~ "/gh")), plan.denied.join(" "));
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u
@@ -1758,4 +2206,89 @@ unittest // one command discovers its writable roots once and reuses them (issue
     if (c.confinesReads) assert(plan.readable.canFind("/w/out"));
     ReadPlan off;
     assert(SandboxConfig.overlapRefusalOf(["/"], off) is null, "unconfined reads never refuse");
+}
+
+// issue #412: a single-quoted or escaped `$` stays literal in the shell,
+// per segment: only the references the shell expands are expanded.
+unittest
+{
+    import std.conv : to;
+    import std.range : empty;
+    auto env = ["TOKEN": "expanded", "A": "expanded", "B": "token"];
+    auto q = credentialStoreFiles("[credential]\n\thelper = store --file='/vault/$TOKEN'\n", "/h", env);
+    assert(q == ["/vault/$TOKEN"], q.to!string);
+    auto e = credentialStoreFiles("[credential]\n\thelper = store --file=/vault/\\\\$TOKEN\n", "/h", env);
+    assert(e == ["/vault/$TOKEN"], e.to!string);
+    auto m = credentialStoreFiles("[credential]\n\thelper = store --file='/vault/$A'/$B\n", "/h", env);
+    assert(m == ["/vault/$A/token"], m.to!string);
+    auto d = credentialStoreFiles("[credential]\n\thelper = store --file=\"/vault/$A\"/'$B'\n", "/h", env);
+    assert(d == ["/vault/expanded/$B"], d.to!string);
+    auto t = credentialStoreFiles("[credential]\n\thelper = store --file='~/x'\n", "/h", env);
+    assert(t.empty, "a quoted ~ is a relative path, not home");
+}
+
+// issue #412: the shell does not re-expand a `$` that came from HOME, so a
+// HOME holding a literal `$` must reach the deny path unchanged.
+unittest
+{
+    auto env = ["HOME": "/home/$vault", "vault": "x"];
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/token-store\n", "/h", env)
+        .canFind("/home/$vault/token-store"));
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~\n", "/h", ["HOME": "/h/${v}"])
+        .canFind("/h/${v}"));
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/$S/c\n", "/h", ["HOME": "/h$", "S": "s"])
+        .canFind("/h$/s/c"));
+    // A variable with an absolute value stays under HOME (`~/$X` -> $HOME//etc/creds).
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/$X\n", "/h", ["HOME": "/h", "X": "/etc/creds"])
+        .canFind("/h//etc/creds"));
+}
+
+// issue #412: `${NAME:-word}`-style defaults expand as the shell does, and an
+// unsupported `${...}` form fails closed by denying `/`.
+unittest
+{
+    string[] f(string v, string[string] env = null)
+    {
+        return credentialStoreFiles("[credential]\n\thelper = store --file=" ~ v ~ "\n", "/h", env);
+    }
+    assert(f("${VAULT:-/srv/private}/token") == ["/srv/private/token"]);
+    assert(f("${VAULT:-/srv/private}/token", ["VAULT": "/v"]) == ["/v/token"]);
+    assert(f("${VAULT:-/srv/private}/token", ["VAULT": ""]) == ["/srv/private/token"]);
+    assert(f("${VAULT-/srv/private}/token", ["VAULT": ""]) == ["/token"]);
+    assert(f("${VAULT:=/srv/x}/t") == ["/srv/x/t"]);
+    assert(f("${VAULT=/srv/x}/t") == ["/srv/x/t"]);
+    assert(f("/a${VAULT:+/set}/t", ["VAULT": "y"]) == ["/a/set/t"]);
+    assert(f("/a${VAULT+/set}/t") == ["/a/t"]);
+    assert(f("${VAULT:-${ALT:-/d}}/t", ["ALT": "/alt"]) == ["/alt/t"]);
+    assert(credentialStoreVarNames("[credential]\n\thelper = store --file=${VAULT:-$ALT}/t\n") == ["VAULT", "ALT"]);
+    // Pattern removal and length are evaluated, so `..` can't hide in them.
+    assert(f("/srv/keys/${VAULT%x}/token", ["VAULT": "../privatex"]) == ["/srv/keys/../private/token"]);
+    assert(f("/s/${V%%/*}/t", ["V": "a/b/c"]) == ["/s/a/t"]);
+    assert(f("/s/${V%/*}/t", ["V": "a/b/c"]) == ["/s/a/b/t"]);
+    assert(f(`"/s/${V#*/}/t"`, ["V": "a/b/c"]) == ["/s/b/c/t"]);
+    assert(f(`"/s/${V##*/}/t"`, ["V": "a/b/c"]) == ["/s/c/t"]);
+    assert(f("/s/${V%z}/t", ["V": "a"]) == ["/s/a/t"]);
+    // A quoted or escaped pattern character is literal to the shell: fail closed.
+    assert(f("/srv/${V%%'*'}/token", ["V": "private"]) == ["/"]);
+    assert(f(`"/srv/${V%%'*'}/token"`, ["V": "private"]) == ["/"]);
+    assert(f(`\"/srv/${V%%\"*\"}/token\"`, ["V": "private"]) == ["/"]);
+    assert(f(`/srv/${V%%\\*}/token`, ["V": "private"]) == ["/"]);
+    // Quotes inside a default word still expand.
+    assert(f(`${V:-'/srv/a'}/t`) == ["/srv/a/t"]);
+    assert(f(`"/srv/${#VAULT}/t"`, ["VAULT": "abc"]) == ["/srv/3/t"]);
+    assert(credentialStoreVarNames("[credential]\n\thelper = store --file=\"/${#VAULT}\"\n") == ["VAULT"]);
+    // Any other form could name anything: fail closed by denying `/`.
+    assert(f("/srv/keys/${V/a/..}/t") == ["/"]);
+    assert(f("$D/keys/${X:1}/t", ["D": "/srv"]) == ["/"]);
+    assert(f("~/${X^}/t") == ["/"]);
+    assert(f("${V:-/a/${X,}}/t") == ["/"]);
+    // `=`/`:=` assign the default for later references in the same helper.
+    assert(f("/vault${V:=/team}${V}/token") == ["/vault/team/team/token"]);
+    assert(f("/vault${V=/team}$V/token", ["V": ""]) == ["/vault/token"]);
+    // An unquoted `~` leading a default/alternative word is HOME.
+    assert(f("${VAULT:-~/private}/token") == ["/h/private/token"]);
+    assert(f("${VAULT:-~}/token", ["HOME": "/e"]) == ["/e/token"]);
+    assert(f("/a${VAULT:+~/p}", ["VAULT": "y"]) == ["/a/h/p"]);
+    assert(f("${VAULT:-'~'/private}/token") == null, "a quoted tilde stays literal (relative)");
+    assert(f("${VAULT:-~bob/x}/t") == ["/"]);
 }
