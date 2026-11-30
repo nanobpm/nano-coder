@@ -566,6 +566,13 @@ struct SandboxConfig
     /// The read plan for commands run in `cwd` (issue #333).
     ReadPlan readPlan(string cwd) const
     {
+        return readPlanWith(cwd, () => writableRoots(cwd));
+    }
+
+    /// `readPlan` with the writable roots supplied by `roots`, called only when
+    /// the plan needs them, so one command computes them once (issue #410).
+    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots) const
+    {
         ReadPlan p;
         if (!confinesReads) return p;
         p.confine = readConfine;
@@ -605,7 +612,7 @@ struct SandboxConfig
             }
             if (cwd != "/") addTo(p.readable, cwd);
             foreach (d; trustedGitDirs(cwd)) addTo(p.readable, d);
-            foreach (r; writableRoots(cwd)) addTo(p.readable, r);
+            foreach (r; roots()) addTo(p.readable, r);
             foreach (x; readable) addTo(p.readable, expand(x));
         }
         return p;
@@ -675,9 +682,20 @@ struct SandboxConfig
     {
         version (linux)
         {
-            auto plan = readPlan(cwd);
+            auto roots = writableRoots(cwd);
+            return overlapRefusalOf(roots, readPlanWith(cwd, () => roots));
+        }
+        else
+            return null;
+    }
+
+    /// `overlapRefusal` for writable `roots` and read `plan` already computed.
+    static string overlapRefusalOf(const string[] roots, const ReadPlan plan)
+    {
+        version (linux)
+        {
             if (plan.confine == ReadConfine.off) return null;
-            return deniedInsideWritable(writableRoots(cwd), plan.denied);
+            return deniedInsideWritable(roots, plan.denied);
         }
         else
             return null;
@@ -692,21 +710,25 @@ struct SandboxConfig
             enum sandboxExec = "/usr/bin/sandbox-exec";
             import std.file : exists;
             if (!exists(sandboxExec)) throw new Exception("sandbox unavailable: " ~ sandboxExec ~ " not found");
-            return [sandboxExec, "-p", profile(writableRoots(cwd), readPlan(cwd)), shell, "-c", script];
+            auto roots = writableRoots(cwd);
+            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots)), shell, "-c", script];
         }
         else version (linux)
         {
             import nano.landlock : check, argv;
             if (auto e = check(network)) throw new Exception(e);
-            if (auto e = overlapRefusal(cwd)) throw new Exception(e);
-            auto plan = readPlan(cwd);
+            // Discover the writable roots once per command (issue #410): never
+            // cached across commands, so no grant outlives the state it saw.
+            auto roots = writableRoots(cwd);
+            auto plan = readPlanWith(cwd, () => roots);
+            if (auto e = overlapRefusalOf(roots, plan)) throw new Exception(e);
             auto reads = plan.confine == ReadConfine.off ? null
-                : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), writableRoots(cwd),
+                : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), roots,
                     (string d) => canonicalize(d));
             // A write root holding a denied path is split too, so the denied
             // path can't be renamed or linked out from under the read rules.
-            auto writes = plan.confine == ReadConfine.off ? writableRoots(cwd)
-                : landlockWriteRoots(writableRoots(cwd), plan.denied, (string d) => listDir(d),
+            auto writes = plan.confine == ReadConfine.off ? roots
+                : landlockWriteRoots(roots, plan.denied, (string d) => listDir(d),
                     (string d) => isDir(d), (string d) => isSymlink(d));
             return argv(network, writes, plan.confine != ReadConfine.off, reads, shell, script);
         }
@@ -1725,4 +1747,15 @@ version (linux) unittest // the refusal reaches the command, so the ln alias nev
     auto why = applyFailure(c, ws);
     assert(why !is null && why.canFind("sandbox refused"), why);
     assert(off.overlapRefusal(ws) is null && plain.overlapRefusal(ws) is null);
+}
+
+unittest // one command discovers its writable roots once and reuses them (issue #410)
+{
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, readConfine: ReadConfine.workspace };
+    size_t calls;
+    auto plan = c.readPlanWith("/w", () { ++calls; return ["/w/out"]; });
+    assert(calls <= 1);
+    if (c.confinesReads) assert(plan.readable.canFind("/w/out"));
+    ReadPlan off;
+    assert(SandboxConfig.overlapRefusalOf(["/"], off) is null, "unconfined reads never refuse");
 }
