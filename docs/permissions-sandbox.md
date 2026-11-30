@@ -82,7 +82,10 @@ moves: `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `$XDG_CONFIG_HOME/git/credential
 `credential.helper = store --file <path>` file named in the global git config
 (`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`). A relative value of these variables is resolved against the
 directory nano-coder was started in. A relocated path is denied only when it
-exists when the command starts. Files pulled in through git's `[include]` and `[includeIf]`
+exists when the command starts. A store `--file` path may use `~`, `$NAME`
+and `${NAME}`, expanded from the launch environment; any other shell form (`$(…)`,
+backticks, `${NAME:-…}`, `$1`, `$$`) is not evaluated and the path is not denied, so
+name such a file in `deny_read`. Files pulled in through git's `[include]` and `[includeIf]`
 are not followed: name a store file kept there in `deny_read`. `workspace` allows reads only of the
 workspace, system and toolchain directories, caches and `readable` paths. `off` restores
 the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, and the

@@ -215,6 +215,15 @@ Bugs found:
 | Purity | Shared `&` references and the borrow checker restrict mutation, but any function can do I/O. | `pure` is checked by the compiler: no globals, I/O or clock. 1208 `pure` attributes; 22 modules are a pure core (`pure:` plus a compile-time audit of member functions, `nano.pureaudit`), and the clock and file system are passed in from callers. check-safe keeps both counts from falling. The core is strongly pure (no `ref`/`out`/mutable arguments; checked at compile time) and returns errors as values (`nano.result.Result`, like Rust's `Result`), with throwing left to the edge; the only `throw`s in it are two parsers unwinding to their own entry points, capped at ratchet `pure-throw-budget`. The agent loop is a pure state machine (`nano.turn.step`, run by an interpreter in `Agent.runTurn`), replay-tested against session logs. | **D** |
 | Build | 64 s clean release, 43 s to rebuild one file (fat LTO). | 12 s clean release. It is one compilation unit, so touching one file also takes 12 s. | **D** |
 
+Sandbox credential-store discovery (`credentialStoreFiles` in `sandbox.d`,
+issue #414) has a bounded contract instead of trying to reject every shell
+bypass form. It expands an allow-list: literal text, quoted or escaped `$`
+and `~` (kept literal), a leading `~`/`~/`, and unquoted `$NAME`/`${NAME}`.
+Any other form (`$(cmd)`, backticks, `${NAME:-x}`, `$1`, `$$`, a trailing
+`$`) is not caught: the path is skipped, documented in
+`docs/permissions-sandbox.md`, and the user names it in `deny_read`. Neither
+are `[include]`d configs. The unit tests enumerate both lists.
+
 Toolchain notes:
 - LDC 1.43 dropped a template instance that other modules needed, which broke
   the link. `dub.json` builds with `-allinst` to work around it.

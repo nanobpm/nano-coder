@@ -246,6 +246,12 @@ string[] credentialStoreVarNames(string text) pure
 
 private bool isVarStart(char c) pure nothrow @nogc { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 private bool isVarChar(char c) pure nothrow @nogc { return isVarStart(c) || (c >= '0' && c <= '9'); }
+private bool isVarName(string n) pure nothrow @nogc
+{
+    if (!n.length || !isVarStart(n[0])) return false;
+    foreach (c; n[1 .. $]) if (!isVarChar(c)) return false;
+    return true;
+}
 
 /// The `$NAME`/`${NAME}` references in `s`, in order.
 private string[] shellVarRefs(string s) pure
@@ -271,10 +277,18 @@ private string[] shellVarRefs(string s) pure
     return names;
 }
 
-/// Expand a store path as the shell git runs the helper with would: a
-/// leading `~` or `~/` becomes `home` (`$HOME` from `env` when given), and
-/// `$NAME`/`${NAME}` become their `env` value or nothing.
-/// Quoted `$`/`~` (`literalDollar`/`literalTilde`) stay literal.
+/// Expand a store path as the shell git runs the helper with would, for
+/// an allow-list of forms only (issue #414). The contract:
+///
+/// - accepted: an optional leading `~` or `~/` (becomes `home`, or `$HOME`
+///   from `env` when given), then any mix of literal characters, quoted or
+///   escaped `$`/`~` (`literalDollar`/`literalTilde`, kept literal), and
+///   unquoted `$NAME`/`${NAME}` (NAME = `[A-Za-z_][A-Za-z0-9_]*`), which
+///   become their `env` value or nothing;
+/// - rejected (returns null, so the path is not denied): any other unquoted
+///   `$` form (`$(cmd)`, `${A:-x}`, `$1`, `$$`, a trailing `$`) and any
+///   backtick. These need a real shell to evaluate; the sandbox does not
+///   try to, and REVIEW.md lists them as not caught.
 private string expandStorePath(string file, string home, const string[string] env) pure
 {
     auto h = ("HOME" in env) ? env["HOME"] : home;
@@ -290,13 +304,11 @@ private string expandStorePath(string file, string home, const string[string] en
         {
             size_t j = i + 2;
             while (j < file.length && file[j] != '}') j++;
-            if (j < file.length)
-            {
-                auto n = file[i + 2 .. j];
-                if (auto v = n in env) r ~= *v;
-                i = j;
-                continue;
-            }
+            auto n = file[i + 2 .. j < file.length ? j : $];
+            if (j >= file.length || !isVarName(n)) return null; // `${A:-x}`, `${}`, unclosed
+            if (auto v = n in env) r ~= *v;
+            i = j;
+            continue;
         }
         else if (file[i] == '$' && i + 1 < file.length && isVarStart(file[i + 1]))
         {
@@ -306,6 +318,7 @@ private string expandStorePath(string file, string home, const string[string] en
             i = j - 1;
             continue;
         }
+        else if (file[i] == '$' || file[i] == '`') return null; // outside the allow-list
         r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
     }
     if (!tilde) return r;
@@ -1683,6 +1696,17 @@ unittest
     assert(credentialStoreFiles(envCfg, "/h", ["HOME": "/e/home", "XDG_CONFIG_HOME": "/x", "REL": "r"])
         == ["/e/home/a", "/x/b", "/e/home/c", "/d"]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file=~/c\n", "/h") == ["/h/c"]);
+    // issue #414: the expansion allow-list. Accepted forms expand; anything else is skipped.
+    auto ok = ["V": "/v"];
+    foreach (form, want; ["/lit/a": "/lit/a", "~/b": "/h/b", "~": "/h", "$V/c": "/v/c", "${V}/d": "/v/d",
+            "/x/${V}y": "/x//vy", "'/q/$V'": "/q/$V", "\\\\$V/e": "$V/e"])
+    {
+        auto got = credentialStoreFiles("[credential]\n\thelper = store --file " ~ form ~ "\n", "/h", ok);
+        assert(want.startsWith("/") ? got == [want] : got is null, form);
+    }
+    foreach (form; ["$(cat /x)", "/a/$(id)", "`id`", "/a/`id`", "${V:-/z}", "${}", "${V", "$1/a", "$$/a", "/a/$",
+            "\"/a/$(id)\"", "'/a/`q`'"])
+        assert(credentialStoreFiles("[credential]\n\thelper = store --file " ~ form ~ "\n", "/h", ok) is null, form);
     // A backslash ending a comment does not continue the line (git stops at the comment).
     assert(credentialStoreFiles("[credential]\n# note \\\n\thelper = store --file /secret\n", "/h") == ["/secret"]);
     assert(credentialStoreFiles("[credential]\n\thelper = store --file /a ; c \\\n\thelper = store --file /secret\n", "/h") == ["/a", "/secret"]);
@@ -1794,7 +1818,7 @@ unittest
     // a store --file path through a symlink then `..` (absolute and `~/`)
     mkdirRecurse(dir ~ "/home");
     symlink(dir ~ "/srv/nested", dir ~ "/home/hl");
-    write(dir ~ "/srv/sc", "[credential]\n\thelper = store --file " ~ dir ~ "/launch/link/../creds\n"
+    write(dir ~ "/srv/sc", "[credential]\n\thelper = store --file '" ~ dir ~ "/launch/link/../creds'\n"
         ~ "[credential \"x\"]\n\thelper = store --file ~/hl/../hcreds\n");
     env["GIT_CONFIG_GLOBAL"] = dir ~ "/srv/sc";
     auto st = relocatedCredentialPaths(dir ~ "/home", null, get);
