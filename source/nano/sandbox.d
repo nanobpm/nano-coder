@@ -151,11 +151,27 @@ string applyFailure(const SandboxConfig c, string cwd)
 
 /// Cache directories under `$HOME` that build tools write to.
 immutable string[] toolCacheDirs = [
-    ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate",
-    ".cargo/.global-cache", ".rustup/tmp", ".rustup/downloads", ".npm", ".cache", "Library/Caches",
+    ".cargo/registry", ".cargo/git", ".rustup/tmp", ".rustup/downloads", ".npm", ".cache", "Library/Caches",
     ".gradle", ".m2/repository", "go/pkg/mod", ".bun/install/cache", ".pnpm-store", "Library/pnpm",
     ".local/share/pnpm", ".yarn/berry/cache", ".deno", ".dub",
 ];
+
+/// Cache *files* under `$HOME` that build tools write to: cargo's lock files.
+/// They are granted as files and created empty when absent, never as
+/// directories: a directory there breaks every cargo registry command (#416).
+immutable string[] toolCacheFiles = [
+    ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache",
+];
+
+/// Whether `path` names a known tool cache file (`toolCacheFiles`), which
+/// `ensureDir` must never create as a directory.
+bool isKnownCacheFile(string path) pure nothrow @nogc
+{
+    import std.path : baseName;
+    foreach (f; toolCacheFiles)
+        if (baseName(path) == baseName(f)) return true;
+    return false;
+}
 
 /// How far the sandbox confines reads (issue #333).
 enum ReadConfine
@@ -760,6 +776,12 @@ struct SandboxConfig
     /// Canonical paths commands may write to when run in `cwd`.
     string[] writableRoots(string cwd) const
     {
+        return writableRootsIn(cwd, homeDir());
+    }
+
+    /// `writableRoots` with `home` as the home directory (tests pass a temp one).
+    string[] writableRootsIn(string cwd, string home) const
+    {
         string[] roots;
         void add(string path)
         {
@@ -767,7 +789,6 @@ struct SandboxConfig
             auto r = canonicalize(path);
             if (r !is null && r != "/" && !roots.canFind(r)) roots ~= r;
         }
-        auto home = homeDir();
         auto cwdReal = canonicalize(cwd);
         if (cwdReal is null) cwdReal = cwd;
         if (mode == SandboxMode.workspace)
@@ -782,6 +803,13 @@ struct SandboxConfig
                     auto path = joinPath(home, cache);
                     ensureDir(path);
                     // A cache symlinked outside home would widen the grant.
+                    auto r = canonicalize(path);
+                    if (r !is null && r != "/" && homeReal !is null && within(r, homeReal)) add(r);
+                }
+                foreach (cache; toolCacheFiles)
+                {
+                    auto path = joinPath(home, cache);
+                    ensureFile(path);
                     auto r = canonicalize(path);
                     if (r !is null && r != "/" && homeReal !is null && within(r, homeReal)) add(r);
                 }
@@ -884,13 +912,21 @@ struct SandboxConfig
     /// The read plan for commands run in `cwd` (issue #333).
     ReadPlan readPlan(string cwd) const
     {
-        import std.process : environment;
-        return readPlanWith(cwd, (k) => environment.get(k));
+        return readPlanWith(cwd, () => writableRoots(cwd));
     }
 
-    /// `readPlan` with the environment read through `getEnv`, so tests can
+    /// `readPlan` with the writable roots supplied by `roots`, called only when
+    /// the plan needs them, so one command computes them once (issue #410).
+    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots) const
+    {
+        import std.process : environment;
+        return readPlanWith(cwd, roots, (k) => environment.get(k));
+    }
+
+    /// `readPlanWith` with the environment read through `getEnv`, so tests can
     /// supply relocated credential variables without touching the process.
-    ReadPlan readPlanWith(string cwd, scope string delegate(string) @safe getEnv) const
+    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots,
+        scope string delegate(string) @safe getEnv) const
     {
         ReadPlan p;
         if (!confinesReads) return p;
@@ -930,10 +966,11 @@ struct SandboxConfig
             {
                 foreach (d; homeReadDirs) addTo(p.readable, joinPath(home, d));
                 foreach (d; toolCacheDirs) addTo(p.readable, joinPath(home, d));
+                foreach (f; toolCacheFiles) addTo(p.readable, joinPath(home, f));
             }
             if (cwd != "/") addTo(p.readable, cwd);
             foreach (d; trustedGitDirs(cwd)) addTo(p.readable, d);
-            foreach (r; writableRoots(cwd)) addTo(p.readable, r);
+            foreach (r; roots()) addTo(p.readable, r);
             foreach (x; readable) addTo(p.readable, expand(x));
         }
         return p;
@@ -1003,9 +1040,20 @@ struct SandboxConfig
     {
         version (linux)
         {
-            auto plan = readPlan(cwd);
+            auto roots = writableRoots(cwd);
+            return overlapRefusalOf(roots, readPlanWith(cwd, () => roots));
+        }
+        else
+            return null;
+    }
+
+    /// `overlapRefusal` for writable `roots` and read `plan` already computed.
+    static string overlapRefusalOf(const string[] roots, const ReadPlan plan)
+    {
+        version (linux)
+        {
             if (plan.confine == ReadConfine.off) return null;
-            return deniedInsideWritable(writableRoots(cwd), plan.denied);
+            return deniedInsideWritable(roots, plan.denied);
         }
         else
             return null;
@@ -1020,21 +1068,25 @@ struct SandboxConfig
             enum sandboxExec = "/usr/bin/sandbox-exec";
             import std.file : exists;
             if (!exists(sandboxExec)) throw new Exception("sandbox unavailable: " ~ sandboxExec ~ " not found");
-            return [sandboxExec, "-p", profile(writableRoots(cwd), readPlan(cwd)), shell, "-c", script];
+            auto roots = writableRoots(cwd);
+            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots)), shell, "-c", script];
         }
         else version (linux)
         {
             import nano.landlock : check, argv;
             if (auto e = check(network)) throw new Exception(e);
-            if (auto e = overlapRefusal(cwd)) throw new Exception(e);
-            auto plan = readPlan(cwd);
+            // Discover the writable roots once per command (issue #410): never
+            // cached across commands, so no grant outlives the state it saw.
+            auto roots = writableRoots(cwd);
+            auto plan = readPlanWith(cwd, () => roots);
+            if (auto e = overlapRefusalOf(roots, plan)) throw new Exception(e);
             auto reads = plan.confine == ReadConfine.off ? null
-                : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), writableRoots(cwd),
+                : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), roots,
                     (string d) => canonicalize(d));
             // A write root holding a denied path is split too, so the denied
             // path can't be renamed or linked out from under the read rules.
-            auto writes = plan.confine == ReadConfine.off ? writableRoots(cwd)
-                : landlockWriteRoots(writableRoots(cwd), plan.denied, (string d) => listDir(d),
+            auto writes = plan.confine == ReadConfine.off ? roots
+                : landlockWriteRoots(roots, plan.denied, (string d) => listDir(d),
                     (string d) => isDir(d), (string d) => isSymlink(d));
             return argv(network, writes, plan.confine != ReadConfine.off, reads, shell, script);
         }
@@ -1336,9 +1388,29 @@ string resolveDeepest(string full)
 
 void ensureDir(string path)
 {
+    // A lock file created as a directory breaks the tool for good (#416), so a
+    // known cache file (even one named by an explicit `writable` grant) is
+    // created as a file.
+    ensurePath(path, isKnownCacheFile(path));
+}
+
+/// Create `path` as an empty file (and its parent dirs) when absent.
+void ensureFile(string path) { ensurePath(path, true); }
+
+void ensurePath(string path, bool file)
+{
     import std.file : exists, mkdirRecurse;
-    try if (!exists(path)) mkdirRecurse(path);
-    catch (Exception) {} // the sandbox profile still lists the path; a missing dir just can't be written
+    import std.path : dirName;
+    import std.stdio : File;
+    try
+    {
+        if (exists(path)) return;
+        if (!file) return mkdirRecurse(path);
+        mkdirRecurse(dirName(path));
+        // "wx" fails if another process created it meanwhile: never truncate.
+        File(path, "wx").close();
+    }
+    catch (Exception) {} // the sandbox profile still lists the path; a missing one just can't be written
 }
 
 string tempDirectory()
@@ -1607,6 +1679,37 @@ version (HasOsSandbox) unittest // extra writable paths
         assert(ok, text);
         assert(exists(extra ~ "/f.txt"));
     }
+}
+
+unittest // cargo lock files are granted as files, never created as directories (#416)
+{
+    import std.file : exists, isDir, isFile;
+    if (skipUnderTempRoot("sandbox escape test")) return;
+    auto ws = outsideDir(), home = outsideDir();
+    scope (exit) { rmTree(ws); rmTree(home); }
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: true, writable: ["~/.cargo/.package-cache"] };
+    auto roots = c.writableRootsIn(ws, home);
+    foreach (f; toolCacheFiles)
+    {
+        auto p = home ~ "/" ~ f;
+        assert(exists(p) && isFile(p) && !isDir(p), p);
+        assert(roots.canFind(canonicalize(p)), p);
+    }
+    assert(isDir(home ~ "/.cargo/registry"));
+
+    // An explicit grant with automatic caches off still gets a file root.
+    auto home2 = outsideDir();
+    scope (exit) rmTree(home2);
+    SandboxConfig off = { mode: SandboxMode.workspace, toolCaches: false, writable: ["~/.cargo/.package-cache"] };
+    auto p2 = home2 ~ "/.cargo/.package-cache";
+    assert(off.writableRootsIn(ws, home2).canFind(canonicalize(p2)), p2);
+    assert(isFile(p2));
+
+    // An existing cache is never truncated.
+    import std.file : readText, write;
+    write(home2 ~ "/.cargo/.global-cache", "db");
+    ensureFile(home2 ~ "/.cargo/.global-cache");
+    assert(readText(home2 ~ "/.cargo/.global-cache") == "db");
 }
 
 // rust: sandbox.rs::read_only_mode_does_not_grant_device_directories
@@ -1983,7 +2086,7 @@ unittest
     scope (exit) rmTree(ws);
     mkdirRecurse(ws ~ "/gh");
     string getEnv(string k) { return k == "GH_CONFIG_DIR" ? "gh" : null; }
-    auto plan = c.readPlanWith(ws, &getEnv);
+    auto plan = c.readPlanWith(ws, () => c.writableRoots(ws), &getEnv);
     assert(plan.denied.canFind(ws ~ "/gh") || plan.denied.canFind(canonicalize(ws ~ "/gh")), plan.denied.join(" "));
 }
 

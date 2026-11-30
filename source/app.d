@@ -59,7 +59,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.40.0";
+enum string packageVersion = "1.40.4";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -5873,12 +5873,31 @@ int runMain(string[] args)
                             ~ "Use /restart for a fresh session.");
                         continue;
                     }
+                    // The recorded binary may be gone (install moved, issue #418):
+                    // fall back to the launcher on PATH, or say how to resume by hand.
+                    import nano.safeio : isExecutableFile;
+                    import nano.update : chooseRelaunchExe, relaunchFallbackNote,
+                        relaunchMissingMessage, installedVersion;
+                    import std.process : environment;
+                    import std.path : baseName, pathSeparator;
+                    import std.array : split;
+                    auto original = launchExe();
+                    auto launcher = args.length && args[0].length ? baseName(args[0]) : "nano-coder";
+                    if (!launcher.startsWith("nano-coder")) launcher = "nano-coder";
+                    auto exe = chooseRelaunchExe(original, launcher,
+                        environment.get("PATH", "").split(pathSeparator), (string p) => isExecutableFile(p));
+                    if (!exe.length)
+                    {
+                        writeln(relaunchMissingMessage(original, launcher, id, cwd));
+                        continue;
+                    }
+                    auto note = exe != original ? relaunchFallbackNote(original, exe, installedVersion(exe)) : "";
                     // exec doesn't return, so the scope guard can't collect them.
                     agent.stopSubagents();
-                    auto exe = launchExe();
                     // Printed after the frame hands the terminal back, so it stays on screen.
                     if (gFrame) gFrame.suspend();
                     writefln("\nRelaunching into session %s (resume later with nano-coder --resume %s)", id, id);
+                    if (note.length) writeln(note);
                     stdOut.flush();
                     leaveKeyMode();
                     // No Herdr release: the same pane goes on with the same

@@ -196,6 +196,106 @@ string launchExe()
     return resolveLaunchExe(exe, (string p) => p.exists);
 }
 
+/// The npm platform package (`nano-coder-linux-x64`, …) that `exe` lies in,
+/// or null when it isn't under `node_modules/@nanobpm/nano-coder-*`.
+string npmPlatformPackage(string exe) pure
+{
+    import std.algorithm : splitter;
+    import std.array : array;
+    auto parts = exe.splitter('/').array;
+    foreach_reverse (i; 2 .. parts.length)
+        if (parts[i - 2] == "node_modules" && parts[i - 1] == "@nanobpm" && parts[i].startsWith("nano-coder-"))
+            return parts[i];
+    return null;
+}
+
+/// The executables `/relaunch` tries, in order (issue #418): the recorded
+/// `exe` itself, then for each `PATH` directory the npm platform binary under
+/// that directory's prefix (when `exe` came from one) and the launcher `name`
+/// in it. A moved install is then found where the user's shell finds it.
+/// An empty `PATH` entry means the current directory, as it does for the shell.
+string[] relaunchCandidates(string exe, string name, const string[] pathDirs) pure
+{
+    import std.path : buildPath, dirName;
+    string[] out_;
+    if (exe.length) out_ ~= exe;
+    auto pkg = npmPlatformPackage(exe);
+    foreach (entry; pathDirs)
+    {
+        immutable d = entry.length ? entry : ".";
+        if (pkg.length)
+            out_ ~= buildPath(dirName(d), "lib", "node_modules", "@nanobpm", "nano-coder", "node_modules",
+                "@nanobpm", pkg, "bin", "nano-coder");
+        out_ ~= buildPath(d, name);
+    }
+    return out_;
+}
+
+/// The first of `relaunchCandidates` that `isExecutable` accepts, or null
+/// when none does (then `/relaunch` must not exec). `isExecutable` is
+/// injected so tests fake the file system.
+string chooseRelaunchExe(string exe, string name, const string[] pathDirs,
+    scope bool delegate(string) @safe isExecutable)
+{
+    foreach (c; relaunchCandidates(exe, name, pathDirs))
+        if (isExecutable(c)) return c;
+    return null;
+}
+
+/// The note shown when `/relaunch` uses `chosen` because `original` is gone;
+/// `version_` may be null when it couldn't be read.
+string relaunchFallbackNote(string original, string chosen, string version_) pure
+{
+    return format("%s no longer exists; relaunching with %s%s instead.", original, chosen,
+        version_.length ? " (version " ~ version_ ~ ")" : "");
+}
+
+/// The message when no executable is found: nothing is exec'd, and the user
+/// gets the exact command to resume session `id` from `cwd`.
+string relaunchMissingMessage(string original, string name, string id, string cwd) pure
+{
+    return format("Relaunch not possible: %s no longer exists and no %s was found on PATH. "
+        ~ "Install nano-coder again, then run:\n  cd %s && %s --resume=%s",
+        original.length ? original : "the original binary", name, shellQuoteArg(cwd), name, id);
+}
+
+/// `s` quoted for a POSIX shell when it needs it.
+string shellQuoteArg(string s) pure
+{
+    import std.algorithm : all;
+    import std.ascii : isAlphaNum;
+    import std.array : replace;
+    if (s.length && s.all!(c => isAlphaNum(c) || c == '/' || c == '.' || c == '-' || c == '_' || c == '~' || c == '+'))
+        return s;
+    return "'" ~ s.replace("'", `'\''`) ~ "'";
+}
+
+unittest
+{
+    import std.algorithm.searching : canFind;
+    enum orig = "/usr/lib/node_modules/@nanobpm/nano-coder/node_modules/@nanobpm/nano-coder-linux-x64/bin/nano-coder";
+    enum moved = "/home/u/.local/lib/node_modules/@nanobpm/nano-coder/node_modules/@nanobpm/nano-coder-linux-x64/bin/nano-coder";
+    auto dirs = ["/home/u/.local/bin", "/usr/bin"];
+    // The original exists: used unchanged.
+    assert(chooseRelaunchExe(orig, "nano-coder", dirs, (string p) => true) == orig);
+    // The original is gone: the platform binary under the PATH entry's prefix.
+    assert(chooseRelaunchExe(orig, "nano-coder", dirs, (string p) => p == moved || p == "/home/u/.local/bin/nano-coder") == moved);
+    // Only the launcher on PATH.
+    assert(chooseRelaunchExe(orig, "nano-coder", dirs, (string p) => p == "/usr/bin/nano-coder") == "/usr/bin/nano-coder");
+    // Not an npm install: only PATH entries.
+    // An empty PATH entry is the current directory, as for the shell.
+    assert(relaunchCandidates("/opt/x/nano-coder", "nano-coder", ["/a", ""]) == ["/opt/x/nano-coder", "/a/nano-coder", "./nano-coder"]);
+    assert(chooseRelaunchExe(orig, "nano-coder", ["", "/usr/bin"], (string p) => p == "./nano-coder" || p == "/usr/bin/nano-coder") == "./nano-coder");
+    // Nothing found.
+    assert(chooseRelaunchExe(orig, "nano-coder", dirs, (string p) => false) is null);
+    assert(chooseRelaunchExe(null, "nano-coder", [], (string p) => true) is null);
+    auto msg = relaunchMissingMessage(orig, "nano-coder", "abc123", "/home/u/my proj");
+    assert(msg.canFind("cd '/home/u/my proj' && nano-coder --resume=abc123"), msg);
+    assert(relaunchFallbackNote(orig, moved, "1.2.3").canFind(moved ~ " (version 1.2.3)"));
+    assert(shellQuoteArg("it's") == `'it'\''s'`);
+    assert(npmPlatformPackage("/opt/x/nano-coder") is null);
+}
+
 /// The install prefix an executable path lies under (issue #384), so
 /// `/update` replaces the copy that is running rather than whatever npm's or
 /// brew's current prefix holds: `<prefix>/lib/node_modules/@nanobpm/…` (or
