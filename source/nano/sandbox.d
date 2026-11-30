@@ -216,19 +216,23 @@ immutable string[] defaultDenyRead = [
 /// git runs the helper through the shell, so `$VAR` and `${VAR}` expand
 /// from `env` (an unset name expands to nothing) and a leading `~`
 /// expands to `home` (issue #412); `credentialStoreVarNames` lists the
-/// names to put in `env`. Quoting is lost in tokenisation, so the
-/// unexpanded path (`'/vault/$TOKEN'` names a literal `$TOKEN`) is listed
-/// too: denying both is fail-closed whichever way the shell reads it.
+/// names to put in `env`. Tokenising keeps each `$` and `~`'s quote state
+/// (`literalDollar`/`literalTilde`), so only the references the shell would
+/// expand are expanded: `'/vault/$A'/$B` names `/vault/$A/<B>`.
 string[] credentialStoreFiles(string text, string home, const string[string] env = null) pure
 {
     string[] files;
     foreach (raw; credentialStoreRawFiles(text))
     {
-        foreach (file; [expandStorePath(raw, home, env), expandStorePath(raw, home, env, false)])
-            if (file.startsWith("/") && !files.canFind(file)) files ~= file;
+        auto file = expandStorePath(raw, home, env);
+        if (file.startsWith("/") && !files.canFind(file)) files ~= file;
     }
     return files;
 }
+
+/// Stand-ins `splitWords` puts for a quoted or escaped `$` and `~`, which
+/// the shell leaves literal; `expandStorePath` turns them back unexpanded.
+private enum char literalDollar = '\x01', literalTilde = '\x02';
 
 /// The environment variable names the store paths in git config `text`
 /// refer to (`$NAME` or `${NAME}`), so the caller can look them up.
@@ -270,13 +274,12 @@ private string[] shellVarRefs(string s) pure
 /// Expand a store path as the shell git runs the helper with would: a
 /// leading `~` or `~/` becomes `home` (`$HOME` from `env` when given), and
 /// `$NAME`/`${NAME}` become their `env` value or nothing.
-/// With `vars` false only the `~` is expanded (the quoted reading).
-private string expandStorePath(string file, string home, const string[string] env, bool vars = true) pure
+/// Quoted `$`/`~` (`literalDollar`/`literalTilde`) stay literal.
+private string expandStorePath(string file, string home, const string[string] env) pure
 {
     auto h = ("HOME" in env) ? env["HOME"] : home;
     if (file == "~") file = h;
     else if (file.startsWith("~/")) { if (!h.length) return null; file = joinPath(h, file[2 .. $]); }
-    if (!vars) return file;
     string r;
     for (size_t i = 0; i < file.length; i++)
     {
@@ -300,7 +303,7 @@ private string expandStorePath(string file, string home, const string[string] en
             i = j - 1;
             continue;
         }
-        r ~= file[i];
+        r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
     }
     return r;
 }
@@ -405,7 +408,10 @@ private string[] gitLogicalLines(string text) pure
 
 /// Split a helper command into words as `sh` would: single and double
 /// quotes group, and a backslash escapes the next character (inside double
-/// quotes only before `"`, `\\`, `$` or a backtick).
+/// quotes only before `"`, `\\`, `$` or a backtick). A `$` the shell
+/// would not expand (single-quoted or escaped) becomes `literalDollar`, and
+/// a quoted or escaped `~` becomes `literalTilde`, so expansion later
+/// follows each segment's own quoting.
 private string[] splitWords(string s) pure
 {
     string[] words;
@@ -417,8 +423,17 @@ private string[] splitWords(string s) pure
         const c = s[i];
         if (c == '\\' && quote != '\'' && i + 1 < s.length
             && (!quote || s[i + 1] == '"' || s[i + 1] == '\\' || s[i + 1] == '$' || s[i + 1] == '`'))
-        { cur ~= s[++i]; inWord = true; continue; }
-        if (quote) { if (c == quote) quote = 0; else cur ~= c; }
+        {
+            const n = s[++i];
+            cur ~= n == '$' ? literalDollar : n == '~' ? literalTilde : n;
+            inWord = true;
+            continue;
+        }
+        if (quote)
+        {
+            if (c == quote) quote = 0;
+            else cur ~= (c == '$' && quote == '\'') ? literalDollar : c == '~' ? literalTilde : c;
+        }
         else if (c == '\'' || c == '"') { quote = c; inWord = true; }
         else if (c == ' ' || c == '\t') { if (inWord) words ~= cur; cur = null; inWord = false; }
         else { cur ~= c; inWord = true; }
@@ -2029,13 +2044,21 @@ version (linux) unittest // the refusal reaches the command, so the ln alias nev
     assert(off.overlapRefusal(ws) is null && plain.overlapRefusal(ws) is null);
 }
 
-// issue #412: a single-quoted or escaped `$` stays literal in the shell, and
-// tokenising drops the quotes, so both readings of the path are denied.
+// issue #412: a single-quoted or escaped `$` stays literal in the shell,
+// per segment: only the references the shell expands are expanded.
 unittest
 {
-    auto env = ["TOKEN": "expanded"];
+    import std.conv : to;
+    import std.range : empty;
+    auto env = ["TOKEN": "expanded", "A": "expanded", "B": "token"];
     auto q = credentialStoreFiles("[credential]\n\thelper = store --file='/vault/$TOKEN'\n", "/h", env);
-    assert(q.canFind("/vault/$TOKEN") && q.canFind("/vault/expanded"));
+    assert(q == ["/vault/$TOKEN"], q.to!string);
     auto e = credentialStoreFiles("[credential]\n\thelper = store --file=/vault/\\\\$TOKEN\n", "/h", env);
-    assert(e.canFind("/vault/$TOKEN"), "escaped dollar keeps the literal path");
+    assert(e == ["/vault/$TOKEN"], e.to!string);
+    auto m = credentialStoreFiles("[credential]\n\thelper = store --file='/vault/$A'/$B\n", "/h", env);
+    assert(m == ["/vault/$A/token"], m.to!string);
+    auto d = credentialStoreFiles("[credential]\n\thelper = store --file=\"/vault/$A\"/'$B'\n", "/h", env);
+    assert(d == ["/vault/expanded/$B"], d.to!string);
+    auto t = credentialStoreFiles("[credential]\n\thelper = store --file='~/x'\n", "/h", env);
+    assert(t.empty, "a quoted ~ is a relative path, not home");
 }
