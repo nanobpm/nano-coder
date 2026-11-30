@@ -113,3 +113,14 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 | `/quit` |  | Exit the agent (alias for /exit) |
 
 <!-- END GENERATED -->
+
+### `/relaunch` when the binary moved
+
+`/relaunch` re-runs the binary the session started from. If that file no longer
+exists or isn't executable (for example, you reinstalled nano-coder under another
+npm prefix and removed the old copy), it looks for `nano-coder` in each `PATH`
+directory, first the npm platform binary under that directory's prefix and then the
+launcher itself, and relaunches with the first one found. A note names the new path
+and its version. If nothing is found, nothing is run: the message says the original
+binary is gone and gives the exact command to resume, for example
+`cd /path/to/project && nano-coder --resume=<session id>`.
