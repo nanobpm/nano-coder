@@ -278,8 +278,11 @@ private string[] shellVarRefs(string s) pure
 private string expandStorePath(string file, string home, const string[string] env) pure
 {
     auto h = ("HOME" in env) ? env["HOME"] : home;
-    if (file == "~") file = h;
-    else if (file.startsWith("~/")) { if (!h.length) return null; file = joinPath(h, file[2 .. $]); }
+    // HOME's value is inserted after the variable loop: the shell does not
+    // re-expand a `$` that came from a substitution.
+    bool tilde;
+    if (file == "~") { tilde = true; file = null; }
+    else if (file.startsWith("~/")) { if (!h.length) return null; tilde = true; file = file[2 .. $]; }
     string r;
     for (size_t i = 0; i < file.length; i++)
     {
@@ -305,7 +308,8 @@ private string expandStorePath(string file, string home, const string[string] en
         }
         r ~= file[i] == literalDollar ? '$' : file[i] == literalTilde ? '~' : file[i];
     }
-    return r;
+    if (!tilde) return r;
+    return r.length ? joinPath(h, r) : h;
 }
 
 /// The unexpanded `--file` arguments of the credential-store helpers in `text`.
@@ -2061,4 +2065,17 @@ unittest
     assert(d == ["/vault/expanded/$B"], d.to!string);
     auto t = credentialStoreFiles("[credential]\n\thelper = store --file='~/x'\n", "/h", env);
     assert(t.empty, "a quoted ~ is a relative path, not home");
+}
+
+// issue #412: the shell does not re-expand a `$` that came from HOME, so a
+// HOME holding a literal `$` must reach the deny path unchanged.
+unittest
+{
+    auto env = ["HOME": "/home/$vault", "vault": "x"];
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/token-store\n", "/h", env)
+        .canFind("/home/$vault/token-store"));
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~\n", "/h", ["HOME": "/h/${v}"])
+        .canFind("/h/${v}"));
+    assert(credentialStoreFiles("[credential]\n\thelper = store --file ~/$S/c\n", "/h", ["HOME": "/h$", "S": "s"])
+        .canFind("/h$/s/c"));
 }
