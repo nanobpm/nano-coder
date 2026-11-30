@@ -81,8 +81,10 @@ history, browser profiles, …) plus `deny_read`. It follows credentials the env
 moves: `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh`, `$XDG_CONFIG_HOME/git/credentials`, and any
 `credential.helper = store --file <path>` file named in the global git config
 (`$GIT_CONFIG_GLOBAL`, or `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config`). The store path's `~`, `$VAR`,
-`${VAR}` and `${VAR:-default}`-style references expand as git's shell would; for any other
-`${...}` form the directory before it is denied instead. A relative value of these variables is resolved against the
+`${VAR}`, `${#VAR}`, `${VAR:-default}`-style (including `:=` assignment and a leading `~` in
+the default) and `${VAR%pattern}`/`${VAR#pattern}`-style references expand as git's shell would.
+Any other `${...}` form could name any path, so the sandbox then denies reads of `/`
+(fails closed); name the store with a plain path to avoid that. A relative value of these variables is resolved against the
 directory nano-coder was started in. A relocated path is denied only when it
 exists when the command starts. Files pulled in through git's `[include]` and `[includeIf]`
 are not followed: name a store file kept there in `deny_read`. `workspace` allows reads only of the
