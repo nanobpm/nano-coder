@@ -151,11 +151,27 @@ string applyFailure(const SandboxConfig c, string cwd)
 
 /// Cache directories under `$HOME` that build tools write to.
 immutable string[] toolCacheDirs = [
-    ".cargo/registry", ".cargo/git", ".cargo/.package-cache", ".cargo/.package-cache-mutate",
-    ".cargo/.global-cache", ".rustup/tmp", ".rustup/downloads", ".npm", ".cache", "Library/Caches",
+    ".cargo/registry", ".cargo/git", ".rustup/tmp", ".rustup/downloads", ".npm", ".cache", "Library/Caches",
     ".gradle", ".m2/repository", "go/pkg/mod", ".bun/install/cache", ".pnpm-store", "Library/pnpm",
     ".local/share/pnpm", ".yarn/berry/cache", ".deno", ".dub",
 ];
+
+/// Cache *files* under `$HOME` that build tools write to: cargo's lock files.
+/// They are granted as files and created empty when absent, never as
+/// directories: a directory there breaks every cargo registry command (#416).
+immutable string[] toolCacheFiles = [
+    ".cargo/.package-cache", ".cargo/.package-cache-mutate", ".cargo/.global-cache",
+];
+
+/// Whether `path` names a known tool cache file (`toolCacheFiles`), which
+/// `ensureDir` must never create as a directory.
+bool isKnownCacheFile(string path) pure nothrow @nogc
+{
+    import std.path : baseName;
+    foreach (f; toolCacheFiles)
+        if (baseName(path) == baseName(f)) return true;
+    return false;
+}
 
 /// How far the sandbox confines reads (issue #333).
 enum ReadConfine
@@ -773,6 +789,12 @@ struct SandboxConfig
     /// Canonical paths commands may write to when run in `cwd`.
     string[] writableRoots(string cwd) const
     {
+        return writableRootsIn(cwd, homeDir());
+    }
+
+    /// `writableRoots` with `home` as the home directory (tests pass a temp one).
+    string[] writableRootsIn(string cwd, string home) const
+    {
         string[] roots;
         void add(string path)
         {
@@ -780,7 +802,6 @@ struct SandboxConfig
             auto r = canonicalize(path);
             if (r !is null && r != "/" && !roots.canFind(r)) roots ~= r;
         }
-        auto home = homeDir();
         auto cwdReal = canonicalize(cwd);
         if (cwdReal is null) cwdReal = cwd;
         if (mode == SandboxMode.workspace)
@@ -795,6 +816,13 @@ struct SandboxConfig
                     auto path = joinPath(home, cache);
                     ensureDir(path);
                     // A cache symlinked outside home would widen the grant.
+                    auto r = canonicalize(path);
+                    if (r !is null && r != "/" && homeReal !is null && within(r, homeReal)) add(r);
+                }
+                foreach (cache; toolCacheFiles)
+                {
+                    auto path = joinPath(home, cache);
+                    ensureFile(path);
                     auto r = canonicalize(path);
                     if (r !is null && r != "/" && homeReal !is null && within(r, homeReal)) add(r);
                 }
@@ -951,6 +979,7 @@ struct SandboxConfig
             {
                 foreach (d; homeReadDirs) addTo(p.readable, joinPath(home, d));
                 foreach (d; toolCacheDirs) addTo(p.readable, joinPath(home, d));
+                foreach (f; toolCacheFiles) addTo(p.readable, joinPath(home, f));
             }
             if (cwd != "/") addTo(p.readable, cwd);
             foreach (d; trustedGitDirs(cwd)) addTo(p.readable, d);
@@ -1372,9 +1401,25 @@ string resolveDeepest(string full)
 
 void ensureDir(string path)
 {
-    import std.file : exists, mkdirRecurse;
-    try if (!exists(path)) mkdirRecurse(path);
-    catch (Exception) {} // the sandbox profile still lists the path; a missing dir just can't be written
+    // A lock file created as a directory breaks the tool for good (#416).
+    if (!isKnownCacheFile(path)) ensurePath(path, false);
+}
+
+/// Create `path` as an empty file (and its parent dirs) when absent.
+void ensureFile(string path) { ensurePath(path, true); }
+
+void ensurePath(string path, bool file)
+{
+    import std.file : exists, mkdirRecurse, write;
+    import std.path : dirName;
+    try
+    {
+        if (exists(path)) return;
+        if (!file) return mkdirRecurse(path);
+        mkdirRecurse(dirName(path));
+        write(path, "");
+    }
+    catch (Exception) {} // the sandbox profile still lists the path; a missing one just can't be written
 }
 
 string tempDirectory()
@@ -1643,6 +1688,23 @@ version (HasOsSandbox) unittest // extra writable paths
         assert(ok, text);
         assert(exists(extra ~ "/f.txt"));
     }
+}
+
+unittest // cargo lock files are granted as files, never created as directories (#416)
+{
+    import std.file : exists, isDir, isFile;
+    if (skipUnderTempRoot("sandbox escape test")) return;
+    auto ws = outsideDir(), home = outsideDir();
+    scope (exit) { rmTree(ws); rmTree(home); }
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: true, writable: ["~/.cargo/.package-cache"] };
+    auto roots = c.writableRootsIn(ws, home);
+    foreach (f; toolCacheFiles)
+    {
+        auto p = home ~ "/" ~ f;
+        assert(exists(p) && isFile(p) && !isDir(p), p);
+        assert(roots.canFind(canonicalize(p)), p);
+    }
+    assert(isDir(home ~ "/.cargo/registry"));
 }
 
 // rust: sandbox.rs::read_only_mode_does_not_grant_device_directories
