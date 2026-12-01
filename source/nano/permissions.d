@@ -584,7 +584,6 @@ struct Policy
 /// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(`).
 void confineLoopWrites(string command, const Expansion e, string cwd)
 {
-    import std.path : baseName;
     import std.file : tempDir;
     string refuse(string target, string why)
     {
@@ -599,16 +598,27 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
             if (["cd", "pushd", "popd"].canFind(w.text))
                 throw new Blocked(refuse(first, format("the command changes directory with `%s`", w.text)));
     // The confinement below reads the filesystem before the line runs, so
-    // a command on the same line that can create, move or replace a path
-    // (a symlink in particular) would change what the write resolves to.
-    static immutable mutators = ["ln", "link", "mv", "cp", "rsync", "install", "tar", "unzip", "cpio", "rm",
-        "rmdir", "mkdir", "mktemp", "git", "patch", "python", "python3", "perl", "ruby", "node", "sh", "bash",
-        "zsh", "eval", "source", "."];
+    // any command on the same line that could create, move or replace a
+    // path (a symlink in particular) would change what the write resolves
+    // to. Fail closed: every program on the line must be a literal name on
+    // a short list of commands that cannot touch the filesystem by name
+    // (an exact match, so `python3.12`, `/bin/ln`, `$X` and `awk` are out).
+    static immutable keywords = ["do", "done", "then", "else", "elif", "fi", "if", "while", "until", "!", "{",
+        "}", "esac"];
+    static immutable safe = ["echo", "printf", "cat", "true", "false", "test", "[", "[[", "]]", "read", ":",
+        "seq"];
     foreach (cmd; e.guardSource)
-        foreach (w; cmd.words)
-            if (mutators.canFind(baseName(w.text)))
-                throw new Blocked(refuse(first, format("`%s` on the same line could change the path before the write",
-                    w.text)));
+    {
+        size_t i;
+        while (i < cmd.words.length && keywords.canFind(cmd.words[i].text)) i++;
+        if (i < cmd.words.length && ["for", "select", "case"].canFind(cmd.words[i].text)) continue;
+        while (i < cmd.words.length && isAssignment(cmd.words[i].text)) i++;
+        if (i == cmd.words.length) continue;
+        auto prog = cmd.words[i].text;
+        if (!safe.canFind(prog))
+            throw new Blocked(refuse(first, format("`%s` on the same line could change the path before the write",
+                prog)));
+    }
     string[] roots;
     foreach (root; [cwd, tempDir])
     {

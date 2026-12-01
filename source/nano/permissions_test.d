@@ -2267,8 +2267,10 @@ unittest
     // A command that can create or move a path (a symlink above all) on the
     // same line could change the target after the check: fails closed.
     foreach (pre; ["ln -s /outside /work/project/link; ", "/bin/ln -sf /x /work/project/link; ", "mv a b; ",
-            "cp -s /x l; ", "mkdir d; "])
-        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/out; done").canFind("could change the path"),
+            "cp -s /x l; ", "mkdir d; ", "python3.12 -c x; ", "perl5.34 -e x; ", "gln -s /x l; ", "ditto a b; ",
+            "awk 'BEGIN{system(\"ln -s /x /work/project/link\")}'; ", "awk x; ", "X=ln; $X -s /x link; ", "osascript x; ",
+            "swift x; ", "php x; ", "dd if=a of=b; "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/out; done").canFind("cannot allow the loop's write"),
             pre);
     assert(blocked("for f in a; do ln -s /outside /work/project/link; echo x > /work/project/link/out; done")
         .canFind("could change the path"));
