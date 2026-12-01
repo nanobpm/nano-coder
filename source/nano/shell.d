@@ -91,6 +91,9 @@ struct Simple
     Heredoc[] heredocs;
     /// Lifted out of a loop header or loop condition's command substitution.
     bool loopHeaderSub;
+    /// A loop command inside a nested script that could not be verified as
+    /// read-only: deny rules treat its run-time words as any value (#420).
+    bool loopUnverified;
 }
 
 private bool isAlpha(dchar c) pure nothrow { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }

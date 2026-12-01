@@ -26,7 +26,7 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
 import std.sumtype : SumType, match;
-import nano.shell : parse, Simple, onlySubstitutions;
+import nano.shell : parse, Simple;
 import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.guard;
@@ -534,12 +534,17 @@ struct Policy
                 throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
                     text));
         }
-        // A program printed by a command substitution could be anything a
-        // deny rule names: deny rules keep refusing it (issue #420).
+        // A writing loop inside a nested script (`bash -c 'for ...'`) is
+        // judged the same way.
         foreach (cmd; commands)
-            if (cmd.words.length && cmd.words[0].dynamic && onlySubstitutions(cmd.words[0]) && denyRules.length)
-                throw new Blocked(format("rule `%s` may deny `%s`, whose program is computed at run time",
-                    denyRules[0].source, commandText(cmd)));
+            if (cmd.loopUnverified)
+            {
+                auto text = commandText(cmd);
+                foreach (r; denyRules)
+                    if (r.matches(text) || runtime(cmd))
+                        throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source,
+                            text));
+            }
         // A loop command that is not provably read-only is judged like the
         // same command at top level (issue #420): the deny rules above, then
         // the guard below over every body command. Nothing is left to ask.
@@ -557,9 +562,16 @@ struct Policy
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0,
                 relativeLoopVars(e.guardSource));
+            // Every write redirect is checked before an allow rule can approve
+            // the line, following `cd`s in order (`cd /dev && echo > "$(pwd)/sda"`),
+            // on a copy so the full check below starts from the working directory.
+            auto preflight = guard;
             foreach (cmd; commands)
+            {
                 foreach (r; cmd.redirects)
-                    if (isWriteRedirect(r.op)) guard.redirectWrite(r.target, redirectText(cmd, r));
+                    if (isWriteRedirect(r.op)) preflight.redirectWrite(r.target, redirectText(cmd, r));
+                preflight.trackDirectory(cmd);
+            }
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);

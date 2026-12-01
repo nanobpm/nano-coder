@@ -2232,14 +2232,21 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
     // ...an inner command that is denied on its own is refused, named.
     auto e = no(`"$(rm -rf /)" --check src/main.rs`);
     assert(e.canFind("`rm -r /`"), e);
-    // ...and the computed program's arguments face the destructive checks
-    // any program could apply to them, so nothing denied at top level
-    // slips through behind it.
+    // ...a looked-up program is checked as that program, so nothing denied
+    // at top level slips through behind it: operands, blocked programs,
+    // interpreters' scripts (also in a loop) and deny rules.
     assert(no(`"$(which rm)" -rf /`).canFind("filesystem root"));
     assert(no(`"$(which git)" push --force origin main`).canFind("force"));
-    // A deny rule could match whatever program it prints: still denied.
+    assert(no(`"$(command -v reboot)"`).canFind("reboot"));
+    assert(no(`"$(which bash)" -c 'rm -rf /'`).canFind("rm -r /"));
+    assert(no(`for f in *; do "$(which bash)" "$f"; done`).canFind("bash $f"));
     e = run(policy([], ["Bash(git push:*)"]), `"$(which git)" push origin x`);
-    assert(e !is null && e.canFind("may deny") && e.canFind("$(...) push origin x"), e);
+    assert(e !is null && e.canFind("git push origin x"), e);
+    // ...any other computed program, or an unquoted one whose output Bash
+    // splits into arguments, can't be inspected and is denied.
+    assert(no(`$(printf 'git push --force origin main')`).canFind("computed at run time"));
+    assert(no(`"$(printf reboot)"`).canFind("computed at run time"));
+    assert(no(`$(which git) push --force origin main`).canFind("computed at run time"));
 
     // 2. A loop body that writes is allowed when each command would be.
     ok(`for f in $(ls); do sed -i s/x/y/ "$f"; done`);
@@ -2254,6 +2261,14 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
     e = run(policy([], ["Bash(sed:*)"]), `for f in *; do sed -i s/x/y/ "$f"; done`);
     assert(e !is null && e.canFind("sed -i s/x/y/ $f"), e);
     assert(no(`for f in *; do bash "$f"; done`).canFind("body command `bash $f`"));
+    // ...also inside a nested script, where deny rules still see the loop.
+    ok(`bash -c 'for f in *; do touch "$f"; done'`);
+    assert(no(`bash -c 'for f in *; do rm -rf /; done'`).canFind("rm -r /"));
+    e = run(policy([], ["Bash(rm /keep)"]), `bash -c 'for f in *; do rm "$f"; done'`);
+    assert(e !is null && e.canFind("may deny"), e);
+    // ...and a loop condition's redirect reaches the guard.
+    ok(`while echo hi > out.txt; do break; done`);
+    assert(no(`while echo hi > /dev/sda; do break; done`).canFind("device"));
 
     // 3. Redirects into the workspace, relative paths and $TMPDIR are allowed.
     ok(`echo hi > out.txt`);
@@ -2263,15 +2278,29 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
     ok(`cd "$(git rev-parse --show-toplevel)" && echo hi > out.txt`);
     ok(`echo hi > "$(mktemp)"`);
     ok(`t=$(mktemp -d); echo hi > "$t/x"`);
-    ok(`echo hi > "$TMPDIR/$name.log"`);
-    ok(`echo hi > "sub/$name.log"`);
-    ok(`echo hi > "$PWD/$name.log"`);
     // ...a computed target that may land anywhere else is denied, naming
     // the command.
     e = no(`echo hi > "$name"`);
     assert(e.canFind("`echo hi > $name`") && e.canFind("inside the workspace or $TMPDIR"), e);
     assert(no(`echo hi > "/dev/$name"`).canFind("inside the workspace"));
     assert(no(`echo hi > "$(cat target)"`).canFind("inside the workspace"));
+    // An unknown part could hold `../` (or anything): only a relative loop
+    // variable may stay unresolved, wherever the prefix points.
+    assert(no(`name=$(cat target); echo x > "sub/$name"`).canFind("inside the workspace"));
+    assert(no(`echo hi > "$TMPDIR/$name.log"`).canFind("inside the workspace"));
+    assert(no(`echo hi > "$PWD/$(date).log"`).canFind("inside the workspace"));
+    ok(`for f in *.d; do echo hi > "$TMPDIR/$f.log"; done`);
+    ok(`for f in *.d; do echo hi > "sub/$f.log"; done`);
+    // A loop variable rebound in the body loses its header's provenance.
+    assert(no(`for f in *; do f=/dev/sda; echo x > "$f"; done`).canFind("echo x > $f"));
+    assert(no(`for f in *; do read f; echo x > "$f"; done`).canFind("echo x > $f"));
+    // Directory changes are followed in order, before any allow rule.
+    assert(no(`cd /dev && echo hi > "$(pwd)/sda"`).canFind("device"));
+    e = run(policy(["Bash(*)"], []), `cd /dev && echo hi > "$(pwd)/sda"`);
+    assert(e !is null && e.canFind("device"), e);
+    // A `$(pwd)` captured after a `cd` isn't trusted at its later use.
+    e = no(`cd /dev; t=$(pwd); cd ` ~ root ~ `; echo hi > "$t/sda"`);
+    assert(e.canFind("inside the workspace") || e.canFind("device"), e);
     assert(no(`echo hi > "$(mktemp -p /dev)"`).canFind("inside the workspace"));
     assert(no(`for f in /dev/sd*; do echo hi > "$f"; done`).canFind("`echo hi > $f`"));
     assert(no(`echo hi > /dev/sda`).canFind("device"));

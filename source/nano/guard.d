@@ -129,6 +129,9 @@ struct Guard
     size_t depth;
     /// Loop variables bound only to relative literal words (issue #420).
     bool[string] relativeLoopVars;
+    /// Set once a `cd`/`pushd`/`popd` ran: a variable assigned `$(pwd)` may
+    /// then hold another directory than the current one.
+    bool dirChanged;
 
     void check(string raw, const Simple[] commands)
     {
@@ -144,19 +147,9 @@ struct Guard
             {
                 bool known, varsKnown;
                 auto resolved = substituteWord(first, known, varsKnown).strip;
-                if (!known && varsKnown && onlySubstitutions(first))
-                {
-                    // Issue #420: `"$(rustup which rustfmt)" ARGS`. The inner
-                    // commands are checked on their own (the parser lists
-                    // them); the program they print is opaque, so its
-                    // arguments face every destructive-operand check a
-                    // program could apply to them.
-                    computedProgram(cmd.words[1 .. $]);
-                    continue;
-                }
                 if (!known)
-                    throw new Blocked(format("`%s` runs a command computed at run time (in `%s`)", first.text,
-                        commandText(cmd)));
+                    throw new Blocked(format("`%s` runs a command computed at run time (in `%s`); name the program, or "
+                        ~ "look it up with a quoted `\"$(which NAME)\"`", first.text, commandText(cmd)));
                 if (resolved != first.text)
                 {
                     if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply to inspect");
@@ -185,8 +178,7 @@ struct Guard
             scanSql |= cmd.words.any!(w => dbClients.canFind(basename(w.text))) || interpEval;
             switch (program)
             {
-            case "cd", "pushd": changeDir(args); break;
-            case "popd": base = null; break;
+            case "cd", "pushd", "popd": trackDirectory(cmd); break;
             default: command(program, args);
             }
         }
@@ -197,24 +189,16 @@ struct Guard
         }
     }
 
-    /// Programs whose operands the guard inspects, tried in turn for a
-    /// program computed by a command substitution (issue #420).
-    static immutable string[] operandCheckedPrograms = ["rm", "mv", "chmod", "chown", "chgrp", "find", "dd", "git"];
-
-    /// Check the arguments of a program computed at run time as if it were
-    /// each program whose operands the guard inspects: whatever it turns out
-    /// to be, it can't run a catastrophic operation the guard would refuse.
-    void computedProgram(const Word[] args)
+    /// Follow a `cd`/`pushd`/`popd` in `cmd`, so later relative paths and
+    /// `$(pwd)` resolve where the shell will be.
+    void trackDirectory(const Simple cmd)
     {
-        string[] flags;
-        const(Word)[] operands;
-        splitFlags(args, flags, operands);
-        foreach (p; operandCheckedPrograms)
+        if (!cmd.words.length || cmd.words[0].dynamic) return;
+        switch (basename(cmd.words[0].text))
         {
-            // A one-operand `mv` does nothing: don't hold a lone path operand
-            // (`"$(which rustfmt)" "$f"`) to the move-destination rules.
-            if (p == "mv" && operands.length < 2 && mvTargetDir(args) is null) continue;
-            command(p, args);
+        case "cd", "pushd": changeDir(cmd.words[1 .. $]); break;
+        case "popd": base = null; dirChanged = true; break;
+        default: break;
         }
     }
 
@@ -228,6 +212,7 @@ struct Guard
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
         base = (next !is null && !isDir(next)) ? null : next;
+        dirChanged = true;
     }
 
     string resolveDir(const Word word)
@@ -434,44 +419,34 @@ struct Guard
         auto outside = format("`%s` redirects to `%s`, a target computed at run time that nano-coder can't place "
             ~ "inside the workspace or $TMPDIR; write to a path under the working directory or $TMPDIR", rendered,
             target.text);
-        auto cut = t.indexOf(unresolvedMark);
-        if (cut < 0)
+        if (t.indexOf(unresolvedMark) < 0)
         {
             // A default expansion (`${UNSET:-out.txt}`) reports unknown yet
             // leaves no unresolved part: the literal default is the target.
             deviceWriteNamed(t, rendered);
             return;
         }
-        // A `..` after the unresolved part could climb out of the place the
-        // resolved prefix names (`$TMPDIR/$(date)/../../etc/profile`).
-        if (t[cut .. $].splitter('/').canFind(".."))
-            throw new Blocked(outside);
-        auto prefix = expandHome(t[0 .. cut]);
-        if (prefix is null) throw new Blocked(outside);
-        string dir;
-        if (prefix.isAbsolute) dir = prefix[0 .. prefix.lastIndexOf('/') + 1];
-        else
+        // Only a loop variable bound to relative literal words may stay
+        // unresolved: its values hold no `..` and no leading `/`. Any other
+        // unknown part (`$(cat f)`, `$name`) could climb anywhere.
+        auto saved = assigned;
+        auto withLoopValues = assigned.dup;
+        foreach (name, _; relativeLoopVars) withLoopValues[name] = Known(true, "nano-loop-value");
+        assigned = withLoopValues;
+        scope (exit) assigned = saved;
+        t = substituteWord(target, known, varsKnown, unresolvedMark);
+        if (!known || t.indexOf(unresolvedMark) >= 0) throw new Blocked(outside);
+        auto path = expandHome(t);
+        if (path is null || path.startsWith("~")) throw new Blocked(outside);
+        if (!path.isAbsolute)
         {
-            // The unresolved part starts the path: only a loop variable bound
-            // to relative literal words keeps it relative.
-            if (!prefix.length && !startsWithRelativeLoopVar(target.text)) throw new Blocked(outside);
-            if (prefix.startsWith("~")) throw new Blocked(outside);
             if (base is null)
                 throw new Blocked(format("`%s` redirects relative to a directory nano-coder can't determine; use an "
                     ~ "absolute path", rendered));
-            auto slash = prefix.lastIndexOf('/');
-            dir = joinPath(base, slash < 0 ? "." : prefix[0 .. slash + 1]);
+            path = joinPath(base, path);
         }
-        if (!insideWritableRoot(dir)) throw new Blocked(outside);
-    }
-
-    /// Whether `text` starts with `$NAME`/`${NAME}` for a loop variable bound
-    /// only to relative literal words (`for f in *.d`).
-    bool startsWithRelativeLoopVar(string text) pure
-    {
-        auto m = matchFirst(text, ctRegex!(`^\$\{?([A-Za-z_][A-Za-z0-9_]*)(\}|$|[^A-Za-z0-9_{])`));
-        if (m.empty) return false;
-        return (m[1] in relativeLoopVars) ? true : false;
+        auto norm = normalize(path);
+        if (!insideWritableRoot(norm[0 .. norm.lastIndexOf('/') + 1])) throw new Blocked(outside);
     }
 
     /// Whether `dir` lies inside the working directory, its git checkout or
@@ -513,6 +488,8 @@ struct Guard
         case "git":
             return t[1 .. $] == ["rev-parse", "--show-toplevel"] && base !is null ? gitRoot(base) : null;
         case "mktemp":
+            // A template without `-t` names a file in the current directory.
+            if (t[1 .. $].any!(a => !a.startsWith("-")) && !t[1 .. $].canFind("-t")) return null;
             foreach (a; t[1 .. $])
             {
                 if (a.startsWith("-"))
@@ -747,7 +724,8 @@ struct Guard
             if (auto a = name in assigned)
             {
                 if (a.known) { value = a.value; have = true; }
-                else if (useSources && a.source.length && substitutionValue(a.source).length)
+                else if (useSources && a.source.length && substitutionValue(a.source).length
+                    && (!dirChanged || a.source.strip.startsWith("mktemp")))
                 {
                     value = substitutionValue(a.source);
                     have = true;

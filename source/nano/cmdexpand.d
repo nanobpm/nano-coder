@@ -81,6 +81,7 @@ Simple withWords(const Simple s, const(Word)[] words) pure
     r.redirects = s.redirects.dup;
     r.heredocs = s.heredocs.dup;
     r.loopHeaderSub = s.loopHeaderSub;
+    r.loopUnverified = s.loopUnverified;
     return r;
 }
 
@@ -269,7 +270,72 @@ void expandSequence(const Simple[] parsed, size_t depth, ref Simple[] out_)
     // path of its own: an unverifiable loop inside it stays a hard block.
     ExpandCtx ctx;
     expandSequenceWith(parsed, depth, out_, false, ctx);
-    if (ctx.unverified.length) throw new Blocked(ctx.unverified[0].reason);
+    // A writing loop command is judged like the same command at top level
+    // (issue #420); mark a copy so deny rules still treat its run-time
+    // words as able to take any value.
+    foreach (item; ctx.unverified)
+    {
+        auto c = withWords(item.command, item.command.words);
+        c.loopUnverified = true;
+        out_ ~= c;
+    }
+}
+
+/// The program a command substitution in program position looks up, when
+/// that is all it does: `"$(which NAME)"`, `"$(command -v NAME)"`,
+/// `"$(type -P NAME)"` or `"$(rustup which NAME)"`, quoted so the output is
+/// one word. Null otherwise: the printed program (and, unquoted, its
+/// arguments) can't be known, so it isn't checked as anything (issue #420).
+string lookedUpProgram(const Word w) pure
+{
+    if (w.text != "$(...)" || w.splits || w.substitutions.length != 1) return null;
+    Simple[] parsed;
+    foreach (p; parse(w.substitutions[0]).toOption) parsed = p;
+    if (parsed.length != 1 || parsed[0].redirects.length || parsed[0].heredocs.length) return null;
+    auto words = parsed[0].words;
+    if (words.any!(x => x.dynamic || x.glob || x.assigns)) return null;
+    string[] t;
+    foreach (x; words) t ~= x.text;
+    string name;
+    if (t.length == 2 && t[0] == "which") name = t[1];
+    else if (t.length == 3 && t[0] == "command" && t[1] == "-v") name = t[2];
+    else if (t.length == 3 && t[0] == "type" && (t[1] == "-P" || t[1] == "-p")) name = t[2];
+    else if (t.length == 3 && t[0] == "rustup" && t[1] == "which") name = t[2];
+    else return null;
+    if (!name.length || name.startsWith("-") || name.canFind('/') || name.canFind('=')) return null;
+    return name;
+}
+
+/// `s` with a looked-up program word (`"$(which bash)" -c ...`) replaced by
+/// the program's name, so every check (nested scripts, interpreters, blocked
+/// programs, allow and deny rules) sees which program runs (issue #420).
+Simple withLookedUpProgram(const Simple s)
+{
+    auto offset = loopCommandOffset(s.words);
+    size_t i = offset;
+    if (i < s.words.length && isLoopKeyword(s.words[i]) && ["while", "until"].canFind(s.words[i].text))
+        i += 1 + loopCommandOffset(s.words[i + 1 .. $]);
+    while (i < s.words.length && isAssignment(s.words[i].text)) ++i;
+    auto r = withWords(s, s.words);
+    r.loopUnverified = s.loopUnverified;
+    if (i >= s.words.length) return r;
+    auto name = lookedUpProgram(s.words[i]);
+    if (name is null) return r;
+    Word w;
+    w.text = name;
+    r.words[i] = w;
+    return r;
+}
+
+unittest // a looked-up program is checked as the program (#420)
+{
+    import nano.result : unwrap;
+    auto p = parse(`"$(rustup which rustfmt)" --check x; "$(which bash)" -c y; $(which bash) -c z; "$(cat f)" a`)
+        .unwrap("parses");
+    string[] firsts;
+    foreach (s; p)
+        if (s.words.length && s.words[0].text == "$(...)") firsts ~= withLookedUpProgram(s).words[0].text;
+    assert(firsts == ["rustfmt", "bash", "$(...)", "$(...)"], firsts.to!string);
 }
 
 /// Expand a parsed command sequence, classifying shell loops by effect: once
@@ -282,7 +348,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
     size_t index = 0;
     while (index < parsed.length)
     {
-        auto simple = parsed[index];
+        auto simple = withLookedUpProgram(parsed[index]);
         if (simple.loopHeaderSub)
         {
             auto start = index;
@@ -377,7 +443,10 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         {
             auto kind = head;
             auto phase = (kind == "while" || kind == "until") ? "condition" : "header";
-            checkLoopSideEffects(simple, kind, phase);
+            // A condition command's own redirect is judged by the guard like a
+            // top-level one, so long as there is a condition command to carry
+            // it there (`while > out; do` has none).
+            checkLoopSideEffects(simple, kind, phase, phase == "condition" && offset + 1 < simple.words.length);
             if (kind == "for" || kind == "select") validateLoopHeader(simple, offset, kind);
             loops ~= LoopFrame(kind, false);
             if ((kind == "while" || kind == "until") && offset + 1 < simple.words.length)
@@ -930,9 +999,6 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
     // `$CMD`, a glob (`s?`) or `/tmp/env` is not a known wrapper whatever its
     // basename spells.
     auto first = cmd.words[i];
-    // A program printed by command substitutions is judged as at top level
-    // (issue #420): the inner commands are checked on their own.
-    if (first.dynamic && onlySubstitutions(first)) return unknown;
     if (first.dynamic) throw new Blocked(fail("runs a command computed at run time; rewrite it as explicit commands"));
     enum globProgram = "runs a program name the shell expands as a glob at run time; rewrite it as explicit commands";
     static bool globText(string t) pure
@@ -1789,7 +1855,7 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
 /// words (`for f in *.d src/x`): no expansion, no leading `/` or `~`, no
 /// `..`. A path built from one stays below the directory it is used in
 /// (issue #420).
-bool[string] relativeLoopVars(const Simple[] commands) pure
+bool[string] relativeLoopVars(const Simple[] commands)
 {
     bool[string] relative, other;
     foreach (cmd; commands)
@@ -1811,7 +1877,33 @@ bool[string] relativeLoopVars(const Simple[] commands) pure
         else other[v.text] = true;
     }
     foreach (name, _; other) relative.remove(name);
+    // A name the command line also writes (`f=/dev/sda`, `read f`, a
+    // declaration, in a loop body or not) no longer holds a header value.
+    foreach (name, _; writtenVars(commands, 0)) relative.remove(name);
     return relative;
+}
+
+/// Every variable `commands` write outside a `for`/`select` header:
+/// assignments, declarations, `read`/`printf -v`/`mapfile` destinations and
+/// assigning expansions, in nested scripts too.
+private bool[string] writtenVars(const Simple[] commands, size_t depth)
+{
+    bool[string] out_;
+    foreach (name, _; assignments(commands)) out_[name] = true;
+    foreach (cmd; commands)
+    {
+        auto offset = loopCommandOffset(cmd.words);
+        auto words = cmd.words[offset .. $];
+        // A header binds the loop's own variable; `while`/`until` conditions
+        // are walked by `collectLoopBodyWrites`.
+        if (!(words.length && isLoopKeyword(words[0]) && (words[0].text == "for" || words[0].text == "select")))
+            collectLoopBodyWrites(words, out_);
+        if (depth < maxExpandDepth)
+            foreach (script; nestedScripts(cmd))
+                foreach (inner; parseNested(script, depth).toOption)
+                    foreach (name, _; writtenVars(inner, depth + 1)) out_[name] = true;
+    }
+    return out_;
 }
 
 unittest // relative loop variables (#420)
@@ -1820,6 +1912,12 @@ unittest // relative loop variables (#420)
     auto r = relativeLoopVars(parse(`for f in *.d src/x; do :; done; for g in /etc/*; do :; done; for h in $(ls); do :; done`)
         .unwrap("parses"));
     assert(r.keys == ["f"]);
+    foreach (rebind; [`f=/dev/sda`, `read f`, `declare f=/dev/sda`, `printf -v f %s /dev/sda`, `: ${f:=/dev/sda}`,
+            `bash -c 'f=/dev/sda'`])
+    {
+        auto line = `for f in *; do ` ~ rebind ~ `; echo x > "$f"; done`;
+        assert(relativeLoopVars(parse(line).unwrap("parses")).length == 0, line);
+    }
 }
 
 /// Names whose value cannot be trusted to a pre-loop literal, recursing into
