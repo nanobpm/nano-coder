@@ -438,6 +438,7 @@ Word copyWord(const Word w) pure
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
     r.expansionSpans = w.expansionSpans;
+    r.substitutions = w.substitutions;
     return r;
 }
 
@@ -830,11 +831,14 @@ void validateLoopHeader(const Simple simple, size_t offset, string kind) pure
             ~ "commands run; rewrite it as explicit commands", kind, commandText(simple), variable.text));
 }
 
-void checkLoopSideEffects(const Simple cmd, string kind, string phase) pure
+void checkLoopSideEffects(const Simple cmd, string kind, string phase, bool allowWrites = false) pure
 {
     auto rendered = commandText(cmd);
+    // A body or condition command's writes are judged by the guard like a
+    // top-level command's (issue #420); a header's or `done`'s apply to the
+    // whole loop, which the guard never sees as one command.
     foreach (r; cmd.redirects)
-        if (isWriteRedirect(r.op) && !isSafeLoopRedirect(r))
+        if (!allowWrites && isWriteRedirect(r.op) && !isSafeLoopRedirect(r))
             throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
                 ~ "loop free of file-writing redirections or rewrite it as explicit commands", kind, phase, rendered,
                 r.op, r.target.text));
@@ -882,7 +886,7 @@ immutable string[] arithTestOps = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 /// null when the command is provably read-only.
 string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
 {
-    checkLoopSideEffects(cmd, kind, phase);
+    checkLoopSideEffects(cmd, kind, phase, true);
     auto rendered = commandText(cmd);
     string fail(string what) { return format("cannot allow `%s` loop: %s command `%s` %s", kind, phase, rendered, what); }
     auto unknown = fail("is not a known read-only command; keep the loop body to read-only commands like "
@@ -926,6 +930,9 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
     // `$CMD`, a glob (`s?`) or `/tmp/env` is not a known wrapper whatever its
     // basename spells.
     auto first = cmd.words[i];
+    // A program printed by command substitutions is judged as at top level
+    // (issue #420): the inner commands are checked on their own.
+    if (first.dynamic && onlySubstitutions(first)) return unknown;
     if (first.dynamic) throw new Blocked(fail("runs a command computed at run time; rewrite it as explicit commands"));
     enum globProgram = "runs a program name the shell expands as a glob at run time; rewrite it as explicit commands";
     static bool globText(string t) pure
@@ -962,6 +969,12 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
         // exactly as a leading one before the unverifiable verdict.
         foreach (w; cmd.words[i + 1 .. $])
         {
+            // A declared name computed at run time could be any variable,
+            // `PATH` included.
+            auto eq = w.text.indexOf('=');
+            if (w.dynamic && !w.text.startsWith("-") && w.text[0 .. eq < 0 ? $ : eq].canFind('$'))
+                throw new Blocked(fail(format("declares a variable whose name `%s` is computed at run time; rewrite "
+                    ~ "it as explicit commands", w.text)));
             if (!isAssignment(w.text)) continue;
             checkArithSubscript(w.text);
             checkDangerous(assignmentName(w.text));
@@ -1653,6 +1666,9 @@ struct Known
 {
     bool known;
     string value;
+    /// When the value is exactly one command substitution (`t=$(mktemp)`),
+    /// its source, so the guard can recognise a known directory (#420).
+    string source;
 }
 
 /// Script texts nested inside `simple` that the shell runs (deliberately
@@ -1762,8 +1778,48 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
         bool append = name.endsWith("+");
         while (name.endsWith("+")) name = name[0 .. $ - 1];
         bool literal = !w.dynamic && !w.glob && !append;
-        out_[name] = (name in out_ || !literal) ? Known(false, null) : Known(true, value);
+        bool fromSub = !append && value == "$(...)" && w.substitutions.length == 1;
+        if (name in out_) out_[name] = Known(false, null);
+        else if (literal) out_[name] = Known(true, value);
+        else out_[name] = Known(false, null, fromSub ? w.substitutions[0] : null);
     }
+}
+
+/// Loop variables every `for`/`select` header binds only to relative literal
+/// words (`for f in *.d src/x`): no expansion, no leading `/` or `~`, no
+/// `..`. A path built from one stays below the directory it is used in
+/// (issue #420).
+bool[string] relativeLoopVars(const Simple[] commands) pure
+{
+    bool[string] relative, other;
+    foreach (cmd; commands)
+    {
+        auto offset = loopCommandOffset(cmd.words);
+        if (offset + 1 >= cmd.words.length || !isLoopKeyword(cmd.words[offset])) continue;
+        auto head = cmd.words[offset].text;
+        if (head != "for" && head != "select") continue;
+        auto v = cmd.words[offset + 1];
+        if (v.dynamic || v.quoted || !isShellIdentifier(v.text)) continue;
+        auto rest = cmd.words[offset + 2 .. $];
+        bool ok = rest.length >= 2 && rest[0].text == "in" && !rest[0].quoted;
+        if (ok)
+            foreach (w; rest[1 .. $])
+                if (w.dynamic || w.text.startsWith("/") || w.text.startsWith("~") || w.text.canFind("..")
+                    || w.text.canFind('{'))
+                    ok = false;
+        if (ok) relative[v.text] = true;
+        else other[v.text] = true;
+    }
+    foreach (name, _; other) relative.remove(name);
+    return relative;
+}
+
+unittest // relative loop variables (#420)
+{
+    import nano.result : unwrap;
+    auto r = relativeLoopVars(parse(`for f in *.d src/x; do :; done; for g in /etc/*; do :; done; for h in $(ls); do :; done`)
+        .unwrap("parses"));
+    assert(r.keys == ["f"]);
 }
 
 /// Names whose value cannot be trusted to a pre-loop literal, recursing into

@@ -7,14 +7,15 @@ module nano.guard;
 
 @safe:
 
-import std.algorithm : canFind, any, startsWith, endsWith, all;
+import std.algorithm : canFind, any, startsWith, endsWith, all, count;
 import std.array : join;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex, replaceAll;
-import std.string : strip, toLower, indexOf;
+import std.string : strip, toLower, indexOf, lastIndexOf;
+import nano.gitroot : gitRoot;
 import std.uni : asLowerCase;
 import nano.shell;
-import nano.result : orThrow;
+import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.paths;
 
@@ -43,6 +44,13 @@ private auto forkBomb()
 {
     static re = ctRegex!(`:\s*\(\s*\)\s*\{[^}]*:\s*\|\s*:`);
     return re;
+}
+
+/// `cmd` with redirection `r`, as a refusal names it (`echo x > $f`).
+string redirectText(const Simple cmd, const Redirect r) pure
+{
+    auto c = commandText(cmd);
+    return (c.length ? c ~ " " : "") ~ r.op ~ " " ~ r.target.text;
 }
 
 /// Refuse a redirection that writes directly to a raw device (`> /dev/sda`).
@@ -104,6 +112,10 @@ private struct Resolved
 /// Result of `resolve`: undeterminable, empty (expands to nothing), or a path.
 private enum Res { err, none, some }
 
+/// Marks where `Guard.redirectWrite` left an unresolved expansion in a path
+/// (a NUL, which no shell word contains).
+private enum string unresolvedMark = "\0";
+
 struct Guard
 {
     /// Working directory, symlink-resolved.
@@ -115,6 +127,8 @@ struct Guard
     /// Directory relative paths resolve against; null once unknown.
     string base;
     size_t depth;
+    /// Loop variables bound only to relative literal words (issue #420).
+    bool[string] relativeLoopVars;
 
     void check(string raw, const Simple[] commands)
     {
@@ -123,14 +137,26 @@ struct Guard
         foreach (cmd; commands)
         {
             foreach (r; cmd.redirects)
-                if (isWriteRedirect(r.op)) deviceWrite(r.target.text);
+                if (isWriteRedirect(r.op)) redirectWrite(r.target, redirectText(cmd, r));
             if (!cmd.words.length) continue;
             auto first = cmd.words[0];
             if (first.dynamic && !first.glob)
             {
-                bool known;
-                auto resolved = substitute(first.text, known).strip;
-                if (!known) throw new Blocked(format("`%s` runs a command computed at run time", first.text));
+                bool known, varsKnown;
+                auto resolved = substituteWord(first, known, varsKnown).strip;
+                if (!known && varsKnown && onlySubstitutions(first))
+                {
+                    // Issue #420: `"$(rustup which rustfmt)" ARGS`. The inner
+                    // commands are checked on their own (the parser lists
+                    // them); the program they print is opaque, so its
+                    // arguments face every destructive-operand check a
+                    // program could apply to them.
+                    computedProgram(cmd.words[1 .. $]);
+                    continue;
+                }
+                if (!known)
+                    throw new Blocked(format("`%s` runs a command computed at run time (in `%s`)", first.text,
+                        commandText(cmd)));
                 if (resolved != first.text)
                 {
                     if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply to inspect");
@@ -171,6 +197,27 @@ struct Guard
         }
     }
 
+    /// Programs whose operands the guard inspects, tried in turn for a
+    /// program computed by a command substitution (issue #420).
+    static immutable string[] operandCheckedPrograms = ["rm", "mv", "chmod", "chown", "chgrp", "find", "dd", "git"];
+
+    /// Check the arguments of a program computed at run time as if it were
+    /// each program whose operands the guard inspects: whatever it turns out
+    /// to be, it can't run a catastrophic operation the guard would refuse.
+    void computedProgram(const Word[] args)
+    {
+        string[] flags;
+        const(Word)[] operands;
+        splitFlags(args, flags, operands);
+        foreach (p; operandCheckedPrograms)
+        {
+            // A one-operand `mv` does nothing: don't hold a lone path operand
+            // (`"$(which rustfmt)" "$f"`) to the move-destination rules.
+            if (p == "mv" && operands.length < 2 && mvTargetDir(args) is null) continue;
+            command(p, args);
+        }
+    }
+
     void changeDir(const Word[] args)
     {
         ptrdiff_t ti = -1;
@@ -185,8 +232,8 @@ struct Guard
 
     string resolveDir(const Word word)
     {
-        bool known = true;
-        string text = word.dynamic ? substitute(word.text, known) : word.text;
+        bool known = true, varsKnown;
+        string text = word.dynamic ? substituteWord(word, known, varsKnown) : word.text;
         if (!known || word.glob) return null;
         text = expandHome(text);
         if (text is null || base is null) return null;
@@ -363,6 +410,119 @@ struct Guard
             foreach (st; kept) protect(st, true, "find -delete");
     }
 
+    /// Check a write redirection of `rendered` (the command, named in the
+    /// refusal so the agent can rewrite just that part). A target known
+    /// statically may be anything but a raw device; one computed at run
+    /// time is allowed only when the part nano-coder can resolve places it
+    /// inside the workspace or `$TMPDIR` (issue #420).
+    void redirectWrite(const Word target, string rendered)
+    {
+        if (target.text.canFind('`'))
+            throw new Blocked(format("`%s` redirects to a target computed at run time", rendered));
+        if (!target.dynamic)
+        {
+            deviceWriteNamed(target.text, rendered);
+            return;
+        }
+        bool known, varsKnown;
+        auto t = substituteWord(target, known, varsKnown, unresolvedMark);
+        if (known)
+        {
+            deviceWriteNamed(t, rendered);
+            return;
+        }
+        auto outside = format("`%s` redirects to `%s`, a target computed at run time that nano-coder can't place "
+            ~ "inside the workspace or $TMPDIR; write to a path under the working directory or $TMPDIR", rendered,
+            target.text);
+        auto cut = t.indexOf(unresolvedMark);
+        auto prefix = expandHome(t[0 .. cut]);
+        if (prefix is null) throw new Blocked(outside);
+        string dir;
+        if (prefix.isAbsolute) dir = prefix[0 .. prefix.lastIndexOf('/') + 1];
+        else
+        {
+            // The unresolved part starts the path: only a loop variable bound
+            // to relative literal words keeps it relative.
+            if (!prefix.length && !startsWithRelativeLoopVar(target.text)) throw new Blocked(outside);
+            if (prefix.startsWith("~")) throw new Blocked(outside);
+            if (base is null)
+                throw new Blocked(format("`%s` redirects relative to a directory nano-coder can't determine; use an "
+                    ~ "absolute path", rendered));
+            auto slash = prefix.lastIndexOf('/');
+            dir = joinPath(base, slash < 0 ? "." : prefix[0 .. slash + 1]);
+        }
+        if (!insideWritableRoot(dir)) throw new Blocked(outside);
+    }
+
+    /// Whether `text` starts with `$NAME`/`${NAME}` for a loop variable bound
+    /// only to relative literal words (`for f in *.d`).
+    bool startsWithRelativeLoopVar(string text) pure
+    {
+        auto m = matchFirst(text, ctRegex!(`^\$\{?([A-Za-z_][A-Za-z0-9_]*)(\}|$|[^A-Za-z0-9_{])`));
+        if (m.empty) return false;
+        return (m[1] in relativeLoopVars) ? true : false;
+    }
+
+    /// Whether `dir` lies inside the working directory, its git checkout or
+    /// the temp directory (lexically and after resolving symlinks).
+    bool insideWritableRoot(string dir)
+    {
+        auto roots = [cwd, tempRoot()];
+        if (auto g = gitRoot(cwd)) roots ~= g;
+        foreach (r; roots.dup) roots ~= resolveSymlinks(r);
+        foreach (p; [normalize(dir), resolveSymlinks(dir)])
+            if (!roots.any!(r => r.length && !samePath(r, "/") && startsWithPath(p, r))) return false;
+        return true;
+    }
+
+    /// `$TMPDIR` without a trailing slash, or `/tmp`.
+    string tempRoot()
+    {
+        auto t = envGet("TMPDIR");
+        while (t.length > 1 && t.endsWith("/")) t = t[0 .. $ - 1];
+        return t.length && t.isAbsolute ? t : "/tmp";
+    }
+
+    /// The directory a command substitution prints, when nano-coder knows
+    /// it: `pwd`, `git rev-parse --show-toplevel` or a `mktemp` under
+    /// `$TMPDIR` (a placeholder name below it). Null otherwise.
+    string substitutionValue(string source)
+    {
+        Simple[] parsed;
+        foreach (p; parse(source).toOption) parsed = p;
+        if (parsed.length != 1 || parsed[0].redirects.length || parsed[0].heredocs.length) return null;
+        auto words = parsed[0].words;
+        if (!words.length || words.any!(w => w.dynamic || w.glob)) return null;
+        string[] t;
+        foreach (w; words) t ~= w.text;
+        switch (t[0])
+        {
+        case "pwd":
+            return t[1 .. $].all!(a => a == "-L" || a == "-P") ? base : null;
+        case "git":
+            return t[1 .. $] == ["rev-parse", "--show-toplevel"] && base !is null ? gitRoot(base) : null;
+        case "mktemp":
+            foreach (a; t[1 .. $])
+            {
+                if (a.startsWith("-"))
+                {
+                    if (!["-d", "-q", "-u", "-t", "--directory", "--quiet", "--dry-run"].canFind(a)) return null;
+                }
+                else if (a.canFind('/')) return null;
+            }
+            return tempRoot() ~ "/nano-mktemp.XXXXXX";
+        default:
+            return null;
+        }
+    }
+
+    /// Refuse a write to a raw device, naming the command.
+    void deviceWriteNamed(string target, string rendered)
+    {
+        try deviceWrite(target);
+        catch (Blocked refused) throw new Blocked(format("`%s`: %s", rendered, refused.msg));
+    }
+
     void deviceWrite(string target)
     {
         if (target.canFind('`')) throw new Blocked("it redirects to a target computed at run time");
@@ -529,25 +689,59 @@ struct Guard
 
     /// Substitute variables; `known` is false when a value is not known
     /// (unset ones become empty, as the shell would make them).
+    /// `substitute` for a parsed word: command substitutions whose output
+    /// nano-coder knows (`substitutionValue`) are replaced too. `varsKnown`
+    /// is false when a parameter (not a command substitution) is unknown.
+    /// Unknown parts become `mark`.
+    string substituteWord(const Word word, out bool known, out bool varsKnown, string mark = "")
+    {
+        return substituteWith(word.text, word.substitutions, mark, true, known, varsKnown);
+    }
+
+    /// Substitute variables; `known` is false when a value is not known
+    /// (unset ones become empty, as the shell would make them).
     string substitute(string text, out bool known)
+    {
+        bool varsKnown;
+        return substituteWith(text, null, "", false, known, varsKnown);
+    }
+
+    /// `useSources`: resolve variables assigned from a known substitution
+    /// (`t=$(mktemp)`); off for destructive operands, which keep treating
+    /// them as unknown.
+    private string substituteWith(string text, const(string)[] subs, string mark, bool useSources, out bool known,
+        out bool varsKnown)
     {
         import std.process : environment;
         static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)`);
-        bool k = true;
+        bool k = true, vk = true;
+        // Placeholders line up with `subs` only when the counts agree (a
+        // loop value could itself spell `$(...)`).
+        size_t subIndex = 0;
+        immutable useSubs = subs.length && text.count("$(...)") == subs.length;
         string replace(Captures)(Captures caps)
         {
             string name = caps[1].length ? caps[1] : caps[3];
             if (!name.length)
             {
+                string v;
+                if (caps.hit == "$(...)" && useSubs && subIndex < subs.length) v = substitutionValue(subs[subIndex]);
+                if (caps.hit == "$(...)") ++subIndex;
+                if (v.length) return v;
                 k = false;
-                return "";
+                return mark;
             }
             string value;
             bool have = false;
             if (auto a = name in assigned)
             {
                 if (a.known) { value = a.value; have = true; }
-                else { k = false; value = "__" ~ name ~ "__"; have = true; }
+                else if (useSources && a.source.length && substitutionValue(a.source).length)
+                {
+                    value = substitutionValue(a.source);
+                    have = true;
+                }
+                else { k = false; vk = false; value = mark.length ? mark : "__" ~ name ~ "__"; have = true; }
             }
             else if (name == "PWD") { if (base !is null) { value = base; have = true; } }
             else if (name == "HOME") { if (home !is null) { value = home; have = true; } }
@@ -557,7 +751,7 @@ struct Guard
                 have = value !is null;
             }
             if (have && !value.length) have = false;
-            if (!have) k = false;
+            if (!have) { k = false; vk = false; }
             string m = caps[2];
             string mm = m.startsWith(":") ? m[1 .. $] : m;
             if (have)
@@ -565,9 +759,9 @@ struct Guard
                 if (mm.startsWith("+")) return mm[1 .. $];
                 return value;
             }
-            if (mm.startsWith("?")) return "__" ~ name ~ "__";
+            if (mm.startsWith("?")) return mark.length ? mark : "__" ~ name ~ "__";
             if (mm.startsWith("-") || mm.startsWith("=")) return mm[1 .. $];
-            return "";
+            return mark;
         }
         import std.regex : matchAll;
         string out_;
@@ -580,6 +774,7 @@ struct Guard
         }
         out_ ~= text[pos .. $];
         known = k;
+        varsKnown = vk;
         return out_;
     }
 

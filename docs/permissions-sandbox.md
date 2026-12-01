@@ -37,6 +37,27 @@ wins. An allow rule approves a shell command only when *every* command in it mat
 that cannot be parsed, or a script computed at run time (`bash -c "$CMD"`,
 `eval "$(curl ...)"`), is blocked.
 
+The same rules apply wherever a command appears:
+
+- **Command substitutions.** `$(...)` is allowed when every command inside it would be allowed on
+  its own. Its output is treated as an opaque value, also as the program
+  (`"$(rustup which rustfmt)" --check src/main.rs`); the arguments of such a program still face
+  every destructive-operand check, and a `Bash(...)` deny rule refuses it, since it could print
+  any program.
+- **Loops.** A `for`/`while`/`until`/`select` body may run any command that would be allowed at
+  top level, including writes (`for f in *.d; do sed -i s/x/y/ "$f"; done`). Interpreters, `eval`,
+  programs taken from a variable (`$c`) and assignments to `PATH`-like variables stay blocked inside a loop, as does a
+  write redirect on the whole loop (`done > out`).
+- **Redirects.** A target known when the command is checked may be anything but a raw device. A
+  target computed at run time is allowed when the part that can be resolved places it inside the
+  working directory, its git checkout or `$TMPDIR`: a relative path, `$PWD/...`, `$TMPDIR/...`,
+  `$(pwd)/...`, `$(git rev-parse --show-toplevel)/...`, `$(mktemp)` (also through a variable,
+  `t=$(mktemp -d); ... > "$t/x"`), or a loop variable bound to relative words (`for f in *.d`).
+  Anything else, like `> "$name"`, is blocked.
+
+When something is blocked, the message names the exact sub-command (`echo hi > $name`), so the
+agent can rewrite only that part.
+
 **Built-in guards** (`builtin_rules = true`) block:
 
 - recursive `rm` (and `mv`, `find -delete`, `chmod -R`/`chown -R`) on `/`, your home directory

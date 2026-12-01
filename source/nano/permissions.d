@@ -26,7 +26,7 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
 import std.sumtype : SumType, match;
-import nano.shell : parse, Simple;
+import nano.shell : parse, Simple, onlySubstitutions;
 import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.guard;
@@ -534,13 +534,16 @@ struct Policy
                 throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
                     text));
         }
+        // A program printed by a command substitution could be anything a
+        // deny rule names: deny rules keep refusing it (issue #420).
+        foreach (cmd; commands)
+            if (cmd.words.length && cmd.words[0].dynamic && onlySubstitutions(cmd.words[0]) && denyRules.length)
+                throw new Blocked(format("rule `%s` may deny `%s`, whose program is computed at run time",
+                    denyRules[0].source, commandText(cmd)));
+        // A loop command that is not provably read-only is judged like the
+        // same command at top level (issue #420): the deny rules above, then
+        // the guard below over every body command. Nothing is left to ask.
         string ask;
-        foreach (item; e.unverified)
-            if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
-            {
-                ask = item.reason;
-                break;
-            }
         Guard guard;
         if (builtinRules)
         {
@@ -552,10 +555,11 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
-            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0);
+            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0,
+                relativeLoopVars(e.guardSource));
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (isWriteRedirect(r.op)) guard.deviceWrite(r.target.text);
+                    if (isWriteRedirect(r.op)) guard.redirectWrite(r.target, redirectText(cmd, r));
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);
