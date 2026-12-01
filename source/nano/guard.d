@@ -102,6 +102,53 @@ string currentBranch(string dir)
     catch (Exception) return null; // git missing or not a repository: no branch
 }
 
+/// The index of the `)` closing the substitution whose `(` is at `open`,
+/// skipping quoted text, escapes, comments and nested `$(` inside double
+/// quotes; `raw.length` when unmatched, so a misparse only over-reaches
+/// (fail closed).
+private size_t substitutionEnd(string raw, size_t open) pure nothrow @nogc
+{
+    // Each level is a paren depth (> 0) or 0 for a double-quoted string.
+    int[64] stack;
+    size_t top = 0;
+    stack[top++] = 1;
+    for (size_t j = open + 1; j < raw.length; ++j)
+    {
+        immutable c = raw[j];
+        if (c == '\\') { ++j; continue; }
+        if (stack[top - 1] == 0)
+        {
+            if (c == '"') --top;
+            else if (c == '$' && j + 1 < raw.length && raw[j + 1] == '(')
+            {
+                if (top == stack.length) return raw.length;
+                stack[top++] = 1;
+                ++j;
+            }
+            continue;
+        }
+        if (c == '\'')
+        {
+            while (++j < raw.length && raw[j] != '\'') {}
+        }
+        else if (c == '#' && (raw[j - 1] == ' ' || raw[j - 1] == '\t' || raw[j - 1] == '\n' || raw[j - 1] == '('))
+        {
+            while (j + 1 < raw.length && raw[j + 1] != '\n') ++j;
+        }
+        else if (c == '"')
+        {
+            if (top == stack.length) return raw.length;
+            stack[top++] = 0;
+        }
+        else if (c == '(') ++stack[top - 1];
+        else if (c == ')' && --stack[top - 1] == 0)
+        {
+            if (--top == 0) return j;
+        }
+    }
+    return raw.length;
+}
+
 /// Whether `raw` runs anything conditionally, in the background or in a
 /// subshell, where a `cd` may not take effect for the next command.
 /// Deliberately coarse (quoted text counts too): it only ever fails closed.
@@ -120,17 +167,8 @@ bool hasScopedFlow(string raw)
             foreach (j; i + 1 .. raw.length)
                 if (raw[j] == '`') { end = j; break; }
         }
-        else if (raw[i] == '$' && i + 1 < raw.length && raw[i + 1] == '(')
-        {
-            // Only the substitution's own body (to its matching `)`): a
-            // conservative over-reach past it would only be fail-closed.
-            int depth = 0;
-            foreach (j; i + 1 .. raw.length)
-            {
-                if (raw[j] == '(') ++depth;
-                else if (raw[j] == ')' && --depth == 0) { end = j; break; }
-            }
-        }
+        else if (raw[i] == '(' && i > 0 && (raw[i - 1] == '$' || raw[i - 1] == '<' || raw[i - 1] == '>'))
+            end = substitutionEnd(raw, i);
         else continue;
         if (!matchFirst(raw[i + 1 .. end], cdRe).empty) return true;
         // A closing backtick must not be read as the next opening one.
@@ -146,8 +184,15 @@ unittest
         assert(hasScopedFlow(s), s);
     assert(hasScopedFlow(`cd /dev; : "$(cd /)"; echo hi > "$(pwd)/sda"`));
     assert(hasScopedFlow("cd /dev; : `cd /`; echo hi"));
-    assert(!hasScopedFlow("echo hi > \"$(pwd)/out\"\ncd sub"));
-    assert(!hasScopedFlow("echo `pwd`; cd sub"));
+    assert(hasScopedFlow(`cd /dev; cat <(cd /); echo hi > "$(pwd)/sda"`));
+    assert(hasScopedFlow(`cd /dev; tee >(cd /); echo hi > "$(pwd)/sda"`));
+    assert(hasScopedFlow(`cd /dev; : "$(echo ')'; cd /)"; echo hi > "$(pwd)/sda"`));
+    assert(!hasScopedFlow("cd sub; echo hi > \"$(pwd)/out\""));
+    assert(!hasScopedFlow(`cd sub && echo hi > "$(pwd)/out.txt"`));
+    assert(!hasScopedFlow("cd sub && echo hi > \"$(pwd)/out.txt\"\ncd sub\npwd"));
+    assert(hasScopedFlow(`: "$(echo "$(echo ")")"; cd /)"`));
+    assert(hasScopedFlow("cd /dev; : \"$(# )\ncd /)\"; echo hi"));
+    assert(hasScopedFlow(`: $(echo \); cd /)`));
 }
 
 /// A resolved path operand.
