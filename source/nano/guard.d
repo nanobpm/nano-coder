@@ -235,17 +235,29 @@ private struct Resolved
 /// the real temp directory, so a rebinding fails closed (issue #420).
 bool rebindsTempDir(string raw)
 {
+    raw = unquotedNames(raw);
     static re = ctRegex!(`\$TMPDIR(?![A-Za-z0-9_])|\$\{TMPDIR\}`);
     auto rest = replaceAll(raw, re, "");
     static word = ctRegex!(`(^|[^A-Za-z0-9_])TMPDIR($|[^A-Za-z0-9_])`);
     return !matchFirst(rest, word).empty;
 }
 
+/// `raw` with every quote and backslash removed, so a name split by quoting
+/// (`TMP''DIR`, `CDP\\ATH`), which bash joins by quote removal, reads as one
+/// word when scanning for it.
+string unquotedNames(string raw)
+{
+    static q = ctRegex!(`['"\\]`);
+    return replaceAll(raw, q, "");
+}
+
 unittest
 {
     assert(!rebindsTempDir(`echo hi > "$TMPDIR/x" "${TMPDIR}/y" $TMPDIR_X`));
     foreach (s; [`TMPDIR=/etc; :`, `export TMPDIR`, `unset TMPDIR`, `: ${TMPDIR:=/etc}`, `read TMPDIR`,
-            `printf -v TMPDIR x`, `env TMPDIR=/ x`, `: ${TMPDIR:-/etc}`])
+            `printf -v TMPDIR x`, `env TMPDIR=/ x`, `: ${TMPDIR:-/etc}`,
+            `export TMP''DIR=/etc; echo hi > "$TMPDIR/x"`, `export TMP""DIR=/etc`, `export TMP\\DIR=/etc`,
+            `declare -x TMP''DIR=/etc`, `printf -v TMP''DIR /etc`])
         assert(rebindsTempDir(s), s);
 }
 
@@ -307,7 +319,7 @@ struct Guard
         bool scanSql = false;
         scopedFlow |= hasScopedFlow(raw);
         andChained |= raw.canFind("&&");
-        cdPathSet |= raw.canFind("CDPATH");
+        cdPathSet |= unquotedNames(raw).canFind("CDPATH");
         foreach (cmd; commands)
         {
             scope (success) noteAssignments(cmd);

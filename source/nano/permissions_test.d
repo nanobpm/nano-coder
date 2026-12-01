@@ -2428,7 +2428,7 @@ unittest // #420 review: cd scoping, symlink escapes and $TMPDIR overrides never
     foreach (c; [`cd /etc && echo hi > passwd`, `cd /etc; echo hi > x`, `pushd /etc; echo hi > x`,
             `cd sub; cd /etc; echo hi > x`, `builtin cd /etc; echo hi > x`, `command cd /etc; echo hi > x`,
             `cd "$X"; echo hi > x`, `pushd +1; echo hi > x`, `pushd; echo hi > x`, `popd; echo hi > x`,
-            `CDPATH=/ cd etc; echo hi > x`, `CDPATH=/; cd etc; echo hi > x`, `export CDPATH=/; cd etc; echo hi > x`,
+            `CDPATH=/ cd etc; echo hi > x`, `CDPATH=/; cd etc; echo hi > x`, `export CDPATH=/; cd etc; echo hi > x`, `export CDP''ATH=/; cd etc; echo hi > x`, `export CDP\ATH=/; cd etc; echo hi > x`,
             `(cd /etc); cd sub || true; echo hi > x`, `cd sub & echo hi > ../../../../../x`])
         no(c);
     ok(`cd sub && echo hi > out.txt`);
@@ -2444,7 +2444,10 @@ unittest // #420 review: cd scoping, symlink escapes and $TMPDIR overrides never
     foreach (c; [`TMPDIR=/etc; echo hi > "$TMPDIR/x"`, `TMPDIR=/etc echo hi > "$TMPDIR/x"`,
             `export TMPDIR=/etc; echo hi > "$TMPDIR/x"`, `unset TMPDIR; echo hi > "$TMPDIR/x"`,
             `: "${TMPDIR:=/etc}"; echo hi > "$TMPDIR/x"`, `declare TMPDIR=/etc; echo hi > "$TMPDIR/x"`,
-            `read TMPDIR; echo hi > "$TMPDIR/x"`, `printf -v TMPDIR /etc; echo hi > "$TMPDIR/x"`])
+            `read TMPDIR; echo hi > "$TMPDIR/x"`, `printf -v TMPDIR /etc; echo hi > "$TMPDIR/x"`,
+            `export TMP''DIR=/etc; echo hi > "$TMPDIR/x"`, `export TMP""DIR=/etc; echo hi > "$TMPDIR/x"`,
+            `export TMP\DIR=/etc; echo hi > "$TMPDIR/x"`, `declare -x TMP''DIR=/etc; echo hi > "$TMPDIR/x"`,
+            `printf -v TMP''DIR /etc; echo hi > "$TMPDIR/x"`])
         no(c);
     ok(`echo hi > "$TMPDIR/x"`);
     ok(`echo hi > "${TMPDIR}/x"`);
