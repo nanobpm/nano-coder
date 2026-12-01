@@ -108,7 +108,35 @@ string currentBranch(string dir)
 bool hasScopedFlow(string raw)
 {
     static re = ctRegex!(`\|\||(^|[^|])\|($|[^|])|(^|[^&>])&($|[^&>])|(^|[^$<>])\(|(^|[\s;&|(])(if|elif|else|while|until|case|for|select|function)($|[\s;])`);
-    return !matchFirst(raw, re).empty;
+    if (!matchFirst(raw, re).empty) return true;
+    // A `cd` inside a command substitution runs in a subshell: the next
+    // command's directory is not what a flattened walk would track.
+    static cdRe = ctRegex!(`(^|[\s;&|(\x60])(cd|pushd|popd)($|[\s;&|)\x60])`);
+    for (size_t i = 0; i < raw.length; ++i)
+    {
+        size_t end = raw.length;
+        if (raw[i] == '`')
+        {
+            foreach (j; i + 1 .. raw.length)
+                if (raw[j] == '`') { end = j; break; }
+        }
+        else if (raw[i] == '$' && i + 1 < raw.length && raw[i + 1] == '(')
+        {
+            // Only the substitution's own body (to its matching `)`): a
+            // conservative over-reach past it would only be fail-closed.
+            int depth = 0;
+            foreach (j; i + 1 .. raw.length)
+            {
+                if (raw[j] == '(') ++depth;
+                else if (raw[j] == ')' && --depth == 0) { end = j; break; }
+            }
+        }
+        else continue;
+        if (!matchFirst(raw[i + 1 .. end], cdRe).empty) return true;
+        // A closing backtick must not be read as the next opening one.
+        if (raw[i] == '`') i = end;
+    }
+    return false;
 }
 
 unittest
@@ -116,6 +144,10 @@ unittest
     assert(!hasScopedFlow("cd sub && echo hi > out; cd ..; echo $(pwd) 2>&1 >/dev/null &> x"));
     foreach (s; ["(cd x)", "cd x || true", "cd x | cat", "cd x &", "if cd x; then :; fi", "while :; do cd x; done"])
         assert(hasScopedFlow(s), s);
+    assert(hasScopedFlow(`cd /dev; : "$(cd /)"; echo hi > "$(pwd)/sda"`));
+    assert(hasScopedFlow("cd /dev; : `cd /`; echo hi"));
+    assert(!hasScopedFlow("echo hi > \"$(pwd)/out\"\ncd sub"));
+    assert(!hasScopedFlow("echo `pwd`; cd sub"));
 }
 
 /// A resolved path operand.

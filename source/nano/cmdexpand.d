@@ -1743,8 +1743,10 @@ struct Known
 
 /// Script texts nested inside `simple` that the shell runs (deliberately
 /// permissive; used only to collect assignments).
-string[] nestedScripts(const Simple simple) pure
+string[] nestedScripts(const Simple simple0)
 {
+    // A looked-up shell (`"$(which bash)" -c ...`) runs its script too.
+    auto simple = withLookedUpProgram(simple0);
     auto words = simple.words;
     string[] scripts;
     foreach (h; simple.heredocs) scripts ~= h.body;
@@ -1870,6 +1872,8 @@ bool[string] relativeLoopVars(const Simple[] commands)
         if (head != "for" && head != "select") continue;
         auto v = cmd.words[offset + 1];
         if (v.dynamic || v.quoted || !isShellIdentifier(v.text)) continue;
+        // `_` is rebound to the last argument of every simple command.
+        if (v.text == "_") continue;
         auto rest = cmd.words[offset + 2 .. $];
         bool ok = rest.length >= 2 && rest[0].text == "in" && !rest[0].quoted;
         if (ok)

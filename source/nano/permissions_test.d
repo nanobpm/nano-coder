@@ -2243,6 +2243,12 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
     assert(no(`"$(command -v reboot)"`).canFind("reboot"));
     assert(no(`"$(which bash)" -c 'rm -rf /'`).canFind("rm -r /"));
     assert(no(`for f in *; do "$(which bash)" "$f"; done`).canFind("bash $f"));
+    // ...and its script's assignments are seen, so `$d` is not taken as unset.
+    assert(run(Policy.init, `"$(which bash)" -c 'd=/etc; rm -rf "$d"'`) !is null);
+    // `_` is rebound by every command: never a trusted loop binding.
+    assert(run(Policy.init, `for _ in *.d; do : /dev/sda; echo x > "$_"; done`) !is null);
+    // A `cd` in a command substitution does not move the outer shell.
+    assert(run(Policy.init, `cd /dev; : "$(cd /)"; echo hi > "$(pwd)/sda"`) !is null);
     e = run(policy([], ["Bash(git push:*)"]), `"$(which git)" push origin x`);
     assert(e !is null && e.canFind("git push origin x"), e);
     // ...any other computed program, or an unquoted one whose output Bash
