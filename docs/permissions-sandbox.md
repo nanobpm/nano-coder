@@ -60,7 +60,12 @@ The same rules apply wherever a command appears:
   computed path, `pushd +N`, `popd`, or a relative `cd` with `CDPATH` set) a relative redirect is
   blocked. Every symlink on the path is followed, including a dangling one, and a symlink inside
   the workspace that points outside it blocks the write even if `..` climbs back. `$TMPDIR` is
-  the real temp directory at check time: a command that sets, exports or unsets `TMPDIR` is blocked.
+  the real temp directory at check time: a command that sets, exports or unsets `TMPDIR` is blocked,
+  as is any variable write whose name is computed at run time (`export ${t}DIR=...`,
+  `printf -v "$n"`, `unset $v`, `declare -n r=$v`), which could rebind `TMPDIR` or `CDPATH`.
+  `alias`, `enable` and `shopt` can hide a `cd`, so after them the directory is unknown, as it is
+  after a function that redefines `cd`. Without the OS sandbox only redirects are confined: a
+  write made by the command itself (`tee`, `cp`, `sed -i`, `>(...)`) is not checked against these roots.
   Anything else, like `> "$name"` or `> "$TMPDIR/$(date).log"`, is blocked. A loop
   variable reassigned anywhere in the command (`f=...`, `read f`) no longer counts as relative.
 - **Parameter expansion.** A `$(...)` inside `${...}` (`${x:-$(cmd)}`) is checked like any other.

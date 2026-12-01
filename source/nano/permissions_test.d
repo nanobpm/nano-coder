@@ -2451,4 +2451,27 @@ unittest // #420 review: cd scoping, symlink escapes and $TMPDIR overrides never
         no(c);
     ok(`echo hi > "$TMPDIR/x"`);
     ok(`echo hi > "${TMPDIR}/x"`);
+    // (4) A variable written under a computed name may be TMPDIR or CDPATH.
+    foreach (c; [`t=TMP; export ${t}DIR=/etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; export "${t}DIR"=/etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; printf -v "${t}DIR" /etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; printf -v"${t}DIR" /etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; declare -n r=${t}DIR; r=/etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; typeset ${t}DIR=/etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; readonly ${t}DIR=/etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; read ${t}DIR; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; unset ${t}DIR; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; builtin export ${t}DIR=/etc; echo x > "$TMPDIR/passwd"`,
+            `c=CD; export ${c}PATH=$HOME; cd .ssh; echo k >> authorized_keys`,
+            `c=CD; declare ${c}PATH=$HOME; cd .ssh; echo k >> authorized_keys`])
+        no(c);
+    // Literal names still pass.
+    ok(`export FOO=bar; echo hi > "$TMPDIR/x"`);
+    ok(`printf -v x '%s' "$HOME"; echo hi > "$TMPDIR/x"`);
+    ok(`read -r -p "$HOME" line; echo hi > out`);
+    // (5) An alias, `enable`/`shopt` or a function may hide a `cd`.
+    foreach (c; [`shopt -s expand_aliases; alias go='cd ~'; go; echo k > x`, `alias go='cd ~'; go; echo k > x`,
+            `enable -n cd; cd /; echo k > x`, `cd() { builtin cd ~; }; cd sub; echo k > x`,
+            `function cd { builtin cd ~; }; cd sub; echo k > x`])
+        no(c);
 }

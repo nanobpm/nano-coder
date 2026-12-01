@@ -156,6 +156,7 @@ bool hasScopedFlow(string raw)
 {
     static re = ctRegex!(`\|\||(^|[^|])\|($|[^|])|(^|[^&>])&($|[^&>])|(^|[^$<>])\(|(^|[\s;&|(])(if|elif|else|while|until|case|for|select|function)($|[\s;])`);
     if (!matchFirst(raw, re).empty) return true;
+    if (redefinesCommands(raw)) return true;
     // A `cd` inside a command substitution runs in a subshell: the next
     // command's directory is not what a flattened walk would track.
     static cdRe = ctRegex!(`(^|[\s;&|(\x60])(cd|pushd|popd)($|[\s;&|)\x60])`);
@@ -220,6 +221,70 @@ unittest
     assert(!evaluatesRuntimeCode(`for i in 1 2 3; do echo $((i+1)); done`));
     assert(!evaluatesRuntimeCode(`read x; echo "$x"`));
     assert(!evaluatesRuntimeCode(`printf -v x '%s' 1; echo $x`));
+}
+
+/// Whether `raw` uses `alias`, `enable` or `shopt`, which can hide a `cd`
+/// behind any command name: the directory then can't be followed (#420).
+bool redefinesCommands(string raw)
+{
+    static re = ctRegex!(`(^|[\s;&|(\x60])(alias|enable|shopt)($|[\s;&|)\x60])`);
+    return !matchFirst(raw, re).empty;
+}
+
+/// The first variable-writing word in `commands` whose target name is
+/// computed at run time (`export ${t}DIR=x`, `printf -v "$n"`, `unset $v`,
+/// `declare -n r=$v`), or null. Such a write may rebind `TMPDIR`, `CDPATH`
+/// or anything else the redirect checks trust, so it fails closed (#420).
+string computedNameWrite(const Simple[] commands)
+{
+    static bool computed(string t) pure
+    {
+        return t.canFind('$') || t.canFind('`') || t.canFind('*') || t.canFind('?') || t.canFind('[');
+    }
+    foreach (cmd; commands)
+    {
+        auto ws = cmd.words;
+        size_t i = 0;
+        while (i < ws.length && isAssignment(ws[i].text)) ++i;
+        while (i < ws.length && !ws[i].dynamic && ["builtin", "command"].canFind(ws[i].text)) ++i;
+        if (i >= ws.length) continue;
+        auto args = ws[i + 1 .. $];
+        switch (ws[i].dynamic ? "" : basename(ws[i].text))
+        {
+        case "export", "declare", "typeset", "local", "readonly":
+            bool nameref = args.any!(a => a.text.startsWith("-") && a.text.canFind('n'));
+            foreach (a; args)
+            {
+                if (a.text.startsWith("-") || a.text.startsWith("+")) continue;
+                auto eq = a.text.indexOf('=');
+                if (computed(nameref ? a.text : a.text[0 .. eq < 0 ? $ : eq])) return a.text;
+            }
+            break;
+        case "unset":
+            foreach (a; args) if (!a.text.startsWith("-") && computed(a.text)) return a.text;
+            break;
+        case "printf":
+            foreach (j, a; args)
+            {
+                if (a.text == "-v" && j + 1 < args.length && computed(args[j + 1].text)) return args[j + 1].text;
+                if (a.text.startsWith("-v") && a.text.length > 2 && computed(a.text[2 .. $])) return a.text;
+                if (!a.text.startsWith("-")) break;
+            }
+            break;
+        case "read", "mapfile", "readarray", "getopts":
+            // Fail closed: every word except an option's value may be a name.
+            static immutable valued = ["-d", "-i", "-n", "-N", "-p", "-t", "-u", "-O", "-s", "-C", "-c"];
+            foreach (j, a; args)
+            {
+                if (j > 0 && valued.canFind(args[j - 1].text)) continue;
+                if (ws[i].text == "getopts" && j == 0) continue;
+                if (computed(a.text)) return a.text;
+            }
+            break;
+        default: break;
+        }
+    }
+    return null;
 }
 
 /// A resolved path operand.
@@ -316,6 +381,10 @@ struct Guard
         if (rebindsTempDir(raw))
             throw new Blocked("it sets or unsets TMPDIR; nano-coder lets writes into $TMPDIR only as the real temp "
                 ~ "directory, so use it as is");
+        if (auto w = computedNameWrite(commands))
+            throw new Blocked(format("`%s` writes a variable whose name is computed at run time, which could rebind "
+                ~ "TMPDIR, CDPATH or PATH; name the variable literally", w));
+        if (redefinesCommands(raw)) { base = null; dirChanged = true; }
         bool scanSql = false;
         scopedFlow |= hasScopedFlow(raw);
         andChained |= raw.canFind("&&");
