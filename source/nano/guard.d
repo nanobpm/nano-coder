@@ -229,6 +229,26 @@ private struct Resolved
     bool glob;
 }
 
+/// Whether `raw` may change `TMPDIR`: any mention of the name other than a
+/// plain `$TMPDIR` or `${TMPDIR}` read (an assignment, `export`, `unset`,
+/// `read`, `printf -v`, `${TMPDIR:=...}`). Redirects trust `$TMPDIR` to be
+/// the real temp directory, so a rebinding fails closed (issue #420).
+bool rebindsTempDir(string raw)
+{
+    static re = ctRegex!(`\$TMPDIR(?![A-Za-z0-9_])|\$\{TMPDIR\}`);
+    auto rest = replaceAll(raw, re, "");
+    static word = ctRegex!(`(^|[^A-Za-z0-9_])TMPDIR($|[^A-Za-z0-9_])`);
+    return !matchFirst(rest, word).empty;
+}
+
+unittest
+{
+    assert(!rebindsTempDir(`echo hi > "$TMPDIR/x" "${TMPDIR}/y" $TMPDIR_X`));
+    foreach (s; [`TMPDIR=/etc; :`, `export TMPDIR`, `unset TMPDIR`, `: ${TMPDIR:=/etc}`, `read TMPDIR`,
+            `printf -v TMPDIR x`, `env TMPDIR=/ x`, `: ${TMPDIR:-/etc}`])
+        assert(rebindsTempDir(s), s);
+}
+
 /// Result of `resolve`: undeterminable, empty (expands to nothing), or a path.
 private enum Res { err, none, some }
 
@@ -261,6 +281,8 @@ struct Guard
     bool[string] sourceReady;
     /// The command line has an `&&`: an assignment may be skipped.
     bool andChained;
+    /// The command line mentions `CDPATH`: a relative `cd` may go anywhere.
+    bool cdPathSet;
 
     void check(string raw, const Simple[] commands)
     {
@@ -279,9 +301,13 @@ struct Guard
         if (evaluatesRuntimeCode(raw))
             throw new Blocked("arithmetic here may evaluate a variable written at run time (`printf -v`, `read`, "
                 ~ "`mapfile`, a substituted loop list), which would run any shell code it holds");
+        if (rebindsTempDir(raw))
+            throw new Blocked("it sets or unsets TMPDIR; nano-coder lets writes into $TMPDIR only as the real temp "
+                ~ "directory, so use it as is");
         bool scanSql = false;
         scopedFlow |= hasScopedFlow(raw);
         andChained |= raw.canFind("&&");
+        cdPathSet |= raw.canFind("CDPATH");
         foreach (cmd; commands)
         {
             scope (success) noteAssignments(cmd);
@@ -358,7 +384,18 @@ struct Guard
         if (!cmd.words.length || cmd.words[0].dynamic) return;
         switch (basename(cmd.words[0].text))
         {
-        case "cd", "pushd": changeDir(cmd.words[1 .. $]); break;
+        case "cd": changeDir(cmd.words[1 .. $]); break;
+        case "pushd":
+            // Bare `pushd` swaps with the stack and `pushd +N`/`-N` rotates
+            // it: a directory nano-coder doesn't track.
+            if (cmd.words.length == 1 || cmd.words[1 .. $].any!(w => w.text.length > 1
+                    && (w.text[0] == '+' || (w.text[0] == '-' && w.text[1] >= '0' && w.text[1] <= '9'))))
+            {
+                base = null;
+                dirChanged = true;
+            }
+            else changeDir(cmd.words[1 .. $]);
+            break;
         case "popd": base = null; dirChanged = true; break;
         default: break;
         }
@@ -372,6 +409,11 @@ struct Guard
         string next;
         if (ti < 0) next = home;
         else if (args[ti].text == "-") next = null;
+        // With `CDPATH` set (here or inherited), a relative `cd` may land
+        // under any of its entries rather than the current directory.
+        else if (!args[ti].text.isAbsolute && !args[ti].text.startsWith("~") && !args[ti].text.startsWith("./")
+                && !args[ti].text.startsWith("../") && args[ti].text != "." && args[ti].text != ".."
+                && (cdPathSet || envGet("CDPATH").length)) next = null;
         else next = resolveDir(args[ti]);
         base = (scopedFlow || (next !is null && !isDir(next))) ? null : next;
         dirChanged = true;
@@ -644,13 +686,25 @@ struct Guard
     /// the temp directory (lexically and after resolving symlinks).
     bool insideWritableRoot(string dir)
     {
-        auto roots = [cwd, tempRoot()];
+        // `$TMPDIR` as spelled (what `$TMPDIR/x` expands to) and canonical.
+        auto roots = [cwd, tempRoot(), envGet("TMPDIR")];
         if (auto g = gitRoot(cwd)) roots ~= g;
-        foreach (r; roots.dup) roots ~= resolveSymlinks(r);
-        // `resolveSymlinks` sees the unnormalised path, so `link/..` climbs
-        // from where the link points, as the kernel does.
-        foreach (p; [normalize(dir), resolveSymlinks(dir)])
-            if (!roots.any!(r => r.length && !samePath(r, "/") && startsWithPath(p, r))) return false;
+        foreach (r; roots.dup) if (r.length) roots ~= resolveSymlinks(r);
+        bool inside(string p) { return roots.any!(r => r.length && !samePath(r, "/") && startsWithPath(p, r)); }
+        // Every symlink on the way is followed, dangling ones and the last
+        // component included, and `link/..` climbs from where the link
+        // points, as the kernel does. A link inside a root must also point
+        // inside one, even when `..` would climb back (issue #420); links
+        // above the roots (macOS `/var` -> `/private/var`) are the roots'
+        // own spelling.
+        if (!dir.isAbsolute) return false;
+        bool linkEscapes;
+        auto real_ = resolveFully(dir, (string link, string target) {
+            if (inside(link) && !inside(target)) linkEscapes = true;
+        });
+        if (real_ is null || linkEscapes) return false;
+        foreach (p; [normalize(dir), real_])
+            if (!inside(p)) return false;
         return true;
     }
 
@@ -659,7 +713,11 @@ struct Guard
     {
         auto t = envGet("TMPDIR");
         while (t.length > 1 && t.endsWith("/")) t = t[0 .. $ - 1];
-        return t.length && t.isAbsolute ? t : "/tmp";
+        if (!t.length || !t.isAbsolute) t = "/tmp";
+        // The canonical directory, read at check time, so a link swapped
+        // in later or a `..` in the variable can't widen the root.
+        auto real_ = canonicalize(t);
+        return real_ is null ? t : real_;
     }
 
     /// The directory a command substitution prints, when nano-coder knows

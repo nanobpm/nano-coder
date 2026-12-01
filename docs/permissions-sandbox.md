@@ -55,7 +55,12 @@ The same rules apply wherever a command appears:
   loop variable bound to relative words (`for f in *.d`), to a place inside the working directory,
   its git checkout or `$TMPDIR`: a relative path, `$PWD/...`, `$TMPDIR/...`, `$(pwd)/...`,
   `$(git rev-parse --show-toplevel)/...`, `$(mktemp)` (also through a variable,
-  `t=$(mktemp -d); ... > "$t/x"`), or `"$f.out"`. `cd` commands before the redirect are followed.
+  `t=$(mktemp -d); ... > "$t/x"`), or `"$f.out"`. `cd` and `pushd` commands before the redirect
+  are followed; when the directory can't be known (a `cd` in a subshell, after `||` or `&`, to a
+  computed path, `pushd +N`, `popd`, or a relative `cd` with `CDPATH` set) a relative redirect is
+  blocked. Every symlink on the path is followed, including a dangling one, and a symlink inside
+  the workspace that points outside it blocks the write even if `..` climbs back. `$TMPDIR` is
+  the real temp directory at check time: a command that sets, exports or unsets `TMPDIR` is blocked.
   Anything else, like `> "$name"` or `> "$TMPDIR/$(date).log"`, is blocked. A loop
   variable reassigned anywhere in the command (`f=...`, `read f`) no longer counts as relative.
 - **Parameter expansion.** A `$(...)` inside `${...}` (`${x:-$(cmd)}`) is checked like any other.

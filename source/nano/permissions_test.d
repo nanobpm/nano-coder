@@ -2406,3 +2406,46 @@ unittest // #420 review: every guard bypass the reviewer found stays closed
         ok(c);
 }
 
+
+unittest // #420 review: cd scoping, symlink escapes and $TMPDIR overrides never let a write leave the roots
+{
+    import std.file : symlink;
+    auto root = buildPath(tempDir, format("nano-420b-%s", thisProcessID));
+    mkdirRecurse(buildPath(root, "sub"));
+    mkdirRecurse(buildPath(root, "etc"));
+    scope (exit) rmdirRecurse(root);
+    // A symlinked directory pointing outside, a dangling link to an outside
+    // path, and a dangling link whose target directory does not exist yet.
+    symlink("/etc", buildPath(root, "etcdir"));
+    symlink("/etc/nano-420-new", buildPath(root, "dangling"));
+    symlink("/nano-420-nowhere/deeper", buildPath(root, "dangdir"));
+    symlink(buildPath(root, "sub"), buildPath(root, "inlink"));
+    string run(string c) { return Policy.init.checkIn("bash", cmdArgs(c), root); }
+    void ok(string c) { auto e = run(c); assert(e is null, c ~ ": " ~ e); }
+    void no(string c) { assert(run(c) !is null, "expected blocked: " ~ c); }
+
+    // (1) cd/pushd move later relative redirects; an undeterminable cwd denies.
+    foreach (c; [`cd /etc && echo hi > passwd`, `cd /etc; echo hi > x`, `pushd /etc; echo hi > x`,
+            `cd sub; cd /etc; echo hi > x`, `builtin cd /etc; echo hi > x`, `command cd /etc; echo hi > x`,
+            `cd "$X"; echo hi > x`, `pushd +1; echo hi > x`, `pushd; echo hi > x`, `popd; echo hi > x`,
+            `CDPATH=/ cd etc; echo hi > x`, `CDPATH=/; cd etc; echo hi > x`, `export CDPATH=/; cd etc; echo hi > x`,
+            `(cd /etc); cd sub || true; echo hi > x`, `cd sub & echo hi > ../../../../../x`])
+        no(c);
+    ok(`cd sub && echo hi > out.txt`);
+    ok(`cd sub; cd ..; echo hi > out.txt`);
+    ok(`cd etc; echo hi > x`);
+    ok(`cd ./etc; echo hi > x`);
+    // (2) Symlinks are followed per component, dangling ones included.
+    foreach (c; [`echo hi > etcdir/x`, `echo hi > dangling`, `echo hi > dangdir/f`, `echo hi > etcdir/../tmp/x`,
+            `cd sub && echo hi > ../dangling`])
+        no(c);
+    ok(`echo hi > inlink/x`);
+    // (3) $TMPDIR is the real temp dir; overriding or unsetting it denies.
+    foreach (c; [`TMPDIR=/etc; echo hi > "$TMPDIR/x"`, `TMPDIR=/etc echo hi > "$TMPDIR/x"`,
+            `export TMPDIR=/etc; echo hi > "$TMPDIR/x"`, `unset TMPDIR; echo hi > "$TMPDIR/x"`,
+            `: "${TMPDIR:=/etc}"; echo hi > "$TMPDIR/x"`, `declare TMPDIR=/etc; echo hi > "$TMPDIR/x"`,
+            `read TMPDIR; echo hi > "$TMPDIR/x"`, `printf -v TMPDIR /etc; echo hi > "$TMPDIR/x"`])
+        no(c);
+    ok(`echo hi > "$TMPDIR/x"`);
+    ok(`echo hi > "${TMPDIR}/x"`);
+}
