@@ -7,7 +7,7 @@ module nano.guard;
 
 @safe:
 
-import std.algorithm : canFind, any, startsWith, endsWith, all, count;
+import std.algorithm : canFind, any, startsWith, endsWith, all, count, splitter;
 import std.array : join;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex, replaceAll;
@@ -435,6 +435,17 @@ struct Guard
             ~ "inside the workspace or $TMPDIR; write to a path under the working directory or $TMPDIR", rendered,
             target.text);
         auto cut = t.indexOf(unresolvedMark);
+        if (cut < 0)
+        {
+            // A default expansion (`${UNSET:-out.txt}`) reports unknown yet
+            // leaves no unresolved part: the literal default is the target.
+            deviceWriteNamed(t, rendered);
+            return;
+        }
+        // A `..` after the unresolved part could climb out of the place the
+        // resolved prefix names (`$TMPDIR/$(date)/../../etc/profile`).
+        if (t[cut .. $].splitter('/').canFind(".."))
+            throw new Blocked(outside);
         auto prefix = expandHome(t[0 .. cut]);
         if (prefix is null) throw new Blocked(outside);
         string dir;

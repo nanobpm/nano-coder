@@ -2275,4 +2275,11 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
     assert(no(`echo hi > "$(mktemp -p /dev)"`).canFind("inside the workspace"));
     assert(no(`for f in /dev/sd*; do echo hi > "$f"; done`).canFind("`echo hi > $f`"));
     assert(no(`echo hi > /dev/sda`).canFind("device"));
+    // A `..` after the computed part can climb out of the placed prefix.
+    assert(no(`echo hi > "$TMPDIR/$(date)/../../../etc/profile"`).canFind("inside the workspace"));
+    assert(no(`for f in *.d; do echo hi > "$f/../../../.bashrc"; done`).canFind("inside the workspace"));
+    // A default expansion of an unset variable is a literal target, not a crash.
+    ok(`echo hi > "${UNSET_NANO_420:-out.txt}"`);
+    ok(`echo hi > "${UNSET_NANO_420:=out.txt}"`);
+    assert(no(`echo hi > "${UNSET_NANO_420:-/dev/sda}"`).canFind("device"));
 }
