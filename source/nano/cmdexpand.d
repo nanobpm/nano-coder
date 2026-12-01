@@ -1038,7 +1038,9 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
             // A declared name computed at run time could be any variable,
             // `PATH` included.
             auto eq = w.text.indexOf('=');
-            if (w.dynamic && !w.text.startsWith("-") && w.text[0 .. eq < 0 ? $ : eq].canFind('$'))
+            // A globbed word can expand to `PATH=...` from a file name.
+            if (!w.text.startsWith("-") && ((w.dynamic && w.text[0 .. eq < 0 ? $ : eq].canFind('$'))
+                    || (w.glob && !isAssignment(w.text))))
                 throw new Blocked(fail(format("declares a variable whose name `%s` is computed at run time; rewrite "
                     ~ "it as explicit commands", w.text)));
             if (!isAssignment(w.text)) continue;
@@ -1539,7 +1541,9 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
             // An assignment-only command keeps its static binding for the
             // guard's dataflow; a dynamic/glob value is dropped (the name is
             // marked assigned-at-run-time instead).
-            push(words.all!(w => !w.dynamic && !w.glob) ? 0 : i);
+            // `NAME=$(...)` is kept too, so the guard sees in order where a
+            // known substitution's value becomes available (issue #420).
+            push(words.all!(w => (!w.dynamic && !w.glob) || isSubstitutionAssignment(w)) ? 0 : i);
             return;
         }
         auto text = words[i].text;
@@ -1881,6 +1885,39 @@ bool[string] relativeLoopVars(const Simple[] commands)
     // declaration, in a loop body or not) no longer holds a header value.
     foreach (name, _; writtenVars(commands, 0)) relative.remove(name);
     return relative;
+}
+
+/// Whether `w` is `NAME=$(...)`: one command substitution and nothing else.
+bool isSubstitutionAssignment(const Word w)
+{
+    if (!isAssignment(w.text) || w.glob || w.substitutions.length != 1) return false;
+    auto eq = w.text.indexOf('=');
+    return eq > 0 && w.text[eq - 1] != '+' && w.text[eq + 1 .. $] == "$(...)";
+}
+
+/// Variables `commands` write other than by a plain `NAME=value` word:
+/// `read`/`printf -v`/`mapfile` destinations, declarations and assigning
+/// expansions, in nested scripts too. A value recorded from an assignment
+/// cannot be trusted for these (issue #420).
+bool[string] otherWrittenVars(const Simple[] commands, size_t depth = 0)
+{
+    bool[string] out_;
+    foreach (cmd; commands)
+    {
+        auto offset = loopCommandOffset(cmd.words);
+        auto words = cmd.words[offset .. $];
+        // Leading `NAME=value` words are what `assignments` records.
+        size_t lead = 0;
+        while (lead < words.length && isAssignment(words[lead].text) && !words[lead].assigns) ++lead;
+        words = words[lead .. $];
+        if (!(words.length && isLoopKeyword(words[0]) && (words[0].text == "for" || words[0].text == "select")))
+            collectLoopBodyWrites(words, out_);
+        if (depth < maxExpandDepth)
+            foreach (script; nestedScripts(cmd))
+                foreach (inner; parseNested(script, depth).toOption)
+                    foreach (name, _; writtenVars(inner, depth + 1)) out_[name] = true;
+    }
+    return out_;
 }
 
 /// Every variable `commands` write outside a `for`/`select` header:

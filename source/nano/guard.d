@@ -102,6 +102,22 @@ string currentBranch(string dir)
     catch (Exception) return null; // git missing or not a repository: no branch
 }
 
+/// Whether `raw` runs anything conditionally, in the background or in a
+/// subshell, where a `cd` may not take effect for the next command.
+/// Deliberately coarse (quoted text counts too): it only ever fails closed.
+bool hasScopedFlow(string raw)
+{
+    static re = ctRegex!(`\|\||(^|[^|])\|($|[^|])|(^|[^&>])&($|[^&>])|(^|[^$<>])\(|(^|[\s;&|(])(if|elif|else|while|until|case|for|select|function)($|[\s;])`);
+    return !matchFirst(raw, re).empty;
+}
+
+unittest
+{
+    assert(!hasScopedFlow("cd sub && echo hi > out; cd ..; echo $(pwd) 2>&1 >/dev/null &> x"));
+    foreach (s; ["(cd x)", "cd x || true", "cd x | cat", "cd x &", "if cd x; then :; fi", "while :; do cd x; done"])
+        assert(hasScopedFlow(s), s);
+}
+
 /// A resolved path operand.
 private struct Resolved
 {
@@ -132,16 +148,29 @@ struct Guard
     /// Set once a `cd`/`pushd`/`popd` ran: a variable assigned `$(pwd)` may
     /// then hold another directory than the current one.
     bool dirChanged;
+    /// The command line runs commands conditionally or in subshells (`||`,
+    /// `|`, `&`, `( )`, `if`/`while`/...): a `cd` then cannot be followed in
+    /// order, so it makes the directory unknown.
+    bool scopedFlow;
+    /// Variables whose `NAME=$(...)` assignment has already been checked in
+    /// order: only these may use the substitution's known value.
+    bool[string] sourceReady;
+    /// The command line has an `&&`: an assignment may be skipped.
+    bool andChained;
 
     void check(string raw, const Simple[] commands)
     {
         if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb");
         bool scanSql = false;
+        scopedFlow |= hasScopedFlow(raw);
+        andChained |= raw.canFind("&&");
         foreach (cmd; commands)
         {
+            scope (success) noteAssignments(cmd);
             foreach (r; cmd.redirects)
                 if (isWriteRedirect(r.op)) redirectWrite(r.target, redirectText(cmd, r));
-            if (!cmd.words.length) continue;
+            if (!cmd.words.length || (cmd.words.all!(w => isAssignment(w.text))
+                && cmd.words.any!(w => isSubstitutionAssignment(w)))) continue;
             auto first = cmd.words[0];
             if (first.dynamic && !first.glob)
             {
@@ -189,6 +218,21 @@ struct Guard
         }
     }
 
+    /// Record the `NAME=$(...)` assignments `cmd` makes (see `sourceReady`).
+    /// Under `scopedFlow`, or after an `&&`, the assignment may run in a
+    /// subshell or not at all, so none is recorded.
+    void noteAssignments(const Simple cmd)
+    {
+        if (scopedFlow || andChained) return;
+        foreach (w; cmd.words)
+        {
+            if (!isAssignment(w.text)) break;
+            auto name = w.text[0 .. w.text.indexOf('=')];
+            while (name.endsWith("+")) name = name[0 .. $ - 1];
+            sourceReady[name] = true;
+        }
+    }
+
     /// Follow a `cd`/`pushd`/`popd` in `cmd`, so later relative paths and
     /// `$(pwd)` resolve where the shell will be.
     void trackDirectory(const Simple cmd)
@@ -211,7 +255,7 @@ struct Guard
         if (ti < 0) next = home;
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
-        base = (next !is null && !isDir(next)) ? null : next;
+        base = (scopedFlow || (next !is null && !isDir(next))) ? null : next;
         dirChanged = true;
     }
 
@@ -724,7 +768,7 @@ struct Guard
             if (auto a = name in assigned)
             {
                 if (a.known) { value = a.value; have = true; }
-                else if (useSources && a.source.length && substitutionValue(a.source).length
+                else if (useSources && a.source.length && (name in sourceReady) && substitutionValue(a.source).length
                     && (!dirChanged || a.source.strip.startsWith("mktemp")))
                 {
                     value = substitutionValue(a.source);

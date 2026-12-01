@@ -560,14 +560,22 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
+            // A name `read`/`printf -v`/... also writes may not hold its
+            // substitution's value when used.
+            foreach (name, _; otherWrittenVars(e.guardSource))
+                if (auto a = name in assigned)
+                    if (a.source.length) *a = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0,
                 relativeLoopVars(e.guardSource));
             // Every write redirect is checked before an allow rule can approve
             // the line, following `cd`s in order (`cd /dev && echo > "$(pwd)/sda"`),
             // on a copy so the full check below starts from the working directory.
+            guard.scopedFlow = hasScopedFlow(command);
+            guard.andChained = command.canFind("&&");
             auto preflight = guard;
             foreach (cmd; commands)
             {
+                scope (success) preflight.noteAssignments(cmd);
                 foreach (r; cmd.redirects)
                     if (isWriteRedirect(r.op)) preflight.redirectWrite(r.target, redirectText(cmd, r));
                 preflight.trackDirectory(cmd);

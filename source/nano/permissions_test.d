@@ -1660,6 +1660,9 @@ unittest // unverifiable_loops_fail_closed_on_rules_bindings_and_builtins
     // a glob list so the loop cannot be unrolled (a literal list would be
     // unrolled and judged as the explicit commands, which are allowed).
     allowed("for f in *; do export MARKER=1; touch \"$f\"; done");
+    // A globbed declaration argument can expand to `PATH=evil` from a file name.
+    foreach (decl; ["export", "declare", "local", "readonly", "typeset"])
+        assert(blocked("for f in *; do " ~ decl ~ " *; grep x input; done").canFind("computed at run time"), decl);
     allowed("for f in *; do env MARKER=1 touch \"$f\"; done");
 }
 
@@ -2311,4 +2314,22 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
     ok(`echo hi > "${UNSET_NANO_420:-out.txt}"`);
     ok(`echo hi > "${UNSET_NANO_420:=out.txt}"`);
     assert(no(`echo hi > "${UNSET_NANO_420:-/dev/sda}"`).canFind("device"));
+    // A `cd` in a subshell, a pipeline, a background job or behind a
+    // condition doesn't move the next command: the directory is unknown.
+    foreach (scoped; ["(cd " ~ root ~ ")", "cd " ~ root ~ " | cat", "cd " ~ root ~ " &", "false || cd " ~ root,
+            "if false; then cd " ~ root ~ "; fi"])
+    {
+        auto line = "cd /dev; " ~ scoped ~ `; echo hi > "$(pwd)/sda"`;
+        e = run(Policy.init, line);
+        assert(e !is null, "expected blocked: " ~ line);
+        line = "cd /dev; " ~ scoped ~ `; echo hi > sda`;
+        assert(run(Policy.init, line) !is null, "expected blocked: " ~ line);
+    }
+    // A substitution's value is trusted only after its assignment ran, and
+    // never for a name something else also writes.
+    foreach (line; [`read t <<< /dev; echo hi > "$t/sda"; t=$(pwd)`, `echo hi > "${t:-/dev}/sda"; t=$(pwd)`,
+            `(t=$(pwd)); echo hi > "${t:-/dev}/sda"`, `false && t=$(pwd); echo hi > "${t:-/dev}/sda"`,
+            `t=$(pwd); read t <<< /dev; echo hi > "$t/sda"`, `t=$(pwd); printf -v t /dev; echo hi > "$t/sda"`])
+        assert(run(Policy.init, line) !is null, "expected blocked: " ~ line);
+    ok(`t=$(pwd); echo hi > "$t/out.txt"`);
 }
