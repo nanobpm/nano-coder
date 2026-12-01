@@ -2462,6 +2462,8 @@ unittest // #420 review: cd scoping, symlink escapes and $TMPDIR overrides never
             `t=TMP; read ${t}DIR; echo x > "$TMPDIR/passwd"`,
             `t=TMP; unset ${t}DIR; echo x > "$TMPDIR/passwd"`,
             `t=TMP; builtin export ${t}DIR=/etc; echo x > "$TMPDIR/passwd"`,
+            `t=TMP; command -p export ${t}DIR=/etc; echo x > "$TMPDIR/passwd"`,
+            `n=TMPDIR; command -p -- printf -v "$n" /etc; echo x > "$TMPDIR/passwd"`,
             `c=CD; export ${c}PATH=$HOME; cd .ssh; echo k >> authorized_keys`,
             `c=CD; declare ${c}PATH=$HOME; cd .ssh; echo k >> authorized_keys`])
         no(c);

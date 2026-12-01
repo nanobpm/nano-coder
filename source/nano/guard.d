@@ -246,7 +246,13 @@ string computedNameWrite(const Simple[] commands)
         auto ws = cmd.words;
         size_t i = 0;
         while (i < ws.length && isAssignment(ws[i].text)) ++i;
-        while (i < ws.length && !ws[i].dynamic && ["builtin", "command"].canFind(ws[i].text)) ++i;
+        // Skip `builtin`/`command` and their option words (`command -p`, `--`),
+        // so the wrapped builtin is still the one checked.
+        while (i < ws.length && !ws[i].dynamic && ["builtin", "command"].canFind(ws[i].text))
+        {
+            ++i;
+            while (i < ws.length && !ws[i].dynamic && ws[i].text.startsWith("-")) ++i;
+        }
         if (i >= ws.length) continue;
         auto args = ws[i + 1 .. $];
         switch (ws[i].dynamic ? "" : basename(ws[i].text))
