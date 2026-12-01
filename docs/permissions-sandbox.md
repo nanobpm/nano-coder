@@ -37,47 +37,14 @@ wins. An allow rule approves a shell command only when *every* command in it mat
 that cannot be parsed, or a script computed at run time (`bash -c "$CMD"`,
 `eval "$(curl ...)"`), is blocked.
 
-The same rules apply wherever a command appears:
-
-- **Command substitutions.** `$(...)` is allowed when every command inside it would be allowed on
-  its own. Its output is an opaque value. As the program, only a quoted lookup is allowed
-  (`"$(which NAME)"`, `"$(command -v NAME)"`, `"$(type -P NAME)"`, `"$(rustup which NAME)"`, as in
-  `"$(rustup which rustfmt)" --check src/main.rs`); the command is then checked as `NAME`, by the
-  built-in guards and your rules alike. Any other computed program is blocked.
-- **Loops.** A `for`/`while`/`until`/`select` body may run any command that would be allowed at
-  top level, including writes (`for f in *.d; do sed -i s/x/y/ "$f"; done`). Interpreters, `eval`,
-  programs taken from a variable (`$c`) and assignments to `PATH`-like variables stay blocked inside a loop, as does a
-  write redirect on the whole loop (`done > out`).
-- **Redirects.** A write redirect may only land inside the working directory, its git checkout,
-  `$TMPDIR` or on a pseudo-device (`/dev/null`, `/dev/stderr`, `/dev/fd/N`), judged after `~`,
-  `..` and symlinks are resolved (a workspace symlink to `~/.bashrc` counts as `~/.bashrc`). A
-  target computed at run time is allowed only when nano-coder can resolve all of it, apart from a
-  loop variable bound to relative words (`for f in *.d`), to a place inside the working directory,
-  its git checkout or `$TMPDIR`: a relative path, `$PWD/...`, `$TMPDIR/...`, `$(pwd)/...`,
-  `$(git rev-parse --show-toplevel)/...`, `$(mktemp)` (also through a variable,
-  `t=$(mktemp -d); ... > "$t/x"`), or `"$f.out"`. `cd` and `pushd` commands before the redirect
-  are followed; when the directory can't be known (a `cd` in a subshell, after `||` or `&`, to a
-  computed path, `pushd +N`, `popd`, or a relative `cd` with `CDPATH` set) a relative redirect is
-  blocked. Every symlink on the path is followed, including a dangling one, and a symlink inside
-  the workspace that points outside it blocks the write even if `..` climbs back. `$TMPDIR` is
-  the real temp directory at check time: a command that sets, exports or unsets `TMPDIR` is blocked,
-  as is any variable write whose name is computed at run time (`export ${t}DIR=...`,
-  `printf -v "$n"`, `unset $v`, `declare -n r=$v`), which could rebind `TMPDIR` or `CDPATH`.
-  `alias`, `enable` and `shopt` can hide a `cd`, so after them the directory is unknown, as it is
-  after a function that redefines `cd`. Without the OS sandbox only redirects are confined: a
-  write made by the command itself (`tee`, `cp`, `sed -i`, `>(...)`) is not checked against these roots.
-  Anything else, like `> "$name"` or `> "$TMPDIR/$(date).log"`, is blocked. A loop
-  variable reassigned anywhere in the command (`f=...`, `read f`) no longer counts as relative.
-- **Parameter expansion.** A `$(...)` inside `${...}` (`${x:-$(cmd)}`) is checked like any other.
-  An indirect `${!x}` is a value known only at run time, so it can't be the program or a redirect
-  target. `${x@P}` and variables holding shell code (`x='$(cmd)'`) are blocked: arithmetic and
-  prompt expansion would run that code.
-- **Deny rules** match the command as it runs: `/usr/bin/git push`, `\git push`, `x=git; $x push`
-  and `"$(which git)" push` all meet `Bash(git push:*)`. A command a deny rule names that has a
-  word known only at run time (`git "$p" origin`) is blocked, since the rule may match it.
-
-When something is blocked, the message names the exact sub-command (`echo hi > $name`), so the
-agent can rewrite only that part.
+**Loops** (`for`, `while`, `until`, `select`) run without asking only when every command in them is
+read-only. A write redirect inside a loop, or on the whole loop (`done > out`), is allowed only when
+its target is a literal absolute path that, with every symlink followed, lands inside the working
+directory or the temp dir: `for f in *.log; do grep -c ERR "$f" >> /path/to/project/counts.txt;
+done`. Any other target is blocked: a relative path, a variable (`"$f"`, `$TMPDIR/x`), `~`, a glob
+or brace pattern, or a command substitution. The line is also blocked if it contains a
+`cd`/`pushd`/`popd`, a subshell or any `$(...)`, and so is a loop with a write redirect inside a
+nested script (`bash -c '...'`).
 
 **Built-in guards** (`builtin_rules = true`) block:
 

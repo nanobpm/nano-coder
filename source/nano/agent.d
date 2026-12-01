@@ -5342,10 +5342,9 @@ unittest
     assert(mock.seen.length == 4 && mock.seen[1][$ - 1].content.canFind("more"));
 }
 
-// Rust #171: a shell loop never prompts. A body that is allowed command by
-// command runs (issue #420), a denied one is blocked, plan mode rejects a
-// writing loop, and a literal-list loop whose unrolled commands are allowed
-// just runs. Each run is
+// Rust #171: an unverifiable shell loop never prompts. Without the OS sandbox
+// it is blocked (interactive or not), it is rejected in plan mode, and a
+// literal-list loop whose unrolled commands are allowed just runs. Each run is
 // interactive with no answerer, so a raised question would hang the test.
 // rust: agent.rs::an_unverifiable_loop_is_blocked_without_asking_when_unsandboxed
 // rust: agent.rs::an_unverifiable_loop_in_plan_mode_is_rejected_without_prompting
@@ -5369,17 +5368,12 @@ unittest
         return mock.seen[1][$ - 1].content;
     }
     import std.algorithm : canFind;
-    // Issue #420: a writing loop body is judged like the same command at
-    // top level, so it runs without a question; plan mode still rejects it.
-    auto text = runCall(loop, true);
+    auto text = runCall(loop);
+    assert(text.canFind("Blocked by nano-coder permissions") && text.canFind("not a known read-only command"), text);
+    assert(!ran.length);
+    text = runCall(loop, true);
     assert(text.canFind("plan mode") || text.canFind("read-only"), text);
     assert(!ran.length);
-    assert(runCall(loop) == "ok");
-    assert(ran.length == 1);
-    // A loop whose body is denied on its own is blocked without asking.
-    text = runCall(`{"command":"for f in $(ls); do rm -rf \"$f\"; done"}`);
-    assert(text.canFind("Blocked by nano-coder permissions") && text.canFind("loop variable"), text);
-    assert(ran.length == 1);
     assert(runCall(`{"command":"for f in a.txt b.txt; do wc -l \"$f\"; done"}`) == "ok");
 }
 

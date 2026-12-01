@@ -12,7 +12,6 @@ import std.algorithm : startsWith;
 import std.array : join;
 import std.string : split;
 
-
 /// `Path::components`, as strings (`"/"` for the root).
 string[] components(string path) pure nothrow
 {

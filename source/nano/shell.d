@@ -52,21 +52,6 @@ struct Word
     /// `[start, end)` byte spans of every bare `$name` expansion, so the real
     /// parameter name survives quote flattening (`"$d"etc` expands `$d`).
     immutable(size_t[2])[] expansionSpans;
-    /// Source text of each command substitution (`$(...)` or backticks), in
-    /// the order their `$(...)` placeholders appear in `text`, so the guard
-    /// can recognise one whose output is a known directory (`mktemp`,
-    /// `git rev-parse --show-toplevel`, `pwd`).
-    immutable(string)[] substitutions;
-}
-
-/// Whether `w`'s only expansions are command substitutions: no parameter or
-/// arithmetic expansion is left once every `$(...)` placeholder is removed.
-bool onlySubstitutions(const Word w) pure
-{
-    import std.array : replace;
-    if (!w.dynamic || !w.substitutions.length) return false;
-    auto rest = w.text.replace("$(...)", "");
-    return !rest.canFind('$') && !rest.canFind('`');
 }
 
 struct Redirect
@@ -91,9 +76,6 @@ struct Simple
     Heredoc[] heredocs;
     /// Lifted out of a loop header or loop condition's command substitution.
     bool loopHeaderSub;
-    /// A loop command inside a nested script that could not be verified as
-    /// read-only: deny rules treat its run-time words as any value (#420).
-    bool loopUnverified;
 }
 
 private bool isAlpha(dchar c) pure nothrow { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -682,19 +664,16 @@ private struct Parser
     }
 
     /// Parse a `$(...)` body (the opening `$(` already consumed) as commands.
-    string substitution() pure
+    void substitution() pure
     {
         if (depth >= maxDepth) throw new ShellParseError("command nests too deeply to inspect");
         auto inner = Parser(chars, pos, depth + 1);
-        immutable start = pos;
         scope (exit) pos = inner.pos;
         inner.script(true);
         out_ ~= inner.out_;
-        auto end = inner.pos > start ? inner.pos - 1 : start;
-        return chars[start .. end].to!string;
     }
 
-    string backtick() pure
+    void backtick() pure
     {
         dchar[] inner;
         for (;;)
@@ -715,7 +694,6 @@ private struct Parser
         }
         // Keep unwinding: the outer parseNested turns this into the error result.
         out_ ~= parseNested(inner.to!string, depth + 1).orThrow!(e => new ShellParseError(e));
-        return inner.to!string;
     }
 
     /// Skip a balanced `${...}` or `$((...))` body, returning its text, while
@@ -778,7 +756,7 @@ private struct Parser
         else if (c == '(')
         {
             ++pos;
-            word.substitutions ~= substitution();
+            substitution();
             word.text ~= "$(...)";
             word.dynamic = true;
             if (!quoted) word.splits = true;
@@ -846,7 +824,7 @@ private struct Parser
             else if (c == '`')
             {
                 ++pos;
-                word.substitutions ~= backtick();
+                backtick();
                 word.expansionDollars ~= word.text.length;
                 word.text ~= "$(...)";
                 word.dynamic = true;
@@ -906,7 +884,7 @@ private struct Parser
                 break;
             case '`':
                 ++pos;
-                word.substitutions ~= backtick();
+                backtick();
                 word.expansionDollars ~= word.text.length;
                 word.text ~= "$(...)";
                 word.dynamic = true;
@@ -956,7 +934,7 @@ private struct Parser
                 break;
             case '`':
                 ++pos;
-                word.substitutions ~= backtick();
+                backtick();
                 word.expansionDollars ~= word.text.length;
                 word.text ~= "$(...)";
                 word.dynamic = true;
@@ -1060,17 +1038,6 @@ unittest // parses_substitutions_as_commands
     assert(words(`echo "$(rm -rf / )" ` ~ "`mkfs /dev/sda`" ~ ` $(( 1 + 2 )) <(dd of=/dev/sda)`) ==
         [["rm", "-rf", "/"], ["mkfs", "/dev/sda"], ["dd", "of=/dev/sda"],
          ["echo", "$(...)", "$(...)", "$(( 1 + 2 ))", "/dev/fd/63"]]);
-}
-
-unittest // a word keeps each command substitution's source (#420)
-{
-    auto p = parse(`"$(rustup which rustfmt)" --check > "$(mktemp -d)/x" `~"`pwd`").unwrap("parses");
-    auto outer = p[$ - 1];
-    assert(outer.words[0].substitutions == ["rustup which rustfmt"]);
-    assert(onlySubstitutions(outer.words[0]));
-    assert(outer.redirects[0].target.substitutions == ["mktemp -d"]);
-    assert(outer.words[$ - 1].substitutions == ["pwd"]);
-    assert(!onlySubstitutions(parse(`"$x$(pwd)"`).unwrap("parses")[$ - 1].words[0]));
 }
 
 // rust: shell.rs::nested_command_substitutions_are_inspected

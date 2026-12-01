@@ -81,7 +81,6 @@ Simple withWords(const Simple s, const(Word)[] words) pure
     r.redirects = s.redirects.dup;
     r.heredocs = s.heredocs.dup;
     r.loopHeaderSub = s.loopHeaderSub;
-    r.loopUnverified = s.loopUnverified;
     return r;
 }
 
@@ -203,6 +202,21 @@ struct Expansion
     /// guard's dataflow is built from; the executable `commands` lose
     /// bindings to the unroll.
     Simple[] guardSource;
+    /// Literal absolute targets of write redirects inside loops. The loop
+    /// passes as verified only if the caller confines each one to the
+    /// workspace or the temp dir (`Policy.checkCommand`, issue #420).
+    string[] loopWrites;
+}
+
+/// Write redirects a loop may make, collected for the caller to confine.
+/// When `permitted` is false (a nested script, which has no caller that
+/// checks them) every write redirect in a loop is refused, as before.
+struct LoopWrites
+{
+    /// Whether a literal absolute target may be collected instead of refused.
+    bool permitted;
+    /// The collected targets, as written.
+    string[] targets;
 }
 
 /// Most iterations a literal word list is unrolled into (issue #164).
@@ -220,6 +234,8 @@ struct ExpandCtx
     size_t budget = maxUnrolledCommands;
     /// Variables of loops that were unrolled away.
     string[] bound;
+    /// Loop write redirects to confine; refused when not `permitted`.
+    LoopWrites writes;
 
     void note(string verdict, const Simple command) pure
     {
@@ -232,8 +248,10 @@ Expansion expandAllChecked(const Simple[] parsed)
 {
     Expansion e;
     ExpandCtx ctx;
+    ctx.writes.permitted = true;
     expandSequenceWith(parsed, 0, e.commands, false, ctx);
     e.unverified = ctx.unverified;
+    e.loopWrites = ctx.writes.targets;
     e.bound = ctx.bound;
     foreach (s; parsed) e.guardSource ~= withWords(s, s.words);
     return e;
@@ -270,72 +288,7 @@ void expandSequence(const Simple[] parsed, size_t depth, ref Simple[] out_)
     // path of its own: an unverifiable loop inside it stays a hard block.
     ExpandCtx ctx;
     expandSequenceWith(parsed, depth, out_, false, ctx);
-    // A writing loop command is judged like the same command at top level
-    // (issue #420); mark a copy so deny rules still treat its run-time
-    // words as able to take any value.
-    foreach (item; ctx.unverified)
-    {
-        auto c = withWords(item.command, item.command.words);
-        c.loopUnverified = true;
-        out_ ~= c;
-    }
-}
-
-/// The program a command substitution in program position looks up, when
-/// that is all it does: `"$(which NAME)"`, `"$(command -v NAME)"`,
-/// `"$(type -P NAME)"` or `"$(rustup which NAME)"`, quoted so the output is
-/// one word. Null otherwise: the printed program (and, unquoted, its
-/// arguments) can't be known, so it isn't checked as anything (issue #420).
-string lookedUpProgram(const Word w) pure
-{
-    if (w.text != "$(...)" || w.splits || w.substitutions.length != 1) return null;
-    Simple[] parsed;
-    foreach (p; parse(w.substitutions[0]).toOption) parsed = p;
-    if (parsed.length != 1 || parsed[0].redirects.length || parsed[0].heredocs.length) return null;
-    auto words = parsed[0].words;
-    if (words.any!(x => x.dynamic || x.glob || x.assigns)) return null;
-    string[] t;
-    foreach (x; words) t ~= x.text;
-    string name;
-    if (t.length == 2 && t[0] == "which") name = t[1];
-    else if (t.length == 3 && t[0] == "command" && t[1] == "-v") name = t[2];
-    else if (t.length == 3 && t[0] == "type" && (t[1] == "-P" || t[1] == "-p")) name = t[2];
-    else if (t.length == 3 && t[0] == "rustup" && t[1] == "which") name = t[2];
-    else return null;
-    if (!name.length || name.startsWith("-") || name.canFind('/') || name.canFind('=')) return null;
-    return name;
-}
-
-/// `s` with a looked-up program word (`"$(which bash)" -c ...`) replaced by
-/// the program's name, so every check (nested scripts, interpreters, blocked
-/// programs, allow and deny rules) sees which program runs (issue #420).
-Simple withLookedUpProgram(const Simple s)
-{
-    auto offset = loopCommandOffset(s.words);
-    size_t i = offset;
-    if (i < s.words.length && isLoopKeyword(s.words[i]) && ["while", "until"].canFind(s.words[i].text))
-        i += 1 + loopCommandOffset(s.words[i + 1 .. $]);
-    while (i < s.words.length && isAssignment(s.words[i].text)) ++i;
-    auto r = withWords(s, s.words);
-    r.loopUnverified = s.loopUnverified;
-    if (i >= s.words.length) return r;
-    auto name = lookedUpProgram(s.words[i]);
-    if (name is null) return r;
-    Word w;
-    w.text = name;
-    r.words[i] = w;
-    return r;
-}
-
-unittest // a looked-up program is checked as the program (#420)
-{
-    import nano.result : unwrap;
-    auto p = parse(`"$(rustup which rustfmt)" --check x; "$(which bash)" -c y; $(which bash) -c z; "$(cat f)" a`)
-        .unwrap("parses");
-    string[] firsts;
-    foreach (s; p)
-        if (s.words.length && s.words[0].text == "$(...)") firsts ~= withLookedUpProgram(s).words[0].text;
-    assert(firsts == ["rustfmt", "bash", "$(...)", "$(...)"], firsts.to!string);
+    if (ctx.unverified.length) throw new Blocked(ctx.unverified[0].reason);
 }
 
 /// Expand a parsed command sequence, classifying shell loops by effect: once
@@ -348,7 +301,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
     size_t index = 0;
     while (index < parsed.length)
     {
-        auto simple = withLookedUpProgram(parsed[index]);
+        auto simple = parsed[index];
         if (simple.loopHeaderSub)
         {
             auto start = index;
@@ -374,7 +327,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             else
                 foreach (cmd; run)
                 {
-                    ctx.note(checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution"), cmd);
+                    ctx.note(checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution", ctx.writes), cmd);
                     expand(cmd, depth, out_);
                 }
             continue;
@@ -389,7 +342,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             if (readonly)
             {
                 auto effective = withWords(simple, simple.words[offset .. $]);
-                ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution"), effective);
+                ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution", ctx.writes), effective);
             }
             expand(simple, depth, out_);
             continue;
@@ -409,12 +362,14 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 // keeps every hard block and yields the fallback expansion.
                 auto region = parsed[index - 1 .. end + 1];
                 ExpandCtx scratch;
+                scratch.writes.permitted = ctx.writes.permitted;
                 scratch.unroll = false;
                 scratch.budget = 0;
                 Simple[] scratchOut;
                 expandSequenceWith(region, depth, scratchOut, readonly, scratch);
                 // Attempt the unroll even when the loop already classifies
                 // read-only, so the caller's deny scan sees the values.
+                ctx.writes.targets ~= scratch.writes.targets;
                 Simple[] unrolled;
                 if (unrollLiteralLoop(region, offset, ctx.budget, parsed[0 .. index - 1], unrolled))
                 {
@@ -425,7 +380,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                     // the explicit equivalents the caller judges).
                     foreach (cmd; unrolled)
                     {
-                        checkReadonlyLoopCommand(cmd, "for", "body");
+                        checkReadonlyLoopCommand(cmd, "for", "body", ctx.writes);
                         expand(cmd, depth, out_);
                     }
                 }
@@ -443,10 +398,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         {
             auto kind = head;
             auto phase = (kind == "while" || kind == "until") ? "condition" : "header";
-            // A condition command's own redirect is judged by the guard like a
-            // top-level one, so long as there is a condition command to carry
-            // it there (`while > out; do` has none).
-            checkLoopSideEffects(simple, kind, phase, phase == "condition" && offset + 1 < simple.words.length);
+            checkLoopSideEffects(simple, kind, phase, ctx.writes);
             if (kind == "for" || kind == "select") validateLoopHeader(simple, offset, kind);
             loops ~= LoopFrame(kind, false);
             if ((kind == "while" || kind == "until") && offset + 1 < simple.words.length)
@@ -454,7 +406,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 auto condWords = simple.words[offset + 1 .. $];
                 auto condOffset = loopCommandOffset(condWords);
                 auto condition = withWords(simple, condWords[condOffset .. $]);
-                ctx.note(checkReadonlyLoopCommand(condition, kind, "condition"), condition);
+                ctx.note(checkReadonlyLoopCommand(condition, kind, "condition", ctx.writes), condition);
                 expand(condition, depth, out_);
             }
             continue;
@@ -462,7 +414,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         auto frame = loops[$ - 1];
         if (closesLoop)
         {
-            checkLoopSideEffects(simple, frame.kind, "closing");
+            checkLoopSideEffects(simple, frame.kind, "closing", ctx.writes);
             if (offset + 1 < simple.words.length)
                 throw new Blocked(format("cannot inspect words after `done` in `%s`; rewrite the loop as explicit commands",
                     commandText(simple)));
@@ -471,7 +423,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         }
         auto phase = frame.inBody ? "body" : "condition";
         auto effective = withWords(simple, simple.words[offset .. $]);
-        ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase), effective);
+        ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase, ctx.writes), effective);
         expand(effective, depth, out_);
     }
     if (loops.length)
@@ -507,7 +459,6 @@ Word copyWord(const Word w) pure
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
     r.expansionSpans = w.expansionSpans;
-    r.substitutions = w.substitutions;
     return r;
 }
 
@@ -900,17 +851,21 @@ void validateLoopHeader(const Simple simple, size_t offset, string kind) pure
             ~ "commands run; rewrite it as explicit commands", kind, commandText(simple), variable.text));
 }
 
-void checkLoopSideEffects(const Simple cmd, string kind, string phase, bool allowWrites = false) pure
+void checkLoopSideEffects(const Simple cmd, string kind, string phase, ref LoopWrites writes) pure
 {
     auto rendered = commandText(cmd);
-    // A body or condition command's writes are judged by the guard like a
-    // top-level command's (issue #420); a header's or `done`'s apply to the
-    // whole loop, which the guard never sees as one command.
     foreach (r; cmd.redirects)
-        if (!allowWrites && isWriteRedirect(r.op) && !isSafeLoopRedirect(r))
-            throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
+    {
+        if (!isWriteRedirect(r.op) || isSafeLoopRedirect(r)) continue;
+        if (writes.permitted && isLiteralAbsoluteTarget(r.target))
+        {
+            writes.targets ~= r.target.text;
+            continue;
+        }
+        throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
                 ~ "loop free of file-writing redirections or rewrite it as explicit commands", kind, phase, rendered,
                 r.op, r.target.text));
+    }
     foreach (h; cmd.heredocs)
     {
         if (h.expand && (h.body.canFind("$(") || h.body.canFind('`')))
@@ -927,6 +882,18 @@ void checkLoopSideEffects(const Simple cmd, string kind, string phase, bool allo
             throw new Blocked(format("cannot allow `%s` loop: %s command `%s` assigns a shell variable via expansion "
                 ~ "`%s`; move that assignment out of the loop or rewrite it as explicit commands", kind, phase,
                 rendered, w.text));
+}
+
+/// Whether a redirect target is a literal absolute path: no expansion of
+/// any kind (variable, substitution, tilde, glob, brace), so it names the
+/// same file whatever ran before it (issue #420).
+bool isLiteralAbsoluteTarget(const Word w) pure
+{
+    import std.algorithm : any;
+    auto t = w.text;
+    return !w.dynamic && !w.glob && !w.assigns && t.startsWith("/")
+        && !t.any!(c => c == '$' || c == '`' || c == '~' || c == '*' || c == '?' || c == '[' || c == '{'
+            || c == '\\' || c < ' ');
 }
 
 bool isSafeLoopRedirect(const Redirect r) pure
@@ -953,9 +920,9 @@ immutable string[] arithTestOps = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 /// reason when the program is static but not a known read-only utility, so the
 /// loop cannot be verified automatically (an interactive session may ask);
 /// null when the command is provably read-only.
-string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
+string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref LoopWrites writes)
 {
-    checkLoopSideEffects(cmd, kind, phase, true);
+    checkLoopSideEffects(cmd, kind, phase, writes);
     auto rendered = commandText(cmd);
     string fail(string what) { return format("cannot allow `%s` loop: %s command `%s` %s", kind, phase, rendered, what); }
     auto unknown = fail("is not a known read-only command; keep the loop body to read-only commands like "
@@ -1035,14 +1002,6 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
         // exactly as a leading one before the unverifiable verdict.
         foreach (w; cmd.words[i + 1 .. $])
         {
-            // A declared name computed at run time could be any variable,
-            // `PATH` included.
-            auto eq = w.text.indexOf('=');
-            // A globbed word can expand to `PATH=...` from a file name.
-            if (!w.text.startsWith("-") && ((w.dynamic && w.text[0 .. eq < 0 ? $ : eq].canFind('$'))
-                    || (w.glob && !isAssignment(w.text))))
-                throw new Blocked(fail(format("declares a variable whose name `%s` is computed at run time; rewrite "
-                    ~ "it as explicit commands", w.text)));
             if (!isAssignment(w.text)) continue;
             checkArithSubscript(w.text);
             checkDangerous(assignmentName(w.text));
@@ -1096,7 +1055,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
     if (programIndex >= cmd.words.length) throw new Blocked(fail("does not name a command to inspect"));
     // A wrapper only selects how the effective command is found: classify the
     // unwrapped remainder recursively (each step consumes at least one word).
-    if (programIndex > i) return checkReadonlyLoopCommand(withWords(cmd, cmd.words[programIndex .. $]), kind, phase);
+    if (programIndex > i) return checkReadonlyLoopCommand(withWords(cmd, cmd.words[programIndex .. $]), kind, phase, writes);
     auto programWord = cmd.words[programIndex];
     if (programWord.dynamic)
         throw new Blocked(fail("runs a command computed at run time; rewrite it as explicit commands"));
@@ -1541,9 +1500,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
             // An assignment-only command keeps its static binding for the
             // guard's dataflow; a dynamic/glob value is dropped (the name is
             // marked assigned-at-run-time instead).
-            // `NAME=$(...)` is kept too, so the guard sees in order where a
-            // known substitution's value becomes available (issue #420).
-            push(words.all!(w => (!w.dynamic && !w.glob) || isSubstitutionAssignment(w)) ? 0 : i);
+            push(words.all!(w => !w.dynamic && !w.glob) ? 0 : i);
             return;
         }
         auto text = words[i].text;
@@ -1736,17 +1693,12 @@ struct Known
 {
     bool known;
     string value;
-    /// When the value is exactly one command substitution (`t=$(mktemp)`),
-    /// its source, so the guard can recognise a known directory (#420).
-    string source;
 }
 
 /// Script texts nested inside `simple` that the shell runs (deliberately
 /// permissive; used only to collect assignments).
-string[] nestedScripts(const Simple simple0)
+string[] nestedScripts(const Simple simple) pure
 {
-    // A looked-up shell (`"$(which bash)" -c ...`) runs its script too.
-    auto simple = withLookedUpProgram(simple0);
     auto words = simple.words;
     string[] scripts;
     foreach (h; simple.heredocs) scripts ~= h.body;
@@ -1850,114 +1802,7 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
         bool append = name.endsWith("+");
         while (name.endsWith("+")) name = name[0 .. $ - 1];
         bool literal = !w.dynamic && !w.glob && !append;
-        bool fromSub = !append && value == "$(...)" && w.substitutions.length == 1;
-        if (name in out_) out_[name] = Known(false, null);
-        else if (literal) out_[name] = Known(true, value);
-        else out_[name] = Known(false, null, fromSub ? w.substitutions[0] : null);
-    }
-}
-
-/// Loop variables every `for`/`select` header binds only to relative literal
-/// words (`for f in *.d src/x`): no expansion, no leading `/` or `~`, no
-/// `..`. A path built from one stays below the directory it is used in
-/// (issue #420).
-bool[string] relativeLoopVars(const Simple[] commands)
-{
-    bool[string] relative, other;
-    foreach (cmd; commands)
-    {
-        auto offset = loopCommandOffset(cmd.words);
-        if (offset + 1 >= cmd.words.length || !isLoopKeyword(cmd.words[offset])) continue;
-        auto head = cmd.words[offset].text;
-        if (head != "for" && head != "select") continue;
-        auto v = cmd.words[offset + 1];
-        if (v.dynamic || v.quoted || !isShellIdentifier(v.text)) continue;
-        // `_` is rebound to the last argument of every simple command.
-        if (v.text == "_") continue;
-        auto rest = cmd.words[offset + 2 .. $];
-        bool ok = rest.length >= 2 && rest[0].text == "in" && !rest[0].quoted;
-        if (ok)
-            foreach (w; rest[1 .. $])
-                if (w.dynamic || w.text.startsWith("/") || w.text.startsWith("~") || w.text.canFind("..")
-                    || w.text.canFind('{'))
-                    ok = false;
-        if (ok) relative[v.text] = true;
-        else other[v.text] = true;
-    }
-    foreach (name, _; other) relative.remove(name);
-    // A name the command line also writes (`f=/dev/sda`, `read f`, a
-    // declaration, in a loop body or not) no longer holds a header value.
-    foreach (name, _; writtenVars(commands, 0)) relative.remove(name);
-    return relative;
-}
-
-/// Whether `w` is `NAME=$(...)`: one command substitution and nothing else.
-bool isSubstitutionAssignment(const Word w)
-{
-    if (!isAssignment(w.text) || w.glob || w.substitutions.length != 1) return false;
-    auto eq = w.text.indexOf('=');
-    return eq > 0 && w.text[eq - 1] != '+' && w.text[eq + 1 .. $] == "$(...)";
-}
-
-/// Variables `commands` write other than by a plain `NAME=value` word:
-/// `read`/`printf -v`/`mapfile` destinations, declarations and assigning
-/// expansions, in nested scripts too. A value recorded from an assignment
-/// cannot be trusted for these (issue #420).
-bool[string] otherWrittenVars(const Simple[] commands, size_t depth = 0)
-{
-    bool[string] out_;
-    foreach (cmd; commands)
-    {
-        auto offset = loopCommandOffset(cmd.words);
-        auto words = cmd.words[offset .. $];
-        // Leading `NAME=value` words are what `assignments` records.
-        size_t lead = 0;
-        while (lead < words.length && isAssignment(words[lead].text) && !words[lead].assigns) ++lead;
-        words = words[lead .. $];
-        if (!(words.length && isLoopKeyword(words[0]) && (words[0].text == "for" || words[0].text == "select")))
-            collectLoopBodyWrites(words, out_);
-        if (depth < maxExpandDepth)
-            foreach (script; nestedScripts(cmd))
-                foreach (inner; parseNested(script, depth).toOption)
-                    foreach (name, _; writtenVars(inner, depth + 1)) out_[name] = true;
-    }
-    return out_;
-}
-
-/// Every variable `commands` write outside a `for`/`select` header:
-/// assignments, declarations, `read`/`printf -v`/`mapfile` destinations and
-/// assigning expansions, in nested scripts too.
-private bool[string] writtenVars(const Simple[] commands, size_t depth)
-{
-    bool[string] out_;
-    foreach (name, _; assignments(commands)) out_[name] = true;
-    foreach (cmd; commands)
-    {
-        auto offset = loopCommandOffset(cmd.words);
-        auto words = cmd.words[offset .. $];
-        // A header binds the loop's own variable; `while`/`until` conditions
-        // are walked by `collectLoopBodyWrites`.
-        if (!(words.length && isLoopKeyword(words[0]) && (words[0].text == "for" || words[0].text == "select")))
-            collectLoopBodyWrites(words, out_);
-        if (depth < maxExpandDepth)
-            foreach (script; nestedScripts(cmd))
-                foreach (inner; parseNested(script, depth).toOption)
-                    foreach (name, _; writtenVars(inner, depth + 1)) out_[name] = true;
-    }
-    return out_;
-}
-
-unittest // relative loop variables (#420)
-{
-    import nano.result : unwrap;
-    auto r = relativeLoopVars(parse(`for f in *.d src/x; do :; done; for g in /etc/*; do :; done; for h in $(ls); do :; done`)
-        .unwrap("parses"));
-    assert(r.keys == ["f"]);
-    foreach (rebind; [`f=/dev/sda`, `read f`, `declare f=/dev/sda`, `printf -v f %s /dev/sda`, `: ${f:=/dev/sda}`,
-            `bash -c 'f=/dev/sda'`])
-    {
-        auto line = `for f in *; do ` ~ rebind ~ `; echo x > "$f"; done`;
-        assert(relativeLoopVars(parse(line).unwrap("parses")).length == 0, line);
+        out_[name] = (name in out_ || !literal) ? Known(false, null) : Known(true, value);
     }
 }
 

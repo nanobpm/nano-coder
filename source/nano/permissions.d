@@ -21,7 +21,7 @@ import nano.safeio : jsonText, jsonPretty;
 import std.json;
 import std.format : format;
 import std.regex : regex, matchFirst, Regex;
-import std.string : strip, indexOf, lastIndexOf, toLower;
+import std.string : strip, indexOf, toLower;
 import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
@@ -501,57 +501,6 @@ struct Policy
         return null;
     }
 
-    /// Apply `denyRules` to each command as it will run: variables replaced
-    /// by their known values and the program named by its basename
-    /// (`/usr/bin/git`, `x=git; $x`). A command with a word whose value is
-    /// unknown is refused when a rule names its program (or the program
-    /// itself is unknown): the rule may match it at run time (issue #420).
-    private void denyResolved(const Rule[] denyRules, const Expansion e, string cwd)
-    {
-        Guard g;
-        g.assigned = assignments(e.guardSource);
-        foreach (name, _; loopBoundVars(e.guardSource)) g.assigned[name] = Known(false, null);
-        foreach (name; e.bound) g.assigned[name] = Known(false, null);
-        foreach (name, _; otherWrittenVars(e.guardSource))
-            if (auto a = name in g.assigned) *a = Known(false, null);
-        g.home = homeDir();
-        g.base = cwd;
-        foreach (cmd; e.commands)
-        {
-            auto words = cmd.words[loopCommandOffset(cmd.words) .. $];
-            while (words.length && isAssignment(words[0].text)) words = words[1 .. $];
-            if (!words.length) continue;
-            string[] parts;
-            bool unknown, programUnknown;
-            foreach (i, w; words)
-            {
-                string t = w.text;
-                if (w.dynamic)
-                {
-                    bool known;
-                    auto v = g.substitute(w.text, known);
-                    if (known) t = v.strip;
-                    else
-                    {
-                        unknown = true;
-                        if (i == 0) programUnknown = true;
-                    }
-                }
-                if (i == 0) t = basename(t);
-                parts ~= t;
-            }
-            auto text = parts.join(" ");
-            auto program = parts[0];
-            foreach (r; denyRules)
-            {
-                if (r.matches(text)) throw new Blocked(format("rule `%s` denies `%s`", r.source, text));
-                if (unknown && (programUnknown || ruleNamesProgram(r, program)))
-                    throw new Blocked(format("rule `%s` may deny `%s` depending on values known only at run time",
-                        r.source, commandText(cmd)));
-            }
-        }
-    }
-
     /// Throws Blocked with the reason a shell command is refused; returns the
     /// reason it can't be verified (an unverifiable loop), or null.
     string checkCommand(string command, string cwd)
@@ -562,6 +511,7 @@ struct Policy
         Expansion e;
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
         catch (Exception ex) throw new Blocked(format("could not inspect this command (%s); simplify it", ex.msg));
+        if (e.loopWrites.length) confineLoopWrites(command, e, cwd);
         auto commands = e.commands;
         foreach (cmd; commands)
         {
@@ -569,7 +519,6 @@ struct Policy
             foreach (r; denyRules)
                 if (r.matches(text)) throw new Blocked(format("rule `%s` denies `%s`", r.source, text));
         }
-        if (denyRules.length) denyResolved(denyRules, e, cwd);
         // An unverified loop command carries run-time arguments: a deny rule
         // that could match it for some value denies the loop (a dynamic or
         // glob word can take any value); an allow rule approves it only when
@@ -586,21 +535,13 @@ struct Policy
                 throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
                     text));
         }
-        // A writing loop inside a nested script (`bash -c 'for ...'`) is
-        // judged the same way.
-        foreach (cmd; commands)
-            if (cmd.loopUnverified)
-            {
-                auto text = commandText(cmd);
-                foreach (r; denyRules)
-                    if (r.matches(text) || runtime(cmd))
-                        throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source,
-                            text));
-            }
-        // A loop command that is not provably read-only is judged like the
-        // same command at top level (issue #420): the deny rules above, then
-        // the guard below over every body command. Nothing is left to ask.
         string ask;
+        foreach (item; e.unverified)
+            if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
+            {
+                ask = item.reason;
+                break;
+            }
         Guard guard;
         if (builtinRules)
         {
@@ -612,26 +553,10 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
-            // A name `read`/`printf -v`/... also writes may not hold its
-            // substitution's value when used.
-            foreach (name, _; otherWrittenVars(e.guardSource))
-                if (auto a = name in assigned)
-                    if (a.source.length) *a = Known(false, null);
-            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0,
-                relativeLoopVars(e.guardSource));
-            // Every write redirect is checked before an allow rule can approve
-            // the line, following `cd`s in order (`cd /dev && echo > "$(pwd)/sda"`),
-            // on a copy so the full check below starts from the working directory.
-            guard.scopedFlow = hasScopedFlow(command);
-            guard.andChained = command.canFind("&&");
-            auto preflight = guard;
+            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0);
             foreach (cmd; commands)
-            {
-                scope (success) preflight.noteAssignments(cmd);
                 foreach (r; cmd.redirects)
-                    if (isWriteRedirect(r.op)) preflight.redirectWrite(r.target, redirectText(cmd, r));
-                preflight.trackDirectory(cmd);
-            }
+                    if (isWriteRedirect(r.op)) guard.deviceWrite(r.target.text);
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);
@@ -652,17 +577,40 @@ struct Policy
     }
 }
 
-/// Whether `Bash` rule `r` could match a command run as `program`: its
-/// pattern's first word, as a glob, matches the program's name.
-bool ruleNamesProgram(const Rule r, string program)
+/// Refuse a loop's write redirect unless its literal absolute target,
+/// with every symlink followed (dangling ones included), lands inside the
+/// working directory or the real temp dir (issue #420). The line fails
+/// closed when anything before the write could change what it means: a
+/// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(`).
+void confineLoopWrites(string command, const Expansion e, string cwd)
 {
-    auto open = r.source.indexOf('('), close = r.source.lastIndexOf(')');
-    if (open < 0 || close <= open) return true;
-    auto pattern = r.source[open + 1 .. close].strip;
-    if (pattern.endsWith(":*")) pattern = pattern[0 .. $ - 2];
-    auto sp = pattern.indexOf(' ');
-    auto first = basename(sp < 0 ? pattern : pattern[0 .. sp]);
-    return !matchFirst(program, regex(commandGlob(first))).empty;
+    import std.file : tempDir;
+    string refuse(string target, string why)
+    {
+        return format("cannot allow the loop's write redirect to `%s`: %s; loops may only redirect to a literal "
+            ~ "absolute path inside the working directory or the temp dir", target, why);
+    }
+    auto first = e.loopWrites[0];
+    if (command.canFind('('))
+        throw new Blocked(refuse(first, "the command uses a subshell or substitution"));
+    foreach (cmd; e.guardSource)
+        foreach (w; cmd.words)
+            if (["cd", "pushd", "popd"].canFind(w.text))
+                throw new Blocked(refuse(first, format("the command changes directory with `%s`", w.text)));
+    string[] roots;
+    foreach (root; [cwd, tempDir])
+    {
+        auto r = resolveFully(root);
+        if (r !is null && r != "/") roots ~= r;
+    }
+    foreach (t; e.loopWrites)
+    {
+        auto real_ = resolveFully(t);
+        if (real_ is null) throw new Blocked(refuse(t, "its symlinks loop"));
+        if (!roots.any!(r => real_.startsWith(r ~ "/")))
+            throw new Blocked(refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
+                real_)));
+    }
 }
 
 /// The message a blocked call returns to the model.
