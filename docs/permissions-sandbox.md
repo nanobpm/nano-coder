@@ -48,7 +48,9 @@ The same rules apply wherever a command appears:
   top level, including writes (`for f in *.d; do sed -i s/x/y/ "$f"; done`). Interpreters, `eval`,
   programs taken from a variable (`$c`) and assignments to `PATH`-like variables stay blocked inside a loop, as does a
   write redirect on the whole loop (`done > out`).
-- **Redirects.** A target known when the command is checked may be anything but a raw device. A
+- **Redirects.** A write redirect may only land inside the working directory, its git checkout,
+  `$TMPDIR` or on a pseudo-device (`/dev/null`, `/dev/stderr`, `/dev/fd/N`), judged after `~`,
+  `..` and symlinks are resolved (a workspace symlink to `~/.bashrc` counts as `~/.bashrc`). A
   target computed at run time is allowed only when nano-coder can resolve all of it, apart from a
   loop variable bound to relative words (`for f in *.d`), to a place inside the working directory,
   its git checkout or `$TMPDIR`: a relative path, `$PWD/...`, `$TMPDIR/...`, `$(pwd)/...`,
@@ -56,6 +58,13 @@ The same rules apply wherever a command appears:
   `t=$(mktemp -d); ... > "$t/x"`), or `"$f.out"`. `cd` commands before the redirect are followed.
   Anything else, like `> "$name"` or `> "$TMPDIR/$(date).log"`, is blocked. A loop
   variable reassigned anywhere in the command (`f=...`, `read f`) no longer counts as relative.
+- **Parameter expansion.** A `$(...)` inside `${...}` (`${x:-$(cmd)}`) is checked like any other.
+  An indirect `${!x}` is a value known only at run time, so it can't be the program or a redirect
+  target. `${x@P}` and variables holding shell code (`x='$(cmd)'`) are blocked: arithmetic and
+  prompt expansion would run that code.
+- **Deny rules** match the command as it runs: `/usr/bin/git push`, `\git push`, `x=git; $x push`
+  and `"$(which git)" push` all meet `Bash(git push:*)`. A command a deny rule names that has a
+  word known only at run time (`git "$p" origin`) is blocked, since the rule may match it.
 
 When something is blocked, the message names the exact sub-command (`echo hi > $name`), so the
 agent can rewrite only that part.

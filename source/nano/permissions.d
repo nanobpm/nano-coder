@@ -21,7 +21,7 @@ import nano.safeio : jsonText, jsonPretty;
 import std.json;
 import std.format : format;
 import std.regex : regex, matchFirst, Regex;
-import std.string : strip, indexOf, toLower;
+import std.string : strip, indexOf, lastIndexOf, toLower;
 import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
@@ -501,6 +501,57 @@ struct Policy
         return null;
     }
 
+    /// Apply `denyRules` to each command as it will run: variables replaced
+    /// by their known values and the program named by its basename
+    /// (`/usr/bin/git`, `x=git; $x`). A command with a word whose value is
+    /// unknown is refused when a rule names its program (or the program
+    /// itself is unknown): the rule may match it at run time (issue #420).
+    private void denyResolved(const Rule[] denyRules, const Expansion e, string cwd)
+    {
+        Guard g;
+        g.assigned = assignments(e.guardSource);
+        foreach (name, _; loopBoundVars(e.guardSource)) g.assigned[name] = Known(false, null);
+        foreach (name; e.bound) g.assigned[name] = Known(false, null);
+        foreach (name, _; otherWrittenVars(e.guardSource))
+            if (auto a = name in g.assigned) *a = Known(false, null);
+        g.home = homeDir();
+        g.base = cwd;
+        foreach (cmd; e.commands)
+        {
+            auto words = cmd.words[loopCommandOffset(cmd.words) .. $];
+            while (words.length && isAssignment(words[0].text)) words = words[1 .. $];
+            if (!words.length) continue;
+            string[] parts;
+            bool unknown, programUnknown;
+            foreach (i, w; words)
+            {
+                string t = w.text;
+                if (w.dynamic)
+                {
+                    bool known;
+                    auto v = g.substitute(w.text, known);
+                    if (known) t = v.strip;
+                    else
+                    {
+                        unknown = true;
+                        if (i == 0) programUnknown = true;
+                    }
+                }
+                if (i == 0) t = basename(t);
+                parts ~= t;
+            }
+            auto text = parts.join(" ");
+            auto program = parts[0];
+            foreach (r; denyRules)
+            {
+                if (r.matches(text)) throw new Blocked(format("rule `%s` denies `%s`", r.source, text));
+                if (unknown && (programUnknown || ruleNamesProgram(r, program)))
+                    throw new Blocked(format("rule `%s` may deny `%s` depending on values known only at run time",
+                        r.source, commandText(cmd)));
+            }
+        }
+    }
+
     /// Throws Blocked with the reason a shell command is refused; returns the
     /// reason it can't be verified (an unverifiable loop), or null.
     string checkCommand(string command, string cwd)
@@ -518,6 +569,7 @@ struct Policy
             foreach (r; denyRules)
                 if (r.matches(text)) throw new Blocked(format("rule `%s` denies `%s`", r.source, text));
         }
+        if (denyRules.length) denyResolved(denyRules, e, cwd);
         // An unverified loop command carries run-time arguments: a deny rule
         // that could match it for some value denies the loop (a dynamic or
         // glob word can take any value); an allow rule approves it only when
@@ -598,6 +650,19 @@ struct Policy
         }
         return ask;
     }
+}
+
+/// Whether `Bash` rule `r` could match a command run as `program`: its
+/// pattern's first word, as a glob, matches the program's name.
+bool ruleNamesProgram(const Rule r, string program)
+{
+    auto open = r.source.indexOf('('), close = r.source.lastIndexOf(')');
+    if (open < 0 || close <= open) return true;
+    auto pattern = r.source[open + 1 .. close].strip;
+    if (pattern.endsWith(":*")) pattern = pattern[0 .. $ - 2];
+    auto sp = pattern.indexOf(' ');
+    auto first = basename(sp < 0 ? pattern : pattern[0 .. sp]);
+    return !matchFirst(program, regex(commandGlob(first))).empty;
 }
 
 /// The message a blocked call returns to the model.

@@ -2339,3 +2339,67 @@ unittest // #420: `$(...)`, loop bodies and redirects are judged like the same c
         assert(run(Policy.init, line) !is null, "expected blocked: " ~ line);
     ok(`t=$(pwd); echo hi > "$t/out.txt"`);
 }
+
+unittest // #420 review: every guard bypass the reviewer found stays closed
+{
+    auto root = buildPath(tempDir, format("nano-420b-%s", thisProcessID));
+    mkdirRecurse(buildPath(root, "sub"));
+    mkdirRecurse(buildPath(root, ".git"));
+    scope (exit) rmdirRecurse(root);
+    symlink("/etc", buildPath(root, "etc-link"));
+    symlink("/etc/profile", buildPath(root, "profile-link"));
+    string run(Policy p, string c) { return p.checkIn("bash", cmdArgs(c), root); }
+    void ok(string c) { auto e = run(Policy.init, c); assert(e is null, c ~ ": " ~ e); }
+    string no(Policy p, string c)
+    {
+        auto e = run(p, c);
+        assert(e !is null, "expected blocked: " ~ c);
+        return e;
+    }
+
+    // 1. `$(...)` and backticks are allowed only when every command inside
+    // them is, at any depth and in any word position.
+    foreach (c; [`echo "$(rm -rf /)"`, "echo `rm -rf /`", `echo "$(echo "$(rm -rf /)")"`, `echo $( (rm -rf /) )`,
+            `a=$(rm -rf /)`, `echo "$(bash -c 'rm -rf /')"`, `cat <(rm -rf /)`, `tee >(rm -rf /)`])
+        assert(no(Policy.init, c).canFind("rm -r /"), c);
+    assert(no(Policy.init, `echo "$(reboot)"`).canFind("reboot"));
+    ok(`echo "$(git rev-parse HEAD)"`);
+
+    // 2. Parameter expansion that runs or redirects is checked or refused.
+    foreach (c; [`echo ${x:?$(rm -rf /)}`, `echo ${x:-$(rm -rf /)}`, `echo "${x:+$(rm -rf /)}"`,
+            `echo ${x/$(rm -rf /)/y}`, `echo "${x[$(rm -rf /)]}"`, `echo $((x[$(rm -rf /)]))`])
+        assert(no(Policy.init, c).canFind("rm -r /"), c);
+    assert(no(Policy.init, `${!x}`).canFind("computed at run time"));
+    assert(no(Policy.init, `echo hi > ${!x}`).canFind("computed at run time"));
+    assert(no(Policy.init, `echo hi > "${x:-$(rm -rf /)}"`) !is null);
+    assert(no(Policy.init, `echo ${PS1@P}`).canFind("prompt string"));
+    assert(no(Policy.init, `x='$(rm -rf /)'; echo $((x))`).canFind("holds shell code"));
+    assert(no(Policy.init, "x='`reboot`'; echo ${a[x]}").canFind("holds shell code"));
+
+    // 3. Deny rules apply to the command as it runs, however it is spelled.
+    auto d = policy([], ["Bash(git push:*)", "Bash(curl:*)"]);
+    foreach (c; [`/usr/bin/git push origin x`, `\git push o x`, `"git" push o x`, `g""it push o x`, `'git' push o x`,
+            `../../usr/bin/git push o`, `/usr//bin/./git push o`, `x=git; $x push o x`, `p=push; git "$p" o`,
+            `"$(which git)" push o x`, `echo "$(git push o x)"`, "echo `git push o x`", `echo ${y:-$(git push o x)}`,
+            `command git push o x`, `env git push o x`, `bash -c 'git push o x'`, `/usr/bin/curl x`])
+        assert(no(d, c).canFind("git push") || no(d, c).canFind("curl"), c ~ ": " ~ run(d, c));
+    // ...and a run-time word in a command a rule names may match it.
+    assert(no(d, `git "$NANO_420_UNSET" o`).canFind("may deny"));
+    assert(no(d, `read p; git "$p" o`).canFind("may deny"));
+    assert(run(d, `git status`) is null);
+    assert(run(d, `"$(rustup which rustfmt)" --check x`) is null);
+    assert(run(d, `ls "$(git rev-parse HEAD)"`) is null);
+    assert(run(d, `echo "$NANO_420_UNSET"`) is null);
+
+    // 4. Redirects land only in the workspace or $TMPDIR, after resolving
+    // `~`, `..` and symlinks; pseudo-devices stay writable.
+    foreach (c; [`echo hi > /etc/profile`, `echo hi > ../../../../../../outside`, `echo hi > ~/.bashrc`,
+            `echo hi >> profile-link`, `echo hi > etc-link/x`, `echo hi > sub/../etc-link/x`,
+            `echo hi > etc-link/../x`, `cd sub && echo hi > ../../../../../../x`])
+        assert(no(Policy.init, c).canFind("outside the workspace") || no(Policy.init, c).canFind("inside the workspace"),
+            c ~ ": " ~ run(Policy.init, c));
+    foreach (c; [`echo hi > out.txt`, `echo hi > sub/../out.txt`, `echo hi 2>/dev/null >&2`, `echo hi > /dev/stderr`,
+            `echo hi > "$TMPDIR/x"`, `echo hi > "$(mktemp)"`, `echo hi &> /dev/null`])
+        ok(c);
+}
+

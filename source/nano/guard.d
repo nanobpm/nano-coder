@@ -238,6 +238,17 @@ struct Guard
     void check(string raw, const Simple[] commands)
     {
         if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb");
+        // `${x@P}` expands `x` as a prompt string, running any `$(...)` in
+        // its value: code nano-coder never sees.
+        static promptRe = ctRegex!(`\$\{[^}]*@P`);
+        if (!matchFirst(raw, promptRe).empty)
+            throw new Blocked("`${...@P}` expands a value as a prompt string, which runs command substitutions in it");
+        // A variable holding shell code runs it when re-evaluated (`$((x))`,
+        // `${a[$x]}`, `${x@P}`): refuse to store it at all.
+        foreach (name, a; assigned)
+            if (a.known && (a.value.canFind("$(") || a.value.canFind('`')))
+                throw new Blocked(format("`%s` holds shell code (`%s`) that arithmetic or prompt expansion would run; "
+                    ~ "don't store commands in variables", name, a.value));
         bool scanSql = false;
         scopedFlow |= hasScopedFlow(raw);
         andChained |= raw.canFind("&&");
@@ -528,6 +539,7 @@ struct Guard
         if (!target.dynamic)
         {
             deviceWriteNamed(target.text, rendered);
+            confineWrite(target.text, rendered);
             return;
         }
         bool known, varsKnown;
@@ -535,6 +547,7 @@ struct Guard
         if (known)
         {
             deviceWriteNamed(t, rendered);
+            confineWrite(t, rendered);
             return;
         }
         auto outside = format("`%s` redirects to `%s`, a target computed at run time that nano-coder can't place "
@@ -545,6 +558,7 @@ struct Guard
             // A default expansion (`${UNSET:-out.txt}`) reports unknown yet
             // leaves no unresolved part: the literal default is the target.
             deviceWriteNamed(t, rendered);
+            confineWrite(t, rendered);
             return;
         }
         // Only a loop variable bound to relative literal words may stay
@@ -568,6 +582,32 @@ struct Guard
         }
         auto norm = normalize(path);
         if (!insideWritableRoot(norm[0 .. norm.lastIndexOf('/') + 1])) throw new Blocked(outside);
+        confineWrite(path, rendered);
+    }
+
+    /// Refuse a write redirection to `target` (resolved text) unless it lands
+    /// in the workspace, its git checkout or `$TMPDIR` once `~`, the current
+    /// directory, `..` and symlinks are resolved, or on a pseudo-device
+    /// `deviceWrite` accepts (`/dev/null`, `/dev/stderr`, ...). A symlink in
+    /// the workspace that points elsewhere (`ln -s ~/.bashrc x; echo > x`)
+    /// is judged by where it points (issue #420).
+    void confineWrite(string target, string rendered)
+    {
+        auto outside = format("`%s` writes to `%s`, outside the workspace and $TMPDIR; write to a path under the "
+            ~ "working directory or $TMPDIR", rendered, target);
+        auto path = expandHome(target);
+        if (path is null || path.startsWith("~")) throw new Blocked(outside);
+        if (!path.isAbsolute)
+        {
+            if (base is null)
+                throw new Blocked(format("`%s` redirects relative to a directory nano-coder can't determine; use an "
+                    ~ "absolute path", rendered));
+            path = joinPath(base, path);
+        }
+        // Raw devices were refused by `deviceWrite`; the rest of /dev
+        // (null, stdout, fd/N, shm, pts) is safe to write.
+        if (startsWithPath(normalize(path), "/dev") && startsWithPath(resolveSymlinks(path), "/dev")) return;
+        if (!insideWritableRoot(path)) throw new Blocked(outside);
     }
 
     /// Whether `dir` lies inside the working directory, its git checkout or
@@ -577,6 +617,8 @@ struct Guard
         auto roots = [cwd, tempRoot()];
         if (auto g = gitRoot(cwd)) roots ~= g;
         foreach (r; roots.dup) roots ~= resolveSymlinks(r);
+        // `resolveSymlinks` sees the unnormalised path, so `link/..` climbs
+        // from where the link points, as the kernel does.
         foreach (p; [normalize(dir), resolveSymlinks(dir)])
             if (!roots.any!(r => r.length && !samePath(r, "/") && startsWithPath(p, r))) return false;
         return true;
@@ -822,7 +864,7 @@ struct Guard
         out bool varsKnown)
     {
         import std.process : environment;
-        static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)`);
+        static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)|\$\{[^}]*\}`);
         bool k = true, vk = true;
         // Placeholders line up with `subs` only when the counts agree (a
         // loop value could itself spell `$(...)`).
