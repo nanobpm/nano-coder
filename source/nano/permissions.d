@@ -584,6 +584,7 @@ struct Policy
 /// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(`).
 void confineLoopWrites(string command, const Expansion e, string cwd)
 {
+    import std.path : baseName;
     import std.file : tempDir;
     string refuse(string target, string why)
     {
@@ -597,6 +598,17 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
         foreach (w; cmd.words)
             if (["cd", "pushd", "popd"].canFind(w.text))
                 throw new Blocked(refuse(first, format("the command changes directory with `%s`", w.text)));
+    // The confinement below reads the filesystem before the line runs, so
+    // a command on the same line that can create, move or replace a path
+    // (a symlink in particular) would change what the write resolves to.
+    static immutable mutators = ["ln", "link", "mv", "cp", "rsync", "install", "tar", "unzip", "cpio", "rm",
+        "rmdir", "mkdir", "mktemp", "git", "patch", "python", "python3", "perl", "ruby", "node", "sh", "bash",
+        "zsh", "eval", "source", "."];
+    foreach (cmd; e.guardSource)
+        foreach (w; cmd.words)
+            if (mutators.canFind(baseName(w.text)))
+                throw new Blocked(refuse(first, format("`%s` on the same line could change the path before the write",
+                    w.text)));
     string[] roots;
     foreach (root; [cwd, tempDir])
     {

@@ -176,15 +176,20 @@ string resolveSymlinks(string path)
 /// that don't exist are kept as written. `onLink` sees each symlink's own
 /// path and the fully resolved path it stands for, so a caller can refuse
 /// a link that leaves an allowed tree even when `..` climbs back (issue
-/// #420). Null when links nest more than 40 deep (a loop).
+/// #420). Null when the walk follows more than 40 links in total (a loop
+/// or a fan-out chain; the kernel gives ELOOP there too).
 string resolveFully(string path, scope void delegate(string link, string target) @safe onLink = null)
 {
-    return resolveFullyDepth(path, onLink, 0);
+    size_t budget = 40;
+    return resolveFullyDepth(path, onLink, budget);
 }
 
-private string resolveFullyDepth(string path, scope void delegate(string, string) @safe onLink, size_t depth)
+// `budget` is the total number of links the whole walk may follow, shared
+// across recursive calls, so a chain like `a1 -> a0/a0` cannot fan out
+// into exponential work while staying under a per-call depth limit.
+private string resolveFullyDepth(string path, scope void delegate(string, string) @safe onLink, ref size_t budget)
 {
-    if (depth > 40 || !path.isAbsolute) return null;
+    if (!path.isAbsolute) return null;
     string cur = "/";
     foreach (c; components(path))
     {
@@ -193,7 +198,9 @@ private string resolveFullyDepth(string path, scope void delegate(string, string
         auto next = joinPath(cur, c);
         auto target = readLink(next);
         if (target is null) { cur = next; continue; }
-        auto resolved = resolveFullyDepth(target.isAbsolute ? target : joinPath(cur, target), onLink, depth + 1);
+        if (budget == 0) return null;
+        --budget;
+        auto resolved = resolveFullyDepth(target.isAbsolute ? target : joinPath(cur, target), onLink, budget);
         if (resolved is null) return null;
         if (onLink !is null) onLink(next, resolved);
         cur = resolved;
@@ -219,6 +226,11 @@ unittest // resolveFully follows dangling and intermediate links (issue #420)
     string[] seen;
     resolveFully(joinPath(root, "dang"), (l, t) { seen ~= t; });
     assert(seen == ["/nano-rf-none/x"]);
+    // a0 -> ., a_i -> a_{i-1}/a_{i-1}: shallow, but exponentially many follows.
+    symlink(".", joinPath(root, "d/a0"));
+    foreach (i; 1 .. 12) symlink(format("a%s/a%s", i - 1, i - 1), joinPath(root, format("d/a%s", i)));
+    assert(resolveFully(joinPath(root, "d/a11/out")) is null);
+    assert(resolveFully(joinPath(root, "d/a2/out")) == joinPath(root, "d/out"));
 }
 
 /// Resolve `..` and intermediate symlinks, leaving the final component as is.
