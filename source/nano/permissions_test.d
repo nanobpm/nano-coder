@@ -2264,6 +2264,10 @@ unittest
         assert(blocked(pre ~ "for f in a; do echo x > /work/project/o; done").canFind("cannot allow the loop's write"),
             pre);
     assert(blocked("for f in $(ls); do echo x > /work/project/o; done").canFind("subshell or substitution"));
+    // Backtick substitution anywhere (even in an allowed `read` or `echo`) fails closed too.
+    foreach (pre; ["read x <<< \"`ln -s /etc /work/project/link`\"; ", "echo `ln -s /etc l`; ", "x=`pwd`; "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("subshell or substitution"),
+            pre);
     // A command that can create or move a path (a symlink above all) on the
     // same line could change the target after the check: fails closed.
     foreach (pre; ["ln -s /outside /work/project/link; ", "/bin/ln -sf /x /work/project/link; ", "mv a b; ",

@@ -46,7 +46,7 @@ Every other command on that line must also be one of `echo`, `printf`, `cat`, `t
 create or replace a symlink before the write; so a loop that writes and also runs `grep` is blocked.
 Any other target is blocked: a relative path, a variable (`"$f"`, `$TMPDIR/x`), `~`, a glob
 or brace pattern, or a command substitution. The line is also blocked if it contains a
-`cd`/`pushd`/`popd`, a subshell or any `$(...)`, and so is a loop with a write redirect inside a
+`cd`/`pushd`/`popd`, a subshell or any `$(...)` or backtick substitution, and so is a loop with a write redirect inside a
 nested script (`bash -c '...'`).
 
 **Built-in guards** (`builtin_rules = true`) block:

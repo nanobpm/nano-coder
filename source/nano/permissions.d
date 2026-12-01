@@ -581,7 +581,8 @@ struct Policy
 /// with every symlink followed (dangling ones included), lands inside the
 /// working directory or the real temp dir (issue #420). The line fails
 /// closed when anything before the write could change what it means: a
-/// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(`).
+/// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(` or
+/// backtick, so `read x <<< "`ln -s ...`"` cannot plant a symlink).
 void confineLoopWrites(string command, const Expansion e, string cwd)
 {
     import std.file : tempDir;
@@ -591,7 +592,7 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
             ~ "absolute path inside the working directory or the temp dir", target, why);
     }
     auto first = e.loopWrites[0];
-    if (command.canFind('('))
+    if (command.canFind('(') || command.canFind('`'))
         throw new Blocked(refuse(first, "the command uses a subshell or substitution"));
     foreach (cmd; e.guardSource)
         foreach (w; cmd.words)
