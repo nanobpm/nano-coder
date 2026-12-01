@@ -2375,6 +2375,9 @@ unittest // #420 review: every guard bypass the reviewer found stays closed
     assert(no(Policy.init, `echo ${PS1@P}`).canFind("prompt string"));
     assert(no(Policy.init, `x='$(rm -rf /)'; echo $((x))`).canFind("holds shell code"));
     assert(no(Policy.init, "x='`reboot`'; echo ${a[x]}").canFind("holds shell code"));
+    assert(no(Policy.init, `printf -v x '%s' '$(reboot)'; echo $((x))`).canFind("written at run time"));
+    assert(no(Policy.init, `read x; echo $((x))`).canFind("written at run time"));
+    assert(no(Policy.init, `mapfile a < f; echo ${b[a]}`).canFind("written at run time"));
 
     // 3. Deny rules apply to the command as it runs, however it is spelled.
     auto d = policy([], ["Bash(git push:*)", "Bash(curl:*)"]);

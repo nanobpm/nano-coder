@@ -195,6 +195,33 @@ unittest
     assert(hasScopedFlow(`: $(echo \); cd /)`));
 }
 
+/// Whether `raw` both writes a variable at run time (`printf -v`, `read`,
+/// `mapfile`/`readarray`, `getopts`, or a loop over a substitution) and
+/// evaluates arithmetic (`$((..))`, `((..))`, `let`, `${a[..]}`), where bash
+/// runs any `$(...)` the variable's value holds. Coarse: it only fails closed.
+bool evaluatesRuntimeCode(string raw)
+{
+    static arithRe = ctRegex!(`\$\(\(|(^|[\s;&|(])\(\(|(^|[\s;&|(])let\s|\$\{[^}]*\[`);
+    if (matchFirst(raw, arithRe).empty) return false;
+    static writerRe = ctRegex!(`(^|[\s;&|(\x60])(printf\s+(--\s+)?-v|read|mapfile|readarray|getopts)($|[\s;&|)])`);
+    if (!matchFirst(raw, writerRe).empty) return true;
+    static loopRe = ctRegex!(`(^|[\s;&|(])(for|select)\s[^;]*\sin\s[^;]*(\$\(|\x60|\$\{|\$[A-Za-z_])`);
+    return !matchFirst(raw, loopRe).empty;
+}
+
+unittest
+{
+    assert(evaluatesRuntimeCode(`printf -v x '%s' '$(reboot)'; echo $((x))`));
+    assert(evaluatesRuntimeCode(`read x; echo $((x))`));
+    assert(evaluatesRuntimeCode(`mapfile a < f; (( a[0] ))`));
+    assert(evaluatesRuntimeCode(`readarray a < f; let y=a`));
+    assert(evaluatesRuntimeCode(`printf -v i 1; echo ${arr[i]}`));
+    assert(evaluatesRuntimeCode(`for x in $(cat f); do echo $((x)); done`));
+    assert(!evaluatesRuntimeCode(`for i in 1 2 3; do echo $((i+1)); done`));
+    assert(!evaluatesRuntimeCode(`read x; echo "$x"`));
+    assert(!evaluatesRuntimeCode(`printf -v x '%s' 1; echo $x`));
+}
+
 /// A resolved path operand.
 private struct Resolved
 {
@@ -249,6 +276,9 @@ struct Guard
             if (a.known && (a.value.canFind("$(") || a.value.canFind('`')))
                 throw new Blocked(format("`%s` holds shell code (`%s`) that arithmetic or prompt expansion would run; "
                     ~ "don't store commands in variables", name, a.value));
+        if (evaluatesRuntimeCode(raw))
+            throw new Blocked("arithmetic here may evaluate a variable written at run time (`printf -v`, `read`, "
+                ~ "`mapfile`, a substituted loop list), which would run any shell code it holds");
         bool scanSql = false;
         scopedFlow |= hasScopedFlow(raw);
         andChained |= raw.canFind("&&");
