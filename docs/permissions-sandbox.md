@@ -43,7 +43,7 @@ its target is a literal absolute path that, with every symlink followed, lands i
 directory or the temp dir: `for f in *.log; do cat "$f" >> /path/to/project/all.log; done`.
 Every other command on that line must also be one of `echo`, `printf`, `cat`, `true`, `false`,
 `test`, `[`, `[[`, `read`, `:` or `seq` (by its literal name), because any other program could
-create or replace a symlink before the write; so a loop that writes and also runs `grep` asks first.
+create or replace a symlink before the write; so a loop that writes and also runs `grep` is blocked.
 Any other target is blocked: a relative path, a variable (`"$f"`, `$TMPDIR/x`), `~`, a glob
 or brace pattern, or a command substitution. The line is also blocked if it contains a
 `cd`/`pushd`/`popd`, a subshell or any `$(...)`, and so is a loop with a write redirect inside a
