@@ -511,6 +511,7 @@ struct Policy
         Expansion e;
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
         catch (Exception ex) throw new Blocked(format("could not inspect this command (%s); simplify it", ex.msg));
+        if (e.loopWrites.length) confineLoopWrites(command, e, cwd);
         auto commands = e.commands;
         foreach (cmd; commands)
         {
@@ -573,6 +574,65 @@ struct Policy
             guard.check(scan, commands);
         }
         return ask;
+    }
+}
+
+/// Refuse a loop's write redirect unless its literal absolute target,
+/// with every symlink followed (dangling ones included), lands inside the
+/// working directory or the real temp dir (issue #420). The line fails
+/// closed when anything before the write could change what it means: a
+/// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(` or
+/// backtick, so `read x <<< "`ln -s ...`"` cannot plant a symlink).
+void confineLoopWrites(string command, const Expansion e, string cwd)
+{
+    import std.file : tempDir;
+    string refuse(string target, string why)
+    {
+        return format("cannot allow the loop's write redirect to `%s`: %s; loops may only redirect to a literal "
+            ~ "absolute path inside the working directory or the temp dir", target, why);
+    }
+    auto first = e.loopWrites[0];
+    if (command.canFind('(') || command.canFind('`'))
+        throw new Blocked(refuse(first, "the command uses a subshell or substitution"));
+    foreach (cmd; e.guardSource)
+        foreach (w; cmd.words)
+            if (["cd", "pushd", "popd"].canFind(w.text))
+                throw new Blocked(refuse(first, format("the command changes directory with `%s`", w.text)));
+    // The confinement below reads the filesystem before the line runs, so
+    // any command on the same line that could create, move or replace a
+    // path (a symlink in particular) would change what the write resolves
+    // to. Fail closed: every program on the line must be a literal name on
+    // a short list of commands that cannot touch the filesystem by name
+    // (an exact match, so `python3.12`, `/bin/ln`, `$X` and `awk` are out).
+    static immutable keywords = ["do", "done", "then", "else", "elif", "fi", "if", "while", "until", "!", "{",
+        "}", "esac"];
+    static immutable safe = ["echo", "printf", "cat", "true", "false", "test", "[", "[[", "]]", "read", ":",
+        "seq"];
+    foreach (cmd; e.guardSource)
+    {
+        size_t i;
+        while (i < cmd.words.length && keywords.canFind(cmd.words[i].text)) i++;
+        if (i < cmd.words.length && ["for", "select", "case"].canFind(cmd.words[i].text)) continue;
+        while (i < cmd.words.length && isAssignment(cmd.words[i].text)) i++;
+        if (i == cmd.words.length) continue;
+        auto prog = cmd.words[i].text;
+        if (!safe.canFind(prog))
+            throw new Blocked(refuse(first, format("`%s` on the same line could change the path before the write",
+                prog)));
+    }
+    string[] roots;
+    foreach (root; [cwd, tempDir])
+    {
+        auto r = resolveFully(root);
+        if (r !is null && r != "/") roots ~= r;
+    }
+    foreach (t; e.loopWrites)
+    {
+        auto real_ = resolveFully(t);
+        if (real_ is null) throw new Blocked(refuse(t, "its symlinks loop"));
+        if (!roots.any!(r => real_.startsWith(r ~ "/")))
+            throw new Blocked(refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
+                real_)));
     }
 }
 

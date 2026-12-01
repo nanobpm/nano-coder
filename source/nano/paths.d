@@ -170,6 +170,69 @@ string resolveSymlinks(string path)
     }
 }
 
+/// Resolve an absolute `path` the way the kernel walks it on a write:
+/// every component that is a symlink is followed, dangling ones and the
+/// last one included, and `..` applies to where a link points. Components
+/// that don't exist are kept as written. `onLink` sees each symlink's own
+/// path and the fully resolved path it stands for, so a caller can refuse
+/// a link that leaves an allowed tree even when `..` climbs back (issue
+/// #420). Null when the walk follows more than 40 links in total (a loop
+/// or a fan-out chain; the kernel gives ELOOP there too).
+string resolveFully(string path, scope void delegate(string link, string target) @safe onLink = null)
+{
+    size_t budget = 40;
+    return resolveFullyDepth(path, onLink, budget);
+}
+
+// `budget` is the total number of links the whole walk may follow, shared
+// across recursive calls, so a chain like `a1 -> a0/a0` cannot fan out
+// into exponential work while staying under a per-call depth limit.
+private string resolveFullyDepth(string path, scope void delegate(string, string) @safe onLink, ref size_t budget)
+{
+    if (!path.isAbsolute) return null;
+    string cur = "/";
+    foreach (c; components(path))
+    {
+        if (c == "/" || c == "." || !c.length) continue;
+        if (c == "..") { auto p = parent(cur); cur = p is null || !p.length ? "/" : p; continue; }
+        auto next = joinPath(cur, c);
+        auto target = readLink(next);
+        if (target is null) { cur = next; continue; }
+        if (budget == 0) return null;
+        --budget;
+        auto resolved = resolveFullyDepth(target.isAbsolute ? target : joinPath(cur, target), onLink, budget);
+        if (resolved is null) return null;
+        if (onLink !is null) onLink(next, resolved);
+        cur = resolved;
+    }
+    return normalize(cur);
+}
+
+unittest // resolveFully follows dangling and intermediate links (issue #420)
+{
+    import std.file : mkdirRecurse, rmdirRecurse, symlink, tempDir;
+    import std.format : format;
+    import std.process : thisProcessID;
+    auto root = resolveSymlinks(joinPath(tempDir, format("nano-rf-%s", thisProcessID)));
+    mkdirRecurse(joinPath(root, "d"));
+    scope (exit) rmdirRecurse(root);
+    symlink("/nano-rf-none/x", joinPath(root, "dang"));
+    symlink("d", joinPath(root, "rel"));
+    symlink(joinPath(root, "loop"), joinPath(root, "loop"));
+    assert(resolveFully(joinPath(root, "dang/f")) == "/nano-rf-none/x/f");
+    assert(resolveFully(joinPath(root, "rel/new/f")) == joinPath(root, "d/new/f"));
+    assert(resolveFully(joinPath(root, "rel/../d")) == joinPath(root, "d"));
+    assert(resolveFully(joinPath(root, "loop/x")) is null);
+    string[] seen;
+    resolveFully(joinPath(root, "dang"), (l, t) { seen ~= t; });
+    assert(seen == ["/nano-rf-none/x"]);
+    // a0 -> ., a_i -> a_{i-1}/a_{i-1}: shallow, but exponentially many follows.
+    symlink(".", joinPath(root, "d/a0"));
+    foreach (i; 1 .. 12) symlink(format("a%s/a%s", i - 1, i - 1), joinPath(root, format("d/a%s", i)));
+    assert(resolveFully(joinPath(root, "d/a11/out")) is null);
+    assert(resolveFully(joinPath(root, "d/a2/out")) == joinPath(root, "d/out"));
+}
+
 /// Resolve `..` and intermediate symlinks, leaving the final component as is.
 string resolveParent(string path)
 {

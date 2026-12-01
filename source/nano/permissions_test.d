@@ -2240,3 +2240,71 @@ unittest
     assert(scan.denied("/b/x"));
     assert(!scan.denied("/w/cfg/other"));
 }
+
+// Issue #420: a loop may write through a redirect only to a literal absolute
+// path that, symlinks followed, lands in the working directory or temp dir.
+unittest
+{
+    allowed("for f in a b; do echo \"$f\" > /work/project/out.txt; done");
+    allowed("for f in a b; do echo \"$f\" >> /work/project/sub/log; done");
+    allowed("for f in a b; do echo \"$f\"; done > /work/project/out.txt");
+    allowed(format("for f in a b; do echo \"$f\" >> %s; done", joinPath(tempDir, "nano-420-x")));
+    allowed("while read l; do echo \"$l\" >> /work/project/out; done < in.txt");
+    // Outside both roots, or climbing out with `..`.
+    assert(blocked("for f in a b; do echo \"$f\" > /etc/passwd; done").canFind("outside the working directory"));
+    assert(blocked("for f in a b; do echo x > /work/project/../x; done").canFind("resolves to /work/x"));
+    assert(blocked("for f in a b; do echo x > /work/projectX/y; done").canFind("outside"));
+    assert(blocked("for f in a b; do echo x > /work/project; done").canFind("outside"));
+    // Anything that is not a literal absolute path fails closed.
+    foreach (t; ["out.txt", "./out", "\"$f\"", "$PWD/x", "\"$TMPDIR/x\"", "~/x", "/work/project/*.txt",
+            "/work/project/{a,b}", "\"$(pwd)/x\"", "`pwd`/x", "/work/project/$f", "/work/project/\\$x"])
+        assert(blocked("for f in a b; do echo x > " ~ t ~ "; done").canFind("redirection"), t);
+    // A preceding cd/pushd/popd or any subshell/substitution fails closed.
+    foreach (pre; ["cd /etc; ", "pushd /etc; ", "popd; ", "(cd /etc); ", "x=$(pwd); "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/o; done").canFind("cannot allow the loop's write"),
+            pre);
+    assert(blocked("for f in $(ls); do echo x > /work/project/o; done").canFind("subshell or substitution"));
+    // Backtick substitution anywhere (even in an allowed `read` or `echo`) fails closed too.
+    foreach (pre; ["read x <<< \"`ln -s /etc /work/project/link`\"; ", "echo `ln -s /etc l`; ", "x=`pwd`; "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("subshell or substitution"),
+            pre);
+    // A command that can create or move a path (a symlink above all) on the
+    // same line could change the target after the check: fails closed.
+    foreach (pre; ["ln -s /outside /work/project/link; ", "/bin/ln -sf /x /work/project/link; ", "mv a b; ",
+            "cp -s /x l; ", "mkdir d; ", "python3.12 -c x; ", "perl5.34 -e x; ", "gln -s /x l; ", "ditto a b; ",
+            "awk 'BEGIN{system(\"ln -s /x /work/project/link\")}'; ", "awk x; ", "X=ln; $X -s /x link; ", "osascript x; ",
+            "swift x; ", "php x; ", "dd if=a of=b; "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/out; done").canFind("cannot allow the loop's write"),
+            pre);
+    assert(blocked("for f in a; do ln -s /outside /work/project/link; echo x > /work/project/link/out; done")
+        .canFind("could change the path"));
+    // A nested script has no caller to confine its loop writes: still refused.
+    assert(blocked("bash -c 'for f in a; do echo x > /work/project/o; done'").canFind("redirection"));
+    // A deny rule still applies to the loop's commands.
+    assert(check(policy([], ["Bash(echo:*)"]), "for f in a; do echo x > /work/project/o; done") !is null);
+}
+
+unittest // a loop's redirect target is confined after every symlink is followed (#420)
+{
+    auto root = joinPath(tempDir, format("nano-420-%s", thisProcessID));
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    symlink("/etc", joinPath(root, "etc"));
+    symlink("/nano-420-none/x", joinPath(root, "dangling"));
+    symlink("../../../../../../../../../../../../etc", joinPath(root, "up"));
+    symlink(joinPath(root, "loop"), joinPath(root, "loop"));
+    auto run = (string t) => Policy.init.checkIn("bash", cmdArgs("for f in a; do echo x > " ~ t ~ "; done"),
+        "/work/project");
+    assert(run(joinPath(root, "real.txt")) is null);
+    assert(run(joinPath(root, "etc/passwd")).canFind("resolves to /"));
+    assert(run(joinPath(root, "dangling")).canFind("resolves to /nano-420-none/x"));
+    assert(run(joinPath(root, "up/hosts")).canFind("outside"));
+    assert(run(joinPath(root, "etc/../x")).canFind("outside"));
+    assert(run(joinPath(root, "loop/x")).canFind("symlinks loop"));
+    // The working directory itself is canonicalised: a symlinked cwd confines
+    // to where it really points, so its real path is inside and the link
+    // path outside it is not a way in.
+    assert(Policy.init.checkIn("bash", cmdArgs("for f in a; do echo x > /etc/x; done"), joinPath(root, "etc")) is null);
+    assert(Policy.init.checkIn("bash", cmdArgs("for f in a; do echo x > /usr/x; done"), joinPath(root, "etc"))
+        .canFind("outside"));
+}

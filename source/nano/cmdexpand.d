@@ -202,6 +202,21 @@ struct Expansion
     /// guard's dataflow is built from; the executable `commands` lose
     /// bindings to the unroll.
     Simple[] guardSource;
+    /// Literal absolute targets of write redirects inside loops. The loop
+    /// passes as verified only if the caller confines each one to the
+    /// workspace or the temp dir (`Policy.checkCommand`, issue #420).
+    string[] loopWrites;
+}
+
+/// Write redirects a loop may make, collected for the caller to confine.
+/// When `permitted` is false (a nested script, which has no caller that
+/// checks them) every write redirect in a loop is refused, as before.
+struct LoopWrites
+{
+    /// Whether a literal absolute target may be collected instead of refused.
+    bool permitted;
+    /// The collected targets, as written.
+    string[] targets;
 }
 
 /// Most iterations a literal word list is unrolled into (issue #164).
@@ -219,6 +234,8 @@ struct ExpandCtx
     size_t budget = maxUnrolledCommands;
     /// Variables of loops that were unrolled away.
     string[] bound;
+    /// Loop write redirects to confine; refused when not `permitted`.
+    LoopWrites writes;
 
     void note(string verdict, const Simple command) pure
     {
@@ -231,8 +248,10 @@ Expansion expandAllChecked(const Simple[] parsed)
 {
     Expansion e;
     ExpandCtx ctx;
+    ctx.writes.permitted = true;
     expandSequenceWith(parsed, 0, e.commands, false, ctx);
     e.unverified = ctx.unverified;
+    e.loopWrites = ctx.writes.targets;
     e.bound = ctx.bound;
     foreach (s; parsed) e.guardSource ~= withWords(s, s.words);
     return e;
@@ -308,7 +327,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             else
                 foreach (cmd; run)
                 {
-                    ctx.note(checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution"), cmd);
+                    ctx.note(checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution", ctx.writes), cmd);
                     expand(cmd, depth, out_);
                 }
             continue;
@@ -323,7 +342,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             if (readonly)
             {
                 auto effective = withWords(simple, simple.words[offset .. $]);
-                ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution"), effective);
+                ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution", ctx.writes), effective);
             }
             expand(simple, depth, out_);
             continue;
@@ -343,12 +362,14 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 // keeps every hard block and yields the fallback expansion.
                 auto region = parsed[index - 1 .. end + 1];
                 ExpandCtx scratch;
+                scratch.writes.permitted = ctx.writes.permitted;
                 scratch.unroll = false;
                 scratch.budget = 0;
                 Simple[] scratchOut;
                 expandSequenceWith(region, depth, scratchOut, readonly, scratch);
                 // Attempt the unroll even when the loop already classifies
                 // read-only, so the caller's deny scan sees the values.
+                ctx.writes.targets ~= scratch.writes.targets;
                 Simple[] unrolled;
                 if (unrollLiteralLoop(region, offset, ctx.budget, parsed[0 .. index - 1], unrolled))
                 {
@@ -359,7 +380,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                     // the explicit equivalents the caller judges).
                     foreach (cmd; unrolled)
                     {
-                        checkReadonlyLoopCommand(cmd, "for", "body");
+                        checkReadonlyLoopCommand(cmd, "for", "body", ctx.writes);
                         expand(cmd, depth, out_);
                     }
                 }
@@ -377,7 +398,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         {
             auto kind = head;
             auto phase = (kind == "while" || kind == "until") ? "condition" : "header";
-            checkLoopSideEffects(simple, kind, phase);
+            checkLoopSideEffects(simple, kind, phase, ctx.writes);
             if (kind == "for" || kind == "select") validateLoopHeader(simple, offset, kind);
             loops ~= LoopFrame(kind, false);
             if ((kind == "while" || kind == "until") && offset + 1 < simple.words.length)
@@ -385,7 +406,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 auto condWords = simple.words[offset + 1 .. $];
                 auto condOffset = loopCommandOffset(condWords);
                 auto condition = withWords(simple, condWords[condOffset .. $]);
-                ctx.note(checkReadonlyLoopCommand(condition, kind, "condition"), condition);
+                ctx.note(checkReadonlyLoopCommand(condition, kind, "condition", ctx.writes), condition);
                 expand(condition, depth, out_);
             }
             continue;
@@ -393,7 +414,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         auto frame = loops[$ - 1];
         if (closesLoop)
         {
-            checkLoopSideEffects(simple, frame.kind, "closing");
+            checkLoopSideEffects(simple, frame.kind, "closing", ctx.writes);
             if (offset + 1 < simple.words.length)
                 throw new Blocked(format("cannot inspect words after `done` in `%s`; rewrite the loop as explicit commands",
                     commandText(simple)));
@@ -402,7 +423,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         }
         auto phase = frame.inBody ? "body" : "condition";
         auto effective = withWords(simple, simple.words[offset .. $]);
-        ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase), effective);
+        ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase, ctx.writes), effective);
         expand(effective, depth, out_);
     }
     if (loops.length)
@@ -830,14 +851,21 @@ void validateLoopHeader(const Simple simple, size_t offset, string kind) pure
             ~ "commands run; rewrite it as explicit commands", kind, commandText(simple), variable.text));
 }
 
-void checkLoopSideEffects(const Simple cmd, string kind, string phase) pure
+void checkLoopSideEffects(const Simple cmd, string kind, string phase, ref LoopWrites writes) pure
 {
     auto rendered = commandText(cmd);
     foreach (r; cmd.redirects)
-        if (isWriteRedirect(r.op) && !isSafeLoopRedirect(r))
-            throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
+    {
+        if (!isWriteRedirect(r.op) || isSafeLoopRedirect(r)) continue;
+        if (writes.permitted && isLiteralAbsoluteTarget(r.target))
+        {
+            writes.targets ~= r.target.text;
+            continue;
+        }
+        throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
                 ~ "loop free of file-writing redirections or rewrite it as explicit commands", kind, phase, rendered,
                 r.op, r.target.text));
+    }
     foreach (h; cmd.heredocs)
     {
         if (h.expand && (h.body.canFind("$(") || h.body.canFind('`')))
@@ -854,6 +882,18 @@ void checkLoopSideEffects(const Simple cmd, string kind, string phase) pure
             throw new Blocked(format("cannot allow `%s` loop: %s command `%s` assigns a shell variable via expansion "
                 ~ "`%s`; move that assignment out of the loop or rewrite it as explicit commands", kind, phase,
                 rendered, w.text));
+}
+
+/// Whether a redirect target is a literal absolute path: no expansion of
+/// any kind (variable, substitution, tilde, glob, brace), so it names the
+/// same file whatever ran before it (issue #420).
+bool isLiteralAbsoluteTarget(const Word w) pure
+{
+    import std.algorithm : any;
+    auto t = w.text;
+    return !w.dynamic && !w.glob && !w.assigns && t.startsWith("/")
+        && !t.any!(c => c == '$' || c == '`' || c == '~' || c == '*' || c == '?' || c == '[' || c == '{'
+            || c == '\\' || c < ' ');
 }
 
 bool isSafeLoopRedirect(const Redirect r) pure
@@ -880,9 +920,9 @@ immutable string[] arithTestOps = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 /// reason when the program is static but not a known read-only utility, so the
 /// loop cannot be verified automatically (an interactive session may ask);
 /// null when the command is provably read-only.
-string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
+string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref LoopWrites writes)
 {
-    checkLoopSideEffects(cmd, kind, phase);
+    checkLoopSideEffects(cmd, kind, phase, writes);
     auto rendered = commandText(cmd);
     string fail(string what) { return format("cannot allow `%s` loop: %s command `%s` %s", kind, phase, rendered, what); }
     auto unknown = fail("is not a known read-only command; keep the loop body to read-only commands like "
@@ -1015,7 +1055,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase)
     if (programIndex >= cmd.words.length) throw new Blocked(fail("does not name a command to inspect"));
     // A wrapper only selects how the effective command is found: classify the
     // unwrapped remainder recursively (each step consumes at least one word).
-    if (programIndex > i) return checkReadonlyLoopCommand(withWords(cmd, cmd.words[programIndex .. $]), kind, phase);
+    if (programIndex > i) return checkReadonlyLoopCommand(withWords(cmd, cmd.words[programIndex .. $]), kind, phase, writes);
     auto programWord = cmd.words[programIndex];
     if (programWord.dynamic)
         throw new Blocked(fail("runs a command computed at run time; rewrite it as explicit commands"));
