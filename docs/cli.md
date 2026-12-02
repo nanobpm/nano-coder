@@ -9,7 +9,7 @@ section: "Reference"
 
 Run `nano-coder --help` for a summary. The table below is generated from the flag table the argument parser uses.
 
-The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--trajectory SESSION_ID [--json|--markdown]`, `--acp`, `--model provider/model` (or `AGENTIC_HARNESS_MODEL`), `--resume [SESSION|last]` (a handle, ID, unique ID prefix or title), `--name HANDLE`, `--list-sessions [--all] [--json]`,
+The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--trajectory SESSION_ID [--json|--markdown]`, `--acp`, `--model provider/model` (or `AGENTIC_HARNESS_MODEL`), `--resume [SESSION|last]` (a handle, ID, unique ID prefix or title), `--name HANDLE`, `--list-sessions [--all] [--json]`, `--decide FILE|-` ([Decisions](decisions.md)),
 `--config PATH`, `--verbosity LEVEL` (`-v`), `--sandbox off|workspace|read-only` (or `NANO_CODER_SANDBOX`),
 `--allow RULE` and `--deny RULE` (repeatable; added to the config's rules), `--version` (`-V`).
 
@@ -45,6 +45,7 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--markdown` |  |  | With `--trajectory`: print Markdown |
 | `--trajectory` |  | `SESSION_ID` | Print a session's turn-by-turn trajectory |
 | `--list-models` |  | `PROVIDER[/model]` | List a provider's models |
+| `--decide` |  | `FILE\|-` | Answer decision questions: read a state and choice/yes-no questions as JSON (`-` for stdin), print the answers as JSON |
 | `--memory-migrate` |  |  | Tag, merge and supersede saved memories with the model's help, asking before each change |
 | `--dry-run` |  |  | With `--memory-migrate`: write the proposals to a file instead |
 | `--login` |  | `github-copilot` | Log in to GitHub Copilot (device flow) |

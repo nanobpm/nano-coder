@@ -61,6 +61,21 @@ CopilotApi apiForModel(string model) pure
     return CopilotApi.completions;
 }
 
+/// Microsoft-Decision models (`microsoft-decision-1-1`): no chat API; they
+/// answer `choice` and yes/no questions on `decisionPath` (`nano.decide`).
+bool isDecisionModel(string model) pure
+{
+    return model.startsWith("microsoft-decision-");
+}
+
+/// The Copilot path that serves Microsoft-Decision models.
+enum decisionPath = "/v1/systemone";
+
+unittest
+{
+    assert(isDecisionModel("microsoft-decision-1-1") && !isDecisionModel("gpt-6-luna-decisions"));
+}
+
 /// Responses-routed models reason: they need reasoning items replayed and
 /// reject a non-default temperature. GPT-5 and later, Grok, OSWE, MAI.
 bool isReasoningModel(string model) pure

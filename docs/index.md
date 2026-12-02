@@ -84,6 +84,7 @@ nano-coder has two execution modes:
 | [Memory](memory.md) | cross-session memory |
 | [Sub-agents](sub-agents.md) | the `agent` tool, background sub-agents |
 | [Session handles and messages](messaging.md) | naming sessions, inter-session messages |
+| [Decisions](decisions.md) | `--decide`: structured decisions as JSON |
 | [Lifecycle hooks](hooks.md) | user hooks |
 | [Herdr](herdr.md) | Herdr pane integration |
 | [Slash commands](commands.md) | every `/command` |

@@ -17,6 +17,7 @@ static import nano.emoji;
 static import nano.emoji_table;
 static import nano.extract;
 static import nano.summary_dag;
+static import nano.decide;
 static import nano.goal;
 static import nano.session_settings;
 static import nano.history;
@@ -46,6 +47,7 @@ alias pureCore = AliasSeq!(
     nano.emoji_table,
     nano.extract,
     nano.summary_dag,
+    nano.decide,
     nano.goal,
     nano.session_settings,
     nano.history,

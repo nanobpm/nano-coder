@@ -486,6 +486,18 @@ class CopilotClient : OpenAIClient
         return h;
     }
 
+    /// POST a Microsoft-Decision request (`nano.decide.systemoneBody`) to
+    /// Copilot's `/v1/systemone` and return the response text. Decision
+    /// models have no chat endpoint; `--decide` calls this instead of `chat`.
+    string postDecision(JSONValue body_)
+    {
+        import nano.copilot : decisionPath;
+        ChatRequest none;
+        auto h = headers(none);
+        h["Openai-Intent"] = "model-access";
+        return postProvider(baseUrl ~ decisionPath, h, body_, format("%s decision request", p.name), p.config);
+    }
+
     /// Copilot serves each model family through one API; calling the wrong
     /// one fails with `unsupported_api_for_model`.
     override LLMResponse chat(const ref ChatRequest req, StreamSink sink)
