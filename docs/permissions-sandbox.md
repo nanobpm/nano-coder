@@ -49,6 +49,20 @@ or brace pattern, or a command substitution. The line is also blocked if it cont
 `cd`/`pushd`/`popd`, a subshell or any `$(...)` or backtick substitution, and so is a loop with a write redirect inside a
 nested script (`bash -c '...'`).
 
+**Without the sandbox, write confinement is best effort.** The loop rule above checks the
+redirect target, not what the other commands on the line resolve to. Two gaps remain when the
+sandbox is off:
+
+- *Command lookup*: `echo`, `cat` and the other allowed names are looked up on the inherited
+  `PATH`, so a script placed earlier on `PATH` (for example a writable `./bin`) can run in their
+  place and write anywhere.
+- *Symlink creation*: an earlier command, or an earlier tool call, can create a link with
+  `ln -s /outside inside/link`; nothing stops a later write through it. The symlink check only
+  sees links that exist when the command is checked.
+
+Only the OS sandbox enforces write limits against these. Keep it on (`--sandbox workspace`)
+whenever confinement matters.
+
 **Built-in guards** (`builtin_rules = true`) block:
 
 - recursive `rm` (and `mv`, `find -delete`, `chmod -R`/`chown -R`) on `/`, your home directory
