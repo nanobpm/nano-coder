@@ -417,7 +417,7 @@ struct StreamState
 /// token, then speaks Chat Completions with editor headers.
 class CopilotClient : OpenAIClient
 {
-    import nano.copilot : Endpoints, SessionToken, editorHeaders;
+    import nano.copilot : Endpoints, SessionToken, editorHeaders, DecisionApi;
 
     private string oauth;
     /// Where the OAuth token is exchanged (tests point this at a mock).
@@ -486,16 +486,17 @@ class CopilotClient : OpenAIClient
         return h;
     }
 
-    /// POST a Microsoft-Decision request (`nano.decide.systemoneBody`) to
-    /// Copilot's `/v1/systemone` and return the response text. Decision
-    /// models have no chat endpoint; `--decide` calls this instead of `chat`.
-    string postDecision(JSONValue body_)
+    /// POST a decision request (`nano.decide.systemoneBody` or
+    /// `decisionsBody`) to the Copilot path serving `api` and return the
+    /// response text. Decision models have no chat endpoint; `--decide`
+    /// calls this instead of `chat`.
+    string postDecision(DecisionApi api, JSONValue body_)
     {
         import nano.copilot : decisionPath;
         ChatRequest none;
         auto h = headers(none);
         h["Openai-Intent"] = "model-access";
-        return postProvider(baseUrl ~ decisionPath, h, body_, format("%s decision request", p.name), p.config);
+        return postProvider(baseUrl ~ decisionPath(api), h, body_, format("%s decision request", p.name), p.config);
     }
 
     /// Copilot serves each model family through one API; calling the wrong

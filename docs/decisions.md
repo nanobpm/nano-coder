@@ -20,24 +20,33 @@ echo '{"question": "Ship it?", "options": ["yes", "no"]}' | nano-coder --decide 
 `-` reads the input from stdin. The model is `--model` or the config's `model`; `--config`
 picks another config file. No other flag combines with `--decide`.
 
-The questions follow the [Microsoft-Decision protocol](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision):
+The questions follow the [Microsoft-Decision protocol](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)
+and OpenAI's [Decisions API](https://developers.openai.com/api/docs/guides/decisions):
 
 - a `choice` question picks exactly one of its options;
-- a `noul` question is a yes/no question, answered with the probability that the answer is yes.
-  Use one per option when zero, one or several options can apply.
+- a `noul` question (`predicate` is accepted too) is a yes/no question, answered with the
+  probability that the answer is yes. Use one per option when zero, one or several options can
+  apply;
+- a `score` question rates the state against 2 to 10 ordered levels, answered with a level index
+  that can fall between levels. Use it for ordered judgements such as severity, rather than a
+  `choice` that ignores the order.
 
 ## Models
 
 - **Microsoft-Decision** (`github-copilot/microsoft-decision-1-1`): nano-coder calls Copilot's
   `/v1/systemone` endpoint directly. All questions go in one request; the answers carry calibrated
   probabilities for every option, but no rationale. Fast and cheap: a few input tokens per
-  question and one or two output tokens. Other providers don't serve these models.
+  question and one or two output tokens. They don't answer `score` questions: a request with one
+  fails before it is sent.
+- **OpenAI Decisions** (`github-copilot/gpt-6-luna-decisions`): nano-coder calls Copilot's
+  `/v1/decisions` endpoint directly. All three question types go in one request; `choice` and
+  `score` answers carry every option's probability and a confidence, and the model may refuse a
+  question (see `refused` below). No rationale.
 - **Any chat model** (for example `github-copilot/gpt-5.4-nano`): nano-coder asks for the answers
   as JSON and validates them. Each answer carries the model's own confidence (not calibrated) and
   a one-sentence rationale. A reply that doesn't validate is sent back once with what was wrong.
 
-GitHub Copilot's other "decisions" model, `gpt-6-luna-decisions`, uses a request format nano-coder
-doesn't speak; it fails with `model_not_supported`.
+The decision models are served only through the `github-copilot` provider.
 
 ## Input
 
@@ -56,7 +65,12 @@ A JSON object, at most 1 MiB, with up to 32 questions:
         "other": "None of the teams applies."
       }
     },
-    "has_billing": {"type": "noul", "instructions": "Does the ticket contain a billing problem?"}
+    "has_billing": {"type": "noul", "instructions": "Does the ticket contain a billing problem?"},
+    "severity": {
+      "type": "score",
+      "instructions": "How badly is the customer affected?",
+      "levels": ["cosmetic", {"label": "workaround", "description": "A task fails, another way works."}, "blocked"]
+    }
   }
 }
 ```
@@ -65,9 +79,10 @@ A JSON object, at most 1 MiB, with up to 32 questions:
 |---|---|---|
 | `state` | string or any JSON | The facts every question is decided on (`context` is accepted too) |
 | `questions` | object | Named questions; the names key the answers |
-| `questions.*.type` | `"choice"` or `"noul"` | Pick one option, or the probability of yes |
+| `questions.*.type` | `"choice"`, `"noul"` (or `"predicate"`) or `"score"` | Pick one option, the probability of yes, or a level |
 | `questions.*.instructions` | string | What to decide |
 | `questions.*.criteria` | object or array | `choice` only: the options, as option → description or a list of names (2 to 32, distinct ignoring case) |
+| `questions.*.levels` | array | `score` only: the levels, lowest first, as labels or `{"label", "description"}` objects (2 to 10, distinct ignoring case) |
 
 For a single choice there is a shorthand, answered as the question `decision`:
 
@@ -91,14 +106,22 @@ On success, one line of JSON on stdout and exit status 0:
 {"answers": {
    "team": {"type": "choice", "choice": "billing", "confidence": 0.80,
             "probabilities": {"billing": 0.80, "technical": 0.13, "other": 0.07}},
-   "has_billing": {"type": "noul", "noul": 0.997}},
- "attempts": 1, "model": "github-copilot/microsoft-decision-1-1"}
+   "has_billing": {"type": "noul", "noul": 0.997},
+   "severity": {"type": "score", "score": 1.06, "level": "workaround", "confidence": 0.46,
+                "probabilities": {"cosmetic": 0.15, "workaround": 0.64, "blocked": 0.21}}},
+ "attempts": 1, "model": "github-copilot/gpt-6-luna-decisions"}
 ```
 
 - `choice` is always one of the question's options, spelled as in the input.
-- `confidence` is the probability of `choice`; it is left out when a chat model gave none or an
-  out-of-range one.
-- `probabilities` (Microsoft-Decision only) has every option's probability.
+- `confidence` is the model's confidence in the answer (for Microsoft-Decision, the probability of
+  `choice`); it is left out when the model gave none or an out-of-range one.
+- `probabilities` (decision models only) has every option's or level's probability.
+- `score` is the level index from 0 (the first level): with OpenAI Decisions the
+  probability-weighted average, so it can fall between levels; with a chat model a whole number.
+  `level` is the label of the nearest level.
+- `refused: true` (OpenAI Decisions only) replaces the answer when the model declined a question.
+  The other answers are still given and the exit status is 0: route a refused question to a
+  person.
 - `noul` is the probability of yes. For several `noul` questions the values don't sum to one;
   don't combine them.
 - `rationale` (chat models only) says why.

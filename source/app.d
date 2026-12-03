@@ -139,7 +139,7 @@ immutable Flag[] flags = [
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
-    Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice/yes-no questions as JSON (`-` for stdin), print the answers as JSON"),
+    Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON"),
     Flag("--memory-migrate", [], "", "Tag, merge and supersede saved memories with the model's help, asking before each change"),
     Flag("--dry-run", [], "", "With `--memory-migrate`: write the proposals to a file instead"),
     Flag("--login", [], "github-copilot", "Log in to GitHub Copilot (device flow)"),
@@ -1558,8 +1558,8 @@ import nano.ui : Verbosity, parseVerbosity, verbosityListing, providersListing;
 int runDecide(Config cfg, string spec, string source)
 {
     import nano.decide : parseInput, systemPrompt, userPrompt, retryPrompt, parseReply, parseSystemone,
-        systemoneBody, resultJson, maxAttempts, maxInputBytes;
-    import nano.copilot : isDecisionModel;
+        systemoneBody, systemoneUnsupported, decisionsBody, parseDecisions, resultJson, maxAttempts, maxInputBytes;
+    import nano.copilot : decisionApi, DecisionApi;
     import nano.providers.openai : CopilotClient;
     import nano.safeio : readToEnd, utf8Text;
     auto bytes = readToEnd(File(source == "-" ? "/dev/stdin" : source, "rb"));
@@ -1570,15 +1570,24 @@ int runDecide(Config cfg, string spec, string source)
     auto rp = resolve(cfg, spec);
     auto label = rp.name ~ "/" ~ rp.model;
     void print(JSONValue j) { writeln(j.jsonText(JSONOptions.doNotEscapeSlashes)); }
-    if (rp.config.kind == ProviderKind.githubCopilot && isDecisionModel(rp.model))
+    auto api = decisionApi(rp.model);
+    if (api != DecisionApi.none && rp.config.kind != ProviderKind.githubCopilot)
+        return decideFailed("decision models are supported only through the github-copilot provider");
+    final switch (api)
     {
-        auto got = parseSystemone(new CopilotClient(rp).postDecision(systemoneBody(input, rp.model)), input);
-        if (got.isErr) return decideFailed("unexpected decision response: " ~ got.unwrapErr("isErr"));
-        print(resultJson(got.unwrap("checked"), label, 1));
-        return 0;
+        case DecisionApi.none: break;
+        case DecisionApi.systemone:
+            if (auto why = systemoneUnsupported(input)) return decideFailed(why);
+            auto got = parseSystemone(new CopilotClient(rp).postDecision(api, systemoneBody(input, rp.model)), input);
+            if (got.isErr) return decideFailed("unexpected decision response: " ~ got.unwrapErr("isErr"));
+            print(resultJson(got.unwrap("checked"), label, 1));
+            return 0;
+        case DecisionApi.decisions:
+            auto got = parseDecisions(new CopilotClient(rp).postDecision(api, decisionsBody(input, rp.model)), input);
+            if (got.isErr) return decideFailed("unexpected decision response: " ~ got.unwrapErr("isErr"));
+            print(resultJson(got.unwrap("checked"), label, 1));
+            return 0;
     }
-    if (isDecisionModel(rp.model))
-        return decideFailed("Microsoft-Decision models are supported only through the github-copilot provider");
     auto client = makeClient(rp);
     ChatRequest req;
     auto messages = [Message.system(systemPrompt), Message.user(userPrompt(input))];

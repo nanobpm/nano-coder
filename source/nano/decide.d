@@ -7,8 +7,13 @@
 /// (https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision):
 /// a `choice` question picks one of its options, a `noul` question gives the
 /// probability that the answer is yes. Microsoft-Decision models answer them
-/// natively (`systemoneBody`/`parseSystemone`); any chat model answers them
-/// through a JSON prompt (`systemPrompt`/`userPrompt`/`parseReply`).
+/// natively (`systemoneBody`/`parseSystemone`). OpenAI's decision models
+/// (`gpt-6-luna-decisions`) answer them natively too, through the Decisions
+/// API (https://developers.openai.com/api/docs/guides/decisions,
+/// `decisionsBody`/`parseDecisions`), where `noul` is called `predicate` and
+/// a third type, `score`, rates the state against ordered levels. Any chat
+/// model answers all three through a JSON prompt
+/// (`systemPrompt`/`userPrompt`/`parseReply`).
 ///
 /// This module is the pure core: it validates input, builds requests and
 /// validates replies. The caller makes the requests.
@@ -23,6 +28,7 @@ import std.format : format;
 import std.algorithm : canFind, map, sort;
 import std.array : array, join;
 import std.math : isNaN;
+import std.conv : to;
 import nano.safeio : jsonText, jsonPretty;
 import nano.memory : tryParseJson;
 import nano.result : Result, unwrap, unwrapErr;
@@ -32,6 +38,8 @@ import nano.result : Result, unwrap, unwrapErr;
 enum size_t maxInputBytes = 1 << 20;
 /// Most questions in one request, and most options in one question.
 enum size_t maxQuestions = 32, maxOptions = 32;
+/// The number of levels a `score` question may have (the Decisions API's range).
+enum size_t minLevels = 2, maxLevels = 10;
 /// Chat-model requests made before giving up: the first, plus one retry that
 /// tells the model what was wrong with its reply.
 enum size_t maxAttempts = 2;
@@ -43,8 +51,10 @@ enum QuestionType
 {
     /// Pick exactly one option.
     choice,
-    /// Yes or no: answered with the probability of yes.
+    /// Yes or no: answered with the probability of yes (`predicate` in the Decisions API).
     noul,
+    /// Rate against ordered levels: answered with the probability-weighted level index.
+    score,
 }
 
 /// One named question.
@@ -54,9 +64,9 @@ struct Question
     QuestionType type;
     /// What to decide.
     string instructions;
-    /// `choice` only: the options, in the caller's spelling.
+    /// `choice`: the options, in the caller's spelling; `score`: the levels, lowest first.
     string[] options;
-    /// `choice` only: each option's description (empty when none was given).
+    /// Each option's or level's description (empty when none was given).
     string[] descriptions;
 }
 
@@ -73,14 +83,19 @@ struct Answer
 {
     string name;
     QuestionType type;
-    /// `choice`: one of the question's options, as the caller spelled it.
+    /// `choice`: one of the question's options, as the caller spelled it;
+    /// `score`: the label of the level nearest the score.
     string choice;
-    /// `choice`: the probability of `choice`; NaN when unknown.
+    /// `choice`: the probability of `choice`; `score`: the model's confidence; NaN when unknown.
     double confidence = double.nan;
-    /// `choice`: the probability of every option (native models only), else JSON null.
+    /// `choice`/`score`: the probability of every option or level (native models only), else JSON null.
     JSONValue probabilities;
     /// `noul`: the probability of yes.
     double yes = double.nan;
+    /// `score`: the level index from 0 (lowest), possibly between levels.
+    double score = double.nan;
+    /// The model declined to answer this question (Decisions API only).
+    bool refused;
     /// Why (chat models only).
     string rationale;
 }
@@ -143,9 +158,9 @@ private Result!(Question, string) parseQuestion(string name, const JSONValue v)
     Question q;
     q.name = name;
     auto t = field(v, "type");
-    if (t is null || t.type != JSONType.string || !["choice", "noul"].canFind(t.str))
-        return R.err(where ~ "`type` must be \"choice\" or \"noul\"");
-    q.type = t.str == "choice" ? QuestionType.choice : QuestionType.noul;
+    if (t is null || t.type != JSONType.string || !["choice", "noul", "predicate", "score"].canFind(t.str))
+        return R.err(where ~ "`type` must be \"choice\", \"noul\" (or \"predicate\") or \"score\"");
+    q.type = t.str == "choice" ? QuestionType.choice : t.str == "score" ? QuestionType.score : QuestionType.noul;
     auto ins = field(v, "instructions");
     if (ins is null || ins.type != JSONType.string || !ins.str.strip.length)
         return R.err(where ~ "`instructions` must be a non-empty string");
@@ -155,6 +170,14 @@ private Result!(Question, string) parseQuestion(string name, const JSONValue v)
         if (field(v, "criteria") !is null) return R.err(where ~ "a noul question takes no `criteria`");
         return R.ok(q);
     }
+    if (q.type == QuestionType.score)
+    {
+        if (field(v, "criteria") !is null) return R.err(where ~ "a score question takes `levels`, not `criteria`");
+        auto lv = field(v, "levels");
+        if (lv is null) return R.err(where ~ "a score question needs `levels`, lowest first");
+        return withLevels(q, *lv);
+    }
+    if (field(v, "levels") !is null) return R.err(where ~ "only a score question takes `levels`");
     auto c = field(v, "criteria");
     if (c is null) return R.err(where ~ "a choice question needs `criteria` (its options)");
     return withOptions(q, *c);
@@ -167,6 +190,33 @@ private Result!(Question, string) parseQuestion(string name, const JSONValue v)
 /// {"type": "noul", "instructions": …}}}`. Shorthand for one choice:
 /// `{"question": …, "options": …, "context": …, "criteria": …}`, answered as
 /// the question `decision`. `context` is accepted for `state` in both forms.
+/// The levels of a `score` question, lowest first: an array of labels or of
+/// `{"label", "description"}` objects (an object of label → description
+/// would lose the order).
+private Result!(Question, string) withLevels(Question q, const JSONValue v)
+{
+    alias R = Result!(Question, string);
+    auto where = format("question %s: ", JSONValue(q.name).jsonText);
+    if (v.type != JSONType.array) return R.err(where ~ "`levels` must be an array, lowest first");
+    foreach (l; v.arrayNoRef)
+    {
+        string label, desc;
+        if (l.type == JSONType.string) label = l.str.strip;
+        else if (auto lb = field(l, "label"))
+        {
+            if (lb.type == JSONType.string) label = lb.str.strip;
+            if (auto ds = field(l, "description")) desc = text(*ds);
+        }
+        if (!label.length) return R.err(where ~ "every level must be a non-empty label or {\"label\", \"description\"}");
+        if (q.options.map!toLower.canFind(label.toLower)) return R.err(where ~ "duplicate level " ~ JSONValue(label).jsonText);
+        q.options ~= label;
+        q.descriptions ~= desc;
+    }
+    if (q.options.length < minLevels || q.options.length > maxLevels)
+        return R.err(format("%sa score needs %s to %s levels; it has %s", where, minLevels, maxLevels, q.options.length));
+    return R.ok(q);
+}
+
 Result!(DecisionInput, string) parseInput(string input)
 {
     alias R = Result!(DecisionInput, string);
@@ -211,16 +261,33 @@ Result!(DecisionInput, string) parseInput(string input)
     return R.ok(d);
 }
 
+/// A JSON number as a double; NaN for anything else.
+private double number(const JSONValue v)
+{
+    return v.type == JSONType.float_ ? v.floating
+        : v.type == JSONType.integer ? v.integer
+        : v.type == JSONType.uinteger ? v.uinteger : double.nan;
+}
+
 /// A probability from a JSON number in [0, 1]; NaN otherwise.
 private double probability(const JSONValue v)
 {
-    double p = v.type == JSONType.float_ ? v.floating
-        : v.type == JSONType.integer ? v.integer
-        : v.type == JSONType.uinteger ? v.uinteger : double.nan;
+    auto p = number(v);
     return p >= 0 && p <= 1 ? p : double.nan;
 }
 
 // ---- Microsoft-Decision models (native) ----
+
+/// Why Microsoft-Decision models can't answer `d`, or null when they can:
+/// they have no `score` questions.
+string systemoneUnsupported(const DecisionInput d)
+{
+    foreach (q; d.questions)
+        if (q.type == QuestionType.score)
+            return format("question %s is a score question, which Microsoft-Decision models don't answer; "
+                ~ "use gpt-6-luna-decisions or a chat model", JSONValue(q.name).jsonText);
+    return null;
+}
 
 /// The `/v1/systemone` request for `d`.
 JSONValue systemoneBody(const DecisionInput d, string model)
@@ -232,6 +299,7 @@ JSONValue systemoneBody(const DecisionInput d, string model)
         final switch (q.type)
         {
             case QuestionType.noul: jq["type"] = "noul"; break;
+            case QuestionType.score: assert(0, "systemoneUnsupported rejects score questions");
             case QuestionType.choice:
                 jq["type"] = "choice";
                 JSONValue crit = JSONValue(string[string].init);
@@ -286,6 +354,127 @@ Result!(Answer[], string) parseSystemone(string response, const DecisionInput d)
                 if (r.confidence.isNaN)
                     if (auto cf = field(*a, "confidence")) r.confidence = probability(*cf);
                 break;
+            case QuestionType.score: return R.err("question " ~ name ~ ": score questions are not supported");
+        }
+        out_ ~= r;
+    }
+    return R.ok(out_);
+}
+
+// ---- OpenAI decision models (native, the Decisions API) ----
+
+/// The `/v1/decisions` request for `d`. A string state is the `input` text;
+/// any other JSON state goes in an `input_json` part so the model sees it as
+/// data.
+JSONValue decisionsBody(const DecisionInput d, string model)
+{
+    JSONValue[] questions;
+    foreach (q; d.questions)
+    {
+        JSONValue jq = ["name": q.name, "instructions": q.instructions];
+        JSONValue[] opts;
+        foreach (i, o; q.options)
+        {
+            JSONValue jo = [q.type == QuestionType.score ? "label" : "value": o];
+            if (q.descriptions[i].length) jo["description"] = q.descriptions[i];
+            opts ~= jo;
+        }
+        final switch (q.type)
+        {
+            case QuestionType.noul: jq["type"] = "predicate"; break;
+            case QuestionType.choice: jq["type"] = "choice"; jq["choices"] = opts; break;
+            case QuestionType.score: jq["type"] = "score"; jq["levels"] = opts; break;
+        }
+        questions ~= jq;
+    }
+    JSONValue j = ["model": model];
+    final switch (d.state.type)
+    {
+        case JSONType.null_: j["input"] = "(no state given)"; break;
+        case JSONType.string: j["input"] = d.state.str.length ? d.state.str : "(no state given)"; break;
+        case JSONType.object, JSONType.array, JSONType.integer, JSONType.uinteger, JSONType.float_,
+            JSONType.true_, JSONType.false_:
+            JSONValue intro = ["type": "input_text", "text": "The state to decide on:"];
+            JSONValue data = ["type": "input_json"];
+            data["data"] = d.state;
+            JSONValue msg = ["role": "user"];
+            msg["content"] = [intro, data];
+            j["input"] = [msg];
+            break;
+    }
+    j["questions"] = questions;
+    return j;
+}
+
+/// `[{"value"|"label": v, "probability": p}, …]` as `{v: p}`, keeping only
+/// entries naming one of `options`; JSON null when none do.
+private JSONValue probabilityMap(const JSONValue arr, string key, const string[] options)
+{
+    if (arr.type != JSONType.array) return JSONValue(null);
+    JSONValue m = JSONValue(string[string].init);
+    foreach (e; arr.arrayNoRef)
+    {
+        auto k = field(e, key), p = field(e, "probability");
+        if (k is null || p is null || k.type != JSONType.string || !options.canFind(k.str)) continue;
+        auto pr = probability(*p);
+        if (!pr.isNaN) m[k.str] = pr;
+    }
+    return m.objectNoRef.length ? m : JSONValue(null);
+}
+
+/// Validate a `/v1/decisions` response against `d`. Answers are matched by
+/// name; a `refusal` answer is kept as refused rather than failing the
+/// whole decision.
+Result!(Answer[], string) parseDecisions(string response, const DecisionInput d)
+{
+    alias R = Result!(Answer[], string);
+    JSONValue j;
+    if (!tryParseJson(response, j) || j.type != JSONType.object) return R.err("the response is not a JSON object");
+    auto answers = field(j, "answers");
+    if (answers is null || answers.type != JSONType.array) return R.err("the response has no `answers` array");
+    Answer[] out_;
+    foreach (q; d.questions)
+    {
+        auto name = JSONValue(q.name).jsonText;
+        const(JSONValue)* a;
+        foreach (ref e; answers.arrayNoRef)
+            if (auto n = field(e, "name"))
+                if (n.type == JSONType.string && n.str == q.name) a = &e;
+        if (a is null) return R.err("no answer for question " ~ name);
+        Answer r;
+        r.name = q.name;
+        r.type = q.type;
+        auto t = field(*a, "type");
+        if (t !is null && t.type == JSONType.string && t.str == "refusal")
+        {
+            r.refused = true;
+            out_ ~= r;
+            continue;
+        }
+        if (auto cf = field(*a, "confidence")) r.confidence = probability(*cf);
+        final switch (q.type)
+        {
+            case QuestionType.noul:
+                auto y = field(*a, "probability");
+                r.yes = y is null ? double.nan : probability(*y);
+                if (r.yes.isNaN) return R.err("question " ~ name ~ ": no probability in the answer");
+                break;
+            case QuestionType.choice:
+                auto c = field(*a, "choice");
+                if (c is null || c.type != JSONType.string || !q.options.canFind(c.str))
+                    return R.err("question " ~ name ~ ": the answer is not one of its options");
+                r.choice = c.str;
+                if (auto p = field(*a, "probabilities")) r.probabilities = probabilityMap(*p, "value", q.options);
+                break;
+            case QuestionType.score:
+                auto s = field(*a, "score");
+                r.score = s is null ? double.nan : number(*s);
+                if (r.score.isNaN || r.score < 0 || r.score > q.options.length - 1)
+                    return R.err(format("question %s: the score is not between 0 and %s", name, q.options.length - 1));
+                foreach (i, o; q.options)
+                    if (!r.choice.length && r.score < i + 0.5) r.choice = o;
+                if (auto p = field(*a, "probabilities")) r.probabilities = probabilityMap(*p, "label", q.options);
+                break;
         }
         out_ ~= r;
     }
@@ -299,7 +488,9 @@ enum systemPrompt = "You answer decision questions for an automated workflow. We
     ~ "question's instructions. Reply with a single JSON object and nothing else, with one entry per question "
     ~ `under "answers": for a "choice" question {"choice": "<one option, spelled exactly as given>", `
     ~ `"confidence": <probability from 0 to 1>, "rationale": "<one sentence>"}; for a "noul" (yes/no) question `
-    ~ `{"yes": <probability from 0 to 1 that the answer is yes>, "rationale": "<one sentence>"}.`;
+    ~ `{"yes": <probability from 0 to 1 that the answer is yes>, "rationale": "<one sentence>"}; for a "score" `
+    ~ `question {"level": "<one level, spelled exactly as given>", "confidence": <probability from 0 to 1>, `
+    ~ `"rationale": "<one sentence>"}.`;
 
 /// The user message for `d`.
 string userPrompt(const DecisionInput d)
@@ -309,8 +500,8 @@ string userPrompt(const DecisionInput d)
     s ~= "Questions:";
     foreach (q; d.questions)
     {
-        s ~= format("\n\n%s (%s): %s", JSONValue(q.name).jsonText, q.type == QuestionType.choice ? "choice" : "noul",
-            q.instructions);
+        s ~= format("\n\n%s (%s): %s", JSONValue(q.name).jsonText, q.type, q.instructions);
+        if (q.type == QuestionType.score) s ~= "\nLevels, lowest first:";
         foreach (i, o; q.options)
             s ~= "\n- " ~ JSONValue(o).jsonText ~ (q.descriptions[i].length ? ": " ~ q.descriptions[i] : "");
     }
@@ -365,6 +556,20 @@ Result!(Answer[], string) parseReply(string reply, const DecisionInput d)
                         JSONValue(q.options.map!(o => JSONValue(o)).array).jsonText));
                 if (auto cf = field(*v, "confidence")) r.confidence = probability(*cf);
                 break;
+            case QuestionType.score:
+                auto l = field(*v, "level");
+                if (l is null || l.type != JSONType.string) return R.err("question " ~ name ~ " needs `level`");
+                foreach (i, o; q.options)
+                    if (o.toLower == l.str.strip.toLower)
+                    {
+                        r.score = i;
+                        r.choice = o;
+                    }
+                if (r.score.isNaN)
+                    return R.err(format("question %s: %s is not one of %s", name, l.jsonText,
+                        JSONValue(q.options.map!(o => JSONValue(o)).array).jsonText));
+                if (auto cf = field(*v, "confidence")) r.confidence = probability(*cf);
+                break;
         }
         out_ ~= r;
     }
@@ -373,15 +578,31 @@ Result!(Answer[], string) parseReply(string reply, const DecisionInput d)
 
 /// The document printed on success: `{"model", "attempts", "answers": {name:
 /// {"type": "choice", "choice", "confidence"?, "probabilities"?, "rationale"?}
-/// or {"type": "noul", "noul", "rationale"?}}}`.
+/// or {"type": "noul", "noul", "rationale"?} or {"type": "score", "score",
+/// "level", "confidence"?, "probabilities"?, "rationale"?} or {"type": …,
+/// "refused": true}}}`. `level` is the label nearest the score.
 JSONValue resultJson(const Answer[] answers, string model, size_t attempts)
 {
     JSONValue all = JSONValue(string[string].init);
     foreach (a; answers)
     {
         JSONValue j;
+        if (a.refused)
+        {
+            j = ["type": a.type.to!string];
+            j["refused"] = true;
+            all[a.name] = j;
+            continue;
+        }
         final switch (a.type)
         {
+            case QuestionType.score:
+                j = ["type": "score"];
+                j["score"] = a.score;
+                j["level"] = a.choice;
+                if (!a.confidence.isNaN) j["confidence"] = a.confidence;
+                if (a.probabilities.type == JSONType.object) j["probabilities"] = a.probabilities;
+                break;
             case QuestionType.choice:
                 j = ["type": "choice", "choice": a.choice];
                 if (!a.confidence.isNaN) j["confidence"] = a.confidence;
@@ -475,4 +696,67 @@ unittest
     assert(nerr(`{"answers": {"act": {"choice": "rework"}, "pass": {"noul": 1}}}`).canFind("not one of its options"));
     assert(nerr(`{"answers": {"act": {"choice": "Rework"}}}`).canFind(`no answer for question "pass"`));
     assert(nerr(`{"error": "x"}`).canFind("no `answers`"));
+}
+
+unittest
+{
+    import nano.result : match;
+    // Score levels keep their order; `predicate` is accepted for `noul`.
+    auto d = parseInput(`{"state": {"ticket": "charged twice"}, "questions": {
+        "team": {"type": "choice", "instructions": "Team?", "criteria": {"billing": "Charges", "tech": ""}},
+        "sev": {"type": "score", "instructions": "How severe?", "levels": ["low", {"label": "high", "description": "Blocked"}]},
+        "dup": {"type": "predicate", "instructions": "Duplicate charge?"}}}`).unwrap("valid");
+    assert(d.questions.map!(q => q.name).array == ["dup", "sev", "team"]);
+    assert(d.questions[0].type == QuestionType.noul && d.questions[1].options == ["low", "high"]);
+    assert(d.questions[1].descriptions == ["", "Blocked"]);
+    assert(systemoneUnsupported(d).canFind(`"sev" is a score question`));
+    assert(systemoneUnsupported(parseInput(`{"question": "q", "options": ["a", "b"]}`).unwrap("valid")) is null);
+    assert(userPrompt(d).canFind(`"sev" (score): How severe?` ~ "\nLevels, lowest first:\n- \"low\""), userPrompt(d));
+
+    // The Decisions API body: an array of questions, JSON state as an input_json part.
+    auto b = decisionsBody(d, "gpt-6-luna-decisions");
+    assert(b["questions"][0]["type"].str == "predicate" && b["questions"][0]["name"].str == "dup");
+    assert(b["questions"][1]["levels"][1]["label"].str == "high" && b["questions"][1]["levels"][1]["description"].str == "Blocked");
+    assert(!("description" in b["questions"][1]["levels"][0]));
+    assert(b["questions"][2]["choices"][0]["value"].str == "billing");
+    assert(b["input"][0]["content"][1]["data"]["ticket"].str == "charged twice");
+    assert(decisionsBody(parseInput(`{"state": "s", "question": "q", "options": ["a", "b"]}`).unwrap("valid"), "m")["input"].str == "s");
+
+    string err(string s) { return parseInput(s).match!(v => "", e => e); }
+    assert(err(`{"questions": {"x": {"type": "score", "instructions": "i"}}}`).canFind("needs `levels`"));
+    assert(err(`{"questions": {"x": {"type": "score", "instructions": "i", "levels": {"a": "b"}}}}`).canFind("must be an array"));
+    assert(err(`{"questions": {"x": {"type": "score", "instructions": "i", "levels": ["a"]}}}`).canFind("2 to 10 levels"));
+    assert(err(`{"questions": {"x": {"type": "score", "instructions": "i", "levels": ["a", "A"]}}}`).canFind("duplicate level"));
+    assert(err(`{"questions": {"x": {"type": "choice", "instructions": "i", "criteria": ["a", "b"], "levels": ["a", "b"]}}}`)
+        .canFind("only a score"));
+
+    import std.math : isClose;
+    // A Decisions API response, answers matched by name, with a refusal.
+    auto r = parseDecisions(`{"model": "gpt-6-luna", "answers": [
+        {"type": "score", "name": "sev", "score": 0.6, "confidence": 0.3,
+         "probabilities": [{"value": 0, "label": "low", "probability": 0.4}, {"value": 1, "label": "high", "probability": 0.6}]},
+        {"type": "choice", "name": "team", "choice": "billing", "confidence": 0.8,
+         "probabilities": [{"value": "billing", "probability": 0.9}, {"value": "tech", "probability": 0.1}]},
+        {"type": "refusal", "name": "dup"}]}`, d).unwrap("valid response");
+    assert(r[0].refused && isClose(r[1].score, 0.6) && r[1].choice == "high" && r[2].choice == "billing" && isClose(r[2].confidence, 0.8));
+    auto j = resultJson(r, "p/m", 1)["answers"];
+    assert(j["dup"]["refused"].boolean && j["dup"]["type"].str == "noul");
+    assert(j["sev"]["level"].str == "high" && isClose(j["sev"]["probabilities"]["low"].floating, 0.4));
+    assert(isClose(j["team"]["probabilities"]["tech"].floating, 0.1));
+    string derr(string s) { return parseDecisions(s, d).match!(v => "", e => e); }
+    assert(derr(`{"answers": {}}`).canFind("no `answers` array"));
+    assert(derr(`{"answers": [{"name": "dup", "type": "predicate", "probability": 0.5}]}`).canFind(`no answer for question "sev"`));
+    assert(derr(`{"answers": [{"name": "dup", "type": "predicate", "probability": 0.5},
+        {"name": "sev", "type": "score", "score": 3}, {"name": "team", "type": "choice", "choice": "billing"}]}`)
+        .canFind("not between 0 and 1"));
+    auto y = parseDecisions(`{"answers": [{"name": "dup", "type": "predicate", "probability": 0.25},
+        {"name": "sev", "type": "score", "score": 0.4}, {"name": "team", "type": "choice", "choice": "tech"}]}`, d).unwrap("ok");
+    assert(isClose(y[0].yes, 0.25) && y[1].choice == "low");
+
+    // A chat reply to a score question names a level.
+    auto c = parseReply(`{"answers": {"dup": {"yes": 1}, "sev": {"level": "HIGH", "confidence": 0.7}, "team": {"choice": "tech"}}}`, d)
+        .unwrap("valid reply");
+    assert(c[1].score == 1 && c[1].choice == "high" && isClose(c[1].confidence, 0.7));
+    assert(parseReply(`{"answers": {"dup": {"yes": 1}, "sev": {"level": "mid"}, "team": {"choice": "tech"}}}`, d)
+        .match!(v => "", e => e).canFind(`"mid" is not one of`));
 }

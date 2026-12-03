@@ -45,7 +45,7 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--markdown` |  |  | With `--trajectory`: print Markdown |
 | `--trajectory` |  | `SESSION_ID` | Print a session's turn-by-turn trajectory |
 | `--list-models` |  | `PROVIDER[/model]` | List a provider's models |
-| `--decide` |  | `FILE\|-` | Answer decision questions: read a state and choice/yes-no questions as JSON (`-` for stdin), print the answers as JSON |
+| `--decide` |  | `FILE\|-` | Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON |
 | `--memory-migrate` |  |  | Tag, merge and supersede saved memories with the model's help, asking before each change |
 | `--dry-run` |  |  | With `--memory-migrate`: write the proposals to a file instead |
 | `--login` |  | `github-copilot` | Log in to GitHub Copilot (device flow) |

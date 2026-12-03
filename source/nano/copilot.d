@@ -61,19 +61,43 @@ CopilotApi apiForModel(string model) pure
     return CopilotApi.completions;
 }
 
-/// Microsoft-Decision models (`microsoft-decision-1-1`): no chat API; they
-/// answer `choice` and yes/no questions on `decisionPath` (`nano.decide`).
-bool isDecisionModel(string model) pure
+/// Copilot's decision models, which have no chat API (`nano.decide`).
+enum DecisionApi
 {
-    return model.startsWith("microsoft-decision-");
+    /// Not a decision model: answer through chat.
+    none,
+    /// Microsoft-Decision (`microsoft-decision-1-1`) on `/v1/systemone`.
+    systemone,
+    /// OpenAI's Decisions API (`gpt-6-luna-decisions`) on `/v1/decisions`.
+    decisions,
 }
 
-/// The Copilot path that serves Microsoft-Decision models.
-enum decisionPath = "/v1/systemone";
+/// Which decision API serves `model`, if any.
+DecisionApi decisionApi(string model) pure
+{
+    import std.algorithm : endsWith;
+    if (model.startsWith("microsoft-decision-")) return DecisionApi.systemone;
+    if (model.startsWith("gpt-") && model.endsWith("-decisions")) return DecisionApi.decisions;
+    return DecisionApi.none;
+}
+
+/// The Copilot path serving a decision API.
+string decisionPath(DecisionApi api) pure
+{
+    final switch (api)
+    {
+        case DecisionApi.none: assert(0, "chat models have no decision path");
+        case DecisionApi.systemone: return "/v1/systemone";
+        case DecisionApi.decisions: return "/v1/decisions";
+    }
+}
 
 unittest
 {
-    assert(isDecisionModel("microsoft-decision-1-1") && !isDecisionModel("gpt-6-luna-decisions"));
+    assert(decisionApi("microsoft-decision-1-1") == DecisionApi.systemone);
+    assert(decisionApi("gpt-6-luna-decisions") == DecisionApi.decisions);
+    assert(decisionApi("gpt-6-luna") == DecisionApi.none && decisionApi("claude-haiku-5.5") == DecisionApi.none);
+    assert(decisionPath(DecisionApi.decisions) == "/v1/decisions");
 }
 
 /// Responses-routed models reason: they need reasoning items replayed and
