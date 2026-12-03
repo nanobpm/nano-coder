@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.41.0", "date": "2026-12-03", "items": [
+      {"type":"feat","scope":"decide","title":"answer decision questions with --decide","pr":425}
+    ]},
     {"version": "1.40.5", "date": "2026-12-02", "items": [
       {"type":"fix","scope":"guard","title":"allow loop write redirects only to literal paths in the workspace or temp dir","pr":421}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.63.1", "date": "2026-11-11", "items": [
       {"type":"fix","scope":"providers","title":"lower default stream idle timeout below the worker idle-kill budget","pr":180}
-    ]},
-    {"version": "0.63.0", "date": "2026-11-10", "items": [
-      {"type":"feat","scope":"acp","title":"report the turn's token usage on the session/prompt result","pr":177}
     ]}
   ]
 }
