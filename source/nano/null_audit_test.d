@@ -31,6 +31,7 @@ static import nano.gitroot;
 static import nano.frameui;
 static import nano.extract;
 static import nano.summary_dag;
+static import nano.decide;
 static import nano.goal;
 static import nano.session_settings;
 static import nano.guard;
@@ -134,6 +135,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.frameui,
     nano.extract,
     nano.summary_dag,
+    nano.decide,
     nano.goal,
     nano.session_settings,
     nano.guard,

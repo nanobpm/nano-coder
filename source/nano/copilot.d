@@ -61,6 +61,45 @@ CopilotApi apiForModel(string model) pure
     return CopilotApi.completions;
 }
 
+/// Copilot's decision models, which have no chat API (`nano.decide`).
+enum DecisionApi
+{
+    /// Not a decision model: answer through chat.
+    none,
+    /// Microsoft-Decision (`microsoft-decision-1-1`) on `/v1/systemone`.
+    systemone,
+    /// OpenAI's Decisions API (`gpt-6-luna-decisions`) on `/v1/decisions`.
+    decisions,
+}
+
+/// Which decision API serves `model`, if any.
+DecisionApi decisionApi(string model) pure
+{
+    import std.algorithm : endsWith;
+    if (model.startsWith("microsoft-decision-")) return DecisionApi.systemone;
+    if (model.startsWith("gpt-") && model.endsWith("-decisions")) return DecisionApi.decisions;
+    return DecisionApi.none;
+}
+
+/// The Copilot path serving a decision API.
+string decisionPath(DecisionApi api) pure
+{
+    final switch (api)
+    {
+        case DecisionApi.none: assert(0, "chat models have no decision path");
+        case DecisionApi.systemone: return "/v1/systemone";
+        case DecisionApi.decisions: return "/v1/decisions";
+    }
+}
+
+unittest
+{
+    assert(decisionApi("microsoft-decision-1-1") == DecisionApi.systemone);
+    assert(decisionApi("gpt-6-luna-decisions") == DecisionApi.decisions);
+    assert(decisionApi("gpt-6-luna") == DecisionApi.none && decisionApi("claude-haiku-5.5") == DecisionApi.none);
+    assert(decisionPath(DecisionApi.decisions) == "/v1/decisions");
+}
+
 /// Responses-routed models reason: they need reasoning items replayed and
 /// reject a non-default temperature. GPT-5 and later, Grok, OSWE, MAI.
 bool isReasoningModel(string model) pure

@@ -417,7 +417,7 @@ struct EntityRecord
 }
 
 /// Parse `text` as JSON; false (instead of throwing) when it is not.
-bool tryParseJson(string text, out JSONValue j)
+bool tryParseJson(string text, out JSONValue j) pure
 {
     try j = parseJSON(text);
     catch (Exception) return false; // a non-JSON line is skipped (kept verbatim by the caller)

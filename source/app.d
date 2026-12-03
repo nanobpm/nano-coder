@@ -69,6 +69,7 @@ enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] 
        nano-coder --list-sessions [--all] [--json]
        nano-coder --trajectory SESSION_ID [--json|--markdown]
        nano-coder --list-models PROVIDER[/model]
+       nano-coder --decide FILE|- [--model provider/model]
        nano-coder --memory-migrate [--dry-run]
        nano-coder --login github-copilot
        nano-coder --version
@@ -90,7 +91,9 @@ interactive start asks "Trust this repo?" and remembers a yes; -p and piped runs
 --name names the session with a handle other sessions reach it by (as /name does); --resume
 takes a handle, an id, a unique id prefix or a title.
 --memory-migrate tags, merges and supersedes the saved memories with the model's help, asking
-before each change (as /memory migrate does); --dry-run writes the proposals to a file instead.`;
+before each change (as /memory migrate does); --dry-run writes the proposals to a file instead.
+--decide reads {"state", "questions"} (or {"question", "options"}) as JSON (- for stdin), asks the
+model (no tools, no session) and prints the answers as JSON; see docs/decisions.md.`;
 
 /// One command-line flag: the table `parseArgs` resolves every argument
 /// through (an argument not in it is rejected) and `--dump-reference` prints
@@ -136,6 +139,7 @@ immutable Flag[] flags = [
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
+    Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON"),
     Flag("--memory-migrate", [], "", "Tag, merge and supersede saved memories with the model's help, asking before each change"),
     Flag("--dry-run", [], "", "With `--memory-migrate`: write the proposals to a file instead"),
     Flag("--login", [], "github-copilot", "Log in to GitHub Copilot (device flow)"),
@@ -186,6 +190,8 @@ struct Options
     bool dumpReference;
     /// `--memory-migrate` and its `--dry-run`.
     bool memoryMigrate, dryRun;
+    /// `--decide`: the decision input file (`-` for stdin); null when not given.
+    string decide;
     string[] allow, deny;
 }
 
@@ -220,6 +226,7 @@ Options parseArgs(string[] args)
             case "--config": o.configPath = value(); break;
             case "--prompt": o.prompt = value(); break;
             case "--list-models": o.listModels = value(); break;
+            case "--decide": o.decide = value(); break;
             case "--login": o.login = value(); break;
             case "--allow": o.allow ~= value(); break;
             case "--deny": o.deny ~= value(); break;
@@ -284,6 +291,9 @@ Options parseArgs(string[] args)
     if (o.name.length && (o.listSessions || o.trajectory !is null || o.listModels.length || o.login.length || o.memoryMigrate))
         fail("--name names an interactive, -p or --acp session");
     if (o.sessionMessages && !o.acp) fail("--session-messages requires --acp (interactive sessions use session_messages or /messages)");
+    if (o.decide !is null && (o.hasResume || o.acp || o.listModels.length || o.prompt.length || o.login.length
+            || o.listSessions || o.trajectory !is null || o.memoryMigrate || o.name.length))
+        fail("--decide can only be combined with --model and --config");
     return o;
 }
 
@@ -329,6 +339,11 @@ unittest
     assert(ok("--resume", "sess-1", "--name", "perf") && ok("--acp", "--name=perf"));
     assert(!ok("--name", "Perf") && !ok("--name", "sess-1") && !ok("--name"));
     assert(!ok("--list-sessions", "--name", "perf"));
+    // `--decide`: only `--model` and `--config` combine with it.
+    assert(parseArgs(["nano-coder", "--decide", "-"]).decide == "-");
+    assert(ok("--decide", "in.json", "-m", "p/m", "--config", "c.toml"));
+    assert(!ok("--decide", "-", "-p", "hi") && !ok("--decide", "-", "--acp") && !ok("--decide", "-", "--resume", "s"));
+    assert(parseArgs(["nano-coder"]).decide is null);
 }
 
 /// `--login PROVIDER`: interactive device-flow sign-in.
@@ -1532,6 +1547,77 @@ import nano.ui : Verbosity, parseVerbosity, verbosityListing, providersListing;
 /// `/memory migrate` and `--memory-migrate` (issue #281): the model is the
 /// session's client; `ui` asks the user. Returns the report (or the error);
 /// `ok` is false when the migration failed, so the CLI can exit nonzero.
+/// `--decide FILE|-`: answer a set of decision questions, with no agent loop
+/// and no session (`nano.decide`). A Microsoft-Decision model on GitHub
+/// Copilot is asked natively in one request; any other model through a chat
+/// prompt, asked once more when its reply doesn't validate. Prints the
+/// answers as JSON and returns 0, or `{"error": …}` and 1 when no valid
+/// answer came. Input that doesn't validate exits 2 like a usage error.
+/// Throws on an unreadable file or a failed request (the caller reports it
+/// through `decideFailed`).
+int runDecide(Config cfg, string spec, string source)
+{
+    import nano.decide : parseInput, systemPrompt, userPrompt, retryPrompt, parseReply, parseSystemone,
+        systemoneBody, systemoneUnsupported, decisionsBody, parseDecisions, resultJson, maxAttempts, maxInputBytes;
+    import nano.copilot : decisionApi, DecisionApi;
+    import nano.providers.openai : CopilotClient;
+    import nano.safeio : readToEnd, utf8Text;
+    auto bytes = readToEnd(File(source == "-" ? "/dev/stdin" : source, "rb"));
+    if (bytes.length > maxInputBytes) die(format("--decide: input is over %s bytes", maxInputBytes));
+    auto parsed = parseInput(utf8Text(bytes));
+    if (parsed.isErr) die("--decide: " ~ parsed.unwrapErr("isErr"));
+    auto input = parsed.unwrap("checked");
+    auto rp = resolve(cfg, spec);
+    auto label = rp.name ~ "/" ~ rp.model;
+    void print(JSONValue j) { writeln(j.jsonText(JSONOptions.doNotEscapeSlashes)); }
+    auto api = decisionApi(rp.model);
+    if (api != DecisionApi.none && rp.config.kind != ProviderKind.githubCopilot)
+        return decideFailed("decision models are supported only through the github-copilot provider");
+    final switch (api)
+    {
+        case DecisionApi.none: break;
+        case DecisionApi.systemone:
+            if (auto why = systemoneUnsupported(input)) return decideFailed(why);
+            auto got = parseSystemone(new CopilotClient(rp).postDecision(api, systemoneBody(input, rp.model)), input);
+            if (got.isErr) return decideFailed("unexpected decision response: " ~ got.unwrapErr("isErr"));
+            print(resultJson(got.unwrap("checked"), label, 1));
+            return 0;
+        case DecisionApi.decisions:
+            auto got = parseDecisions(new CopilotClient(rp).postDecision(api, decisionsBody(input, rp.model)), input);
+            if (got.isErr) return decideFailed("unexpected decision response: " ~ got.unwrapErr("isErr"));
+            print(resultJson(got.unwrap("checked"), label, 1));
+            return 0;
+    }
+    auto client = makeClient(rp);
+    ChatRequest req;
+    auto messages = [Message.system(systemPrompt), Message.user(userPrompt(input))];
+    req.maxTokens = 4_096;
+    string problem;
+    foreach (attempt; 1 .. maxAttempts + 1)
+    {
+        req.messages = messages;
+        auto r = client.chat(req, (bool, string) {});
+        auto got = parseReply(r.content, input);
+        if (got.isOk)
+        {
+            print(resultJson(got.unwrap("checked"), label, attempt));
+            return 0;
+        }
+        problem = got.unwrapErr("isErr");
+        messages ~= [Message.assistant(r.content), Message.user(retryPrompt(problem))];
+    }
+    return decideFailed(format("no valid answer after %s attempts: %s", maxAttempts, problem));
+}
+
+/// A `--decide` failure: `{"error": msg}` on stdout for the orchestrator,
+/// the message on stderr for a person; returns the exit status 1.
+int decideFailed(string msg)
+{
+    writeln(JSONValue(["error": msg]).jsonText(JSONOptions.doNotEscapeSlashes));
+    stdErr.writeln("nano-coder: --decide: ", msg);
+    return 1;
+}
+
 string runMemoryMigrate(MemoryStore store, LLMClient client, nano.memmigrate.Ui ui, bool dryRun, out bool ok,
     void delegate(scope void delegate() @safe) @safe aroundAsk = null)
 {
@@ -3932,10 +4018,11 @@ int runMain(string[] args)
         }
         catch (Exception e) die(e.msg);
     }
-    if (o.listModels.length)
+    if (o.listModels.length || o.decide !is null)
     {
         try
         {
+            if (o.decide !is null) return runDecide(cfg, o.model.length ? o.model : cfg.model, o.decide);
             import std.algorithm : map;
             import std.array : array;
             auto rp = resolve(cfg, o.listModels);
@@ -3945,7 +4032,11 @@ int runMain(string[] args)
             foreach (m; models) writeln(rp.name, "/", m);
             return 0;
         }
-        catch (Exception e) die(e.msg);
+        catch (Exception e)
+        {
+            if (o.decide !is null) return decideFailed(e.msg);
+            die(e.msg);
+        }
     }
 
     // On `--resume` without `-m`, peek the saved session's model before
