@@ -4,6 +4,7 @@ module nano.session;
 
 @safe:
 
+import nano.heapreclaim : HeapStats;
 import std.conv : to;
 import nano.summary_dag : SummaryNode, unescapeJsonKey;
 import nano.option : unwrap;
@@ -1373,10 +1374,14 @@ class SessionLog
 
     /// The turn for `inputId` finished. `stopReason` is omitted for `end_turn`.
     /// `historyCalls`: history_search / history_read calls in the turn.
+    /// `heap`: the GC heap at turn end, taken before the turn-end reclaim and
+    /// logged as `gc` (`used`/`free` bytes); `used` may still include the
+    /// turn's uncollected garbage, so it is an upper bound on live data.
     void turnEnd(string inputId, string response, string stopReason, JSONValue outcome = JSONValue.init,
-        uint historyCalls = 0)
+        uint historyCalls = 0, HeapStats heap = HeapStats.init)
     {
         JSONValue d = ["input_id": inputId, "response": response];
+        if (heap.total) d["gc"] = ["used": JSONValue(heap.used), "free": JSONValue(heap.free)];
         if (outcome.type == JSONType.object) d["outcome"] = outcome;
         if (historyCalls) d["history_calls"] = historyCalls;
         d["recorded_at"] = nowStamp();
@@ -3312,6 +3317,17 @@ unittest
     assert(rec["type"].str == "message" && rec["data"]["tool_calls"][0]["arguments"]["command"].str == "ls");
     assert(parseJSON(lines[0])["data"]["version"].integer == 1);
     assert(!("stop_reason" in parseJSON(lines[4])["data"]));
+    // HeapStats.init (nothing measured) leaves `gc` out; real stats log used/free.
+    assert(!("gc" in parseJSON(lines[4])["data"]));
+    {
+        auto gdir = buildPath(dir, "gc");
+        mkdirRecurse(gdir);
+        auto glog = new SessionLog(gdir, "mock/m", "/x");
+        glog.turnEnd("in-g", "", "end_turn", JSONValue.init, 0, HeapStats(300, 700));
+        auto g = parseJSON(readText(glog.path).lineSplitter.array[$ - 1]);
+        assert(g["type"].str == "turn_end");
+        assert(g["data"]["gc"]["used"].integer == 300 && g["data"]["gc"]["free"].integer == 700);
+    }
     // A torn last line is ignored, then truncated when the log is reopened.
     std.file.append(log.path, `{"type":"message","data":{"ro`);
     auto r = restore(findSession(dir, "last", "/x"));

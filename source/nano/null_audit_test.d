@@ -39,6 +39,7 @@ static import nano.herdr;
 static import nano.jobguard;
 static import nano.progstatus;
 static import nano.handle;
+static import nano.heapreclaim;
 static import nano.history;
 static import nano.http;
 static import nano.instruction_state;
@@ -143,6 +144,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.jobguard,
     nano.progstatus,
     nano.handle,
+    nano.heapreclaim,
     nano.history,
     nano.http,
     nano.instruction_state,

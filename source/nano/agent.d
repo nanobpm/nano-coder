@@ -3,6 +3,7 @@
 module nano.agent;
 
 @safe:
+import nano.heapreclaim : HeapReclaim, heapStats;
 import nano.safeio : jsonText, jsonPretty;
 import nano.clock : monoNow, since, sleepFor, stdTimeNow, wallNow;
 import core.time : MonoTime;
@@ -693,14 +694,16 @@ class Agent
         catch (Exception e)
         {
             log.ifSome((SessionLog l) {
-                l.turnEnd(inputId, "Error: " ~ e.msg, "end_turn");
+                l.turnEnd(inputId, "Error: " ~ e.msg, "end_turn", JSONValue.init, 0, heapStats);
                 indexTurn(l, from);
             });
+            // A failed turn leaves garbage too, and the session may go on.
+            HeapReclaim.process.atQuietPoint();
             throw e;
         }
         log.ifSome((SessionLog l) {
             l.turnEnd(inputId, response, lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
-                turnHistoryCalls);
+                turnHistoryCalls, heapStats);
             indexTurn(l, from);
         });
         hasPending = false;
@@ -710,6 +713,10 @@ class Agent
         if (hasOutcome) completedOutcomes[inputId] = lastOutcome.toJSON;
         else completedOutcomes.remove(inputId);
         evictCompleted();
+        // The turn's garbage (and indexing's transient read buffer) is dead
+        // now: a quiet point to hand freed pools back to the OS (throttled
+        // process-wide; see nano.heapreclaim).
+        HeapReclaim.process.atQuietPoint();
         return response;
     }
 
