@@ -413,16 +413,20 @@ unittest
     import std.string : strip;
     import nano.safeio : killPid;
     auto marker = "nano436-" ~ thisProcessID.to!string;
-    // Killed orphans are zombies until init reaps them: poll, bounded by
-    // the 1 s per-module budget, rather than probe once.
+    // A killed orphan stays a zombie until init reaps it, and a container's
+    // PID 1 may never do so; kill(p, 0) succeeds on a zombie, so count a
+    // zombie (`ps` state Z) as dead. Poll briefly since SIGKILL is async.
     static bool gone(int p)
     {
+        import std.process : execute;
         foreach (_; 0 .. 50)
         {
             if (killPid(p, 0) != 0) return true;
             sleepFor(10.msecs);
         }
-        return false;
+        // Still present after the poll: dead only if it is an unreaped zombie.
+        auto ps = execute(["ps", "-o", "stat=", "-p", p.to!string]);
+        return ps.status == 0 && ps.output.strip.length && ps.output.strip[0] == 'Z';
     }
     // `set -m` (portable, unlike coreutils `timeout`) puts the background
     // job in a process group of its own.

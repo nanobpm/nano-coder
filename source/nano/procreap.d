@@ -88,7 +88,10 @@ size_t sweepSession(int sid)
     {
         size_t found;
         foreach (p; allPids())
-            if (p > 1 && sessionOf(p) == sid && killPid(p, SIGKILL) == 0) found++;
+            // Skip the leader: its group is already killed, and its
+            // unreaped zombie (pid kept reserved until wait) would
+            // otherwise count as found and force all five scans.
+            if (p > 1 && p != sid && sessionOf(p) == sid && killPid(p, SIGKILL) == 0) found++;
         n += found;
         if (!found) break;
     }
