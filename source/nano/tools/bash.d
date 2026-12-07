@@ -254,6 +254,17 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     }
     outF.close();
     errF.close();
+    // The command leads a session of its own: track it so a signal to
+    // nano-coder kills it too, and sweep the session when it ends so no
+    // descendant (even one in another process group) outlives the call.
+    import nano.procreap : track, untrack, sweepSession;
+    immutable sid = pid.processID;
+    track(sid);
+    scope (exit)
+    {
+        sweepSession(sid);
+        untrack(sid);
+    }
     RunStatus r;
     auto started = monoNow;
     auto deadline = started + timeout;
@@ -274,8 +285,9 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         bool cancelled = cancelRequested();
         if (cancelled || monoNow >= deadline)
         {
-            import core.sys.posix.signal : kill, SIGKILL;
-            killPid(-pid.processID, SIGKILL);
+            import core.sys.posix.signal : SIGKILL;
+            killPid(-sid, SIGKILL);
+            sweepSession(sid);
             r.exitCode = wait(pid);
             r.cancelled = cancelled;
             r.timedOut = !cancelled;
@@ -376,6 +388,25 @@ unittest
     import std.string : indexOf;
     auto text = execute(parseJSON(`{"command":"printf hi; false"}`));
     assert(text.indexOf("hi") == 0 && text.indexOf("Exit code: 1") > 0);
+}
+
+// Issue #436: a descendant in another process group of the command's session
+// (here `timeout` moves its child to a group of its own) is killed when the
+// command times out, and a background helper is killed when it exits.
+unittest
+{
+    import std.conv : to;
+    import std.string : strip;
+    import nano.safeio : killPid;
+    auto marker = "nano436-" ~ thisProcessID.to!string;
+    auto t = run(`timeout 60 sh -c "echo \$\$; sleep 300 & echo \$!; wait" #` ~ marker, 1.seconds);
+    assert(t.timedOut);
+    import std.string : splitLines;
+    foreach (l; t.stdout_.splitLines)
+        assert(killPid(l.strip.to!int, 0) != 0, "survivor " ~ l);
+    auto b = run(`sleep 300 & echo $!`, 5.seconds);
+    assert(b.exitCode == 0);
+    assert(killPid(b.stdout_.strip.to!int, 0) != 0, "background helper survived");
 }
 
 // rust: bash.rs::validates_arguments, output.rs::validates_limits
