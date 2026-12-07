@@ -83,30 +83,105 @@ string redirectHint(string target) pure
     return format("Redirect to an absolute literal path under the workspace or `$TMPDIR` instead of `%s`", target);
 }
 
+/// The commands inside the top-level `$(...)` and backtick substitutions
+/// of `text`, in order. Quoting and escapes are honoured: a `$(` inside
+/// single quotes is literal text, and a `)` quoted inside the substitution
+/// does not close it. Stops at the first unterminated substitution.
+string[] substitutions(string text) pure
+{
+    string[] found;
+    bool dq;
+    size_t i;
+    while (i < text.length)
+    {
+        auto c = text[i];
+        if (c == '\\') { i += 2; continue; }
+        if (c == '\'' && !dq)
+        {
+            auto end = text[i + 1 .. $].indexOf('\'');
+            if (end < 0) break;
+            i += end + 2;
+            continue;
+        }
+        if (c == '"') { dq = !dq; ++i; continue; }
+        if (c == '`')
+        {
+            auto end = backtickEnd(text, i);
+            if (end == 0) break;
+            found ~= text[i + 1 .. end];
+            i = end + 1;
+            continue;
+        }
+        if (c == '$' && i + 1 < text.length && text[i + 1] == '(')
+        {
+            auto arith = i + 2 < text.length && text[i + 2] == '('; // `$((`: arithmetic, not a command
+            auto end = parenEnd(text, i + 1);
+            if (end == 0) break;
+            if (!arith) found ~= text[i + 2 .. end];
+            i = end + 1;
+            continue;
+        }
+        ++i;
+    }
+    return found;
+}
+
+/// Index of the backtick closing the one at `open`, or 0 when unterminated.
+private size_t backtickEnd(string text, size_t open) pure
+{
+    for (size_t j = open + 1; j < text.length; ++j)
+    {
+        if (text[j] == '\\') { ++j; continue; }
+        if (text[j] == '`') return j;
+    }
+    return 0;
+}
+
+/// Index of the `)` closing the `(` at `open`, skipping quoted text,
+/// escapes and nested substitutions; 0 when unterminated.
+private size_t parenEnd(string text, size_t open) pure
+{
+    size_t depth;
+    bool dq;
+    for (size_t j = open; j < text.length; ++j)
+    {
+        auto c = text[j];
+        if (c == '\\') { ++j; continue; }
+        if (c == '\'' && !dq)
+        {
+            auto end = text[j + 1 .. $].indexOf('\'');
+            if (end < 0) return 0;
+            j += end + 1;
+            continue;
+        }
+        if (c == '"') { dq = !dq; continue; }
+        if (c == '`')
+        {
+            auto end = backtickEnd(text, j);
+            if (end == 0) return 0;
+            j = end;
+            continue;
+        }
+        if (c == '$' && j + 1 < text.length && text[j + 1] == '(')
+        {
+            auto end = parenEnd(text, j + 1);
+            if (end == 0) return 0;
+            j = end;
+            continue;
+        }
+        if (dq) continue;
+        if (c == '(') ++depth;
+        else if (c == ')' && --depth == 0) return j;
+    }
+    return 0;
+}
+
 /// The command inside the first `$(...)` or backtick substitution in
 /// `text`, or null when there is none (or it is unterminated).
 string firstSubstitution(string text) pure
 {
-    foreach (i; 0 .. text.length)
-    {
-        if (text[i] == '`')
-        {
-            auto end = text[i + 1 .. $].indexOf('`');
-            return end < 0 ? null : text[i + 1 .. i + 1 + end];
-        }
-        if (text[i] == '$' && i + 1 < text.length && text[i + 1] == '(')
-        {
-            if (i + 2 < text.length && text[i + 2] == '(') continue; // `$((`: arithmetic, not a command
-            size_t depth = 0;
-            foreach (j; i + 1 .. text.length)
-            {
-                if (text[j] == '(') ++depth;
-                else if (text[j] == ')' && --depth == 0) return text[i + 2 .. j];
-            }
-            return null;
-        }
-    }
-    return null;
+    auto all = substitutions(text);
+    return all.length ? all[0] : null;
 }
 
 /// The command inside the only `$(...)` or backtick substitution in `text`,
@@ -114,12 +189,8 @@ string firstSubstitution(string text) pure
 /// tell which one the block is about, so it must not name one.
 string onlySubstitution(string text) pure
 {
-    auto sub = firstSubstitution(text);
-    if (sub is null) return null;
-    auto at = text.indexOf(sub);
-    // `at` finds this first occurrence: nothing before it is a substitution.
-    auto rest = text[at + sub.length + 1 .. $];
-    return firstSubstitution(rest) is null && !rest.canFind("$(") && !rest.canFind('`') ? sub : null;
+    auto all = substitutions(text);
+    return all.length == 1 ? all[0] : null;
 }
 
 /// A block for a loop the guard cannot verify.
@@ -137,7 +208,13 @@ unittest
     assert(firstSubstitution("$HOME") is null);
     assert(onlySubstitution("x $(cat payload) y") == "cat payload");
     assert(onlySubstitution("echo $(date); bash -c \"$(cat p)\"") is null);
-    assert(onlySubstitution("echo '$(x)'; bash -c `cat p`") is null);
+    assert(onlySubstitution("echo '$(x)'; bash -c `cat p`") == "cat p");
+    assert(firstSubstitution(`bash -c "$(printf 'echo )')"`) == "printf 'echo )'");
+    assert(firstSubstitution(`x "it's $(id -u)"`) == "id -u");
+    assert(firstSubstitution(`$(echo "$(pwd))")`) == `echo "$(pwd))"`);
+    assert(onlySubstitution(`cat payload; bash -c "$(cat payload)"`) == "cat payload");
+    assert(onlySubstitution("$((1+2)) $(cat p)") == "cat p");
+    assert(firstSubstitution("$(unterminated") is null);
     assert(onlySubstitution("$(echo $(pwd))") == "echo $(pwd)");
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));

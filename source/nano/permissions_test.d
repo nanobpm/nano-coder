@@ -2318,11 +2318,27 @@ unittest
     assert(sub.canFind("`$(cat payload)`") && sub.canFind("Run `cat payload` first in its own call, then pass the "
         ~ "literal value"), sub);
     // Several substitutions: don't name one that may not be the blocked one.
-    foreach (c; [`echo $(date); bash -c "$(cat payload)"`, `echo '$(x)'; bash -c "$(cat payload)"`])
-    {
-        auto two = blocked(c);
-        assert(!two.canFind("Run `date`") && !two.canFind("Run `x`") && two.canFind("`$(...)`"), two);
-    }
+    auto two = blocked(`echo $(date); bash -c "$(cat payload)"`);
+    assert(!two.canFind("Run `date`") && two.canFind("`$(...)`"), two);
+    // Quoted text and an earlier identical plain command are not substitutions.
+    foreach (c; [`echo '$(x)'; bash -c "$(cat payload)"`, `cat payload; bash -c "$(cat payload)"`])
+        assert(blocked(c).canFind("Run `cat payload` first"), blocked(c));
+    // A quoted `)` inside the substitution does not end it.
+    auto quoted = blocked(`bash -c "$(printf 'echo )')"`);
+    assert(quoted.canFind("Run `printf 'echo )'` first"), quoted);
+    // A placeholder embedded in a larger script is named too.
+    auto embedded = blocked(`bash -c "echo $(cat payload)"`);
+    assert(embedded.canFind("Run `cat payload` first") && !embedded.canFind("$(...)"), embedded);
+}
+
+unittest
+{
+    // A loop write blocked by another command on the line (not its target)
+    // gets the expand-the-loop hint, not the redirect-target one.
+    auto m = Policy.init.checkIn("bash", cmdArgs("cd /etc; for f in a; do echo x > /work/project/o; done"),
+        "/work/project");
+    assert(m.canFind("changes directory") && m.canFind("chained with `;`")
+        && !m.canFind("Redirect to an absolute literal path"), m);
 }
 
 unittest

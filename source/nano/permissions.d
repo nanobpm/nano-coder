@@ -598,13 +598,20 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
         return new Blocked(format("cannot allow the loop's write redirect to `%s`: %s", target, why),
             redirectHint(target));
     }
+    // A failure caused by another command on the line, not by the target:
+    // moving the target can't fix it, expanding the loop can.
+    Blocked refuseContext(string target, string why)
+    {
+        return new Blocked(format("cannot allow the loop's write redirect to `%s`: %s", target, why),
+            loopHint);
+    }
     auto first = e.loopWrites[0];
     if (command.canFind('(') || command.canFind('`'))
-        throw refuse(first, "the command uses a subshell or substitution");
+        throw refuseContext(first, "the command uses a subshell or substitution");
     foreach (cmd; e.guardSource)
         foreach (w; cmd.words)
             if (["cd", "pushd", "popd"].canFind(w.text))
-                throw refuse(first, format("the command changes directory with `%s`", w.text));
+                throw refuseContext(first, format("the command changes directory with `%s`", w.text));
     // The confinement below reads the filesystem before the line runs, so
     // any command on the same line that could create, move or replace a
     // path (a symlink in particular) would change what the write resolves
@@ -624,7 +631,7 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
         if (i == cmd.words.length) continue;
         auto prog = cmd.words[i].text;
         if (!safe.canFind(prog))
-            throw refuse(first, format("`%s` on the same line could change the path before the write",
+            throw refuseContext(first, format("`%s` on the same line could change the path before the write",
                 prog));
     }
     string[] roots;
@@ -651,13 +658,15 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
 Blocked namingSubstitution(Blocked b, string command) pure
 {
     import std.array : replace;
-    if (!b.hint.canFind("`$(...)`")) return b;
+    // The placeholder may fill a whole fragment or sit inside a script,
+    // program name or redirect path (`echo $(...)`): replace it anywhere.
+    if (!b.hint.canFind("$(...)")) return b;
     auto sub = onlySubstitution(command);
     if (sub is null) return b;
-    auto real_ = "`$(" ~ sub ~ ")`";
-    auto hint = b.hint.startsWith("Run the command inside") ? computedHint("$(" ~ sub ~ ")")
-        : b.hint.replace("`$(...)`", real_);
-    return new Blocked(b.reason.replace("`$(...)`", real_), hint);
+    auto real_ = "$(" ~ sub ~ ")";
+    auto hint = b.hint.startsWith("Run the command inside") ? computedHint(real_)
+        : b.hint.replace("$(...)", real_);
+    return new Blocked(b.reason.replace("$(...)", real_), hint);
 }
 
 /// The message a blocked call returns to the model.
