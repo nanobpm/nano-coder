@@ -9,13 +9,18 @@ module nano.procreap;
 
 @safe:
 
-import core.atomic : atomicLoad, cas;
+import core.atomic : atomicLoad, atomicOp, cas;
 
 /// Most commands tracked at once (parallel tool calls); beyond that a
 /// command still runs, it just isn't reaped on a signal.
 enum maxLive = 64;
 
 private shared int[maxLive] gLive;
+
+/// `killLive` calls in flight. `untrack` waits for it to reach 0 after
+/// clearing its slot, so a killer that loaded a session id has signalled it
+/// before the caller may reap the leader and free that id for reuse.
+private shared int gReaders;
 
 /// Compare-and-swap slot `i` of the table.
 private bool casSlot(size_t i, int from, int to) nothrow @nogc @trusted
@@ -35,11 +40,17 @@ bool track(int sid) nothrow @nogc
     return false;
 }
 
-/// Forget `sid` (the command finished and its session was swept).
+/// Forget `sid` (the command finished and its session was swept). Returns
+/// only once no `killLive` that may have loaded `sid` is still running, so
+/// the caller can then reap the leader without its id being signalled after
+/// reuse.
 void untrack(int sid) nothrow @nogc
 {
     foreach (i; 0 .. maxLive)
-        if (casSlot(i, sid, 0)) return;
+        if (casSlot(i, sid, 0)) break;
+    // A killer runs only atomics and kill(2), so this spin is short. A
+    // handler interrupting this very thread finishes before we resume.
+    while (atomicLoad(gReaders) != 0) {}
 }
 
 /// The session ids being tracked now.
@@ -57,8 +68,10 @@ void killLive() nothrow @nogc
 {
     import core.sys.posix.signal : SIGKILL;
     import nano.safeio : killPid;
+    atomicOp!"+="(gReaders, 1);
     foreach (i; 0 .. maxLive)
         if (auto s = atomicLoad(gLive[i])) killPid(-s, SIGKILL);
+    atomicOp!"-="(gReaders, 1);
 }
 
 /// SIGKILL every process in session `sid` (the group first, then any member
