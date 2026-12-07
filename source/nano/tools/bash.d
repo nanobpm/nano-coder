@@ -252,14 +252,15 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         throw new ToolError(handleSpawnFailure(e.msg));
     }
-    outF.close();
-    errF.close();
-    // The command leads a session of its own: track it so a signal to
-    // nano-coder kills it too, and sweep the session when it ends so no
-    // descendant (even one in another process group) outlives the call.
+    // The command leads a session of its own: track it at once (before
+    // anything else can run) so a signal to nano-coder kills it too, and
+    // sweep the session when it ends so no descendant (even one in another
+    // process group) outlives the call.
     import nano.procreap : track, untrack, sweepSession;
     immutable sid = pid.processID;
     track(sid);
+    outF.close();
+    errF.close();
     // Sweep only while the leader is still unreaped: once `wait` reaps it,
     // its pid (= sid) can be reused by an unrelated session leader.
     import nano.safeio : exitedUnreaped;

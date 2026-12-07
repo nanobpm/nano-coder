@@ -27,7 +27,7 @@ The agent works through tools. This page describes them; the generated reference
   groups (for example the child of `timeout`), so `cmd &` does not outlive the call; to
   leave a server running, start it in a new session (`setsid cmd &` on Linux,
   `perl -MPOSIX -e 'setsid; exec @ARGV' cmd &` on macOS). Running commands are also
-  killed when nano-coder gets `SIGTERM`, `SIGHUP` or `SIGINT`, or when an `--acp`
+  killed when nano-coder gets `SIGTERM`, `SIGHUP`, `SIGINT` or `SIGPIPE`, or when an `--acp`
   client closes stdin; `SIGKILL` can't be handled, so a supervisor should send
   `SIGTERM` and wait a moment before `SIGKILL`.
 - `read_file` - Numbered lines of a text file; `path`, optional `offset` (1-based) and `limit`

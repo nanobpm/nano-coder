@@ -1,7 +1,7 @@
 /// Tracks the sessions of running bash tool commands so they never outlive
 /// nano-coder (issue #436). Each command runs in a session of its own
 /// (`setsid`), so a signal to nano-coder's process group can't reach it:
-/// `reapOnSignals` kills the live command groups on SIGTERM/SIGHUP/SIGINT,
+/// `reapOnSignals` kills the live command groups on SIGTERM/SIGHUP/SIGINT/SIGPIPE,
 /// `killLive` does the same at ACP stdin EOF, and `sweepSession` kills every
 /// process left in a command's session, including descendants that moved to
 /// another process group (`timeout`, job control).
@@ -107,15 +107,16 @@ private extern (C) void onFatalSignal(int sig) nothrow @nogc @system
     raise(sig);
 }
 
-/// Kill running bash commands when nano-coder gets SIGTERM, SIGHUP or
-/// SIGINT (a supervisor's stop, a closed terminal). A signal that is ignored
+/// Kill running bash commands when nano-coder gets SIGTERM, SIGHUP, SIGINT
+/// or SIGPIPE (a supervisor's stop, a closed terminal, an ACP client that
+/// closed our stdout). A signal that is ignored
 /// (e.g. under `nohup`) stays ignored. A later handler (the interactive
 /// SIGINT one) replaces this one and calls `killLive` itself.
 void reapOnSignals() nothrow @nogc
 {
-    import core.sys.posix.signal : SIGTERM, SIGHUP, SIGINT;
+    import core.sys.posix.signal : SIGTERM, SIGHUP, SIGINT, SIGPIPE;
     import nano.safeio : onSignal, signalIgnored;
-    static immutable int[3] sigs = [SIGTERM, SIGHUP, SIGINT];
+    static immutable int[4] sigs = [SIGTERM, SIGHUP, SIGINT, SIGPIPE];
     foreach (sig; sigs)
         if (!signalIgnored(sig)) onSignal(sig, &onFatalSignal);
 }
