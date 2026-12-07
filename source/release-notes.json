@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.46.0", "date": "2026-12-07", "items": [
+      {"type":"feat","scope":"memory","title":"return freed GC heap to the OS when a turn ends","pr":432}
+    ]},
     {"version": "1.45.0", "date": "2026-12-07", "items": [
       {"type":"feat","scope":"sandbox","title":"redirect NuGet, uv and goose caches into the run dir","pr":435}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.68.0", "date": "2026-11-15", "items": [
       {"type":"feat","scope":"","title":"install with Homebrew and update brew installs","pr":188}
-    ]},
-    {"version": "0.67.0", "date": "2026-11-14", "items": [
-      {"type":"feat","scope":"compaction","title":"compact at the idle prompt when already past the threshold (#182)","pr":186}
     ]}
   ]
 }
