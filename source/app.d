@@ -46,7 +46,7 @@ import core.time : MonoTime, seconds;
 import std.sumtype : match;
 import nano.trajectory : terminalSafe;
 import nano.question : QuestionBroker, Question, Answer, Answered, Away, Dismissed, questionDefinition = definition;
-import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, tweetLimit, tweetCommand, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
+import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, tweetLimit, applyTweetCommand, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
 import nano.frameui : FrameUi;
 import nano.settings_dialog : SettingsUi, SettingsHost, runSettings, pickModel, onVerbosity;
 import nano.commands : helpText, isCommand, unescapePrompt;
@@ -898,6 +898,14 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
     {
         if (isCommand(text))
         {
+            // `/tweet` changes this editor's limit: apply it now, so the
+            // next steer or queued message in this turn sees it.
+            auto cmd = splitCmd(text);
+            if (cmd[0] == "/tweet")
+            {
+                console.note(applyTweetCommand(editor, cmd[1]));
+                return;
+            }
             // Read-only commands and settings run now (turn_commands.rs).
             if (auto shown = midTurnCommand(text, mid))
             {
@@ -6127,11 +6135,7 @@ int runMain(string[] args)
                     bool has;
                     editor.ifSome((LineEditor e) {
                         has = true;
-                        auto r = tweetCommand(arg, e.charLimit != 0);
-                        if (!r.isOk) { writeln(r.unwrapErr("checked")); return; }
-                        e.charLimit = r.unwrap("checked") ? tweetLimit : 0;
-                        writeln(e.charLimit ? "Tweet mode on: messages you type are held to 140 characters (slash commands are exempt)"
-                            : "Tweet mode off");
+                        writeln(applyTweetCommand(e, arg));
                     });
                     if (!has) writeln("Tweet mode limits what you type at the interactive prompt; there is none here");
                     continue;

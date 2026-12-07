@@ -710,6 +710,19 @@ imported!"nano.result".Result!(bool, string) tweetCommand(string arg, bool on) p
     }
 }
 
+/// Run `/tweet [on|off]` against `e` and say what happened. One place for the
+/// prompt loop and the mid-turn key reader, so a toggle typed during a turn
+/// takes effect at once on the editor that is reading the next message.
+string applyTweetCommand(LineEditor ed, string arg)
+{
+    import nano.result : unwrap, unwrapErr;
+    auto r = tweetCommand(arg, ed.charLimit != 0);
+    if (!r.isOk) return r.unwrapErr("checked");
+    ed.charLimit = r.unwrap("checked") ? tweetLimit : 0;
+    return ed.charLimit ? "Tweet mode on: messages you type are held to 140 characters (slash commands are exempt)"
+        : "Tweet mode off";
+}
+
 unittest // only real slash commands are exempt; slash-led prompts are limited
 {
     import std.array : replicate;
@@ -1454,6 +1467,26 @@ unittest // tweet mode: over the limit Enter and Ctrl-J are refused until trimme
     // Off: no limit.
     e = editor(over ~ "\r", screen);
     assert(e.readLine("> ", "> ").text == over);
+}
+
+unittest // /tweet toggles the editor at once, so a message in the same turn sees the new limit
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    auto screen = new Screen;
+    auto over = "x".replicate(tweetLimit + 2);
+    // Off mid-turn: the next long steer and queued message go through.
+    auto e = editor(over ~ "\r" ~ over ~ "\n", screen);
+    e.charLimit = tweetLimit;
+    assert(applyTweetCommand(e, "off") == "Tweet mode off" && e.charLimit == 0);
+    assert(e.readLine("", "", true) == Result(Outcome.line, over));
+    assert(e.readLine("", "", true) == Result(Outcome.queue, over));
+    // On mid-turn: the next long steer is refused until trimmed.
+    e = editor(over ~ "\r\x7f\x7f\r", screen);
+    assert(applyTweetCommand(e, "").canFind("Tweet mode on") && e.charLimit == tweetLimit);
+    assert(e.readLine("", "", true) == Result(Outcome.line, "x".replicate(tweetLimit)));
+    // A bad argument changes nothing.
+    assert(applyTweetCommand(e, "maybe").canFind("Usage") && e.charLimit == tweetLimit);
 }
 
 // rust: lineedit.rs::up_down_recalls_submitted_lines_and_the_draft
