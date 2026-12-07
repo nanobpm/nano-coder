@@ -199,7 +199,11 @@ string[string] sandboxCacheEnv()
         if (auto v = environment.get(e[0])) current[e[0]] = v;
     if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
     immutable uid = getuid();
-    auto root = joinPath(tempDirectory(), "nano-toolcache-" ~ uid.to!string);
+    import std.path : absolutePath, isAbsolute;
+    auto tmp = tempDirectory();
+    // A relative TMPDIR would follow the child's cwd: anchor it now (#434).
+    if (!tmp.isAbsolute) tmp = tmp.absolutePath;
+    auto root = joinPath(tmp, "nano-toolcache-" ~ uid.to!string);
     if (!privateDir(root, uid))
         foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
     auto env = toolCacheEnv(root, current);
