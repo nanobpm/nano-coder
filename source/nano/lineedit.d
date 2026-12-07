@@ -882,7 +882,26 @@ final class LineEditor
     ptrdiff_t select(string prompt, const string[] labels, size_t initial = 0, bool delegate() @safe stop = null,
         const string[] body_ = null)
     {
+        string unused;
+        return select(prompt, labels, initial, stop, body_, -1, unused);
+    }
+
+    /// `select` where row `typeRow` (if not -1) is a free-text answer typed in
+    /// place: with the cursor on it, keys (digits too) and pastes edit the
+    /// text, and Enter returns `typeRow` with the text in `typed`. A letter
+    /// typed on another row moves there and starts the text, so the user never
+    /// has to pick the row first. Enter on it with nothing typed returns
+    /// `typeRow` with `typed` empty (the caller may then ask for the text).
+    ptrdiff_t select(string prompt, const string[] labels, size_t initial, bool delegate() @safe stop,
+        const string[] body_, ptrdiff_t typeRow, out string typed)
+    {
         size_t at = initial < labels.length ? initial : 0;
+        immutable hasType = typeRow >= 0 && typeRow < labels.length;
+        dchar[] text; // the answer being typed on `typeRow`
+        bool onType() { return hasType && at == typeRow; }
+        // One line: pasted control characters (newline, tab, CR, ESC…) show as a
+        // space so they can't move the cursor or inject escapes (the text keeps them).
+        string shown() { return showable(text); }
         size_t top;
         // Rows drawn above the prompt (a rendered question); kept to half the
         // screen so the options stay visible, and committed with the answer.
@@ -903,19 +922,33 @@ final class LineEditor
         void draw(bool final_)
         {
             auto fw = max(width(), 2);
+            import nano.arith : saturatingSub;
             if (final_)
             {
                 frameDraw(null);
                 import std.array : join;
-                auto answer = "\x1b[32m?\x1b[0m " ~ prompt ~ " \x1b[36m" ~ fitCols(labels[at], fw / 2) ~ "\x1b[0m";
+                auto pick = onType && text.length ? shown : labels[at];
+                auto answer = "\x1b[32m?\x1b[0m " ~ prompt ~ " \x1b[36m" ~ fitCols(pick, fw / 2) ~ "\x1b[0m";
                 frameCommit(body_.length ? body_[].join("\n") ~ "\n" ~ answer : answer);
                 return;
             }
             if (at < top) top = at;
             if (at >= top + visible) top = at + 1 - visible;
-            string[] rows = above ~ ["\x1b[32m?\x1b[0m \x1b[1m" ~ fitCols(prompt, fw - 3) ~ "\x1b[0m"];
+            string[] rows = above ~ ["\x1b[32m?\x1b[0m \x1b[1m" ~ fitCols(prompt, fw.saturatingSub(3)) ~ "\x1b[0m"];
             foreach (k; top .. top + visible)
-                rows ~= k == at ? "\x1b[36m❯ " ~ fitCols(labels[k], fw - 3) ~ "\x1b[0m" : "  " ~ fitCols(labels[k], fw - 3);
+            {
+                if (hasType && k == typeRow && (k == at || text.length))
+                {
+                    // The text field: typed text with a cursor block, or the
+                    // label as a dim placeholder until something is typed.
+                    auto cursor = k == at ? "\x1b[7m \x1b[0m" : "";
+                    auto field = text.length ? fitTail(shown, fw.saturatingSub(4)) ~ cursor
+                        : cursor ~ "\x1b[2m" ~ fitCols(labels[k], fw.saturatingSub(4)) ~ "\x1b[0m";
+                    rows ~= (k == at ? "\x1b[36m❯\x1b[0m " : "  ") ~ field;
+                    continue;
+                }
+                rows ~= k == at ? "\x1b[36m❯ " ~ fitCols(labels[k], fw.saturatingSub(3)) ~ "\x1b[0m" : "  " ~ fitCols(labels[k], fw.saturatingSub(3));
+            }
             frameDraw(rows);
         }
         draw(false);
@@ -934,21 +967,99 @@ final class LineEditor
                 case K.up: at = at ? at - 1 : labels.length - 1; break;
                 case K.down, K.tab: at = (at + 1) % labels.length; break;
                 case K.submit:
+                    if (onType) typed = text.to!string;
                     draw(true);
                     return at;
                 case K.escape, K.interrupt, K.eof, K.closed:
                     if (key.kind == K.escape && key.text.length) pushback = 0x1b;
                     frameDraw(null);
                     return -1;
-                case K.insert:
+                case K.insert, K.paste:
                     import std.ascii : isDigit;
-                    if (key.text.length == 1 && key.text[0].isDigit && key.text[0] != '0'
-                            && key.text[0] - '1' < labels.length) at = key.text[0] - '1';
+                    bool digit = key.kind == K.insert && key.text.length == 1 && key.text[0].isDigit;
+                    if (onType || (hasType && !digit))
+                    {
+                        at = typeRow;
+                        text ~= key.text.to!(dchar[]);
+                        break;
+                    }
+                    if (digit && key.text[0] != '0' && key.text[0] - '1' < labels.length) at = key.text[0] - '1';
                     break;
-                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.backspace, K.delete_, K.killEnd, K.clearLine, K.eraseWord, K.paste, K.ignored, K.cycleMode, K.toggleExpand: break;
+                case K.backspace:
+                    if (!onType || !text.length) break;
+                    // Remove a base character with any combining marks after it as one,
+                    // as `EditState.backspace` does.
+                    size_t cut = text.length - 1;
+                    while (cut > 0 && charWidth(text[cut]) == 0) --cut;
+                    text = text[0 .. cut];
+                    break;
+                case K.eraseWord:
+                    if (!onType) break;
+                    // Pasted newlines and tabs separate words too, as in `EditState.eraseWord`.
+                    while (text.length && isWhite(text[$ - 1])) text = text[0 .. $ - 1];
+                    while (text.length && !isWhite(text[$ - 1])) text = text[0 .. $ - 1];
+                    break;
+                case K.clearLine:
+                    if (onType) text = null;
+                    break;
+                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.ignored, K.cycleMode, K.toggleExpand: break;
             }
             draw(false);
         }
+    }
+
+    /// `s` cut to its last `w` columns, led by "…" when cut: the end of a
+    /// text being typed stays in view.
+    private static string fitTail(string s, size_t w) pure
+    {
+        import std.utf : decode;
+        // One backward pass, slicing (no per-character concatenation), so a
+        // long paste costs linear time per redraw.
+        size_t used, start = s.length;
+        bool cut;
+        foreach_reverse (i, dchar c; s)
+        {
+            auto cw = charWidth(c);
+            if (used + cw > w) { cut = true; break; }
+            used += cw;
+            start = i;
+        }
+        if (!cut) return s;
+        // Make room for the "…".
+        while (used + 1 > w && start < s.length)
+        {
+            size_t i = start;
+            immutable c = s.decode(i);
+            used -= charWidth(c);
+            start = i;
+        }
+        // Marks whose base was cut must not attach to the "…".
+        while (start < s.length)
+        {
+            size_t i = start;
+            if (charWidth(s.decode(i)) != 0) break;
+            start = i;
+        }
+        return "…" ~ s[start .. $];
+    }
+
+    /// `t` as one terminal-safe line: control characters become spaces.
+    private static string showable(const dchar[] t) pure
+    {
+        import std.array : appender;
+        auto a = appender!string;
+        a.reserve(t.length);
+        // Private-use U+E000..U+E0FF are the frame renderer's in-band markers
+        // (glyph, hint, soft wrap, verbatim, ...); pasted ones would merge rows.
+        foreach (c; t) a.put(c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0)
+            || (c >= 0xE000 && c <= 0xE0FF) ? dchar(' ') : c);
+        return a.data;
+    }
+
+    unittest
+    {
+        assert(showable("a\uE002b\uE003c\uE000\uE005d"d) == "a b c  d");
+        assert(showable("x\ny\x1b"d) == "x y ");
     }
 
     private static string fitCols(string s, size_t w) pure
@@ -1273,6 +1384,78 @@ unittest // select
     assert(e.select("Pick", ["a", "b", "c"]) == 2);
     e = editor("\x1b\xff", screen);
     assert(e.select("Pick", ["a"]) == -1);
+}
+
+unittest // select: a free-text row is typed in place
+{
+    import std.algorithm : canFind;
+    auto screen = new Screen;
+    string typed;
+    auto labels = ["yes", "no", "Type your own answer"];
+    // Cursor to the row, type (digits included), edit, Enter.
+    auto e = editor("\x1b[B\x1b[Bport 80x\x7f\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "port 80", typed);
+    assert(screen.text.canFind("<COMMIT \x1b[32m?\x1b[0m Q \x1b[36mport 80"), screen.text);
+    // A letter on another row jumps to the text row; digits there still pick.
+    e = editor("maybe\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "maybe");
+    e = editor("2\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 1 && typed == "");
+    // Enter with nothing typed: the row with no text (the caller asks for it).
+    e = editor("3\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "");
+    // Ctrl-W and Ctrl-U edit the text; Esc dismisses.
+    e = editor("one two\x17three\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "one three", typed);
+    e = editor("junk\x15ok\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "ok", typed);
+    // Backspace removes a base character with its combining marks.
+    e = editor("xe\xcc\x81\x7f\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "x", typed);
+    // Ctrl-W stops at a pasted newline.
+    e = editor("\x1b[200~one\ntwo\x1b[201~\x17\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "one\n", typed);
+    e = editor("abc\x1b\xff", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == -1 && typed == "");
+    // Without a text row, letters do nothing.
+    e = editor("x\r", screen);
+    assert(e.select("Q", labels) == 0);
+}
+
+unittest // a narrow terminal never underflows the picker's column budgets
+{
+    import std.algorithm : canFind;
+    import std.string : indexOf;
+    auto screen = new Screen;
+    string typed;
+    foreach (w; [0, 1, 2, 3])
+    {
+        auto e = editor("\x1b[B\x1b[Bhello\r", screen, w);
+        assert(e.select("Question", ["yes", "no", "Type"], 0, null, null, 2, typed) == 2 && typed == "hello");
+        // Rows drawn before the answer is committed are cut to the width,
+        // never shown in full by a wrapped-around budget.
+        auto drawn = screen.text[0 .. screen.text.indexOf("<COMMIT")];
+        assert(!drawn.canFind("hello") && !drawn.canFind("Question"), drawn);
+        screen.text = null;
+    }
+}
+
+unittest // fitTail keeps the end of a long text in view
+{
+    assert(LineEditor.fitTail("abcdef", 10) == "abcdef");
+    assert(LineEditor.fitTail("abcdef", 4) == "…def");
+    // A combining mark whose base was cut is dropped, not put on the "…".
+    assert(LineEditor.fitTail("prefixe\u0301fgh", 4) == "…fgh");
+    assert(LineEditor.fitTail("ab", 1) == "…");
+    assert(LineEditor.fitTail("a界b", 3) == "…b");
+    // A long paste stays cheap and keeps its tail.
+    import std.array : replicate;
+    assert(LineEditor.fitTail("x".replicate(1_000_000) ~ "end", 4) == "…end");
+}
+
+unittest // pasted control characters never reach the terminal
+{
+    assert(LineEditor.showable("a\nb\tc\rd\x1be\x7f\u009bf"d) == "a b c d e  f");
 }
 
 unittest // select draws a question body above the prompt and keeps it with the answer

@@ -1526,10 +1526,12 @@ Answer askQuestions(LineEditor editor, const Question[] qs, bool delegate() @saf
         // Report the question being asked now, not the batch's first.
         reportBlocked(q.approval ? ProgKind.permission : ProgKind.question, q.question);
         auto prompt = questionPrompt(q.question, terminalWidth(), body_);
-        auto at = editor.select(prompt, labels, 0, away, body_);
+        string typed;
+        auto at = editor.select(prompt, labels, 0, away, body_, custom, typed);
         if (at == -2) return Answer(Away());
         if (at < 0) return Answer(Dismissed());
-        if (at == custom)
+        if (at == custom && typed.strip.length) answers ~= typed; // typed in place
+        else if (at == custom)
         {
             auto r = editor.readLine("Answer: ", "\x1b[1mAnswer:\x1b[0m ", false, away);
             if (r.outcome == Outcome.stopped) return Answer(Away());
