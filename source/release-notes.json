@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.43.0", "date": "2026-12-07", "items": [
+      {"type":"feat","scope":"plan","title":"roll completed items of a live plan to the session log","pr":430}
+    ]},
     {"version": "1.42.0", "date": "2026-12-07", "items": [
       {"type":"feat","scope":"permissions","title":"give every block message a rule-specific rewrite hint","pr":428}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.65.0", "date": "2026-11-12", "items": [
       {"type":"feat","scope":"eval","title":"noise band, baseline comparison and token cost for compaction eval","pr":183}
-    ]},
-    {"version": "0.64.0", "date": "2026-11-11", "items": [
-      {"type":"feat","scope":"markdown","title":"render GitHub emoji shortcodes like :seedling:","pr":181}
     ]}
   ]
 }
