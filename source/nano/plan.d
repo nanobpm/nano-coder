@@ -362,7 +362,7 @@ struct Plan
         if (!list.length && !summary.length)
             return R.err("plan_add needs `items` (a list of step titles or {title, after} objects) or a `goal`");
         // Only real work restarts a finished plan; the notice is not work.
-        if (restart) summary = format!"started a new plan (the previous one, %s items, is finished)"(items.length) ~ summary;
+        if (restart) summary = format!"started a new plan (the previous one, %s items, is finished)"(items.length + rolled) ~ summary;
         auto rolledOut = restart || !canRoll ? Plan.init : plan.roll(list.length);
         uint firstId = (plan.items.length ? plan.items.map!(i => i.id).maxElement : 0) + 1;
         if (plan.nextId > firstId) firstId = plan.nextId;
@@ -548,7 +548,7 @@ struct Plan
     private string finishedNote() pure const
     {
         auto g = goal.length ? " '" ~ clip(goal.replace("\n", " "), 200) ~ "'" : "";
-        return format!"[Previous plan%s completed (%s items); details in the session log.]"(g, items.length);
+        return format!"[Previous plan%s completed (%s items); details in the session log.]"(g, items.length + rolled);
     }
 
     /// ACP `plan` entries (dropped items omitted).
@@ -1038,6 +1038,12 @@ unittest // completed items roll out once more than rollAt are closed; ids stay 
     // The counters survive a snapshot round trip.
     auto back = Plan.fromJSON(plan.toJSON).unwrap("valid");
     assert(back == plan && back.rolled == 21 && back.nextId == 47);
+    // Whole-plan counts include the rolled items.
+    o = plan.apply("plan_update", parseJSON(`{"updates":` ~ ups(42, 46) ~ `}`)).unwrap("valid");
+    assert(plan.finished && plan.rolled + plan.items.length == 46);
+    assert(plan.contextNote().canFind("(46 items)"), plan.contextNote());
+    o = plan.apply("plan_add", parseJSON(`{"items":["next"]}`)).unwrap("valid");
+    assert(o.text.canFind("the previous one, 46 items, is finished"), o.text);
 }
 
 unittest // a full plan rolls completed items to make room; only active items make it full
