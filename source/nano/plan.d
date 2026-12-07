@@ -604,6 +604,10 @@ struct Plan
                         plan.rolledIds ~= [lo, hi];
                 }
             plan.mergeRolled();
+            // A missing or too-small next_id must never reissue an id that
+            // was already rolled to the session log.
+            if (plan.rolledIds.length && plan.nextId <= plan.rolledIds[$ - 1][1])
+                plan.nextId = plan.rolledIds[$ - 1][1] + 1;
             if (v["items"].type != JSONType.array) return R.err(shape);
             foreach (it; v["items"].arrayNoRef)
             {
@@ -1137,6 +1141,16 @@ unittest // rolled ranges merge, and malformed ones are ignored on load
     assert(p.rolledIds == [[3u, 5u], [7u, 9u]], p.rolledIds.to!string);
     auto q = Plan.fromJSON(parseJSON(`{"items":[],"rolled_ids":[[0,3],[5,4],[2,3],"x",[1,2]]}`)).unwrap("valid");
     assert(q.rolledIds == [[1u, 3u]], q.rolledIds.to!string);
+}
+
+unittest // a missing or stale next_id never reissues a rolled id
+{
+    foreach (src; [`{"items":[],"rolled_ids":[[1,7]]}`, `{"items":[],"rolled_ids":[[1,7]],"next_id":3}`])
+    {
+        auto plan = Plan.fromJSON(parseJSON(src)).unwrap("valid");
+        plan.apply("plan_add", parseJSON(`{"items":["x"]}`)).unwrap("adds");
+        assert(plan.items[0].id == 8, plan.items[0].id.to!string);
+    }
 }
 
 unittest // additions never allocate ids above maxId, which a resume would reject
