@@ -289,9 +289,14 @@ int helperMain(string[] args) @trusted
         // A private /dev/shm is writable. shmBytes is 0 when the session's
         // startup probe (shmProbe) found user namespaces restricted: the
         // command then keeps today's sandbox, /dev/shm denied, and the
-        // session reported that once. Should setup still fail midway, the
-        // Landlock rules below apply all the same (never unsandboxed).
-        if (shmBytes > 0 && privateShm(shmBytes) is null) roots ~= "/dev/shm";
+        // session reported that once. The probe passed, so a failure here
+        // (e.g. writing uid_map) would leave a half-set-up user namespace
+        // where IDs show as the overflow ID: refuse to run the command.
+        if (shmBytes > 0)
+        {
+            if (auto e = privateShm(shmBytes)) { fail(e); return 126; }
+            roots ~= "/dev/shm";
+        }
         if (auto e = restrict(network, roots, confineReads, reads)) { fail(e); return 126; }
         const(char)*[] cargs;
         foreach (a; rest) cargs ~= a.toStringz;

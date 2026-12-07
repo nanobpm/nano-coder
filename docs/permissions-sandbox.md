@@ -152,7 +152,8 @@ the whole host, so the sandbox never grants it. Instead, on Linux each sandboxed
 private, writable `/dev/shm`: a fresh tmpfs (at most `shm_size` bytes, default 1 GiB) in its own
 user and mount namespace, seen only by that command and its children and removed when its last
 process exits, so leaked semaphores are cleaned up too. Your uid and gid are mapped to
-themselves, so file ownership is unchanged. On macOS semaphores aren't files and the Seatbelt
+themselves, so file ownership is unchanged. If that setup fails for one command after the
+startup check passed, the command is not run (exit status 126, with the reason). On macOS semaphores aren't files and the Seatbelt
 profile already allows them.
 
 This needs unprivileged user namespaces. Ubuntu 23.10 and later (including GitHub's Ubuntu
