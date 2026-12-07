@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.44.0", "date": "2026-12-07", "items": [
+      {"type":"feat","scope":"question","title":"type a custom answer in place in the question picker","pr":433}
+    ]},
     {"version": "1.43.0", "date": "2026-12-07", "items": [
       {"type":"feat","scope":"plan","title":"roll completed items of a live plan to the session log","pr":430}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.66.0", "date": "2026-11-13", "items": [
       {"type":"feat","scope":"compaction","title":"pin the user's requests instead of re-summarizing them","pr":184}
-    ]},
-    {"version": "0.65.0", "date": "2026-11-12", "items": [
-      {"type":"feat","scope":"eval","title":"noise band, baseline comparison and token cost for compaction eval","pr":183}
     ]}
   ]
 }
