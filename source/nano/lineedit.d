@@ -895,13 +895,13 @@ final class LineEditor
     ptrdiff_t select(string prompt, const string[] labels, size_t initial, bool delegate() @safe stop,
         const string[] body_, ptrdiff_t typeRow, out string typed)
     {
-        import std.array : replace;
         size_t at = initial < labels.length ? initial : 0;
         immutable hasType = typeRow >= 0 && typeRow < labels.length;
         dchar[] text; // the answer being typed on `typeRow`
         bool onType() { return hasType && at == typeRow; }
-        // One line: a pasted newline shows as a space (the text keeps it).
-        string shown() { return text.to!string.replace("\n", " "); }
+        // One line: pasted control characters (newline, tab, CR, ESC…) show as a
+        // space so they can't move the cursor or inject escapes (the text keeps them).
+        string shown() { return showable(text); }
         size_t top;
         // Rows drawn above the prompt (a rendered question); kept to half the
         // screen so the options stay visible, and committed with the answer.
@@ -1011,19 +1011,45 @@ final class LineEditor
     /// text being typed stays in view.
     private static string fitTail(string s, size_t w) pure
     {
-        if (textWidth(s) <= w) return s;
-        dchar[] r;
-        size_t used = 1;
-        foreach_reverse (dchar c; s)
+        import std.utf : decode;
+        // One backward pass, slicing (no per-character concatenation), so a
+        // long paste costs linear time per redraw.
+        size_t used, start = s.length;
+        bool cut;
+        foreach_reverse (i, dchar c; s)
         {
             auto cw = charWidth(c);
-            if (used + cw > w) break;
-            r = c ~ r;
+            if (used + cw > w) { cut = true; break; }
             used += cw;
+            start = i;
+        }
+        if (!cut) return s;
+        // Make room for the "…".
+        while (used + 1 > w && start < s.length)
+        {
+            size_t i = start;
+            immutable c = s.decode(i);
+            used -= charWidth(c);
+            start = i;
         }
         // Marks whose base was cut must not attach to the "…".
-        while (r.length && charWidth(r[0]) == 0) r = r[1 .. $];
-        return "…" ~ r.to!string;
+        while (start < s.length)
+        {
+            size_t i = start;
+            if (charWidth(s.decode(i)) != 0) break;
+            start = i;
+        }
+        return "…" ~ s[start .. $];
+    }
+
+    /// `t` as one terminal-safe line: control characters become spaces.
+    private static string showable(const dchar[] t) pure
+    {
+        import std.array : appender;
+        auto a = appender!string;
+        a.reserve(t.length);
+        foreach (c; t) a.put(c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0) ? dchar(' ') : c);
+        return a.data;
     }
 
     private static string fitCols(string s, size_t w) pure
@@ -1392,6 +1418,16 @@ unittest // fitTail keeps the end of a long text in view
     assert(LineEditor.fitTail("abcdef", 4) == "…def");
     // A combining mark whose base was cut is dropped, not put on the "…".
     assert(LineEditor.fitTail("prefixe\u0301fgh", 4) == "…fgh");
+    assert(LineEditor.fitTail("ab", 1) == "…");
+    assert(LineEditor.fitTail("a界b", 3) == "…b");
+    // A long paste stays cheap and keeps its tail.
+    import std.array : replicate;
+    assert(LineEditor.fitTail("x".replicate(1_000_000) ~ "end", 4) == "…end");
+}
+
+unittest // pasted control characters never reach the terminal
+{
+    assert(LineEditor.showable("a\nb\tc\rd\x1be\x7f\u009bf"d) == "a b c d e  f");
 }
 
 unittest // select draws a question body above the prompt and keeps it with the answer
