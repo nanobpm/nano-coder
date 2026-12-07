@@ -105,6 +105,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("sandbox.read_confine", "string", `"secrets"`, "secrets | workspace | off: how far sandboxed commands and file tools may read"),
     ConfigKey("sandbox.deny_read", "array", "[]", "Extra paths never readable, on top of the built-in credential deny list"),
     ConfigKey("sandbox.readable", "array", "[]", "Extra readable paths when read_confine is workspace"),
+    ConfigKey("sandbox.shm_size", "integer", "1073741824", "Linux: byte cap of each command's private /dev/shm"),
     ConfigKey("web.search", "string", "", "brave | searxng: the web_search backend (unset: no web_search)"),
     ConfigKey("web.api_key", "string", "", "Brave API key (prefer api_key_env)"),
     ConfigKey("web.api_key_env", "string", "", "Environment variable holding the Brave API key"),

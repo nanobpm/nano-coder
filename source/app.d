@@ -4133,6 +4133,16 @@ int runMain(string[] args)
             die(format("the %s sandbox (%s) can't be applied: %s. To run unsandboxed, opt out explicitly with "
                 ~ "--sandbox off, NANO_CODER_SANDBOX=off or [sandbox] mode = \"off\" in the config",
                 sandboxMode.mode.modeName, sandboxMode.source.sourceName, why));
+    // Linux: give each sandboxed command a private /dev/shm when user
+    // namespaces allow it, else note the fallback once (issue #437).
+    {
+        import nano.sandbox : shmNote;
+        auto why = shmNote();
+        cfg.sandbox.privateShm = why is null;
+        if (why !is null && cfg.sandbox.active)
+            stdErr.writefln("nano-coder: note: %s; sandboxed commands can't write /dev/shm (POSIX semaphores, "
+                ~ "shared memory)", why);
+    }
     policy.sandbox = cfg.sandbox;
     // Search walks hide what the sandbox won't let commands read (#333):
     // Policy.readDenyScan/readDenySources add its rules for the current cwd.

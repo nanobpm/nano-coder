@@ -151,6 +151,52 @@ Also on Linux, in `secrets` mode the ancestors of denied paths are not listable:
 `ls ~/.config` or `ls /etc` fail and shell globs can't enumerate those directories, though
 their other children stay readable by full path.
 
+**POSIX semaphores and shared memory** (`sem_open`, `shm_open`: Python `multiprocessing`
+locks and queues, `gnatprove`'s `why3server`) live in `/dev/shm`. That directory is shared with
+the whole host, so the sandbox never grants it. Instead, on Linux each sandboxed command gets a
+private, writable `/dev/shm`: a fresh tmpfs (at most `shm_size` bytes, default 1 GiB) in its own
+user and mount namespace, seen only by that command and its children and removed when its last
+process exits, so leaked semaphores are cleaned up too. Your uid and gid are mapped to
+themselves, so file ownership is unchanged. If that setup fails for one command after the
+startup check passed, the command is not run (exit status 126, with the reason). On macOS semaphores aren't files and the Seatbelt
+profile already allows them.
+
+This needs unprivileged user namespaces. Ubuntu 23.10 and later (including GitHub's Ubuntu
+24.04 runners) restrict them through AppArmor (`kernel.apparmor_restrict_unprivileged_userns = 1`).
+There, commands keep the plain sandbox (`/dev/shm` stays denied, so `sem_open` fails with
+"Permission denied"; commands never run unsandboxed) and nano-coder prints once at startup:
+
+```
+nano-coder: note: private /dev/shm unavailable: user namespaces restricted (e.g. by AppArmor, ...)
+```
+
+To fix it, give the nano-coder binary the `userns` permission with an AppArmor profile, for
+example `/etc/apparmor.d/nano-coder`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile nano-coder /usr/local/bin/nano-coder flags=(unconfined) {
+  userns,
+}
+```
+
+Use the path of the native binary. For `~/.local/bin/nano-coder` write the full
+`/home/<you>/.local/bin/nano-coder`; for Homebrew it is
+`/home/linuxbrew/.linuxbrew/bin/nano-coder` (follow symlinks with `readlink -f`). For an npm
+install (`@nanobpm/nano-coder`), `command -v nano-coder` may point at a JS launcher that runs
+a separate native binary from the platform package (when the launcher could not replace
+itself, e.g. a read-only global prefix). Profile that native binary, which you find with
+`ls "$(npm prefix -g)"/lib/node_modules/@nanobpm/nano-coder*/bin/nano-coder` (pick the
+`@nanobpm/nano-coder-linux-<arch>` one, possibly nested under
+`@nanobpm/nano-coder/node_modules/`). List several paths as
+`profile nano-coder /{path1,path2} ...`. Then load it with
+`sudo apparmor_parser -r /etc/apparmor.d/nano-coder`. An allow rule does not help here:
+allowed commands still run under the sandbox. If you can't add the profile, turn the
+sandbox off for that session (`--sandbox off`, `NANO_CODER_SANDBOX=off` or
+`[sandbox] mode = "off"`) or run the command outside nano-coder.
+
 `write_file`, `edit_file` and `apply_patch` are held to the same write directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
 If the sandbox is enabled but cannot be applied, commands fail instead of running

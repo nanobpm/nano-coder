@@ -12,6 +12,7 @@ module nano.landlock;
 version (linux):
 
 import std.format : format;
+import std.algorithm.searching : startsWith;
 
 @safe:
 
@@ -19,6 +20,10 @@ import std.conv : to;
 
 /// The internal flag that marks a helper invocation.
 enum execFlag = "--landlock-exec";
+
+/// The internal flag that probes whether a private `/dev/shm` can be set up
+/// (prints the reason it can't, exits 0 either way; issue #437).
+enum shmProbeFlag = "--landlock-shm-probe";
 
 private:
 
@@ -103,6 +108,45 @@ string rights(bool network, out long abiVersion, out ulong fs, out ulong net)
 
 public:
 
+/// The reason prefix when a private `/dev/shm` can't be set up.
+enum shmUnavailable = "private /dev/shm unavailable";
+
+/// Give this process a private, writable `/dev/shm` of at most `bytes`
+/// (`nano.safeio.enterPrivateShm`): it is private to this command and its
+/// descendants and vanishes with them, so leaked POSIX semaphores are cleaned
+/// up too (issue #437). Returns why it failed, or null. Call it
+/// single-threaded, before `restrict`.
+string privateShm(ulong bytes)
+{
+    import nano.safeio : enterPrivateShm;
+    auto e = enterPrivateShm(bytes);
+    if (e is null) return null;
+    // The namespace steps fail when user namespaces are restricted.
+    return e.startsWith("mount") ? shmUnavailable ~ ": " ~ e : userns(e);
+}
+
+/// The failure note for a user-namespace step, naming the usual cause.
+string userns(string e) pure
+{
+    return format("%s: user namespaces restricted (e.g. by AppArmor, "
+        ~ "kernel.apparmor_restrict_unprivileged_userns): %s", shmUnavailable, e);
+}
+
+/// Why each sandboxed command can't get a private `/dev/shm` here, or null.
+/// Runs the probe helper in a fresh single-threaded process (a threaded one
+/// can't enter a user namespace).
+string shmProbe()
+{
+    import std.process : execute;
+    import std.string : strip;
+    // /proc/self/exe always exists, so execute only throws when the system
+    // can't fork at all, which every command would hit anyway.
+    auto r = execute([helperExe, shmProbeFlag]);
+    if (r.status != 0) return format("%s: probe exited %s", shmUnavailable, r.status);
+    auto why = r.output.strip;
+    return why.length ? why : null;
+}
+
 /// Why the sandbox can't apply on this kernel, or null.
 string check(bool network)
 {
@@ -120,17 +164,20 @@ enum helperExe = "/proc/self/exe";
 
 /// The argv that runs `shell -c script` writing only to `roots` and, when
 /// `confineReads`, reading only `reads` (issue #333).
-string[] argv(bool network, const string[] roots, bool confineReads, const string[] reads, string shell,
-    string script)
+/// Each command gets a private `/dev/shm` of at most `shmBytes` when the
+/// kernel allows it (issue #437).
+string[] argv(bool network, ulong shmBytes, const string[] roots, bool confineReads, const string[] reads,
+    string shell, string script)
 {
-    return helperArgs(helperExe, network, roots, confineReads, reads) ~ [shell, "-c", script];
+    return helperArgs(helperExe, network, shmBytes, roots, confineReads, reads) ~ [shell, "-c", script];
 }
 
-/// The helper's argv prefix: [exe, execFlag, network, n, roots..., m|"-", reads...].
-string[] helperArgs(string exe, bool network, const string[] roots, bool confineReads, const string[] reads) pure
+/// The helper's argv prefix: [exe, execFlag, network, shmBytes, n, roots..., m|"-", reads...].
+string[] helperArgs(string exe, bool network, ulong shmBytes, const string[] roots, bool confineReads,
+    const string[] reads) pure
 {
     import std.conv : to;
-    return [exe, execFlag, network ? "1" : "0", roots.length.to!string] ~ roots.dup
+    return [exe, execFlag, network ? "1" : "0", shmBytes.to!string, roots.length.to!string] ~ roots.dup
         ~ [confineReads ? reads.length.to!string : "-"] ~ reads.dup;
 }
 
@@ -219,7 +266,7 @@ string restrict(bool network, const string[] roots, bool confineReads, const str
     return null;
 }
 
-/// The helper: `args` = [exe, execFlag, network, n, roots..., m|"-", reads..., shell, "-c", script].
+/// The helper: `args` = [exe, execFlag, network, shmBytes, n, roots..., m|"-", reads..., shell, "-c", script].
 /// Only returns on failure (exit status 126, like a shell's "cannot execute").
 int helperMain(string[] args) @trusted
 {
@@ -231,13 +278,25 @@ int helperMain(string[] args) @trusted
     try
     {
         auto network = args[2] == "1";
-        auto n = args[3].to!size_t;
-        auto roots = args[4 .. 4 + n];
-        auto confineReads = args[4 + n] != "-";
-        auto m = confineReads ? args[4 + n].to!size_t : 0;
-        auto reads = args[5 + n .. 5 + n + m];
-        auto rest = args[5 + n + m .. $];
+        auto shmBytes = args[3].to!ulong;
+        auto n = args[4].to!size_t;
+        auto roots = args[5 .. 5 + n].dup;
+        auto confineReads = args[5 + n] != "-";
+        auto m = confineReads ? args[5 + n].to!size_t : 0;
+        auto reads = args[6 + n .. 6 + n + m];
+        auto rest = args[6 + n + m .. $];
         if (rest.length < 1) { fail("sandbox: no command"); return 126; }
+        // A private /dev/shm is writable. shmBytes is 0 when the session's
+        // startup probe (shmProbe) found user namespaces restricted: the
+        // command then keeps today's sandbox, /dev/shm denied, and the
+        // session reported that once. The probe passed, so a failure here
+        // (e.g. writing uid_map) would leave a half-set-up user namespace
+        // where IDs show as the overflow ID: refuse to run the command.
+        if (shmBytes > 0)
+        {
+            if (auto e = privateShm(shmBytes)) { fail(e); return 126; }
+            roots ~= "/dev/shm";
+        }
         if (auto e = restrict(network, roots, confineReads, reads)) { fail(e); return 126; }
         const(char)*[] cargs;
         foreach (a; rest) cargs ~= a.toStringz;
@@ -260,6 +319,14 @@ import core.attribute : standalone;
     import core.stdc.stdlib : exit;
     import std.stdio : stdout, stderr;
     auto a = Runtime.args;
+    if (a.length > 1 && a[1] == shmProbeFlag)
+    {
+        // Set up a private /dev/shm in this throwaway process and report why
+        // not, if it fails; the namespace dies with the process.
+        if (auto why = privateShm(1UL << 20)) stdout.writeln(why);
+        stdout.flush();
+        exit(0);
+    }
     if (a.length > 1 && a[1] == execFlag)
     {
         auto rc = helperMain(a);
@@ -272,7 +339,7 @@ unittest
 {
     // The helper runs through the magic link, never a resolved path that an
     // upgrade can turn into "… (deleted)".
-    assert(argv(false, ["/w"], false, null, "bash", "true")[0] == "/proc/self/exe");
+    assert(argv(false, 1, ["/w"], false, null, "bash", "true")[0] == "/proc/self/exe");
 }
 
 // An executable deleted while running can still exec itself through
@@ -295,9 +362,9 @@ unittest
 
 unittest // issue #333: the helper argv carries the read set, or "-" when reads aren't confined
 {
-    assert(helperArgs("/x", true, ["/w"], false, null) == ["/x", execFlag, "1", "1", "/w", "-"]);
-    assert(helperArgs("/x", false, ["/w"], true, ["/usr", "/home/u/a"])
-        == ["/x", execFlag, "0", "1", "/w", "2", "/usr", "/home/u/a"]);
+    assert(helperArgs("/x", true, 4096, ["/w"], false, null) == ["/x", execFlag, "1", "4096", "1", "/w", "-"]);
+    assert(helperArgs("/x", false, 1, ["/w"], true, ["/usr", "/home/u/a"])
+        == ["/x", execFlag, "0", "1", "1", "/w", "2", "/usr", "/home/u/a"]);
 }
 
 unittest // issue #333: the Landlock rule set grants reads only on the read roots, never on write roots
@@ -318,4 +385,14 @@ unittest // issue #333: the Landlock rule set grants reads only on the read root
     auto g = ruleSet(fs | removeDir | removeFile | refer, ["!/w", "/w/sub"], false, null, &dir);
     assert(g[0] == Rule("/w", writeFile | truncate | makeDir), "guarded root lost REMOVE_*/REFER");
     assert(g[1] == Rule("/w/sub", writeFile | truncate | makeDir | removeDir | removeFile | refer));
+}
+
+unittest // issue #437: the fallback note names the user-namespace restriction
+{
+    import std.algorithm.searching : canFind, startsWith;
+    auto n = userns("write /proc/self/uid_map: Operation not permitted");
+    assert(n.startsWith(shmUnavailable) && n.canFind("user namespaces restricted") && n.canFind("AppArmor"), n);
+    // The probe either succeeds or explains itself with the same prefix.
+    auto why = shmProbe();
+    assert(why is null || why.startsWith(shmUnavailable), why);
 }
