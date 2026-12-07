@@ -255,8 +255,34 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         throw new ToolError(handleSpawnFailure(e.msg));
     }
+    // The command leads a session of its own: track it at once (before
+    // anything else can run) so a signal to nano-coder kills it too, and
+    // sweep the session when it ends so no descendant (even one in another
+    // process group) outlives the call.
+    import nano.procreap : track, untrack, sweepSession;
+    immutable sid = pid.processID;
+    track(sid);
     outF.close();
     errF.close();
+    // Sweep only while the leader is still unreaped: once `wait` reaps it,
+    // its pid (= sid) can be reused by an unrelated session leader.
+    import nano.safeio : exitedUnreaped;
+    bool reaped;
+    void sweepThenReap()
+    {
+        sweepSession(sid);
+        untrack(sid);
+        reaped = true;
+    }
+    scope (exit)
+    {
+        if (!reaped)
+        {
+            killPid(-sid, 9);
+            sweepThenReap();
+            wait(pid);
+        }
+    }
     RunStatus r;
     auto started = monoNow;
     auto deadline = started + timeout;
@@ -268,17 +294,18 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     auto poll = 1.msecs;
     for (;;)
     {
-        auto st = tryWait(pid);
-        if (st.terminated)
+        if (exitedUnreaped(sid))
         {
-            r.exitCode = st.status;
+            sweepThenReap();
+            r.exitCode = wait(pid);
             break;
         }
         bool cancelled = cancelRequested();
         if (cancelled || monoNow >= deadline)
         {
-            import core.sys.posix.signal : kill, SIGKILL;
-            killPid(-pid.processID, SIGKILL);
+            import core.sys.posix.signal : SIGKILL;
+            killPid(-sid, SIGKILL);
+            sweepThenReap();
             r.exitCode = wait(pid);
             r.cancelled = cancelled;
             r.timedOut = !cancelled;
@@ -379,6 +406,48 @@ unittest
     import std.string : indexOf;
     auto text = execute(parseJSON(`{"command":"printf hi; false"}`));
     assert(text.indexOf("hi") == 0 && text.indexOf("Exit code: 1") > 0);
+}
+
+// Issue #436: a descendant in another process group of the command's session
+// (here `timeout` moves its child to a group of its own) is killed when the
+// command times out, and a background helper is killed when it exits.
+unittest
+{
+    import std.conv : to;
+    import std.string : strip;
+    import nano.safeio : killPid;
+    auto marker = "nano436-" ~ thisProcessID.to!string;
+    // A killed orphan stays a zombie until init reaps it, and a container's
+    // PID 1 may never do so; kill(p, 0) succeeds on a zombie, so count a
+    // zombie (`ps` state Z) as dead. Poll briefly since SIGKILL is async.
+    static bool gone(int p)
+    {
+        import std.process : execute;
+        // Check the zombie state on every poll, not only at the end: in a
+        // container whose PID 1 never reaps, waiting out the whole poll per
+        // pid would blow the 1 s per-module test budget.
+        foreach (_; 0 .. 50)
+        {
+            if (killPid(p, 0) != 0) return true;
+            auto ps = execute(["ps", "-o", "stat=", "-p", p.to!string]);
+            if (ps.status != 0) return true;
+            auto st = ps.output.strip;
+            if (st.length && st[0] == 'Z') return true;
+            sleepFor(10.msecs);
+        }
+        return false;
+    }
+    // `set -m` (portable, unlike coreutils `timeout`) puts the background
+    // job in a process group of its own.
+    auto t = run(`set -m; sh -c "echo \$\$; sleep 300 & echo \$!; wait" & wait #` ~ marker, 300.msecs);
+    assert(t.timedOut);
+    import std.string : splitLines;
+    assert(t.stdout_.splitLines.length == 2, t.stdout_);
+    foreach (l; t.stdout_.splitLines)
+        assert(gone(l.strip.to!int), "survivor " ~ l);
+    auto b = run(`sleep 300 & echo $!`, 5.seconds);
+    assert(b.exitCode == 0);
+    assert(gone(b.stdout_.strip.to!int), "background helper survived");
 }
 
 // rust: bash.rs::validates_arguments, output.rs::validates_limits

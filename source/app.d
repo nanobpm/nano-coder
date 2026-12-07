@@ -540,7 +540,12 @@ extern (C) void onInterrupt(int) nothrow @nogc @system
         enum msg = "\n[cancelling...]\n";
         write(2, msg.ptr, msg.length);
     }
-    else _exit(130);
+    else
+    {
+        import nano.procreap : killLive;
+        killLive();
+        _exit(130);
+    }
 }
 
 /// Piped stdin (no line editor): read lines on a thread. Text typed during a
@@ -3864,6 +3869,10 @@ Option!Agent mainAgent; /// the REPL's agent (main thread only); none if startup
 /// and tests this module like any other).
 int appMain(string[] args)
 {
+    // Running bash commands sit in sessions of their own: kill them when a
+    // supervisor or terminal stops nano-coder (issue #436).
+    import nano.procreap : reapOnSignals;
+    reapOnSignals();
     auto rc = runMain(args);
     import core.time : dur;
     if (mainAgent.match!(a => !a.settleTitles(dur!"seconds"(3)), () => false))

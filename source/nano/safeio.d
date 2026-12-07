@@ -960,10 +960,29 @@ ptrdiff_t readFd(int fd, scope ubyte[] buf) @trusted
 }
 
 /// `kill(2)` (a negative `pid` signals the process group).
-int killPid(int pid, int sig) @trusted
+int killPid(int pid, int sig) @trusted nothrow @nogc
 {
     import core.sys.posix.signal : kill;
     return kill(pid, sig);
+}
+
+/// Whether child `pid` has exited, WITHOUT reaping it (`waitid` with
+/// `WNOWAIT`): the zombie keeps its pid reserved, so the caller can still
+/// signal the child's session or group without hitting a reused pid. True
+/// also when `pid` is no waitable child (nothing left to wait for).
+bool exitedUnreaped(int pid) @trusted nothrow @nogc
+{
+    import core.sys.posix.sys.wait : waitid, idtype_t, WEXITED, WNOHANG, WNOWAIT;
+    import core.sys.posix.signal : siginfo_t;
+    // druntime's Darwin siginfo_t is 72 bytes but the kernel writes 104:
+    // pad it so waitid can't overrun the stack.
+    static struct Padded { siginfo_t info; ubyte[64] slack; }
+    Padded b;
+    // waitid writes only into `b`, which is large enough for any platform's
+    // siginfo_t; WNOWAIT leaves the child waitable.
+    if (waitid(idtype_t.P_PID, pid, &b.info, WEXITED | WNOHANG | WNOWAIT) != 0)
+        return true;
+    return b.info.si_pid == pid;
 }
 
 /// `killpg(2)`.
@@ -1851,4 +1870,59 @@ unittest
     assertThrown(z.inflateInto(buf));
     assertThrown(z.feed(buf));
     assert(z.availIn == 0 && z.availOut == 0);
+}
+
+/// `getsid(2)`: the session id of `pid`, or -1 when it is gone (or not ours
+/// to inspect).
+int sessionOf(int pid) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : getsid;
+    return getsid(pid);
+}
+
+version (OSX) extern (C) private int proc_listallpids(void* buffer, int buffersize) nothrow @nogc @system;
+
+/// The ids of every process on the machine (best effort: empty when they
+/// can't be listed). Used to sweep a command's session for descendants
+/// that left its process group.
+int[] allPids() @trusted
+{
+    version (OSX)
+    {
+        auto buf = new int[4096];
+        for (;;)
+        {
+            auto n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
+            if (n < 0) return null;
+            if (n < buf.length) return buf[0 .. n];
+            buf.length *= 2;
+        }
+    }
+    else
+    {
+        import std.file : dirEntries, SpanMode;
+        import std.conv : to;
+        import std.ascii : isDigit;
+        import std.algorithm : all;
+        import std.path : baseName;
+        int[] r;
+        import std.file : FileException;
+        try foreach (e; dirEntries("/proc", SpanMode.shallow, false))
+        {
+            auto b = e.name.baseName;
+            if (b.length && b.all!isDigit) r ~= b.to!int;
+        }
+        catch (FileException) {} // no /proc: nothing to sweep
+        return r;
+    }
+}
+
+/// Whether `sig` is ignored (`SIG_IGN`), e.g. SIGHUP under `nohup`; such a
+/// signal must stay ignored rather than get a handler.
+bool signalIgnored(int sig) @trusted nothrow @nogc
+{
+    import core.sys.posix.signal : sigaction, sigaction_t, SIG_IGN;
+    sigaction_t old;
+    sigaction(sig, null, &old);
+    return old.sa_handler == SIG_IGN;
 }

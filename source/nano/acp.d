@@ -498,6 +498,10 @@ private void readAcpStdin(AcpRouter router)
     auto input = FdLineReader(0);
     for (string line; (line = input.next()) !is null;)
         if (auto reply = router.receive(line)) writeStdoutLine(reply);
+    // The client is gone: no one will read a running command's result, so
+    // don't let it outlive the connection (issue #436).
+    import nano.procreap : killLive;
+    killLive();
     router.close();
 }
 
