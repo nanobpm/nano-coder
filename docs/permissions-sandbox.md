@@ -176,13 +176,20 @@ profile nano-coder /usr/local/bin/nano-coder flags=(unconfined) {
 }
 ```
 
-Use the path `command -v nano-coder` resolves to (follow symlinks with `readlink -f`); typical
-ones are the npm global prefix (`$(npm prefix -g)/lib/node_modules/nano-coder/...`, or
-`/usr/local/lib/node_modules/...`), `~/.local/bin/nano-coder` (write the full
-`/home/<you>/.local/bin/nano-coder`) and Homebrew's `/home/linuxbrew/.linuxbrew/bin/nano-coder`.
-List several paths as `profile nano-coder /{path1,path2} ...`. Then load it with
-`sudo apparmor_parser -r /etc/apparmor.d/nano-coder`. Otherwise, run the command unsandboxed
-through an allow rule or `--sandbox off`.
+Use the path of the native binary. For `~/.local/bin/nano-coder` write the full
+`/home/<you>/.local/bin/nano-coder`; for Homebrew it is
+`/home/linuxbrew/.linuxbrew/bin/nano-coder` (follow symlinks with `readlink -f`). For an npm
+install (`@nanobpm/nano-coder`), `command -v nano-coder` may point at a JS launcher that runs
+a separate native binary from the platform package (when the launcher could not replace
+itself, e.g. a read-only global prefix). Profile that native binary, which you find with
+`ls "$(npm prefix -g)"/lib/node_modules/@nanobpm/nano-coder*/bin/nano-coder` (pick the
+`@nanobpm/nano-coder-linux-<arch>` one, possibly nested under
+`@nanobpm/nano-coder/node_modules/`). List several paths as
+`profile nano-coder /{path1,path2} ...`. Then load it with
+`sudo apparmor_parser -r /etc/apparmor.d/nano-coder`. An allow rule does not help here:
+allowed commands still run under the sandbox. If you can't add the profile, turn the
+sandbox off for that session (`--sandbox off`, `NANO_CODER_SANDBOX=off` or
+`[sandbox] mode = "off"`) or run the command outside nano-coder.
 
 `write_file`, `edit_file` and `apply_patch` are held to the same write directories. `network = false` blocks
 outbound connections (macOS: except to localhost; Linux: all TCP, which needs Linux 6.7+).
