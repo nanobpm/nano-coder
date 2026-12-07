@@ -1214,7 +1214,8 @@ final class LineEditor
     private void render()
     {
         string[] extra;
-        auto counter = plain ? null : tweetCounter(state.text, charLimit);
+        // Skip the full-buffer UTF-8 conversion when tweet mode is off.
+        auto counter = plain || charLimit == 0 ? null : tweetCounter(state.text, charLimit);
         if (notice.length) extra = [notice];
         else if (counter.length) extra = [counter];
         // No command menu during a turn (Rust): the line there is a steer.
