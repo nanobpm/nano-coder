@@ -1546,6 +1546,11 @@ Answer askQuestions(LineEditor editor, const Question[] qs, bool delegate() @saf
         if (at == custom && typed.strip.length) answers ~= typed; // typed in place
         else if (at == custom)
         {
+            // Tweet mode limits messages, not answers: the answer typed in
+            // place above is never limited, so this fallback isn't either.
+            immutable limit = editor.charLimit;
+            editor.charLimit = 0;
+            scope (exit) editor.charLimit = limit;
             auto r = editor.readLine("Answer: ", "\x1b[1mAnswer:\x1b[0m ", false, away);
             if (r.outcome == Outcome.stopped) return Answer(Away());
             if (r.outcome != Outcome.line) return Answer(Dismissed());

@@ -84,7 +84,7 @@ prompt counts down the characters left, and turns red when you go over. Enter (o
 on a message that is too long does nothing except say how many characters to trim. Your
 text stays in the editor so you can shorten it. Characters are counted as you see them, so
 an accented letter or an emoji counts as one. Slash commands are never limited, so
-`/tweet off` always works, and neither are the value prompts in `/settings`. `/tweet` typed
+`/tweet off` always works, and neither are the value prompts in `/settings` or your answers to the agent's questions. `/tweet` typed
 during a turn takes effect at once, so the next steer or queued message sees the new limit.
 
 ## Output and Verbosity
