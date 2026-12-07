@@ -233,6 +233,10 @@ string firstSubstitution(string text) pure
 /// cause, or isn't valid shell, would mislead.
 string onlySubstitution(string text) pure
 {
+    // `$'...'` (ANSI-C quoting, where `\'` does not end the string) and
+    // here-documents (whose quoted bodies are literal) need full parsing to
+    // map a `$(` to a real substitution: fail closed rather than guess.
+    if (text.canFind("$'") || text.canFind("<<")) return null;
     auto all = substitutions(text);
     if (all.length != 1) return null;
     size_t dollar, tick;
@@ -276,6 +280,9 @@ unittest
     assert(onlySubstitution("bash -c \"$(printf 'echo one' # )\nprintf 'echo two')\"") is null);
     assert(onlySubstitution("bash -c `printf 'echo \\$HOME'`") == "printf 'echo $HOME'");
     assert(onlySubstitution(`bash -c "$(printf 'a#b')"`) == "printf 'a#b'");
+    assert(onlySubstitution(`echo $'it\\'s $(id)'; bash -c "$(cat p)"`) is null);
+    assert(onlySubstitution("bash <<'EOF'\necho $(id)\nEOF") is null);
+    assert(onlySubstitution("bash -c \"$(cat p)\" <<EOF\nx\nEOF") is null);
     assert(computedHint(`$(case x in x)`) == "Run the command inside `$(case x in x)` first in its own call, then pass the literal value");
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
