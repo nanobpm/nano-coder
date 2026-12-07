@@ -419,14 +419,19 @@ unittest
     static bool gone(int p)
     {
         import std.process : execute;
+        // Check the zombie state on every poll, not only at the end: in a
+        // container whose PID 1 never reaps, waiting out the whole poll per
+        // pid would blow the 1 s per-module test budget.
         foreach (_; 0 .. 50)
         {
             if (killPid(p, 0) != 0) return true;
+            auto ps = execute(["ps", "-o", "stat=", "-p", p.to!string]);
+            if (ps.status != 0) return true;
+            auto st = ps.output.strip;
+            if (st.length && st[0] == 'Z') return true;
             sleepFor(10.msecs);
         }
-        // Still present after the poll: dead only if it is an unreaped zombie.
-        auto ps = execute(["ps", "-o", "stat=", "-p", p.to!string]);
-        return ps.status == 0 && ps.output.strip.length && ps.output.strip[0] == 'Z';
+        return false;
     }
     // `set -m` (portable, unlike coreutils `timeout`) puts the background
     // job in a process group of its own.
