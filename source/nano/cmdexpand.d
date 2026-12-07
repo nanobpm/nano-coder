@@ -63,7 +63,9 @@ enum string destructiveHint = "There is no safe rewrite: nano-coder never runs t
 string computedHint(string fragment) pure
 {
     auto sub = firstSubstitution(fragment);
-    if (sub.length && sub != "...")
+    // A command that doesn't parse was cut short (a case-pattern `)`):
+    // don't ask the model to run it.
+    if (sub.length && sub != "..." && wholeCommand(sub))
         return format("Run `%s` first in its own call, then pass the literal value", sub);
     if (fragment.canFind("$(") || fragment.canFind('`'))
         return format("Run the command inside `%s` first in its own call, then pass the literal value", fragment);
@@ -126,6 +128,25 @@ string[] substitutions(string text) pure
     return found;
 }
 
+/// Whether `text`, recovered from a substitution, is a whole command rather
+/// than one cut short by a case-pattern `)` (the scanner doesn't track
+/// `case`): it parses and opens as many `case`s as it closes with `esac`.
+private bool wholeCommand(string text) pure
+{
+    if (!parse(text).isOk) return false;
+    static bool isWord(dchar c) pure { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+    size_t keyword(string kw)
+    {
+        size_t n;
+        for (size_t i; i + kw.length <= text.length; ++i)
+            if (text[i .. i + kw.length] == kw && (i == 0 || !isWord(text[i - 1]))
+                && (i + kw.length == text.length || !isWord(text[i + kw.length])))
+                ++n;
+        return n;
+    }
+    return keyword("case") == keyword("esac");
+}
+
 /// Index of the backtick closing the one at `open`, or 0 when unterminated.
 private size_t backtickEnd(string text, size_t open) pure
 {
@@ -186,11 +207,26 @@ string firstSubstitution(string text) pure
 
 /// The command inside the only `$(...)` or backtick substitution in `text`,
 /// or null when there is none or more than one: with several, a hint can't
-/// tell which one the block is about, so it must not name one.
+/// tell which one the block is about, so it must not name one. Fails
+/// closed: it also gives null when any other substitution marker appears
+/// in the raw text (nested, or inside single quotes where a nested shell
+/// would still run it), or when the recovered command doesn't parse (a
+/// case-pattern `)` ends the scan early): naming a command that isn't the
+/// cause, or isn't valid shell, would mislead.
 string onlySubstitution(string text) pure
 {
     auto all = substitutions(text);
-    return all.length == 1 ? all[0] : null;
+    if (all.length != 1) return null;
+    size_t dollar, tick;
+    foreach (i, c; text)
+    {
+        if (c == '`') ++tick;
+        else if (c == '$' && i + 1 < text.length && text[i + 1] == '('
+            && !(i + 2 < text.length && text[i + 2] == '(')) ++dollar;
+    }
+    if (!((dollar == 1 && tick == 0) || (dollar == 0 && tick == 2))) return null;
+    if (!wholeCommand(all[0])) return null;
+    return all[0];
 }
 
 /// A block for a loop the guard cannot verify.
@@ -208,14 +244,17 @@ unittest
     assert(firstSubstitution("$HOME") is null);
     assert(onlySubstitution("x $(cat payload) y") == "cat payload");
     assert(onlySubstitution("echo $(date); bash -c \"$(cat p)\"") is null);
-    assert(onlySubstitution("echo '$(x)'; bash -c `cat p`") == "cat p");
     assert(firstSubstitution(`bash -c "$(printf 'echo )')"`) == "printf 'echo )'");
     assert(firstSubstitution(`x "it's $(id -u)"`) == "id -u");
     assert(firstSubstitution(`$(echo "$(pwd))")`) == `echo "$(pwd))"`);
     assert(onlySubstitution(`cat payload; bash -c "$(cat payload)"`) == "cat payload");
     assert(onlySubstitution("$((1+2)) $(cat p)") == "cat p");
     assert(firstSubstitution("$(unterminated") is null);
-    assert(onlySubstitution("$(echo $(pwd))") == "echo $(pwd)");
+    assert(onlySubstitution("$(echo $(pwd))") is null);
+    assert(onlySubstitution(`echo $(bash -c "$(cat payload)")`) is null);
+    assert(onlySubstitution(`echo $(date); bash -c 'bash -c "$(cat payload)"'`) is null);
+    assert(onlySubstitution(`bash -c "$(case x in x) printf 'echo hi';; esac)"`) is null);
+    assert(computedHint(`$(case x in x)`) == "Run the command inside `$(case x in x)` first in its own call, then pass the literal value");
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
     assert(computedHint("$CMD") == "Use the literal value instead of `$CMD`");

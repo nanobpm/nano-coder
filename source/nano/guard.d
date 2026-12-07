@@ -138,6 +138,7 @@ struct Guard
                     foreach (w; cmd.words[1 .. $]) line ~= " " ~ w.text;
                     Simple[] reparsed;
                     try reparsed = expandAll(parse(line).orThrow!(m => new Exception(m)));
+                    catch (Blocked rule) throw rule; // keep the rule's own hint
                     catch (Exception e) throw new Blocked(format("could not inspect `%s` (%s)", line, e.msg), simplifyHint);
                     ++depth;
                     scope (exit) --depth;

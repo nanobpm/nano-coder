@@ -660,7 +660,7 @@ Blocked namingSubstitution(Blocked b, string command) pure
     import std.array : replace;
     // The placeholder may fill a whole fragment or sit inside a script,
     // program name or redirect path (`echo $(...)`): replace it anywhere.
-    if (!b.hint.canFind("$(...)")) return b;
+    if (!b.hint.canFind("$(...)") && !b.reason.canFind("$(...)")) return b;
     auto sub = onlySubstitution(command);
     if (sub is null) return b;
     auto real_ = "$(" ~ sub ~ ")";

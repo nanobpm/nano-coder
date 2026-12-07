@@ -2320,9 +2320,24 @@ unittest
     // Several substitutions: don't name one that may not be the blocked one.
     auto two = blocked(`echo $(date); bash -c "$(cat payload)"`);
     assert(!two.canFind("Run `date`") && two.canFind("`$(...)`"), two);
-    // Quoted text and an earlier identical plain command are not substitutions.
-    foreach (c; [`echo '$(x)'; bash -c "$(cat payload)"`, `cat payload; bash -c "$(cat payload)"`])
-        assert(blocked(c).canFind("Run `cat payload` first"), blocked(c));
+    // An earlier identical plain command is not a substitution.
+    auto plain = blocked(`cat payload; bash -c "$(cat payload)"`);
+    assert(plain.canFind("Run `cat payload` first"), plain);
+    // Another substitution anywhere (nested, or single-quoted for a nested
+    // shell) could be the blocked one: name none rather than the wrong one.
+    foreach (c; [`echo '$(x)'; bash -c "$(cat payload)"`, `echo $(bash -c "$(cat payload)")`,
+        `echo $(date); bash -c 'bash -c "$(cat payload)"'`])
+        assert(!blocked(c).canFind("Run `date`") && !blocked(c).canFind("Run `bash -c")
+            && !blocked(c).canFind("Run `x`"), blocked(c));
+    // A case-pattern `)` would truncate the recovered command: keep the placeholder.
+    auto cased = blocked(`bash -c "$(case x in x) printf 'echo hi';; esac)"`);
+    assert(!cased.canFind("Run `case x in x`"), cased);
+    // A loop block whose reason (not hint) has the placeholder is named too.
+    auto loop = blocked(`for f in a; do $(cat payload); done`);
+    assert(!loop.canFind("$(...)"), loop);
+    // A computed-script block from an expanded program keeps its own hint.
+    auto expanded = blocked(`CMD=bash; $CMD -c "$(cat payload)"`);
+    assert(expanded.canFind("Run `cat payload` first"), expanded);
     // A quoted `)` inside the substitution does not end it.
     auto quoted = blocked(`bash -c "$(printf 'echo )')"`);
     assert(quoted.canFind("Run `printf 'echo )'` first"), quoted);
