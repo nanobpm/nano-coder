@@ -1048,8 +1048,17 @@ final class LineEditor
         import std.array : appender;
         auto a = appender!string;
         a.reserve(t.length);
-        foreach (c; t) a.put(c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0) ? dchar(' ') : c);
+        // Private-use U+E000..U+E0FF are the frame renderer's in-band markers
+        // (glyph, hint, soft wrap, verbatim, ...); pasted ones would merge rows.
+        foreach (c; t) a.put(c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xa0)
+            || (c >= 0xE000 && c <= 0xE0FF) ? dchar(' ') : c);
         return a.data;
+    }
+
+    unittest
+    {
+        assert(showable("a\uE002b\uE003c\uE000\uE005d"d) == "a b c  d");
+        assert(showable("x\ny\x1b"d) == "x y ");
     }
 
     private static string fitCols(string s, size_t w) pure
