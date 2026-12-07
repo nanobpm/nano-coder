@@ -741,18 +741,55 @@ bool statMode(string path, out uint mode) @trusted
     return true;
 }
 
-/// `lstat(2)` of `path` (a symlink is not followed): its `st_mode` and owner
-/// uid; false when it can't be stat'ed. Used to check a directory in a shared
-/// temp dir is really ours before trusting it (issue #434).
-bool lstatOwner(string path, out uint mode, out uint uid) @trusted nothrow
+/// Create the directory `path` (absolute) as 0700 if absent and report
+/// whether it is a private directory owned by `uid`: a real directory (rwx
+/// for its owner, no group/other bits). Every component is opened with
+/// `O_NOFOLLOW` from `/` and the last one is made with `mkdirat` on its
+/// parent's descriptor, so a symlink anywhere in `path` (an ancestor a
+/// sandboxed command swapped in, not only the final component) makes this
+/// fail instead of creating a directory elsewhere (issue #434). Callers
+/// canonicalise trusted system symlinks (macOS `/tmp`, `/var`) first.
+bool makePrivateDirNoFollow(string path, uint uid) @trusted nothrow
 {
-    import core.sys.posix.sys.stat : lstat, stat_t;
+    import core.sys.posix.fcntl : open, openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.sys.stat : mkdirat, fstat, stat_t, S_IFMT, S_IFDIR;
+    import core.sys.posix.unistd : close;
+    import core.stdc.errno : errno, EEXIST;
     import std.string : toStringz;
+    import std.conv : octal;
+    if (path.length == 0 || path[0] != '/') return false;
+    string[] parts;
+    size_t from = 0;
+    foreach (j; 0 .. path.length + 1)
+        if (j == path.length || path[j] == '/')
+        {
+            if (j > from) parts ~= path[from .. j];
+            from = j + 1;
+        }
+    if (parts.length == 0) return false;
+    foreach (c; parts) if (c == "." || c == "..") return false;
+    // O_NONBLOCK: a FIFO planted in the path must not hang the open; a
+    // non-directory fails the next openat (ENOTDIR) or the final S_IFDIR check.
+    enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+    int fd = open("/", flags);
+    if (fd < 0) return false;
+    foreach (i, c; parts)
+    {
+        auto cz = c.toStringz;
+        if (i + 1 == parts.length && mkdirat(fd, cz, octal!700) != 0 && errno != EEXIST)
+        {
+            close(fd);
+            return false;
+        }
+        immutable next = openat(fd, cz, flags);
+        close(fd);
+        if (next < 0) return false; // missing, not a directory, or a symlink
+        fd = next;
+    }
+    scope (exit) close(fd);
     stat_t st;
-    if (lstat(path.toStringz, &st) != 0) return false;
-    mode = st.st_mode;
-    uid = st.st_uid;
-    return true;
+    if (fstat(fd, &st) != 0) return false;
+    return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == uid && (st.st_mode & octal!777) == octal!700;
 }
 
 /// `write(2)` of (a prefix of) `data`; returns the bytes written or -1.

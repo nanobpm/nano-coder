@@ -200,9 +200,13 @@ string[string] sandboxCacheEnv()
     if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
     immutable uid = getuid();
     import std.path : absolutePath, isAbsolute;
+    import nano.safeio : realPath;
     auto tmp = tempDirectory();
     // A relative TMPDIR would follow the child's cwd: anchor it now (#434).
     if (!tmp.isAbsolute) tmp = tmp.absolutePath;
+    // Resolve system symlinks (macOS /tmp, /var); privateDir then refuses any
+    // symlink a sandboxed command swaps into the path afterwards (#434).
+    if (auto canon = realPath(tmp)) tmp = canon;
     auto root = joinPath(tmp, "nano-toolcache-" ~ uid.to!string);
     if (!privateDir(root, uid))
         foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
@@ -210,19 +214,13 @@ string[string] sandboxCacheEnv()
     return env;
 }
 
-/// Create `dir` as a 0700 directory if absent, then whether it is a real
-/// directory (not a symlink) owned by `uid`, usable by its owner (rwx) and
-/// with no group/other access.
+/// Create `dir` (absolute) as a 0700 directory if absent, then whether it
+/// is a private directory owned by `uid` (rwx for its owner, no group/other
+/// access) reached with no symlink in any component (#434).
 bool privateDir(string dir, uint uid) nothrow
 {
-    import nano.safeio : mkdirMode, lstatOwner;
-    import core.sys.posix.sys.stat : S_IFMT, S_IFDIR;
-    import std.conv : octal;
-    import core.stdc.errno : errno, EEXIST;
-    if (mkdirMode(dir, octal!700) != 0 && errno != EEXIST) return false;
-    uint mode, owner;
-    if (!lstatOwner(dir, mode, owner)) return false;
-    return (mode & S_IFMT) == S_IFDIR && owner == uid && (mode & octal!777) == octal!700;
+    import nano.safeio : makePrivateDirNoFollow;
+    return makePrivateDirNoFollow(dir, uid);
 }
 
 unittest // issue #434: the cache root must be a private real directory we own
@@ -231,7 +229,8 @@ unittest // issue #434: the cache root must be a private real directory we own
     import nano.safeio : chmodPath;
     import core.sys.posix.unistd : getuid, getpid;
     import std.conv : to, octal;
-    auto base = joinPath(tempDir, "nano-privdir-" ~ getpid().to!string);
+    import nano.safeio : realPath;
+    auto base = joinPath(realPath(tempDir), "nano-privdir-" ~ getpid().to!string);
     scope (exit) if (exists(base)) rmdirRecurse(base);
     mkdir(base);
     auto d = joinPath(base, "root");
@@ -250,6 +249,16 @@ unittest // issue #434: the cache root must be a private real directory we own
     auto link = joinPath(base, "link");
     symlink(d, link);
     assert(!privateDir(link, getuid()));        // a symlink is never trusted
+    // A symlinked ancestor (a TMPDIR a command replaced) is refused and
+    // nothing is created at its target.
+    auto target = joinPath(base, "target");
+    mkdir(target);
+    auto anc = joinPath(base, "anc");
+    symlink(target, anc);
+    assert(!privateDir(joinPath(anc, "root"), getuid()));
+    assert(!exists(joinPath(target, "root")));
+    assert(!privateDir("relative/root", getuid()));
+    assert(!privateDir(joinPath(base, "../x"), getuid()));
 }
 
 unittest // issue #434: caches are redirected under the run's root, user settings win
@@ -1764,7 +1773,8 @@ version (HasOsSandbox) unittest // redirected toolchain caches are writable in t
     import std.conv : to;
     // A fresh private root and an empty inherited environment, so every
     // redirected cache is exercised whatever the host sets.
-    auto root = joinPath(tempDirectory(), "nano-toolcache-test-" ~ getpid().to!string);
+    import nano.safeio : realPath;
+    auto root = joinPath(realPath(tempDirectory()), "nano-toolcache-test-" ~ getpid().to!string);
     scope (exit) rmTree(root);
     assert(privateDir(root, getuid()));
     string[string] none;
