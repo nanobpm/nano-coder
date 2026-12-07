@@ -28,6 +28,12 @@ When a job worker starts nano-coder (any mode) with `AGENT_JOB_TYPE` set but
 the model: the worker's checkout failed or was skipped, and failing the job lets the
 engine retry it or raise an incident instead of the agent running in an empty directory.
 
+To stop nano-coder, send `SIGTERM` (or close its stdin) and give it a short grace period
+before `SIGKILL`: on `SIGTERM`, `SIGHUP`, `SIGINT` and stdin EOF it kills the bash
+commands it is running, which sit in sessions of their own and so are not reached by a
+signal to nano-coder's process group. No handler runs on `SIGKILL`, so a command running
+then is orphaned.
+
 Inter-session messages are off in ACP mode whatever `session_messages` says; pass
 `--session-messages` (or set `acp_session_messages = true`) to make the session reachable
 (see [Inter-session messages](messaging.md#inter-session-messages)).

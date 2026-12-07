@@ -112,4 +112,22 @@ unittest
     untrack(424242);
     assert(!live().canFind(424242));
     assert(sweepSession(0) == 0 && sweepSession(1) == 0);
+
 }
+
+// `killLive` (what the signal handlers and ACP stdin EOF run) kills a
+// tracked command's group.
+unittest
+{
+    import std.process : spawnProcess, Config, wait;
+    import nano.safeio : killPid;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    auto pid = spawnProcess(["sleep", "30"], null, cfg);
+    track(pid.processID);
+    killLive();
+    untrack(pid.processID);
+    assert(wait(pid) != 0);
+}
+
+extern (C) private int setsid() nothrow @nogc;

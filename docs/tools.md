@@ -22,6 +22,14 @@ The agent works through tools. This page describes them; the generated reference
   hashed incrementally while the command runs (not re-read after it exits) — so two results whose
   bounded head, tail and byte count match but whose content differs are still told apart, without
   an unbounded post-exit reread of a multi-gigabyte capture.
+  Each command runs in a session of its own. When it exits, times out or is cancelled,
+  every process still in that session is killed, including descendants in other process
+  groups (for example the child of `timeout`), so `cmd &` does not outlive the call; to
+  leave a server running, start it in a new session (`setsid cmd &` on Linux,
+  `perl -MPOSIX -e 'setsid; exec @ARGV' cmd &` on macOS). Running commands are also
+  killed when nano-coder gets `SIGTERM`, `SIGHUP` or `SIGINT`, or when an `--acp`
+  client closes stdin; `SIGKILL` can't be handled, so a supervisor should send
+  `SIGTERM` and wait a moment before `SIGKILL`.
 - `read_file` - Numbered lines of a text file; `path`, optional `offset` (1-based) and `limit`
   (default 2000 lines). Refuses binary files.
 - `grep` - Search file contents for a regular expression (`pattern`, optional `path` — a file

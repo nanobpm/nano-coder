@@ -399,9 +399,10 @@ unittest
     import std.string : strip;
     import nano.safeio : killPid;
     auto marker = "nano436-" ~ thisProcessID.to!string;
-    auto t = run(`timeout 60 sh -c "echo \$\$; sleep 300 & echo \$!; wait" #` ~ marker, 1.seconds);
+    auto t = run(`timeout 60 sh -c "echo \$\$; sleep 300 & echo \$!; wait" #` ~ marker, 300.msecs);
     assert(t.timedOut);
     import std.string : splitLines;
+    assert(t.stdout_.splitLines.length == 2, t.stdout_);
     foreach (l; t.stdout_.splitLines)
         assert(killPid(l.strip.to!int, 0) != 0, "survivor " ~ l);
     auto b = run(`sleep 300 & echo $!`, 5.seconds);
