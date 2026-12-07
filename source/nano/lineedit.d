@@ -671,12 +671,13 @@ size_t tweetLength(const(char)[] text) pure
 }
 
 /// Why `text` can't be sent under a `limit` (0 = no limit), or null. A slash
-/// command is never limited, so `/tweet off` always gets through.
+/// command (`nano.commands.isCommand`) is never limited, so `/tweet off`
+/// always gets through; a `//…` escape or a path-like `/tmp/x …` line is a
+/// prompt and is limited like any other.
 string tweetRejection(const(char)[] text, size_t limit) pure
 {
     import std.format : format;
-    import std.string : stripLeft;
-    if (!limit || (text.stripLeft.length && text.stripLeft[0] == '/')) return null;
+    if (!limit || commands.isCommand(text.idup)) return null;
     auto n = tweetLength(text);
     if (n <= limit) return null;
     return format("Tweet mode: %s/%s characters; trim %s to send (/tweet off lifts the limit)", n, limit, n - limit);
@@ -687,8 +688,7 @@ string tweetRejection(const(char)[] text, size_t limit) pure
 string tweetCounter(const(char)[] text, size_t limit) pure
 {
     import std.format : format;
-    import std.string : stripLeft;
-    if (!limit || !text.length || (text.stripLeft.length && text.stripLeft[0] == '/')) return null;
+    if (!limit || !text.length || commands.isCommand(text.idup)) return null;
     auto n = tweetLength(text);
     return n <= limit ? format("\x1b[2m%s left\x1b[0m", limit - n)
         : format("\x1b[31m%s over the %s-character limit\x1b[0m", n - limit, limit);
@@ -708,6 +708,20 @@ imported!"nano.result".Result!(bool, string) tweetCommand(string arg, bool on) p
         case "off": return R.ok(false);
         default: return R.err("Usage: /tweet [on|off] (bare /tweet toggles)");
     }
+}
+
+unittest // only real slash commands are exempt; slash-led prompts are limited
+{
+    import std.array : replicate;
+    auto over = "x".replicate(200);
+    assert(tweetRejection("/tweet off", 140) is null);
+    assert(tweetRejection("/help " ~ over, 140) is null);
+    assert(tweetRejection("//" ~ over, 140) !is null);
+    assert(tweetRejection("/tmp/a " ~ over, 140) !is null);
+    assert(tweetRejection("/foo\n" ~ over, 140) !is null);
+    assert(tweetCounter("//" ~ over, 140) !is null);
+    assert(tweetCounter("/tmp/a " ~ over, 140) !is null);
+    assert(tweetCounter("/tweet", 140) is null);
 }
 
 unittest // /tweet toggles, or sets on|off
