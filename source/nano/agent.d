@@ -4359,7 +4359,7 @@ class Agent
     bool historyAvailable;
     /// Append the "look in history" hint to the next failed tool result.
     bool historyHintPending;
-    bool historyEnabled() pure const { return log.isSome && historyAvailable; }
+    bool historyEnabled() pure const { return log.isSome && (historyAvailable || plan.rolled > 0); }
     /// `sessions_list` is offered with history, and also whenever messaging
     /// is on so `session_send` targets can be discovered before history is.
     bool sessionsOffered() pure const
@@ -5031,7 +5031,7 @@ class Agent
     {
         auto before = plan.dup;
         // The plan's error is the tool's message to the model.
-        auto o = plan.apply(name, args).orThrow!(e => new ToolError(e));
+        auto o = plan.apply(name, args, log.isSome).orThrow!(e => new ToolError(e));
         if (o.changed)
         {
             // As for timers: a change that cannot be recorded is rolled back

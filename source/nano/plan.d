@@ -280,18 +280,20 @@ struct Plan
     }
 
     /// Run a plan tool. On an error the plan is left unchanged.
-    PlanResult!Outcome apply(string tool, const JSONValue args) pure
+    /// `canRoll` is false when there is no session log to archive rolled
+    /// items to: completed items then stay in the plan rather than vanish.
+    PlanResult!Outcome apply(string tool, const JSONValue args, bool canRoll = true) pure
     {
         switch (tool)
         {
-            case "plan_add": return add(args);
-            case "plan_update": return update(args);
+            case "plan_add": return add(args, canRoll);
+            case "plan_update": return update(args, canRoll);
             case "plan_show": return PlanResult!Outcome.ok(Outcome(render(true, size_t.max), false));
             default: return PlanResult!Outcome.err("unknown plan tool " ~ tool);
         }
     }
 
-    private PlanResult!Outcome add(JSONValue args) pure
+    private PlanResult!Outcome add(JSONValue args, bool canRoll) pure
     {
         alias R = PlanResult!Outcome;
         // A finished plan is history: new work starts a fresh plan (issue #346).
@@ -317,7 +319,7 @@ struct Plan
             return R.err("plan_add needs `items` (a list of step titles or {title, after} objects) or a `goal`");
         // Only real work restarts a finished plan; the notice is not work.
         if (restart) summary = format!"started a new plan (the previous one, %s items, is finished)"(items.length) ~ summary;
-        auto rolledOut = restart ? Plan.init : plan.roll(list.length);
+        auto rolledOut = restart || !canRoll ? Plan.init : plan.roll(list.length);
         uint firstId = (plan.items.length ? plan.items.map!(i => i.id).maxElement : 0) + 1;
         if (plan.nextId > firstId) firstId = plan.nextId;
         if (rolledOut.items.length)
@@ -346,9 +348,11 @@ struct Plan
             title = title.strip;
             if (!title.length) return R.err(format!"item %s has an empty title"(offset + 1));
             foreach (dep; after)
-                if (dep >= id || !plan.items.any!(i => i.id == dep))
+                if (dep >= id || !(plan.items.any!(i => i.id == dep) || rolledOut.items.any!(i => i.id == dep)))
                     return R.err(format!"item %s: `after` must name earlier items, not %s"(
                             JSONValue(title).jsonText, dep));
+            // A link to an item this call rolled out is met (it is done).
+            after = after.filter!(dep => !rolledOut.items.any!(i => i.id == dep)).array;
             PlanItem p = {id: id, title: clip(title, maxTitleChars), status: Status.pending, after: after};
             if (note.strip.length) p.notes = [clip(note.strip, maxNoteChars)];
             plan.items ~= p;
@@ -363,7 +367,7 @@ struct Plan
         return R.ok(o);
     }
 
-    private PlanResult!Outcome update(JSONValue args) pure
+    private PlanResult!Outcome update(JSONValue args, bool canRoll) pure
     {
         alias R = PlanResult!Outcome;
         JSONValue[] updates;
@@ -412,7 +416,7 @@ struct Plan
             if (!did.length) return R.err(format!"item %s: give a `status`, `note` or `title` to change"(id));
             summary ~= format!"%s %s"(id, did.join(" + "));
         }
-        auto rolledOut = plan.roll();
+        auto rolledOut = canRoll ? plan.roll() : Plan.init;
         if (rolledOut.items.length)
             summary ~= format!"rolled %s completed items to the session log"(rolledOut.items.length);
         this = plan;
@@ -997,4 +1001,28 @@ unittest // ids keep counting past rolled items even when every live one is newe
     plan.nextId = 10;
     plan.apply("plan_add", parseJSON(`{"items":["a"]}`)).unwrap("valid");
     assert(plan.items[0].id == 10);
+}
+
+unittest // an add may depend on items its own room-making roll moves out
+{
+    import std.range : iota;
+    Plan plan;
+    string titles = "[" ~ iota(1, maxItems + 1).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    plan.apply("plan_add", parseJSON(`{"items":` ~ titles ~ `}`)).unwrap("valid");
+    string ups = "[" ~ iota(1, 31).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
+    plan.apply("plan_update", parseJSON(`{"updates":` ~ ups ~ `}`)).unwrap("valid");
+    auto o = plan.apply("plan_add", parseJSON(`{"items":[{"title":"next","after":[1,25]}]}`)).unwrap("valid");
+    assert(o.rolledOut.items.length == 10);
+    assert(plan.items[$ - 1].title == "next" && plan.items[$ - 1].after == [25u]);
+}
+
+unittest // without a session log nothing rolls: completed items stay in the plan
+{
+    import std.range : iota;
+    Plan plan;
+    string titles = "[" ~ iota(1, 46).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    plan.apply("plan_add", parseJSON(`{"items":` ~ titles ~ `}`), false).unwrap("valid");
+    string ups = "[" ~ iota(1, 46).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
+    auto o = plan.apply("plan_update", parseJSON(`{"updates":` ~ ups ~ `}`), false).unwrap("valid");
+    assert(!o.rolledOut.items.length && plan.rolled == 0 && plan.items.length == 45);
 }

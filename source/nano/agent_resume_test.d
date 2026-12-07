@@ -878,6 +878,7 @@ unittest
     agent.log = some(log);
     agent.run("go", new NullEvents);
     assert(agent.plan.rolled == 21 && agent.plan.items[$ - 1].id == rollAt + 4);
+    assert(agent.historyEnabled, "a rolled archive offers the history tools");
     auto text = readText(log.path);
     assert(text.count(`{"type":"plan_archive"`) == 1 && text.count(`{"type":"plan"`) == 2
         && text.count(`{"type":"plan_delta"`) == 1, text);
@@ -885,4 +886,5 @@ unittest
     auto r = restore(log.path);
     resumed.loadRestored(r, some(new SessionLog(log.path)));
     assert(resumed.plan == agent.plan, "the snapshot and delta rebuild the rolled plan");
+    assert(resumed.historyEnabled, "a resumed rolled plan keeps the history tools");
 }

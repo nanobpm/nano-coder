@@ -34,7 +34,10 @@ are done or dropped, the oldest completed ones are rolled to the session log (al
 checklist then shows "(N earlier completed items rolled to the session log)". Rolled ids are
 not reused, and `after` links to rolled items are dropped, since those items are finished. A plan
 holds at most 200 items. `plan_add` rolls completed items first to make room, so only 200
-*active* items make a plan full. Each item keeps at most 4 KB of notes; older ones are replaced by
+*active* items make a plan full (a new item may still name a rolled item in `after`). Once items
+have rolled, the history tools are offered so the model can read them back. Without a session log
+(`--no-session` or `persist_sessions = false`) nothing rolls: completed items stay in the plan.
+Each item keeps at most 4 KB of notes; older ones are replaced by
 "(older notes dropped)".
 
 The harness keeps the plan in front of the model:
