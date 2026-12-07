@@ -3303,6 +3303,17 @@ unittest
     assert(rec["type"].str == "message" && rec["data"]["tool_calls"][0]["arguments"]["command"].str == "ls");
     assert(parseJSON(lines[0])["data"]["version"].integer == 1);
     assert(!("stop_reason" in parseJSON(lines[4])["data"]));
+    // HeapStats.init (nothing measured) leaves `gc` out; real stats log used/free.
+    assert(!("gc" in parseJSON(lines[4])["data"]));
+    {
+        auto gdir = buildPath(dir, "gc");
+        mkdirRecurse(gdir);
+        auto glog = new SessionLog(gdir, "mock/m", "/x");
+        glog.turnEnd("in-g", "", "end_turn", JSONValue.init, 0, HeapStats(300, 700));
+        auto g = parseJSON(readText(glog.path).lineSplitter.array[$ - 1]);
+        assert(g["type"].str == "turn_end");
+        assert(g["data"]["gc"]["used"].integer == 300 && g["data"]["gc"]["free"].integer == 700);
+    }
     // A torn last line is ignored, then truncated when the log is reopened.
     std.file.append(log.path, `{"type":"message","data":{"ro`);
     auto r = restore(findSession(dir, "last", "/x"));
