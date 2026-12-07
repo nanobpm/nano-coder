@@ -1798,13 +1798,13 @@ unittest // issue #437: POSIX semaphores work in the sandbox; /dev/shm stays pri
     {
         import nano.landlock : shmUnavailable;
         assert(why is null || why.startsWith(shmUnavailable), why);
-        auto ws = outsideDir();
-        scope (exit) rmTree(ws);
+        auto fbWs = outsideDir();
+        scope (exit) rmTree(fbWs);
         SandboxConfig fb = { mode: SandboxMode.workspace, toolCaches: false };
-        bool ok;
-        string text;
-        if (!run(fb, ws, "echo x > /dev/shm/nano-fallback-$$", ok, text)) return;
-        assert(!ok, "fallback sandbox wrote /dev/shm: " ~ text);
+        bool fbOk;
+        string fbText;
+        if (!run(fb, fbWs, "echo x > /dev/shm/nano-fallback-$$", fbOk, fbText)) return;
+        assert(!fbOk, "fallback sandbox wrote /dev/shm: " ~ fbText);
     }
     if (why !is null)
     {

@@ -83,6 +83,7 @@ tool_caches = true                      # workspace mode: allow ~/.cargo/registr
 # read_confine = "secrets"              # secrets | workspace | off (default secrets whenever the sandbox is on)
 deny_read = []                          # extra paths never readable
 readable = []                           # extra readable paths when read_confine is workspace
+shm_size = 1073741824                   # Linux: byte cap of each command's private /dev/shm
 ```
 
 The default model is `gpt-4o-mini` on the `mock` provider, so the harness still works offline.
@@ -177,6 +178,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `sandbox.read_confine` | string | `"secrets"` | secrets \| workspace \| off: how far sandboxed commands and file tools may read |
 | `sandbox.deny_read` | array | `[]` | Extra paths never readable, on top of the built-in credential deny list |
 | `sandbox.readable` | array | `[]` | Extra readable paths when read_confine is workspace |
+| `sandbox.shm_size` | integer | `1073741824` | Linux: byte cap of each command's private /dev/shm |
 | `web.search` | string |  | brave \| searxng: the web_search backend (unset: no web_search) |
 | `web.api_key` | string |  | Brave API key (prefer api_key_env) |
 | `web.api_key_env` | string |  | Environment variable holding the Brave API key |
