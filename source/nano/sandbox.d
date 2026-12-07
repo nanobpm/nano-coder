@@ -207,7 +207,8 @@ string[string] sandboxCacheEnv()
 }
 
 /// Create `dir` as a 0700 directory if absent, then whether it is a real
-/// directory (not a symlink) owned by `uid` with no group/other access.
+/// directory (not a symlink) owned by `uid`, usable by its owner (rwx) and
+/// with no group/other access.
 bool privateDir(string dir, uint uid) nothrow
 {
     import nano.safeio : mkdirMode, lstatOwner;
@@ -217,7 +218,7 @@ bool privateDir(string dir, uint uid) nothrow
     if (mkdirMode(dir, octal!700) != 0 && errno != EEXIST) return false;
     uint mode, owner;
     if (!lstatOwner(dir, mode, owner)) return false;
-    return (mode & S_IFMT) == S_IFDIR && owner == uid && (mode & octal!77) == 0;
+    return (mode & S_IFMT) == S_IFDIR && owner == uid && (mode & octal!777) == octal!700;
 }
 
 unittest // issue #434: the cache root must be a private real directory we own
@@ -237,6 +238,11 @@ unittest // issue #434: the cache root must be a private real directory we own
     mkdir(open);
     chmodPath(open, octal!777);
     assert(!privateDir(open, getuid()));        // group/other can plant files
+    auto ro = joinPath(base, "ro");
+    mkdir(ro);
+    chmodPath(ro, octal!500);
+    scope (exit) chmodPath(ro, octal!700);
+    assert(!privateDir(ro, getuid()));          // ours but unwritable
     auto link = joinPath(base, "link");
     symlink(d, link);
     assert(!privateDir(link, getuid()));        // a symlink is never trusted
@@ -1748,14 +1754,31 @@ version (HasOsSandbox) unittest // redirected toolchain caches are writable in t
     auto ws = outsideDir();
     scope (exit) rmTree(ws);
     SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
-    auto env = sandboxCacheEnv();
-    assert("NUGET_PACKAGES" in env, "the private cache root is trusted");
+    import core.sys.posix.unistd : getuid, getpid;
+    import std.process : environment;
+    import nano.safeio : processIsSandboxed;
+    import std.conv : to;
+    // A fresh private root and an empty inherited environment, so every
+    // redirected cache is exercised whatever the host sets.
+    auto root = joinPath(tempDirectory(), "nano-toolcache-test-" ~ getpid().to!string);
+    scope (exit) rmTree(root);
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    auto env = toolCacheEnv(root, none);
     string script;
     foreach (e; redirectedCaches)
-        if (auto d = e[0] in env) script ~= format(`mkdir -p "$%s" && echo ok > "$%s"/nano-sbx-$$ && rm "$%s"/nano-sbx-$$ && `, e[0], e[0], e[0]);
+    {
+        assert(e[0] in env, e[0]);
+        script ~= format(`mkdir -p "$%s" && echo ok > "$%s"/nano-sbx-$$ && rm "$%s"/nano-sbx-$$ && `, e[0], e[0], e[0]);
+    }
     script ~= "echo cache-writes-ok";
     auto r = execute(c.command("bash", script, ws), env, Config.none, size_t.max, ws);
-    if (r.output.canFind("sandbox_apply: Operation not permitted")) return;
+    if (r.output.canFind("sandbox_apply: Operation not permitted"))
+    {
+        // Same rule as `run`: only a confirmed-sandboxed process or an explicit opt-out may skip.
+        assert(environment.get("NANO_SKIP_UNAVAILABLE_SANDBOX_TESTS") !is null || processIsSandboxed(), r.output);
+        return;
+    }
     assert(r.status == 0 && r.output.canFind("cache-writes-ok"), r.output);
 }
 
