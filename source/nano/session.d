@@ -1374,8 +1374,9 @@ class SessionLog
 
     /// The turn for `inputId` finished. `stopReason` is omitted for `end_turn`.
     /// `historyCalls`: history_search / history_read calls in the turn.
-    /// `heap`: the GC heap after the turn-end reclaim, logged as `gc`
-    /// (`used`/`free` bytes) so a large process shows live data vs held pools.
+    /// `heap`: the GC heap at turn end, taken before the turn-end reclaim and
+    /// logged as `gc` (`used`/`free` bytes); `used` may still include the
+    /// turn's uncollected garbage, so it is an upper bound on live data.
     void turnEnd(string inputId, string response, string stopReason, JSONValue outcome = JSONValue.init,
         uint historyCalls = 0, HeapStats heap = HeapStats.init)
     {
