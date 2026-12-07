@@ -882,7 +882,26 @@ final class LineEditor
     ptrdiff_t select(string prompt, const string[] labels, size_t initial = 0, bool delegate() @safe stop = null,
         const string[] body_ = null)
     {
+        string unused;
+        return select(prompt, labels, initial, stop, body_, -1, unused);
+    }
+
+    /// `select` where row `typeRow` (if not -1) is a free-text answer typed in
+    /// place: with the cursor on it, keys (digits too) and pastes edit the
+    /// text, and Enter returns `typeRow` with the text in `typed`. A letter
+    /// typed on another row moves there and starts the text, so the user never
+    /// has to pick the row first. Enter on it with nothing typed returns
+    /// `typeRow` with `typed` empty (the caller may then ask for the text).
+    ptrdiff_t select(string prompt, const string[] labels, size_t initial, bool delegate() @safe stop,
+        const string[] body_, ptrdiff_t typeRow, out string typed)
+    {
+        import std.array : replace;
         size_t at = initial < labels.length ? initial : 0;
+        immutable hasType = typeRow >= 0 && typeRow < labels.length;
+        dchar[] text; // the answer being typed on `typeRow`
+        bool onType() { return hasType && at == typeRow; }
+        // One line: a pasted newline shows as a space (the text keeps it).
+        string shown() { return text.to!string.replace("\n", " "); }
         size_t top;
         // Rows drawn above the prompt (a rendered question); kept to half the
         // screen so the options stay visible, and committed with the answer.
@@ -907,7 +926,8 @@ final class LineEditor
             {
                 frameDraw(null);
                 import std.array : join;
-                auto answer = "\x1b[32m?\x1b[0m " ~ prompt ~ " \x1b[36m" ~ fitCols(labels[at], fw / 2) ~ "\x1b[0m";
+                auto pick = onType && text.length ? shown : labels[at];
+                auto answer = "\x1b[32m?\x1b[0m " ~ prompt ~ " \x1b[36m" ~ fitCols(pick, fw / 2) ~ "\x1b[0m";
                 frameCommit(body_.length ? body_[].join("\n") ~ "\n" ~ answer : answer);
                 return;
             }
@@ -915,7 +935,19 @@ final class LineEditor
             if (at >= top + visible) top = at + 1 - visible;
             string[] rows = above ~ ["\x1b[32m?\x1b[0m \x1b[1m" ~ fitCols(prompt, fw - 3) ~ "\x1b[0m"];
             foreach (k; top .. top + visible)
+            {
+                if (hasType && k == typeRow && (k == at || text.length))
+                {
+                    // The text field: typed text with a cursor block, or the
+                    // label as a dim placeholder until something is typed.
+                    auto cursor = k == at ? "\x1b[7m \x1b[0m" : "";
+                    auto field = text.length ? fitTail(shown, fw - 4) ~ cursor
+                        : cursor ~ "\x1b[2m" ~ fitCols(labels[k], fw - 4) ~ "\x1b[0m";
+                    rows ~= (k == at ? "\x1b[36m❯\x1b[0m " : "  ") ~ field;
+                    continue;
+                }
                 rows ~= k == at ? "\x1b[36m❯ " ~ fitCols(labels[k], fw - 3) ~ "\x1b[0m" : "  " ~ fitCols(labels[k], fw - 3);
+            }
             frameDraw(rows);
         }
         draw(false);
@@ -934,21 +966,56 @@ final class LineEditor
                 case K.up: at = at ? at - 1 : labels.length - 1; break;
                 case K.down, K.tab: at = (at + 1) % labels.length; break;
                 case K.submit:
+                    if (onType) typed = text.to!string;
                     draw(true);
                     return at;
                 case K.escape, K.interrupt, K.eof, K.closed:
                     if (key.kind == K.escape && key.text.length) pushback = 0x1b;
                     frameDraw(null);
                     return -1;
-                case K.insert:
+                case K.insert, K.paste:
                     import std.ascii : isDigit;
-                    if (key.text.length == 1 && key.text[0].isDigit && key.text[0] != '0'
-                            && key.text[0] - '1' < labels.length) at = key.text[0] - '1';
+                    bool digit = key.kind == K.insert && key.text.length == 1 && key.text[0].isDigit;
+                    if (onType || (hasType && !digit))
+                    {
+                        at = typeRow;
+                        text ~= key.text.to!(dchar[]);
+                        break;
+                    }
+                    if (digit && key.text[0] != '0' && key.text[0] - '1' < labels.length) at = key.text[0] - '1';
                     break;
-                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.backspace, K.delete_, K.killEnd, K.clearLine, K.eraseWord, K.paste, K.ignored, K.cycleMode, K.toggleExpand: break;
+                case K.backspace:
+                    if (onType && text.length) text = text[0 .. $ - 1];
+                    break;
+                case K.eraseWord:
+                    if (!onType) break;
+                    while (text.length && text[$ - 1] == ' ') text = text[0 .. $ - 1];
+                    while (text.length && text[$ - 1] != ' ') text = text[0 .. $ - 1];
+                    break;
+                case K.clearLine:
+                    if (onType) text = null;
+                    break;
+                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.ignored, K.cycleMode, K.toggleExpand: break;
             }
             draw(false);
         }
+    }
+
+    /// `s` cut to its last `w` columns, led by "…" when cut: the end of a
+    /// text being typed stays in view.
+    private static string fitTail(string s, size_t w) pure
+    {
+        if (textWidth(s) <= w) return s;
+        dchar[] r;
+        size_t used = 1;
+        foreach_reverse (dchar c; s)
+        {
+            auto cw = charWidth(c);
+            if (used + cw > w) break;
+            r = c ~ r;
+            used += cw;
+        }
+        return "…" ~ r.to!string;
     }
 
     private static string fitCols(string s, size_t w) pure
@@ -1273,6 +1340,42 @@ unittest // select
     assert(e.select("Pick", ["a", "b", "c"]) == 2);
     e = editor("\x1b\xff", screen);
     assert(e.select("Pick", ["a"]) == -1);
+}
+
+unittest // select: a free-text row is typed in place
+{
+    import std.algorithm : canFind;
+    auto screen = new Screen;
+    string typed;
+    auto labels = ["yes", "no", "Type your own answer"];
+    // Cursor to the row, type (digits included), edit, Enter.
+    auto e = editor("\x1b[B\x1b[Bport 80x\x7f\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "port 80", typed);
+    assert(screen.text.canFind("<COMMIT \x1b[32m?\x1b[0m Q \x1b[36mport 80"), screen.text);
+    // A letter on another row jumps to the text row; digits there still pick.
+    e = editor("maybe\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "maybe");
+    e = editor("2\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 1 && typed == "");
+    // Enter with nothing typed: the row with no text (the caller asks for it).
+    e = editor("3\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "");
+    // Ctrl-W and Ctrl-U edit the text; Esc dismisses.
+    e = editor("one two\x17three\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "one three", typed);
+    e = editor("junk\x15ok\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "ok", typed);
+    e = editor("abc\x1b\xff", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == -1 && typed == "");
+    // Without a text row, letters do nothing.
+    e = editor("x\r", screen);
+    assert(e.select("Q", labels) == 0);
+}
+
+unittest // fitTail keeps the end of a long text in view
+{
+    assert(LineEditor.fitTail("abcdef", 10) == "abcdef");
+    assert(LineEditor.fitTail("abcdef", 4) == "…def");
 }
 
 unittest // select draws a question body above the prompt and keeps it with the answer

@@ -66,6 +66,15 @@ everything is expanded, the next Ctrl-O collapses it all. Switching to `verbose`
 collapses them. The expanded text is not kept in memory: it lives in a temporary file
 that is removed when nano-coder exits (without one, only the latest 4 MB of it).
 
+### Answering questions
+
+When the agent asks a question (the `question` tool), pick an option with Up/Down (or its
+number) and press Enter. Esc dismisses the question. To give your own answer, move to
+**Type your own answer** and type it right there, then press Enter. Typing a letter on any
+other row also jumps there, so you can just start typing; digits still pick options until
+you are on that row. Backspace, Ctrl-W and Ctrl-U edit the answer. Pressing Enter on the row
+without typing anything asks for the answer on a separate `Answer:` line, as before.
+
 ## Output and Verbosity
 
 In the interactive CLI, answers stream in as the model writes them. Output detail is set
