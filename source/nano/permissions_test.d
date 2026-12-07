@@ -2317,6 +2317,12 @@ unittest
     auto sub = blocked(`bash -c "$(cat payload)"`);
     assert(sub.canFind("`$(cat payload)`") && sub.canFind("Run `cat payload` first in its own call, then pass the "
         ~ "literal value"), sub);
+    // Several substitutions: don't name one that may not be the blocked one.
+    foreach (c; [`echo $(date); bash -c "$(cat payload)"`, `echo '$(x)'; bash -c "$(cat payload)"`])
+    {
+        auto two = blocked(c);
+        assert(!two.canFind("Run `date`") && !two.canFind("Run `x`") && two.canFind("`$(...)`"), two);
+    }
 }
 
 unittest

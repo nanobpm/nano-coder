@@ -645,12 +645,14 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
 
 /// `b` with its hint naming the real command substitution from `command`:
 /// the parsed words only keep a `$(...)` placeholder, so a hint built from
-/// them can't say which command to run first.
+/// them can't say which command to run first. With several substitutions
+/// on the line the placeholder hint is kept, since naming one could name
+/// the wrong command.
 Blocked namingSubstitution(Blocked b, string command) pure
 {
     import std.array : replace;
     if (!b.hint.canFind("`$(...)`")) return b;
-    auto sub = firstSubstitution(command);
+    auto sub = onlySubstitution(command);
     if (sub is null) return b;
     auto real_ = "`$(" ~ sub ~ ")`";
     auto hint = b.hint.startsWith("Run the command inside") ? computedHint("$(" ~ sub ~ ")")

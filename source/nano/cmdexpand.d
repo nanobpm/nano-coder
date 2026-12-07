@@ -109,6 +109,19 @@ string firstSubstitution(string text) pure
     return null;
 }
 
+/// The command inside the only `$(...)` or backtick substitution in `text`,
+/// or null when there is none or more than one: with several, a hint can't
+/// tell which one the block is about, so it must not name one.
+string onlySubstitution(string text) pure
+{
+    auto sub = firstSubstitution(text);
+    if (sub is null) return null;
+    auto at = text.indexOf(sub);
+    // `at` finds this first occurrence: nothing before it is a substitution.
+    auto rest = text[at + sub.length + 1 .. $];
+    return firstSubstitution(rest) is null && !rest.canFind("$(") && !rest.canFind('`') ? sub : null;
+}
+
 /// A block for a loop the guard cannot verify.
 Blocked loopBlocked(string reason) pure
 {
@@ -122,6 +135,10 @@ unittest
     assert(firstSubstitution("$(echo $(pwd))") == "echo $(pwd)");
     assert(firstSubstitution("$((1+2))") is null);
     assert(firstSubstitution("$HOME") is null);
+    assert(onlySubstitution("x $(cat payload) y") == "cat payload");
+    assert(onlySubstitution("echo $(date); bash -c \"$(cat p)\"") is null);
+    assert(onlySubstitution("echo '$(x)'; bash -c `cat p`") is null);
+    assert(onlySubstitution("$(echo $(pwd))") == "echo $(pwd)");
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
     assert(computedHint("$CMD") == "Use the literal value instead of `$CMD`");
