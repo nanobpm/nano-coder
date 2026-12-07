@@ -117,7 +117,7 @@ Temp directories are `$TMPDIR`, `/tmp`, `/var/tmp` and, on macOS, the per-user
 such as `sips` and the `/usr/bin/git` shim write there regardless.
 
 Toolchains whose caches live elsewhere under `$HOME` are pointed into a writable per-run
-directory, `$TMPDIR/nano-toolcache`, instead: a sandboxed command gets `NUGET_PACKAGES`,
+directory, `$TMPDIR/nano-toolcache-<uid>` (created 0700, and not used unless it is a real directory you own), instead: a sandboxed command gets `NUGET_PACKAGES`,
 `NUGET_HTTP_CACHE_PATH`, `UV_CACHE_DIR` and `GOOSE_HOME` set there, and
 `UV_PYTHON_DOWNLOADS=never` so uv uses the host Python. A variable you already set is kept.
 

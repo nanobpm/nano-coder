@@ -180,20 +180,66 @@ string[string] toolCacheEnv(string root, const string[string] current) pure noth
     return env;
 }
 
-/// `toolCacheEnv` for the current process, rooted in `nano-toolcache` under
-/// the temp directory (writable in the sandbox; a worker's TMPDIR sits inside
-/// its run directory), with every directory created.
+/// `toolCacheEnv` for the current process, rooted in a private per-user
+/// directory under the temp directory (writable in the sandbox; a worker's
+/// TMPDIR sits inside its run directory). Only the root is created here, by
+/// the unsandboxed parent, and only trusted when `privateDir` confirms it is a
+/// real 0700 directory we own: a shared `/tmp` can't hand us another user's
+/// cache or a symlink (#434). The subdirectories are left to the tools, which
+/// create them inside the sandboxed child, so a symlink planted under the root
+/// never makes the parent write outside the sandbox's grants. When the root
+/// can't be trusted, the caches are not redirected (only uv downloads stay off).
 string[string] sandboxCacheEnv()
 {
     import std.process : environment;
+    import core.sys.posix.unistd : getuid;
+    import std.conv : to;
     string[string] current;
     foreach (e; redirectedCaches)
         if (auto v = environment.get(e[0])) current[e[0]] = v;
     if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
-    auto env = toolCacheEnv(joinPath(tempDirectory(), "nano-toolcache"), current);
-    foreach (e; redirectedCaches)
-        if (auto d = e[0] in env) ensureDir(*d);
+    immutable uid = getuid();
+    auto root = joinPath(tempDirectory(), "nano-toolcache-" ~ uid.to!string);
+    if (!privateDir(root, uid))
+        foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
+    auto env = toolCacheEnv(root, current);
     return env;
+}
+
+/// Create `dir` as a 0700 directory if absent, then whether it is a real
+/// directory (not a symlink) owned by `uid` with no group/other access.
+bool privateDir(string dir, uint uid) nothrow
+{
+    import nano.safeio : mkdirMode, lstatOwner;
+    import core.sys.posix.sys.stat : S_IFMT, S_IFDIR;
+    import std.conv : octal;
+    import core.stdc.errno : errno, EEXIST;
+    if (mkdirMode(dir, octal!700) != 0 && errno != EEXIST) return false;
+    uint mode, owner;
+    if (!lstatOwner(dir, mode, owner)) return false;
+    return (mode & S_IFMT) == S_IFDIR && owner == uid && (mode & octal!77) == 0;
+}
+
+unittest // issue #434: the cache root must be a private real directory we own
+{
+    import std.file : tempDir, rmdirRecurse, symlink, exists, mkdir;
+    import nano.safeio : chmodPath;
+    import core.sys.posix.unistd : getuid, getpid;
+    import std.conv : to, octal;
+    auto base = joinPath(tempDir, "nano-privdir-" ~ getpid().to!string);
+    scope (exit) if (exists(base)) rmdirRecurse(base);
+    mkdir(base);
+    auto d = joinPath(base, "root");
+    assert(privateDir(d, getuid()));            // created 0700
+    assert(privateDir(d, getuid()));            // reused
+    assert(!privateDir(d, getuid() + 1));       // someone else's
+    auto open = joinPath(base, "open");
+    mkdir(open);
+    chmodPath(open, octal!777);
+    assert(!privateDir(open, getuid()));        // group/other can plant files
+    auto link = joinPath(base, "link");
+    symlink(d, link);
+    assert(!privateDir(link, getuid()));        // a symlink is never trusted
 }
 
 unittest // issue #434: caches are redirected under the run's root, user settings win
@@ -1703,9 +1749,10 @@ version (HasOsSandbox) unittest // redirected toolchain caches are writable in t
     scope (exit) rmTree(ws);
     SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
     auto env = sandboxCacheEnv();
+    assert("NUGET_PACKAGES" in env, "the private cache root is trusted");
     string script;
     foreach (e; redirectedCaches)
-        if (auto d = e[0] in env) script ~= format(`echo ok > "$%s"/nano-sbx-$$ && rm "$%s"/nano-sbx-$$ && `, e[0], e[0]);
+        if (auto d = e[0] in env) script ~= format(`mkdir -p "$%s" && echo ok > "$%s"/nano-sbx-$$ && rm "$%s"/nano-sbx-$$ && `, e[0], e[0], e[0]);
     script ~= "echo cache-writes-ok";
     auto r = execute(c.command("bash", script, ws), env, Config.none, size_t.max, ws);
     if (r.output.canFind("sandbox_apply: Operation not permitted")) return;

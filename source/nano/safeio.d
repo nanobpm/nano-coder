@@ -741,6 +741,20 @@ bool statMode(string path, out uint mode) @trusted
     return true;
 }
 
+/// `lstat(2)` of `path` (a symlink is not followed): its `st_mode` and owner
+/// uid; false when it can't be stat'ed. Used to check a directory in a shared
+/// temp dir is really ours before trusting it (issue #434).
+bool lstatOwner(string path, out uint mode, out uint uid) @trusted nothrow
+{
+    import core.sys.posix.sys.stat : lstat, stat_t;
+    import std.string : toStringz;
+    stat_t st;
+    if (lstat(path.toStringz, &st) != 0) return false;
+    mode = st.st_mode;
+    uid = st.st_uid;
+    return true;
+}
+
 /// `write(2)` of (a prefix of) `data`; returns the bytes written or -1.
 ptrdiff_t writeFd(int fd, scope const(ubyte)[] data) @trusted
 {
