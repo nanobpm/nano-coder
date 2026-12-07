@@ -19,7 +19,7 @@ import core.time : seconds, msecs, Duration;
 import nano.tools;
 import nano.control : cancelRequested;
 import nano.llm : ToolDefinition;
-import nano.sandbox : SandboxConfig, looksDenied;
+import nano.sandbox : SandboxConfig, looksDenied, sandboxCacheEnv;
 import nano.config : defaultBashHeartbeatSecsValue;
 
 enum long defaultTimeoutSecs = 600;
@@ -240,14 +240,17 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     cfg.preExecFunction = () nothrow @nogc { newSession(); return true; };
     // The sandbox fails closed: ToolError when it can't be applied.
     string[] argv = ["bash", "-c", command];
+    string[string] env;
     if (sandbox.active)
     {
+        // Toolchain caches go to a writable per-run dir, not `$HOME` (#434).
+        env = sandboxCacheEnv();
         import std.file : getcwd;
         try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
         catch (Exception e) throw new ToolError(e.msg);
     }
     Pid pid;
-    try pid = spawnProcess(argv, inF, outF, errF, null, cfg, cwd);
+    try pid = spawnProcess(argv, inF, outF, errF, env, cfg, cwd);
     catch (ProcessException e)
     {
         throw new ToolError(handleSpawnFailure(e.msg));

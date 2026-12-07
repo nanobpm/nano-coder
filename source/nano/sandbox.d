@@ -156,6 +156,59 @@ immutable string[] toolCacheDirs = [
     ".local/share/pnpm", ".yarn/berry/cache", ".deno", ".dub",
 ];
 
+/// Toolchain caches a sandboxed command is pointed at through its environment
+/// rather than granted under `$HOME` (issue #434): NuGet, uv and goose write
+/// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, which the sandbox
+/// denies. Each entry is a variable and the subdirectory of the per-run cache
+/// root it names; a variable the user already set is left alone.
+immutable string[2][] redirectedCaches = [
+    ["NUGET_PACKAGES", "nuget/packages"], ["NUGET_HTTP_CACHE_PATH", "nuget/http-cache"],
+    ["UV_CACHE_DIR", "uv/cache"], ["GOOSE_HOME", "goose"],
+];
+
+/// The variables to add to a sandboxed command's environment so toolchain
+/// caches land under `root` (a writable per-run directory): each
+/// `redirectedCaches` entry not already in `current`, plus
+/// `UV_PYTHON_DOWNLOADS=never` so uv uses the host Python instead of
+/// downloading one into `$HOME`. Pure: the caller creates the directories.
+string[string] toolCacheEnv(string root, const string[string] current) pure nothrow
+{
+    string[string] env;
+    foreach (e; redirectedCaches)
+        if (e[0] !in current) env[e[0]] = joinPath(root, e[1]);
+    if ("UV_PYTHON_DOWNLOADS" !in current) env["UV_PYTHON_DOWNLOADS"] = "never";
+    return env;
+}
+
+/// `toolCacheEnv` for the current process, rooted in `nano-toolcache` under
+/// the temp directory (writable in the sandbox; a worker's TMPDIR sits inside
+/// its run directory), with every directory created.
+string[string] sandboxCacheEnv()
+{
+    import std.process : environment;
+    string[string] current;
+    foreach (e; redirectedCaches)
+        if (auto v = environment.get(e[0])) current[e[0]] = v;
+    if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
+    auto env = toolCacheEnv(joinPath(tempDirectory(), "nano-toolcache"), current);
+    foreach (e; redirectedCaches)
+        if (auto d = e[0] in env) ensureDir(*d);
+    return env;
+}
+
+unittest // issue #434: caches are redirected under the run's root, user settings win
+{
+    auto env = toolCacheEnv("/run/x/tmp/nano-toolcache", ["UV_CACHE_DIR": "/mine"]);
+    assert(env["NUGET_PACKAGES"] == "/run/x/tmp/nano-toolcache/nuget/packages");
+    assert(env["NUGET_HTTP_CACHE_PATH"] == "/run/x/tmp/nano-toolcache/nuget/http-cache");
+    assert(env["GOOSE_HOME"] == "/run/x/tmp/nano-toolcache/goose");
+    assert(env["UV_PYTHON_DOWNLOADS"] == "never");
+    assert("UV_CACHE_DIR" !in env);
+    foreach (k, v; env)
+        if (k != "UV_PYTHON_DOWNLOADS") assert(within(v, "/run/x/tmp/nano-toolcache"));
+    assert("UV_PYTHON_DOWNLOADS" !in toolCacheEnv("/r", ["UV_PYTHON_DOWNLOADS": "automatic"]));
+}
+
 /// Cache *files* under `$HOME` that build tools write to: cargo's lock files.
 /// They are granted as files and created empty when absent, never as
 /// directories: a directory there breaks every cargo registry command (#416).
@@ -1639,6 +1692,24 @@ version (HasOsSandbox) unittest // workspace mode confines writes
     assert(c.allowsWrite("new/dir/file", ws));
     assert(!c.allowsWrite(victim, ws));
     assert(!c.allowsWrite("../x", ws));
+}
+
+version (HasOsSandbox) unittest // redirected toolchain caches are writable in the sandbox (#434)
+{
+    import std.file : exists;
+    import std.process : execute, Config;
+    if (skipUnderTempRoot("sandbox cache test")) return;
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    auto env = sandboxCacheEnv();
+    string script;
+    foreach (e; redirectedCaches)
+        if (auto d = e[0] in env) script ~= format(`echo ok > "$%s"/nano-sbx-$$ && rm "$%s"/nano-sbx-$$ && `, e[0], e[0]);
+    script ~= "echo cache-writes-ok";
+    auto r = execute(c.command("bash", script, ws), env, Config.none, size_t.max, ws);
+    if (r.output.canFind("sandbox_apply: Operation not permitted")) return;
+    assert(r.status == 0 && r.output.canFind("cache-writes-ok"), r.output);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes

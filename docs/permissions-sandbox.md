@@ -116,6 +116,11 @@ Temp directories are `$TMPDIR`, `/tmp`, `/var/tmp` and, on macOS, the per-user
 `/var/folders/…` temp and cache directories even when `TMPDIR` points elsewhere: Apple tools
 such as `sips` and the `/usr/bin/git` shim write there regardless.
 
+Toolchains whose caches live elsewhere under `$HOME` are pointed into a writable per-run
+directory, `$TMPDIR/nano-toolcache`, instead: a sandboxed command gets `NUGET_PACKAGES`,
+`NUGET_HTTP_CACHE_PATH`, `UV_CACHE_DIR` and `GOOSE_HOME` set there, and
+`UV_PYTHON_DOWNLOADS=never` so uv uses the host Python. A variable you already set is kept.
+
 `read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
 `secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,
 `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.cargo/credentials`, nano-coder's own config, shell
