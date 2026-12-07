@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.41.1", "date": "2026-12-07", "items": [
+      {"type":"fix","scope":"lineedit","title":"ignore Return on an empty prompt","pr":427}
+    ]},
     {"version": "1.41.0", "date": "2026-12-03", "items": [
       {"type":"feat","scope":"decide","title":"answer decision questions with --decide","pr":425}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.63.2", "date": "2026-11-11", "items": [
       {"type":"fix","scope":"timers","title":"fire due timers after an AFK draft goes stale","pr":178}
-    ]},
-    {"version": "0.63.1", "date": "2026-11-11", "items": [
-      {"type":"fix","scope":"providers","title":"lower default stream idle timeout below the worker idle-kill budget","pr":180}
     ]}
   ]
 }
