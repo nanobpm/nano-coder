@@ -347,12 +347,15 @@ struct Plan
             else return R.err("each item must be a title string or an object with a `title`");
             title = title.strip;
             if (!title.length) return R.err(format!"item %s has an empty title"(offset + 1));
+            // An id below `nextId` that is not live was rolled out, by this
+            // call or an earlier one: a link to it is met (it is closed).
+            bool rolledDep(uint dep) => !plan.items.any!(i => i.id == dep)
+                && (rolledOut.items.any!(i => i.id == dep) || (plan.rolled && dep < plan.nextId));
             foreach (dep; after)
-                if (dep >= id || !(plan.items.any!(i => i.id == dep) || rolledOut.items.any!(i => i.id == dep)))
+                if (dep >= id || !(plan.items.any!(i => i.id == dep) || rolledDep(dep)))
                     return R.err(format!"item %s: `after` must name earlier items, not %s"(
                             JSONValue(title).jsonText, dep));
-            // A link to an item this call rolled out is met (it is done).
-            after = after.filter!(dep => !rolledOut.items.any!(i => i.id == dep)).array;
+            after = after.filter!(dep => !rolledDep(dep)).array;
             PlanItem p = {id: id, title: clip(title, maxTitleChars), status: Status.pending, after: after};
             if (note.strip.length) p.notes = [clip(note.strip, maxNoteChars)];
             plan.items ~= p;
@@ -1014,6 +1017,21 @@ unittest // an add may depend on items its own room-making roll moves out
     auto o = plan.apply("plan_add", parseJSON(`{"items":[{"title":"next","after":[1,25]}]}`)).unwrap("valid");
     assert(o.rolledOut.items.length == 10);
     assert(plan.items[$ - 1].title == "next" && plan.items[$ - 1].after == [25u]);
+}
+
+unittest // an add may depend on items an earlier plan_update rolled out
+{
+    import std.range : iota;
+    Plan plan;
+    string titles = "[" ~ iota(1, 46).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    plan.apply("plan_add", parseJSON(`{"items":` ~ titles ~ `}`)).unwrap("valid");
+    string ups = "[" ~ iota(1, 43).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
+    plan.apply("plan_update", parseJSON(`{"updates":` ~ ups ~ `}`)).unwrap("valid");
+    assert(plan.rolled > 0 && !plan.items.any!(i => i.id == 3));
+    plan.apply("plan_add", parseJSON(`{"items":[{"title":"x","after":[3,44]}]}`)).unwrap("valid");
+    assert(plan.items[$ - 1].title == "x" && plan.items[$ - 1].after == [44u]);
+    // Ids never issued are still rejected.
+    assert(plan.apply("plan_add", parseJSON(`{"items":[{"title":"y","after":[99]}]}`)).isErr);
 }
 
 unittest // without a session log nothing rolls: completed items stay in the plan
