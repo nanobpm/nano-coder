@@ -1021,6 +1021,8 @@ final class LineEditor
             r = c ~ r;
             used += cw;
         }
+        // Marks whose base was cut must not attach to the "…".
+        while (r.length && charWidth(r[0]) == 0) r = r[1 .. $];
         return "…" ~ r.to!string;
     }
 
@@ -1388,6 +1390,8 @@ unittest // fitTail keeps the end of a long text in view
 {
     assert(LineEditor.fitTail("abcdef", 10) == "abcdef");
     assert(LineEditor.fitTail("abcdef", 4) == "…def");
+    // A combining mark whose base was cut is dropped, not put on the "…".
+    assert(LineEditor.fitTail("prefixe\u0301fgh", 4) == "…fgh");
 }
 
 unittest // select draws a question body above the prompt and keeps it with the answer
