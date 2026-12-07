@@ -922,6 +922,7 @@ final class LineEditor
         void draw(bool final_)
         {
             auto fw = max(width(), 2);
+            import nano.arith : saturatingSub;
             if (final_)
             {
                 frameDraw(null);
@@ -933,7 +934,7 @@ final class LineEditor
             }
             if (at < top) top = at;
             if (at >= top + visible) top = at + 1 - visible;
-            string[] rows = above ~ ["\x1b[32m?\x1b[0m \x1b[1m" ~ fitCols(prompt, fw - 3) ~ "\x1b[0m"];
+            string[] rows = above ~ ["\x1b[32m?\x1b[0m \x1b[1m" ~ fitCols(prompt, fw.saturatingSub(3)) ~ "\x1b[0m"];
             foreach (k; top .. top + visible)
             {
                 if (hasType && k == typeRow && (k == at || text.length))
@@ -941,12 +942,12 @@ final class LineEditor
                     // The text field: typed text with a cursor block, or the
                     // label as a dim placeholder until something is typed.
                     auto cursor = k == at ? "\x1b[7m \x1b[0m" : "";
-                    auto field = text.length ? fitTail(shown, fw - 4) ~ cursor
-                        : cursor ~ "\x1b[2m" ~ fitCols(labels[k], fw - 4) ~ "\x1b[0m";
+                    auto field = text.length ? fitTail(shown, fw.saturatingSub(4)) ~ cursor
+                        : cursor ~ "\x1b[2m" ~ fitCols(labels[k], fw.saturatingSub(4)) ~ "\x1b[0m";
                     rows ~= (k == at ? "\x1b[36m❯\x1b[0m " : "  ") ~ field;
                     continue;
                 }
-                rows ~= k == at ? "\x1b[36m❯ " ~ fitCols(labels[k], fw - 3) ~ "\x1b[0m" : "  " ~ fitCols(labels[k], fw - 3);
+                rows ~= k == at ? "\x1b[36m❯ " ~ fitCols(labels[k], fw.saturatingSub(3)) ~ "\x1b[0m" : "  " ~ fitCols(labels[k], fw.saturatingSub(3));
             }
             frameDraw(rows);
         }
@@ -1419,6 +1420,24 @@ unittest // select: a free-text row is typed in place
     // Without a text row, letters do nothing.
     e = editor("x\r", screen);
     assert(e.select("Q", labels) == 0);
+}
+
+unittest // a narrow terminal never underflows the picker's column budgets
+{
+    import std.algorithm : canFind;
+    import std.string : indexOf;
+    auto screen = new Screen;
+    string typed;
+    foreach (w; [0, 1, 2, 3])
+    {
+        auto e = editor("\x1b[B\x1b[Bhello\r", screen, w);
+        assert(e.select("Question", ["yes", "no", "Type"], 0, null, null, 2, typed) == 2 && typed == "hello");
+        // Rows drawn before the answer is committed are cut to the width,
+        // never shown in full by a wrapped-around budget.
+        auto drawn = screen.text[0 .. screen.text.indexOf("<COMMIT")];
+        assert(!drawn.canFind("hello") && !drawn.canFind("Question"), drawn);
+        screen.text = null;
+    }
 }
 
 unittest // fitTail keeps the end of a long text in view
