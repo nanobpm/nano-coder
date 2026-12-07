@@ -5849,6 +5849,9 @@ int runMain(string[] args)
             if (line is null) // not a fired timer
             {
                 if (r.outcome != Outcome.line) continue;
+                // An empty submit gives a null text, which below means end
+                // of input: skip it here so Return on an empty line is a no-op.
+                if (!r.text.length) continue;
                 line = r.text;
                 if (auto lit = unescapePrompt(line)) line = "\x00" ~ lit; // `//…`: a prompt starting with /
             }
