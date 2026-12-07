@@ -110,7 +110,7 @@ string[] substitutions(string text) pure
         {
             auto end = backtickEnd(text, i);
             if (end == 0) break;
-            found ~= text[i + 1 .. end];
+            found ~= decodeBacktick(text[i + 1 .. end]);
             i = end + 1;
             continue;
         }
@@ -128,12 +128,30 @@ string[] substitutions(string text) pure
     return found;
 }
 
-/// Whether `text`, recovered from a substitution, is a whole command rather
-/// than one cut short by a case-pattern `)` (the scanner doesn't track
-/// `case`): it parses and opens as many `case`s as it closes with `esac`.
+/// The command a backtick body runs: inside backticks the shell drops a
+/// backslash before `$`, a backtick or a backslash (as `Parser.backtick`).
+private string decodeBacktick(string body) pure
+{
+    string o;
+    for (size_t i; i < body.length; ++i)
+    {
+        if (body[i] == '\\' && i + 1 < body.length && (body[i + 1] == '$' || body[i + 1] == '`' || body[i + 1] == '\\'))
+            ++i;
+        o ~= body[i];
+    }
+    return o;
+}
+
+/// Whether `text`, recovered from a substitution, is surely a whole command
+/// rather than one cut short by a `)` the scanner doesn't understand (a
+/// case pattern, or one inside a comment). Fails closed: any `case`/`esac`
+/// word or any `#` that may start a comment makes it unverifiable, since
+/// telling keywords and comments from argument text needs full parsing.
 private bool wholeCommand(string text) pure
 {
     if (!parse(text).isOk) return false;
+    foreach (i, c; text)
+        if (c == '#' && (i == 0 || " \t\n;&|(".canFind(text[i - 1]))) return false;
     static bool isWord(dchar c) pure { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
     size_t keyword(string kw)
     {
@@ -144,7 +162,7 @@ private bool wholeCommand(string text) pure
                 ++n;
         return n;
     }
-    return keyword("case") == keyword("esac");
+    return keyword("case") == 0 && keyword("esac") == 0;
 }
 
 /// Index of the backtick closing the one at `open`, or 0 when unterminated.
@@ -254,6 +272,10 @@ unittest
     assert(onlySubstitution(`echo $(bash -c "$(cat payload)")`) is null);
     assert(onlySubstitution(`echo $(date); bash -c 'bash -c "$(cat payload)"'`) is null);
     assert(onlySubstitution(`bash -c "$(case x in x) printf 'echo hi';; esac)"`) is null);
+    assert(onlySubstitution(`bash -c "$(case esac in *) printf 'echo hi';; esac)"`) is null);
+    assert(onlySubstitution("bash -c \"$(printf 'echo one' # )\nprintf 'echo two')\"") is null);
+    assert(onlySubstitution("bash -c `printf 'echo \\$HOME'`") == "printf 'echo $HOME'");
+    assert(onlySubstitution(`bash -c "$(printf 'a#b')"`) == "printf 'a#b'");
     assert(computedHint(`$(case x in x)`) == "Run the command inside `$(case x in x)` first in its own call, then pass the literal value");
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));

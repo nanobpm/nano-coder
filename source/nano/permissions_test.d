@@ -2392,3 +2392,10 @@ unittest
     auto m = blockedMessage(blocked(`"$CMD" x`));
     assert(m.canFind("instead of `$CMD`. Do not try to get around this") && m.canFind("stop and tell the user"), m);
 }
+
+unittest // an unverifiable loop's ask reason names the real substitution
+{
+    auto r = asks(`while read -r f; do touch "$(printf x)"; done`);
+    assert(!r.canFind("$(...)"), r);
+    assert(r.canFind("$(printf x)"), r);
+}

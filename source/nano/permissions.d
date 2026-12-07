@@ -505,8 +505,11 @@ struct Policy
     /// reason it can't be verified (an unverifiable loop), or null.
     string checkCommand(string command, string cwd)
     {
-        try return checkCommandIn(command, cwd);
+        string ask;
+        try ask = checkCommandIn(command, cwd);
         catch (Blocked b) throw namingSubstitution(b, command);
+        // The returned loop reason carries the same placeholder.
+        return ask is null ? null : namingSubstitution(new Blocked(ask, loopHint), command).reason;
     }
 
     private string checkCommandIn(string command, string cwd)
