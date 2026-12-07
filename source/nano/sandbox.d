@@ -30,7 +30,7 @@ version (OSX) version = HasOsSandbox;
 version (linux) version = HasOsSandbox;
 
 @safe:
-import nano.safeio : jsonText, jsonPretty, utf8Text;
+import nano.safeio : jsonText, jsonPretty, utf8Text, Locked;
 
 enum SandboxMode { off, workspace, readOnly }
 
@@ -204,14 +204,50 @@ string[string] sandboxCacheEnv()
     auto tmp = tempDirectory();
     // A relative TMPDIR would follow the child's cwd: anchor it now (#434).
     if (!tmp.isAbsolute) tmp = tmp.absolutePath;
-    // Resolve system symlinks (macOS /tmp, /var); privateDir then refuses any
-    // symlink a sandboxed command swaps into the path afterwards (#434).
-    if (auto canon = realPath(tmp)) tmp = canon;
+    // Resolve system symlinks (macOS /tmp, /var) once per process, on the
+    // first call, before any sandboxed command has run: re-resolving later
+    // would follow a symlink a command swapped in for a writable TMPDIR and
+    // let the unsandboxed parent create the root wherever it points. With
+    // the path pinned, privateDir refuses any later symlink in it (#434).
+    tmp = pinnedTempDir(tmp, (string t) => realPath(t));
     auto root = joinPath(tmp, "nano-toolcache-" ~ uid.to!string);
     if (!privateDir(root, uid))
         foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
     auto env = toolCacheEnv(root, current);
     return env;
+}
+
+private struct PinnedTmp { string raw; string canon; }
+
+private shared Locked!PinnedTmp pinnedTmpCell;
+
+shared static this() { pinnedTmpCell = new shared Locked!PinnedTmp; }
+
+/// `tmp` canonicalised by `resolve` the first time it is seen in this
+/// process, and the same answer for it ever after, so a symlink planted in
+/// the temp path later is never followed (#434). Falls back to `tmp` itself
+/// when it can't be resolved.
+string pinnedTempDir(string tmp, scope string delegate(string) @safe resolve)
+{
+    return pinnedTmpCell.update((ref PinnedTmp p) {
+        if (p.raw != tmp || p.canon is null)
+        {
+            auto c = resolve(tmp);
+            p = PinnedTmp(tmp, c.length ? c : tmp);
+        }
+        return p.canon;
+    });
+}
+
+unittest // issue #434: TMPDIR is canonicalised once, not on every call
+{
+    int calls;
+    auto first = pinnedTempDir("/pin-test-tmp", (string t) { ++calls; return "/real/tmp"; });
+    assert(first == "/real/tmp");
+    // A command then swaps the directory for a symlink to ~/.ssh: re-resolving
+    // would return the attacker's target; the pinned answer must stand.
+    auto again = pinnedTempDir("/pin-test-tmp", (string t) { ++calls; return "/home/u/.ssh"; });
+    assert(again == "/real/tmp" && calls == 1);
 }
 
 /// Create `dir` (absolute) as a 0700 directory if absent, then whether it
