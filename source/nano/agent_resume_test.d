@@ -879,6 +879,8 @@ unittest
     agent.run("go", new NullEvents);
     assert(agent.plan.rolled == 21 && agent.plan.items[$ - 1].id == rollAt + 4);
     assert(agent.historyEnabled, "a rolled archive offers the history tools");
+    assert(agent.sessionsOffered == agent.crossSessionHistory,
+        "sessions_list follows the history tools when a plan was archived");
     auto text = readText(log.path);
     assert(text.count(`{"type":"plan_archive"`) == 1 && text.count(`{"type":"plan"`) == 2
         && text.count(`{"type":"plan_delta"`) == 1, text);

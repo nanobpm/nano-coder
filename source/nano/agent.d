@@ -4366,9 +4366,10 @@ class Agent
     bool historyEnabled() pure const { return log.isSome && (historyAvailable || planArchived || plan.rolled > 0); }
     /// `sessions_list` is offered with history, and also whenever messaging
     /// is on so `session_send` targets can be discovered before history is.
+    /// It follows `historyEnabled`, so an archived plan offers it too.
     bool sessionsOffered() pure const
     {
-        return log.isSome && crossSessionHistory && (historyAvailable || messagesOn);
+        return crossSessionHistory && (historyEnabled || (log.isSome && messagesOn));
     }
 
     /// The messages a replay shows (Rust `replay_history`): the stashed
