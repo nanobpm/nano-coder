@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.46.1", "date": "2026-12-07", "items": [
+      {"type":"fix","scope":"sandbox","title":"give each Linux sandboxed command a private /dev/shm","pr":441}
+    ]},
     {"version": "1.46.0", "date": "2026-12-07", "items": [
       {"type":"feat","scope":"memory","title":"return freed GC heap to the OS when a turn ends","pr":432}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.69.0", "date": "2026-11-19", "items": [
       {"type":"feat","scope":"update","title":"tell cargo installs how to switch to npm or homebrew","pr":191}
-    ]},
-    {"version": "0.68.0", "date": "2026-11-15", "items": [
-      {"type":"feat","scope":"","title":"install with Homebrew and update brew installs","pr":188}
     ]}
   ]
 }
