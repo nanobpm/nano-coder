@@ -801,6 +801,9 @@ final class LineEditor
                 case K.none, K.ignored: break;
                 case K.submit:
                     if (plain) { auto t = state.text; finish(); state.clear(); return Result(Outcome.line, t); }
+                    // Nothing to send: Return on an empty prompt does nothing
+                    // (a plain value prompt above may still submit "").
+                    if (!state.buf.length) break;
                     if (auto note = commands.rejection(state.text))
                     {
                         notice = "\x1b[2m" ~ note ~ "\x1b[0m";
@@ -814,6 +817,7 @@ final class LineEditor
                         state.insert("\n");
                         break;
                     }
+                    if (!state.buf.length) break; // nothing to queue
                     if (auto note = commands.rejection(state.text))
                     {
                         notice = "\x1b[2m" ~ note ~ "\x1b[0m";
@@ -1194,6 +1198,17 @@ unittest // multi-line input: Ctrl-J, Alt-Enter, kitty/modifyOtherKeys Ctrl-Ente
     // Up/Down move between lines of the input before recalling history.
     e = editor("abc\ndef\x1b[A\x1b[DX\r", screen);
     assert(e.readLine("> ", "> ").text == "abXc\ndef");
+}
+
+unittest // Return on an empty prompt is ignored; a value prompt may submit ""
+{
+    auto screen = new Screen;
+    auto e = editor("\r\rhi\r", screen);
+    assert(e.readLine("> ", "> ") == Result(Outcome.line, "hi"));
+    e = editor("\nok\r", screen); // Ctrl-J (queue), then Return, in a turn
+    assert(e.readLine("", "", true) == Result(Outcome.line, "ok"));
+    e = editor("\r", screen);
+    assert(e.readValue("v: ", "v: ", "", false).outcome == Outcome.line);
 }
 
 // rust: lineedit.rs::up_down_recalls_submitted_lines_and_the_draft
