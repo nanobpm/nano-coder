@@ -9,7 +9,9 @@
 module nano.heapreclaim;
 @safe:
 
-import core.time : Duration, MonoTime, seconds;
+import core.time : Duration, MonoTime, minutes, seconds;
+import nano.option : NotNull;
+import nano.safeio : Locked;
 
 /// The GC heap at a quiet point: live bytes and free bytes the GC still holds.
 struct HeapStats
@@ -28,35 +30,40 @@ struct ReclaimThrottle
 {
     /// Growth (bytes) of the heap since the last reclaim that makes another due.
     size_t minGrowth = 4 << 20;
-    /// Minimum time between reclaims, so back-to-back automatic turns don't
-    /// each pay a full collection.
+    /// Minimum time between reclaims, so back-to-back turns (of this agent
+    /// or of sub-agents sharing the process) don't each pay a collection.
     Duration minInterval = 30.seconds;
+    /// After this long, a heap of at least `minGrowth` is reclaimed again even
+    /// without growth: garbage freed since the last reclaim stays counted as
+    /// `used` until a collection, so a shrinking live set is invisible to the
+    /// growth check. Bounds the retained high-water mark.
+    Duration retryInterval = 10.minutes;
 
-    private ulong lastTurn;
     private bool ran;
     private MonoTime lastAt;
     private size_t heapAfter;
 
-    /// Whether to reclaim at the end of turn `turn` (a counter that rises
-    /// once per turn) at `now`, with the GC heap at `heap` bytes: at most
-    /// once per turn and per `minInterval`, and only when the heap grew by
-    /// `minGrowth` since the last reclaim left it.
-    bool due(ulong turn, MonoTime now, size_t heap) const pure nothrow @nogc
+    /// Whether to reclaim at `now` with the GC heap at `heap` bytes: at most
+    /// once per `minInterval`, and only when the heap grew by `minGrowth`
+    /// since the last reclaim left it or `retryInterval` passed.
+    bool due(MonoTime now, size_t heap) const pure nothrow @nogc
     {
-        if (!ran) return heap >= minGrowth;
-        if (turn == lastTurn) return false;
+        if (heap < minGrowth) return false;
+        if (!ran) return true;
         if (now - lastAt < minInterval) return false;
-        return heap >= heapAfter + minGrowth;
+        return heap >= heapAfter + minGrowth || now - lastAt >= retryInterval;
     }
 
-    /// Record a reclaim at the end of turn `turn` that left the heap at `heap` bytes.
-    void record(ulong turn, MonoTime now, size_t heap) pure nothrow @nogc
+    /// Reserve a reclaim starting at `now` (so a concurrent caller sees it as
+    /// recent); `record` sets the heap it left.
+    void start(MonoTime now) pure nothrow @nogc
     {
         ran = true;
-        lastTurn = turn;
         lastAt = now;
-        heapAfter = heap;
     }
+
+    /// Record that the last reclaim left the heap at `heap` bytes.
+    void record(size_t heap) pure nothrow @nogc { heapAfter = heap; }
 }
 
 /// The current GC heap.
@@ -67,45 +74,91 @@ HeapStats heapStats() nothrow @nogc
     return HeapStats(s.usedSize, s.freeSize);
 }
 
-/// Throttled `GC.collect` + `GC.minimize` at the end of a turn.
+/// Throttled `GC.collect` + `GC.minimize` at a quiet point. A collection
+/// pauses the whole process, so every agent (sub-agents too) shares one
+/// throttle: copies of a `HeapReclaim` share its state.
 struct HeapReclaim
 {
-    /// The throttle (tests shrink its thresholds).
-    ReclaimThrottle throttle;
-    /// How many reclaims ran (for tests and diagnostics).
-    size_t runs;
+    private NotNull!(shared Locked!ReclaimThrottle) state;
 
-    /// At the end of turn `turn`: reclaim if due, and return the heap
-    /// afterwards (unchanged when not due) for the `turn_end` record.
-    HeapStats atQuietPoint(ulong turn) nothrow
+    /// The process-wide reclaimer every agent uses.
+    static HeapReclaim process()
+    {
+        import core.atomic : atomicLoad;
+        return HeapReclaim(NotNull!(shared Locked!ReclaimThrottle)(atomicLoad(processState)));
+    }
+
+    /// A private reclaimer with `throttle` (for tests).
+    static HeapReclaim make(ReclaimThrottle throttle = ReclaimThrottle.init)
+    {
+        return HeapReclaim(NotNull!(shared Locked!ReclaimThrottle)(new shared Locked!ReclaimThrottle(throttle)));
+    }
+
+    /// Reclaim if due, and return the heap afterwards (unchanged when not due).
+    /// Returns whether it ran through `ran`.
+    HeapStats atQuietPoint(out bool ran)
     {
         import core.memory : GC;
         import nano.clock : monoNow;
         auto now = monoNow;
         auto before = heapStats;
-        if (!throttle.due(turn, now, before.total)) return before;
+        ran = state.update((ref ReclaimThrottle t) {
+            if (!t.due(now, before.total)) return false;
+            t.start(now);
+            return true;
+        });
+        if (!ran) return before;
+        // Outside the lock: a collection stops the world anyway.
         GC.collect();
         GC.minimize();
-        runs++;
         auto after = heapStats;
-        throttle.record(turn, now, after.total);
+        state.update((ref ReclaimThrottle t) { t.record(after.total); });
         return after;
+    }
+
+    /// As above, ignoring whether it ran.
+    HeapStats atQuietPoint()
+    {
+        bool ran;
+        return atQuietPoint(ran);
     }
 }
 
-unittest // the throttle: once per turn, per interval, and only after growth
+private shared Locked!ReclaimThrottle processState;
+
+shared static this()
+{
+    processState = new shared Locked!ReclaimThrottle(ReclaimThrottle.init);
+}
+
+unittest // the throttle: per interval, only after growth or a retry interval
 {
     ReclaimThrottle t;
     t.minGrowth = 100;
     t.minInterval = 10.seconds;
+    t.retryInterval = 100.seconds;
     auto t0 = MonoTime.zero + 1.seconds;
-    assert(!t.due(1, t0, 50), "a small heap is left alone");
-    assert(t.due(1, t0, 500));
-    t.record(1, t0, 200);
-    assert(!t.due(1, t0 + 60.seconds, 10_000), "at most once per turn");
-    assert(!t.due(2, t0 + 5.seconds, 10_000), "throttled by the interval");
-    assert(!t.due(2, t0 + 60.seconds, 250), "the heap hasn't grown enough");
-    assert(t.due(2, t0 + 60.seconds, 300));
+    assert(!t.due(t0, 50), "a small heap is left alone");
+    assert(t.due(t0, 500));
+    t.start(t0);
+    t.record(200);
+    assert(!t.due(t0 + 5.seconds, 10_000), "throttled by the interval");
+    assert(!t.due(t0 + 60.seconds, 250), "the heap hasn't grown enough");
+    assert(t.due(t0 + 60.seconds, 300));
+}
+
+unittest // a shrinking live set with an unchanged total heap is retried
+{
+    ReclaimThrottle t;
+    t.minGrowth = 100;
+    t.minInterval = 10.seconds;
+    t.retryInterval = 100.seconds;
+    auto t0 = MonoTime.zero + 1.seconds;
+    t.start(t0);
+    t.record(1000);
+    assert(!t.due(t0 + 50.seconds, 1000));
+    assert(t.due(t0 + 100.seconds, 1000), "bounded retry without growth");
+    assert(!t.due(t0 + 100.seconds, 50), "but never for a small heap");
 }
 
 unittest // reclaim runs at the quiet point under a fake clock, throttled
@@ -113,17 +166,33 @@ unittest // reclaim runs at the quiet point under a fake clock, throttled
     import nano.clock : FakeClock;
     import std.datetime : SysTime, UTC;
     auto clock = FakeClock.install(SysTime(0, UTC()));
-    HeapReclaim r;
-    r.throttle.minGrowth = 0;
-    r.throttle.minInterval = 30.seconds;
-    auto s = r.atQuietPoint(1);
-    assert(r.runs == 1);
+    ReclaimThrottle t;
+    t.minGrowth = 0;
+    t.minInterval = 30.seconds;
+    auto r = HeapReclaim.make(t);
+    bool ran;
+    auto s = r.atQuietPoint(ran);
+    assert(ran);
     assert(s.total > 0);
-    r.atQuietPoint(1);
-    assert(r.runs == 1, "same turn");
-    r.atQuietPoint(2);
-    assert(r.runs == 1, "within the interval");
+    r.atQuietPoint(ran);
+    assert(!ran, "within the interval");
     clock.advance(31.seconds);
-    r.atQuietPoint(3);
-    assert(r.runs == 2);
+    r.atQuietPoint(ran);
+    assert(ran);
+}
+
+unittest // copies share one throttle, as agents and sub-agents do
+{
+    import nano.clock : FakeClock;
+    import std.datetime : SysTime, UTC;
+    auto clock = FakeClock.install(SysTime(0, UTC()));
+    ReclaimThrottle t;
+    t.minGrowth = 0;
+    auto parent = HeapReclaim.make(t);
+    auto child = parent;
+    bool ran;
+    parent.atQuietPoint(ran);
+    assert(ran);
+    child.atQuietPoint(ran);
+    assert(!ran, "a sub-agent can't collect again within the interval");
 }

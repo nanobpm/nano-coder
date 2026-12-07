@@ -3,7 +3,7 @@
 module nano.agent;
 
 @safe:
-import nano.heapreclaim : HeapReclaim;
+import nano.heapreclaim : HeapReclaim, heapStats;
 import nano.safeio : jsonText, jsonPretty;
 import nano.clock : monoNow, since, sleepFor, stdTimeNow, wallNow;
 import core.time : MonoTime;
@@ -694,17 +694,16 @@ class Agent
         catch (Exception e)
         {
             log.ifSome((SessionLog l) {
-                l.turnEnd(inputId, "Error: " ~ e.msg, "end_turn");
+                l.turnEnd(inputId, "Error: " ~ e.msg, "end_turn", JSONValue.init, 0, heapStats);
                 indexTurn(l, from);
             });
+            // A failed turn leaves garbage too, and the session may go on.
+            HeapReclaim.process.atQuietPoint();
             throw e;
         }
-        // The turn's garbage is dead now: a quiet point to hand freed
-        // pools back to the OS (throttled; see nano.heapreclaim).
-        auto heap = heapReclaim.atQuietPoint(turnSerial);
         log.ifSome((SessionLog l) {
             l.turnEnd(inputId, response, lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
-                turnHistoryCalls, heap);
+                turnHistoryCalls, heapStats);
             indexTurn(l, from);
         });
         hasPending = false;
@@ -714,6 +713,10 @@ class Agent
         if (hasOutcome) completedOutcomes[inputId] = lastOutcome.toJSON;
         else completedOutcomes.remove(inputId);
         evictCompleted();
+        // The turn's garbage (and indexing's transient read buffer) is dead
+        // now: a quiet point to hand freed pools back to the OS (throttled
+        // process-wide; see nano.heapreclaim).
+        HeapReclaim.process.atQuietPoint();
         return response;
     }
 
@@ -4865,8 +4868,6 @@ class Agent
     bool settingsTools = true;
     /// Turns started in this process, for the settings cooldown.
     private size_t turnSerial;
-    /// Gives freed GC heap back to the OS when a turn ends (issue #431).
-    private HeapReclaim heapReclaim;
     /// The turn each setting was last changed by the agent.
     private size_t[string] settingChangedAt;
     /// A `compact_now` waiting for the next request boundary.
