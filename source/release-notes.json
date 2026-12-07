@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.42.0", "date": "2026-12-07", "items": [
+      {"type":"feat","scope":"permissions","title":"give every block message a rule-specific rewrite hint","pr":428}
+    ]},
     {"version": "1.41.1", "date": "2026-12-07", "items": [
       {"type":"fix","scope":"lineedit","title":"ignore Return on an empty prompt","pr":427}
     ]},
@@ -440,9 +443,6 @@
     ]},
     {"version": "0.64.0", "date": "2026-11-11", "items": [
       {"type":"feat","scope":"markdown","title":"render GitHub emoji shortcodes like :seedling:","pr":181}
-    ]},
-    {"version": "0.63.2", "date": "2026-11-11", "items": [
-      {"type":"fix","scope":"timers","title":"fire due timers after an AFK draft goes stale","pr":178}
     ]}
   ]
 }
