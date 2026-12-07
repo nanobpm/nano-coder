@@ -23,10 +23,118 @@ import std.string : indexOf, lastIndexOf, stripLeft;
 import nano.shell;
 import nano.result : orThrow, toOption, unwrap;
 
-/// A reason a command is blocked or cannot be inspected.
+/// A reason a command is blocked or cannot be inspected, with the concrete
+/// rewrite that gets the agent unstuck (issue #426). There is deliberately no
+/// constructor without a hint: a new rule cannot ship a bare message. `msg`
+/// is `reason. hint`, so callers that only read `msg` still show both.
 class Blocked : Exception
 {
-    this(string msg) pure { super(msg); }
+    /// What is wrong, naming the offending fragment.
+    string reason;
+    /// How to proceed: the specific rewrite for this rule. Never empty.
+    string hint;
+
+    this(string reason, string hint) pure
+    in (hint.length, "every block reason needs a rewrite hint")
+    {
+        super(reason ~ ". " ~ hint);
+        this.reason = reason;
+        this.hint = hint;
+    }
+}
+
+/// The rewrite for a loop the guard cannot verify.
+enum string loopHint = "Write the loop out as explicit commands, one per item, chained with `;` "
+    ~ "(the guard checks each one)";
+
+/// The rewrite for a command that is too complex or malformed to inspect.
+enum string simplifyHint = "Split it into simpler commands with literal arguments, one per call";
+
+/// The rewrite for a command a configured deny rule matches.
+enum string denyHint = "A deny rule in the permissions config forbids it; don't rephrase the command to slip past "
+    ~ "the rule";
+
+/// The rewrite for a destructive command: there is none.
+enum string destructiveHint = "There is no safe rewrite: nano-coder never runs this on its own";
+
+/// The rewrite for a value computed at run time. `fragment` is the
+/// offending text: a command substitution gets "run it first", a variable
+/// gets "use the literal value".
+string computedHint(string fragment) pure
+{
+    auto sub = firstSubstitution(fragment);
+    if (sub.length && sub != "...")
+        return format("Run `%s` first in its own call, then pass the literal value", sub);
+    if (fragment.canFind("$(") || fragment.canFind('`'))
+        return format("Run the command inside `%s` first in its own call, then pass the literal value", fragment);
+    return format("Use the literal value instead of `%s`", fragment);
+}
+
+/// The rewrite for `$VAR` (or another expansion) in command position.
+string programHint(string word) pure
+{
+    if (word.canFind("$(") || word.canFind('`')) return computedHint(word);
+    return format("Use the literal path of the program instead of `%s`", word);
+}
+
+/// The rewrite for a redirect whose target is computed or relative.
+string redirectHint(string target) pure
+{
+    return format("Redirect to an absolute literal path under the workspace or `$TMPDIR` instead of `%s`", target);
+}
+
+/// The command inside the first `$(...)` or backtick substitution in
+/// `text`, or null when there is none (or it is unterminated).
+string firstSubstitution(string text) pure
+{
+    foreach (i; 0 .. text.length)
+    {
+        if (text[i] == '`')
+        {
+            auto end = text[i + 1 .. $].indexOf('`');
+            return end < 0 ? null : text[i + 1 .. i + 1 + end];
+        }
+        if (text[i] == '$' && i + 1 < text.length && text[i + 1] == '(')
+        {
+            if (i + 2 < text.length && text[i + 2] == '(') continue; // `$((`: arithmetic, not a command
+            size_t depth = 0;
+            foreach (j; i + 1 .. text.length)
+            {
+                if (text[j] == '(') ++depth;
+                else if (text[j] == ')' && --depth == 0) return text[i + 2 .. j];
+            }
+            return null;
+        }
+    }
+    return null;
+}
+
+/// A block for a loop the guard cannot verify.
+Blocked loopBlocked(string reason) pure
+{
+    return new Blocked(reason, loopHint);
+}
+
+unittest
+{
+    assert(firstSubstitution("x $(cat payload) y") == "cat payload");
+    assert(firstSubstitution("a `id -u` b") == "id -u");
+    assert(firstSubstitution("$(echo $(pwd))") == "echo $(pwd)");
+    assert(firstSubstitution("$((1+2))") is null);
+    assert(firstSubstitution("$HOME") is null);
+    assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
+    assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
+    assert(computedHint("$CMD") == "Use the literal value instead of `$CMD`");
+    assert(programHint("$CMD") == "Use the literal path of the program instead of `$CMD`");
+    assert(redirectHint("$OUT").canFind("absolute literal path") && redirectHint("$OUT").canFind("`$OUT`"));
+}
+
+// Guard: no rule can construct a bare block message (issue #426).
+unittest
+{
+    static assert(!__traits(compiles, new Blocked("bare reason")));
+    auto b = new Blocked("it does x", "Do y");
+    assert(b.msg == "it does x. Do y" && b.reason == "it does x" && b.hint == "Do y");
 }
 
 enum maxExpandDepth = 8;
@@ -259,9 +367,9 @@ Expansion expandAllChecked(const Simple[] parsed)
 
 void parseInner(string script, size_t depth, ref Simple[] out_)
 {
-    if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply");
+    if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
     Simple[] parsed;
-    parsed = parseNested(script, depth).orThrow!(e => new Blocked(e));
+    parsed = parseNested(script, depth).orThrow!(e => new Blocked(e, simplifyHint));
     expandSequence(parsed, depth + 1, out_);
 }
 
@@ -272,7 +380,7 @@ string scriptText(const Word[] words) pure
     auto text = words.map!(w => w.text).join(" ");
     bool opaque = words.any!(w => w.text.canFind("$(...)"))
         || (words.length == 1 && words[0].dynamic && words[0].text.stripLeft.startsWith("$"));
-    if (opaque) throw new Blocked(format("the script `%s` is computed at run time", text));
+    if (opaque) throw new Blocked(format("the script `%s` is computed at run time", text), computedHint(text));
     return text;
 }
 
@@ -288,7 +396,7 @@ void expandSequence(const Simple[] parsed, size_t depth, ref Simple[] out_)
     // path of its own: an unverifiable loop inside it stays a hard block.
     ExpandCtx ctx;
     expandSequenceWith(parsed, depth, out_, false, ctx);
-    if (ctx.unverified.length) throw new Blocked(ctx.unverified[0].reason);
+    if (ctx.unverified.length) throw loopBlocked(ctx.unverified[0].reason);
 }
 
 /// Expand a parsed command sequence, classifying shell loops by effect: once
@@ -416,7 +524,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         {
             checkLoopSideEffects(simple, frame.kind, "closing", ctx.writes);
             if (offset + 1 < simple.words.length)
-                throw new Blocked(format("cannot inspect words after `done` in `%s`; rewrite the loop as explicit commands",
+                throw loopBlocked(format("cannot inspect words after `done` in `%s`",
                     commandText(simple)));
             loops = loops[0 .. $ - 1];
             continue;
@@ -427,7 +535,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         expand(effective, depth, out_);
     }
     if (loops.length)
-        throw new Blocked(format("unterminated `%s` loop cannot be inspected; rewrite the loop as explicit commands",
+        throw loopBlocked(format("unterminated `%s` loop cannot be inspected",
             loops[$ - 1].kind));
 }
 
@@ -843,12 +951,12 @@ void validateLoopHeader(const Simple simple, size_t offset, string kind) pure
 {
     auto bad = format("cannot inspect `%s` loop header `%s`; only `for NAME [in WORDS]` loops are supported "
         ~ "(arithmetic `for ((...))` loops are not)", kind, commandText(simple));
-    if (offset + 1 >= simple.words.length) throw new Blocked(bad);
+    if (offset + 1 >= simple.words.length) throw loopBlocked(bad);
     auto variable = simple.words[offset + 1];
-    if (variable.dynamic || variable.quoted || !isShellIdentifier(variable.text)) throw new Blocked(bad);
+    if (variable.dynamic || variable.quoted || !isShellIdentifier(variable.text)) throw loopBlocked(bad);
     if (dangerousLoopAssignments.canFind(variable.text))
-        throw new Blocked(format("cannot allow `%s` loop: header `%s` binds `%s`, which can change what the loop's "
-            ~ "commands run; rewrite it as explicit commands", kind, commandText(simple), variable.text));
+        throw loopBlocked(format("cannot allow `%s` loop: header `%s` binds `%s`, which can change what the loop's "
+            ~ "commands run", kind, commandText(simple), variable.text));
 }
 
 void checkLoopSideEffects(const Simple cmd, string kind, string phase, ref LoopWrites writes) pure
@@ -862,25 +970,24 @@ void checkLoopSideEffects(const Simple cmd, string kind, string phase, ref LoopW
             writes.targets ~= r.target.text;
             continue;
         }
-        throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
-                ~ "loop free of file-writing redirections or rewrite it as explicit commands", kind, phase, rendered,
+        throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "
+                ~ "loop free of file-writing redirections", kind, phase, rendered,
                 r.op, r.target.text));
     }
     foreach (h; cmd.heredocs)
     {
         if (h.expand && (h.body.canFind("$(") || h.body.canFind('`')))
-            throw new Blocked(format("cannot allow `%s` loop: %s command `%s` uses a command substitution in an "
-                ~ "expanding here-document; move that work out of the loop or rewrite it as explicit commands",
+            throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` uses a command substitution in an "
+                ~ "expanding here-document; move that work out of the loop",
                 kind, phase, rendered));
         if (h.expand && heredocBodyAssigns(h.body))
-            throw new Blocked(format("cannot allow `%s` loop: %s command `%s` assigns a shell variable via an "
-                ~ "expansion in an expanding here-document; move that assignment out of the loop or rewrite it as "
-                ~ "explicit commands", kind, phase, rendered));
+            throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` assigns a shell variable via an "
+                ~ "expansion in an expanding here-document; move that assignment out of the loop", kind, phase, rendered));
     }
     foreach (w; cmd.words.dup ~ cmd.redirects.map!(r => r.target).array)
         if (w.assigns)
-            throw new Blocked(format("cannot allow `%s` loop: %s command `%s` assigns a shell variable via expansion "
-                ~ "`%s`; move that assignment out of the loop or rewrite it as explicit commands", kind, phase,
+            throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` assigns a shell variable via expansion "
+                ~ "`%s`; move that assignment out of the loop", kind, phase,
                 rendered, w.text));
 }
 
@@ -926,7 +1033,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     auto rendered = commandText(cmd);
     string fail(string what) { return format("cannot allow `%s` loop: %s command `%s` %s", kind, phase, rendered, what); }
     auto unknown = fail("is not a known read-only command; keep the loop body to read-only commands like "
-        ~ "`echo`, `grep`, `cat` and `wc`, or rewrite it as explicit commands");
+        ~ "`echo`, `grep`, `cat` and `wc`");
     string assignmentName(string text)
     {
         auto name = text[0 .. (text.indexOf('=') < 0 ? text.length : text.indexOf('='))];
@@ -944,15 +1051,13 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         {
             auto close = text[idLen + 1 .. $].indexOf(']');
             if (close >= 0 && arithmeticAssigns(text[idLen + 1 .. idLen + 1 + close]))
-                throw new Blocked(fail(format("assigns a shell variable through the arithmetic array subscript of `%s`; "
-                    ~ "rewrite it as explicit commands", text)));
+                throw loopBlocked(fail(format("assigns a shell variable through the arithmetic array subscript of `%s`", text)));
         }
     }
     void checkDangerous(string name)
     {
         if (dangerousLoopAssignments.canFind(name))
-            throw new Blocked(fail(format("assigns `%s`, which can change what the loop's commands run; rewrite it as "
-                ~ "explicit commands", name)));
+            throw loopBlocked(fail(format("assigns `%s`, which can change what the loop's commands run", name)));
     }
     size_t i = 0;
     while (i < cmd.words.length && isAssignment(cmd.words[i].text))
@@ -966,18 +1071,18 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     // `$CMD`, a glob (`s?`) or `/tmp/env` is not a known wrapper whatever its
     // basename spells.
     auto first = cmd.words[i];
-    if (first.dynamic) throw new Blocked(fail("runs a command computed at run time; rewrite it as explicit commands"));
-    enum globProgram = "runs a program name the shell expands as a glob at run time; rewrite it as explicit commands";
+    if (first.dynamic) throw loopBlocked(fail("runs a command computed at run time"));
+    enum globProgram = "runs a program name the shell expands as a glob at run time";
     static bool globText(string t) pure
     {
         return t != "[" && t != "[[" && (t.canFind('*') || t.canFind('?') || t.canFind('['));
     }
-    if (globText(first.text)) throw new Blocked(fail(globProgram));
+    if (globText(first.text)) throw loopBlocked(fail(globProgram));
     if (first.text.canFind('/'))
     {
         auto parent = first.text[0 .. first.text.lastIndexOf('/')];
         if (parent != "/bin" && parent != "/usr/bin")
-            throw new Blocked(fail(format("runs path-qualified program `%s`, which cannot be verified as a read-only "
+            throw loopBlocked(fail(format("runs path-qualified program `%s`, which cannot be verified as a read-only "
                 ~ "utility", first.text)));
     }
     auto programIndex = i;
@@ -994,7 +1099,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         if (j < cmd.words.length && (cmd.words[j].text == "-v" || cmd.words[j].text == "-V")) return null;
         if (j < cmd.words.length && cmd.words[j].text == "--") ++j;
         else if (j < cmd.words.length && cmd.words[j].text.startsWith("-") && cmd.words[j].text.length > 1)
-            throw new Blocked(fail("uses unsupported `command` options; rewrite it as explicit commands"));
+            throw loopBlocked(fail("uses unsupported `command` options"));
         programIndex = j;
         break;
     case "export", "local", "declare", "typeset", "readonly":
@@ -1022,7 +1127,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
                 // Every other option is unmodeled (an attached `-S'...'` would
                 // hide a command): reject rather than skip.
                 if (t.startsWith("-") && t.length > 1)
-                    throw new Blocked(fail("uses an `env` option that cannot be inspected; rewrite it as explicit commands"));
+                    throw loopBlocked(fail("uses an `env` option that cannot be inspected"));
             }
             if (isAssignment(t))
             {
@@ -1043,7 +1148,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     case "setsid", "caffeinate", "nohup", "unbuffer", "busybox":
         programIndex = skipOptions(cmd.words, i + 1, "", []);
         break;
-    case "coproc": throw new Blocked(fail("starts a coprocess that cannot be inspected"));
+    case "coproc": throw loopBlocked(fail("starts a coprocess that cannot be inspected"));
     case "ionice": programIndex = skipOptions(cmd.words, i + 1, "cnpt", []); break;
     case "chrt":
         auto j = skipOptions(cmd.words, i + 1, "", []);
@@ -1052,34 +1157,33 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         break;
     default:
     }
-    if (programIndex >= cmd.words.length) throw new Blocked(fail("does not name a command to inspect"));
+    if (programIndex >= cmd.words.length) throw loopBlocked(fail("does not name a command to inspect"));
     // A wrapper only selects how the effective command is found: classify the
     // unwrapped remainder recursively (each step consumes at least one word).
     if (programIndex > i) return checkReadonlyLoopCommand(withWords(cmd, cmd.words[programIndex .. $]), kind, phase, writes);
     auto programWord = cmd.words[programIndex];
     if (programWord.dynamic)
-        throw new Blocked(fail("runs a command computed at run time; rewrite it as explicit commands"));
-    if (globText(programWord.text)) throw new Blocked(fail(globProgram));
+        throw loopBlocked(fail("runs a command computed at run time"));
+    if (globText(programWord.text)) throw loopBlocked(fail(globProgram));
     auto programText = programWord.text;
     auto program = basename(programText);
     if (programText.canFind('/'))
     {
         auto parent = programText[0 .. programText.lastIndexOf('/')];
         if (parent != "/bin" && parent != "/usr/bin")
-            throw new Blocked(fail(format("runs path-qualified program `%s`, which cannot be verified as a read-only "
+            throw loopBlocked(fail(format("runs path-qualified program `%s`, which cannot be verified as a read-only "
                 ~ "utility", programText)));
     }
     if (loopExecCommands.canFind(program) || interpreters.any!(p => program.startsWith(p)))
-        throw new Blocked(fail("runs an interpreter, shell, or other dynamic command; rewrite it as explicit commands"));
+        throw loopBlocked(fail("runs an interpreter, shell, or other dynamic command"));
     if (!readonlyLoopCommands.canFind(program)) return unknown;
     auto args = cmd.words[programIndex + 1 .. $];
     if ((program == "[[" || program == "[" || program == "test") && args.any!(w => arithTestOps.canFind(w.text)))
         foreach (w; args)
             if (arithmeticAssigns(w.text))
-                throw new Blocked(fail(format("runs an arithmetic test whose operand `%s` assigns a shell variable; "
-                    ~ "rewrite it as explicit commands", w.text)));
+                throw loopBlocked(fail(format("runs an arithmetic test whose operand `%s` assigns a shell variable", w.text)));
     enum abbrevValue = "abbreviates a `%s` option that takes a value; GNU resolves the prefix, but its value cannot "
-        ~ "be told from the `--` terminator — spell the option in full or rewrite the loop as explicit commands";
+        ~ "be told from the `--` terminator — spell the option in full";
     switch (program)
     {
     case "sort":
@@ -1087,16 +1191,16 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
             || hasLongOption(args, "--output", sortShortWithValue, sortLongWithValue)
             || hasLongOption(args, "--compress-program", sortShortWithValue, sortLongWithValue)
             || hasAbbreviatedLongOption(args, ["output", "compress-program"], sortShortWithValue, sortLongWithValue))
-            throw new Blocked(fail("uses a `sort` option that writes a file or runs another program"));
-        if (hasAbbreviatedValueOption(args, sortLongWithValue)) throw new Blocked(fail(format(abbrevValue, "sort")));
+            throw loopBlocked(fail("uses a `sort` option that writes a file or runs another program"));
+        if (hasAbbreviatedValueOption(args, sortLongWithValue)) throw loopBlocked(fail(format(abbrevValue, "sort")));
         checkLoopDynamicOptionPosition(args, cmd, kind, phase, program);
         break;
     case "file":
         if (hasShortOption(args, 'C', fileShortWithValue, fileLongWithValue)
             || hasLongOption(args, "--compile", fileShortWithValue, fileLongWithValue)
             || hasAbbreviatedLongOption(args, ["compile"], fileShortWithValue, fileLongWithValue))
-            throw new Blocked(fail("uses a `file` option that writes a compiled magic file"));
-        if (hasAbbreviatedValueOption(args, fileLongWithValue)) throw new Blocked(fail(format(abbrevValue, "file")));
+            throw loopBlocked(fail("uses a `file` option that writes a compiled magic file"));
+        if (hasAbbreviatedValueOption(args, fileLongWithValue)) throw loopBlocked(fail(format(abbrevValue, "file")));
         checkLoopDynamicOptionPosition(args, cmd, kind, phase, program);
         break;
     case "read": checkLoopReadDestinations(args, kind, phase, rendered); break;
@@ -1109,13 +1213,13 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
 void rejectDangerousLoopDestination(const Word name, string kind, string phase, string rendered, string builtin) pure
 {
     if (name.dynamic || name.quoted || name.glob)
-        throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes a shell variable with `%s` whose name "
-            ~ "is computed at run time or produced by filename expansion; rewrite it as explicit commands",
+        throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` writes a shell variable with `%s` whose name "
+            ~ "is computed at run time or produced by filename expansion",
             kind, phase, rendered, builtin));
     auto base = name.text.indexOf('[') >= 0 ? name.text[0 .. name.text.indexOf('[')] : name.text;
     if (dangerousLoopAssignments.canFind(base))
-        throw new Blocked(format("cannot allow `%s` loop: %s command `%s` writes `%s` with `%s`, which can change what "
-            ~ "the loop's commands run; rewrite it as explicit commands", kind, phase, rendered, base, builtin));
+        throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` writes `%s` with `%s`, which can change what "
+            ~ "the loop's commands run", kind, phase, rendered, base, builtin));
 }
 
 private bool readOptionTakesValue(dchar c) pure { return "adinNptu".canFind(c); }
@@ -1123,7 +1227,7 @@ private bool readOptionTakesValue(dchar c) pure { return "adinNptu".canFind(c); 
 void checkLoopReadDestinations(const Word[] args, string kind, string phase, string rendered) pure
 {
     auto uninspectable = format("cannot allow `%s` loop: %s command `%s` uses a `read` option that cannot be "
-        ~ "inspected; rewrite it as explicit commands", kind, phase, rendered);
+        ~ "inspected", kind, phase, rendered);
     size_t i = 0;
     while (i < args.length)
     {
@@ -1131,7 +1235,7 @@ void checkLoopReadDestinations(const Word[] args, string kind, string phase, str
         auto text = arg.text;
         if (text == "--") { ++i; break; }
         if (!(text.startsWith("-") && text.length > 1)) break;
-        if (arg.dynamic || arg.glob) throw new Blocked(uninspectable);
+        if (arg.dynamic || arg.glob) throw loopBlocked(uninspectable);
         import std.conv : to;
         auto letters = text[1 .. $].to!(dchar[]);
         size_t k = 0;
@@ -1149,7 +1253,7 @@ void checkLoopReadDestinations(const Word[] args, string kind, string phase, str
                 else
                 {
                     ++i;
-                    if (i >= args.length) throw new Blocked(uninspectable);
+                    if (i >= args.length) throw loopBlocked(uninspectable);
                     rejectDangerousLoopDestination(args[i], kind, phase, rendered, "read");
                 }
                 k = letters.length;
@@ -1159,12 +1263,12 @@ void checkLoopReadDestinations(const Word[] args, string kind, string phase, str
                 if (k + 1 >= letters.length)
                 {
                     ++i;
-                    if (i >= args.length || args[i].splits) throw new Blocked(uninspectable);
+                    if (i >= args.length || args[i].splits) throw loopBlocked(uninspectable);
                 }
                 k = letters.length;
             }
             else if (letter == 'r' || letter == 's' || letter == 'e') ++k;
-            else throw new Blocked(uninspectable);
+            else throw loopBlocked(uninspectable);
         }
         ++i;
     }
@@ -1183,12 +1287,11 @@ void checkLoopPrintfDestination(const Word[] args, string kind, string phase, st
         if (text == "--") { ++i; break; }
         if (!text.startsWith("-")) break;
         if (arg.dynamic || arg.glob)
-            throw new Blocked(fail("passes a computed or glob argument to `printf` where it could be read as an option; "
-                ~ "rewrite it as explicit commands"));
+            throw loopBlocked(fail("passes a computed or glob argument to `printf` where it could be read as an option"));
         if (text == "-v")
         {
             if (i + 1 >= args.length)
-                throw new Blocked(fail("uses `printf -v` without a destination; rewrite it as explicit commands"));
+                throw loopBlocked(fail("uses `printf -v` without a destination"));
             rejectDangerousLoopDestination(args[i + 1], kind, phase, rendered, "printf");
             i += 2;
             continue;
@@ -1210,14 +1313,12 @@ void checkLoopPrintfDestination(const Word[] args, string kind, string phase, st
     {
         auto fmt = args[i];
         if (fmt.glob)
-            throw new Blocked(fail("runs `printf` with a format produced by filename expansion, which could write shell "
-                ~ "variables; rewrite it as explicit commands"));
+            throw loopBlocked(fail("runs `printf` with a format produced by filename expansion, which could write shell "
+                ~ "variables"));
         if (fmt.dynamic)
-            throw new Blocked(fail("runs `printf` with a format computed at run time, which could write shell variables; "
-                ~ "rewrite it as explicit commands"));
+            throw loopBlocked(fail("runs `printf` with a format computed at run time, which could write shell variables"));
         if (printfFormatWrites(fmt.text))
-            throw new Blocked(fail("uses a `printf` `%n` conversion that writes a shell variable; rewrite it as explicit "
-                ~ "commands"));
+            throw loopBlocked(fail("uses a `printf` `%n` conversion that writes a shell variable"));
     }
 }
 
@@ -1294,20 +1395,20 @@ void checkLoopDynamicOptionPosition(const Word[] args, const Simple cmd, string 
     string short_ = program == "sort" ? sortShortWithValue : program == "file" ? fileShortWithValue : "";
     const string[] long_ = program == "sort" ? sortLongWithValue : program == "file" ? fileLongWithValue : [];
     auto err = format("cannot allow `%s` loop: %s command `%s` passes a computed or glob argument to `%s` where it "
-        ~ "could be read as an option; put `--` before it or rewrite the loop as explicit commands",
+        ~ "could be read as an option; put `--` before it",
         kind, phase, commandText(cmd), program);
-    if (hasAbbreviatedValueOption(args, long_)) throw new Blocked(err);
+    if (hasAbbreviatedValueOption(args, long_)) throw loopBlocked(err);
     size_t i = 0;
     while (i < args.length)
     {
         auto arg = args[i];
         auto text = arg.text;
         if (text == "--") break;
-        if (arg.dynamic || arg.glob) throw new Blocked(err);
+        if (arg.dynamic || arg.glob) throw loopBlocked(err);
         if (!text.startsWith("-") || text == "-") { ++i; continue; }
         if (consumesNext(text, short_, long_))
         {
-            if (i + 1 < args.length && args[i + 1].splits) throw new Blocked(err);
+            if (i + 1 < args.length && args[i + 1].splits) throw loopBlocked(err);
             i += 2;
         }
         else ++i;
@@ -1515,7 +1616,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
             push(i);
             return;
         case "for", "select":
-            throw new Blocked(format("cannot analyze `%s` loop variables safely; rewrite the loop as explicit commands", text));
+            throw loopBlocked(format("cannot analyze `%s` loop variables safely", text));
         case "function": i += 2; break;
         case "time": i = skipOptions(words, i + 1, "", []); break;
         case "command":
@@ -1591,8 +1692,8 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
             auto reason = containerEscape(words, i + 1);
             if (reason !is null)
                 throw new Blocked(format("container invocation escapes the sandbox via %s: the container runtime performs "
-                    ~ "this write as a separate, unsandboxed process — remove host bind mounts, privileged/host-namespace, "
-                    ~ "device and capability options", reason));
+                    ~ "this write as a separate, unsandboxed process", reason),
+                    "Remove the host bind mounts and the privileged, host-namespace, device and capability options");
             if (depth >= maxExpandDepth) return;
             size_t start;
             if (containerCommandStart(words, i + 1, start)) expand(bare(words[start .. $]), depth + 1, out_);
@@ -1673,7 +1774,7 @@ void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_
         bool fromFile = simple.redirects.any!(r => r.op == "<" || r.op == "0<");
         if (fromFile || !inspectedStdin)
             throw new Blocked(format("`%s` reads its script from standard input (a pipe or file redirect) that cannot be "
-                ~ "inspected; pass the script via `-c` or a here-document so it can be checked", words[at].text));
+                ~ "inspected", words[at].text), "Pass the script via `-c` or a here-document so it can be checked");
     }
 }
 

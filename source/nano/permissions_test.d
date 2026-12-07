@@ -2308,3 +2308,50 @@ unittest // a loop's redirect target is confined after every symlink is followed
     assert(Policy.init.checkIn("bash", cmdArgs("for f in a; do echo x > /usr/x; done"), joinPath(root, "etc"))
         .canFind("outside"));
 }
+
+// Issue #426: every block names the offending fragment and gives the concrete
+// rewrite for its rule, and keeps the "don't circumvent, ask the user" advice.
+unittest
+{
+    // `$(cmd)` used as an argument: run it first, pass the literal value.
+    auto sub = blocked(`bash -c "$(cat payload)"`);
+    assert(sub.canFind("`$(cat payload)`") && sub.canFind("Run `cat payload` first in its own call, then pass the "
+        ~ "literal value"), sub);
+}
+
+unittest
+{
+    // `$VAR` in command position: use the literal path.
+    auto prog = blocked(`"$CMD" -rf x`);
+    assert(prog.canFind("`$CMD` runs a command computed at run time")
+        && prog.canFind("Use the literal path of the program instead of `$CMD`"), prog);
+}
+
+unittest
+{
+    // A loop with a non-read-only body: write explicit commands chained with `;`.
+    auto v = Policy.init.verdictIn("bash", cmdArgs(`while read -r f; do rm "$f"; done < list`), "/work/project");
+    auto reason = v.match!((PermAsk a) => a.reason, (PermDeny d) => "DENY " ~ d.message, _ => "ALLOW");
+    assert(reason.canFind("`rm $f`") && reason.canFind("chained with `;` (the guard checks each one)"), reason);
+    auto hard = blocked(`for f in a b; do echo x > "$f"; done`);
+    assert(hard.canFind("`echo x`") && hard.canFind("chained with `;`"), hard);
+}
+
+unittest
+{
+    // A redirect to a computed or relative path: an absolute literal path.
+    auto computed = blocked(`echo x > "$OUT"`);
+    assert(computed.canFind("`$OUT`") && computed.canFind("Redirect to an absolute literal path under the workspace "
+        ~ "or `$TMPDIR`"), computed);
+    auto sub = blocked("echo x > `mktemp`");
+    assert(sub.canFind("`$(mktemp)`") && sub.canFind("Redirect to an absolute literal path"), sub);
+    auto relative = blocked(`cd "$D" && echo x > out`);
+    assert(relative.canFind("`out`") && relative.canFind("Redirect to an absolute literal path"), relative);
+}
+
+unittest
+{
+    // The full message keeps the "do not circumvent, ask the user" advice after the hint.
+    auto m = blockedMessage(blocked(`"$CMD" x`));
+    assert(m.canFind("instead of `$CMD`. Do not try to get around this") && m.canFind("stop and tell the user"), m);
+}

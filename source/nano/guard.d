@@ -51,7 +51,7 @@ void deviceWriteAt(string target, string cwd)
     auto path = resolveTarget(target, cwd);
     bool dev = path.startsWith("/dev/") && !safeDevices.canFind(path) && !path.startsWith("/dev/fd/")
         && !path.startsWith("/dev/shm/") && !path.startsWith("/dev/pts/");
-    if (dev) throw new Blocked(format("it writes directly to the device %s", target));
+    if (dev) throw new Blocked(format("it writes directly to the device %s", target), destructiveHint);
 }
 
 /// Split arguments into flags and operands (everything after `--` is an operand).
@@ -118,7 +118,7 @@ struct Guard
 
     void check(string raw, const Simple[] commands)
     {
-        if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb");
+        if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb", destructiveHint);
         bool scanSql = false;
         foreach (cmd; commands)
         {
@@ -130,15 +130,15 @@ struct Guard
             {
                 bool known;
                 auto resolved = substitute(first.text, known).strip;
-                if (!known) throw new Blocked(format("`%s` runs a command computed at run time", first.text));
+                if (!known) throw new Blocked(format("`%s` runs a command computed at run time", first.text), programHint(first.text));
                 if (resolved != first.text)
                 {
-                    if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply to inspect");
+                    if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply to inspect", simplifyHint);
                     auto line = resolved;
                     foreach (w; cmd.words[1 .. $]) line ~= " " ~ w.text;
                     Simple[] reparsed;
                     try reparsed = expandAll(parse(line).orThrow!(m => new Exception(m)));
-                    catch (Exception e) throw new Blocked(format("could not inspect `%s` (%s)", line, e.msg));
+                    catch (Exception e) throw new Blocked(format("could not inspect `%s` (%s)", line, e.msg), simplifyHint);
                     ++depth;
                     scope (exit) --depth;
                     check(line, reparsed);
@@ -167,7 +167,7 @@ struct Guard
         if (scanSql)
         {
             auto m = matchFirst(raw, destructiveSql());
-            if (!m.empty) throw new Blocked(format("it runs destructive database statements (`%s`)", m.hit.strip));
+            if (!m.empty) throw new Blocked(format("it runs destructive database statements (`%s`)", m.hit.strip), destructiveHint);
         }
     }
 
@@ -215,7 +215,7 @@ struct Guard
             splitFlags(args, flags, targets);
             bool recursive = flags.any!(f => f == "--recursive" || (!f.startsWith("--") && (f.canFind('r') || f.canFind('R'))));
             if (flags.canFind("--no-preserve-root"))
-                throw new Blocked("`rm --no-preserve-root` can delete the whole filesystem");
+                throw new Blocked("`rm --no-preserve-root` can delete the whole filesystem", destructiveHint);
             if (recursive) foreach (t; targets) protect(t, true, "rm -r");
             break;
         case "mv":
@@ -257,36 +257,36 @@ struct Guard
             foreach (t; targets) deviceWrite(t.text);
             break;
         case "mke2fs", "mkswap", "wipefs", "fdisk", "sfdisk", "gdisk", "sgdisk", "cfdisk", "parted":
-            throw new Blocked(format("`%s` rewrites disk partitions or filesystems", program));
+            throw new Blocked(format("`%s` rewrites disk partitions or filesystems", program), destructiveHint);
         case "diskutil":
             bool destructive = args.any!((a) {
                 auto t = a.text.toLower;
                 return t.startsWith("erase") || ["zerodisk", "randomdisk", "secureerase", "partitiondisk", "reformat",
                     "deletevolume", "deletecontainer", "splitpartition", "mergepartitions"].canFind(t);
             });
-            if (destructive) throw new Blocked("`diskutil` would erase or repartition a disk");
+            if (destructive) throw new Blocked("`diskutil` would erase or repartition a disk", destructiveHint);
             break;
         case "shutdown", "reboot", "halt", "poweroff":
-            throw new Blocked(format("`%s` stops the machine", program));
+            throw new Blocked(format("`%s` stops the machine", program), destructiveHint);
         case "dropdb", "dropuser":
-            throw new Blocked(format("`%s` deletes a database or role", program));
+            throw new Blocked(format("`%s` deletes a database or role", program), destructiveHint);
         case "git":
             git(args);
             break;
         default:
             if (program.startsWith("mkfs") || program.startsWith("newfs"))
-                throw new Blocked(format("`%s` formats a disk", program));
-            if (program == "mysqladmin" && has("drop")) throw new Blocked("`mysqladmin drop` deletes a database");
+                throw new Blocked(format("`%s` formats a disk", program), destructiveHint);
+            if (program == "mysqladmin" && has("drop")) throw new Blocked("`mysqladmin drop` deletes a database", destructiveHint);
             if ((program == "terraform" || program == "tofu") && (has("destroy") || (has("apply") && has("-destroy"))))
-                throw new Blocked("it destroys infrastructure");
-            if (program == "pulumi" && has("destroy")) throw new Blocked("it destroys infrastructure");
+                throw new Blocked("it destroys infrastructure", destructiveHint);
+            if (program == "pulumi" && has("destroy")) throw new Blocked("it destroys infrastructure", destructiveHint);
             if ((program == "kubectl" || program == "oc") && has("delete")
                 && (anyWord(["namespace", "namespaces", "ns", "--all", "--all-namespaces", "-A"])
                     || args.any!(a => a.text.startsWith("ns/") || a.text.startsWith("namespace/")
                         || a.text.startsWith("namespaces/"))))
-                throw new Blocked("it deletes Kubernetes namespaces or every resource of a kind");
+                throw new Blocked("it deletes Kubernetes namespaces or every resource of a kind", destructiveHint);
             if (program == "aws" && has("s3") && (has("rb") || (has("rm") && has("--recursive"))))
-                throw new Blocked("it deletes S3 buckets or their contents");
+                throw new Blocked("it deletes S3 buckets or their contents", destructiveHint);
             string[] words = [program];
             foreach (a; args) words ~= a.text;
             bool contains(string w) { return words.canFind(w); }
@@ -297,7 +297,7 @@ struct Guard
             bool rails = ["rails", "rake", "bundle", "npm", "pnpm", "yarn", "bun"].canFind(program)
                 && (contains("db:drop") || contains("db:reset") || contains("db:purge"));
             bool django = words.any!(w => basename(w) == "manage.py") && (contains("flush") || contains("reset_db"));
-            if (prisma || rails || django) throw new Blocked("it drops or resets a database");
+            if (prisma || rails || django) throw new Blocked("it drops or resets a database", destructiveHint);
         }
     }
 
@@ -337,8 +337,8 @@ struct Guard
             {
                 Resolved r;
                 if (resolve(st, r) == Res.err)
-                    throw new Blocked(format("`find -delete` start path `%s` expands a loop variable whose value cannot be "
-                        ~ "determined; rewrite it as explicit commands", st.text));
+                    throw loopBlocked(format("`find -delete` start path `%s` expands a loop variable whose value cannot be "
+                        ~ "determined", st.text));
             }
             foreach (st; kept)
             {
@@ -347,7 +347,7 @@ struct Guard
                 {
                     auto what = catastrophicRoot(r.path);
                     if (what !is null)
-                        throw new Blocked(format("`find -delete` under %s (%s) can remove protected files", what, r.path));
+                        throw new Blocked(format("`find -delete` under %s (%s) can remove protected files", what, r.path), destructiveHint);
                 }
             }
             if (findPredicateReachesGit(args))
@@ -356,7 +356,7 @@ struct Guard
                     Resolved r;
                     if (resolve(st, r) == Res.some && containsGitDir(r.path))
                         throw new Blocked(format("`find -delete` under %s can recurse into a git repository's .git directory",
-                            r.path));
+                            r.path), destructiveHint);
                 }
         }
         else
@@ -365,16 +365,16 @@ struct Guard
 
     void deviceWrite(string target)
     {
-        if (target.canFind('`')) throw new Blocked("it redirects to a target computed at run time");
+        if (target.canFind('`')) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
         bool known = true;
         auto t = target.canFind('$') ? substitute(target, known) : target;
-        if (!known) throw new Blocked("it redirects to a target computed at run time");
+        if (!known) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
         string b;
         if (expandTilde(t).isAbsolute) b = cwd;
         else
         {
             if (base is null)
-                throw new Blocked("it redirects relative to a directory nano-coder can't determine; use an absolute path");
+                throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
             b = base;
         }
         deviceWriteAt(t, b);
@@ -389,16 +389,15 @@ struct Guard
         case Res.none: return;
         case Res.err:
             if (word.dynamic && referencesVars(word.text, loopBound))
-                throw new Blocked(format("cannot allow a loop: `%s %s` depends on a loop variable whose value nano-coder "
-                    ~ "cannot determine after the loop (the shell leaves it holding the last iterated value); rewrite it "
-                    ~ "as explicit commands",
+                throw loopBlocked(format("cannot allow a loop: `%s %s` depends on a loop variable whose value nano-coder "
+                    ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
-            throw new Blocked(format("`%s %s` runs after a `cd` to a directory nano-coder can't determine; use an "
-                ~ "absolute path", action, word.text));
+            throw new Blocked(format("`%s %s` runs after a `cd` to a directory nano-coder can't determine", action,
+                word.text), "Use an absolute path instead of one relative to the `cd`");
         case Res.some:
             auto what = danger(r.path, protectCwd);
             if (what !is null)
-                throw new Blocked(format("`%s %s` would affect %s (%s%s)", action, word.text, what, r.path, r.glob ? "/*" : ""));
+                throw new Blocked(format("`%s %s` would affect %s (%s%s)", action, word.text, what, r.path, r.glob ? "/*" : ""), destructiveHint);
         }
     }
 
@@ -606,7 +605,7 @@ struct Guard
         while (j < args.length)
         {
             auto t = args[j].text;
-            if (t == "--mirror") throw new Blocked("`git push --mirror` overwrites every ref on the remote");
+            if (t == "--mirror") throw new Blocked("`git push --mirror` overwrites every ref on the remote", destructiveHint);
             else if (t == "--force" || t == "--force-if-includes") force = true;
             else if (t == "--delete") delete_ = true;
             else if (t == "--all" || t == "--branches") all_ = true;
@@ -650,14 +649,15 @@ struct Guard
         {
             auto cur = currentBranch(dir);
             if (cur is null)
-                throw new Blocked("it force-pushes without naming a branch, and the current branch is unknown");
+                throw new Blocked("it force-pushes without naming a branch, and the current branch is unknown",
+                    "Name the branch explicitly, e.g. `git push --force-with-lease origin my-branch`");
             targets ~= Target(cur, false, false);
         }
         foreach (t; targets)
         {
             if (!protectedBranches.canFind(t.dst)) continue;
-            if (delete_ || t.emptySrc) throw new Blocked(format("it deletes the protected branch `%s` on the remote", t.dst));
-            if (force || t.plus) throw new Blocked(format("it force-pushes the protected branch `%s`", t.dst));
+            if (delete_ || t.emptySrc) throw new Blocked(format("it deletes the protected branch `%s` on the remote", t.dst), destructiveHint);
+            if (force || t.plus) throw new Blocked(format("it force-pushes the protected branch `%s`", t.dst), destructiveHint);
         }
     }
 }

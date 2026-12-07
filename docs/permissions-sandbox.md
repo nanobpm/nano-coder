@@ -49,6 +49,18 @@ or brace pattern, or a command substitution. The line is also blocked if it cont
 `cd`/`pushd`/`popd`, a subshell or any `$(...)` or backtick substitution, and so is a loop with a write redirect inside a
 nested script (`bash -c '...'`).
 
+**Every block message says how to proceed.** It names the offending fragment and gives the
+rewrite for its rule, then asks the model not to work around the block and to ask you instead:
+
+| Blocked because | The message suggests |
+|---|---|
+| `$(cmd)` used where its value can't be checked | run `cmd` first in its own call, then pass the literal value |
+| `$VAR` in command position | use the literal path of the program |
+| a loop the guard can't verify | write the loop out as explicit commands chained with `;` |
+| a redirect to a computed or relative path | redirect to an absolute literal path under the workspace or `$TMPDIR` |
+| a deny rule | nothing to rewrite: the rule forbids it |
+| a destructive command (`mkfs`, `rm -rf /`, ...) | nothing to rewrite: nano-coder never runs it on its own |
+
 **Without the sandbox, write confinement is best effort.** The loop rule above checks the
 redirect target, not what the other commands on the line resolve to. Two gaps remain when the
 sandbox is off:
