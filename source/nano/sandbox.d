@@ -116,6 +116,20 @@ string unavailableReason(bool network)
         return "sandbox unavailable on this platform";
 }
 
+/// Linux: why sandboxed commands can't get a private, writable `/dev/shm`
+/// here (user namespaces restricted), or null when they can or the platform
+/// needs none (macOS allows POSIX semaphores and shared memory already).
+string shmNote()
+{
+    version (linux)
+    {
+        import nano.landlock : shmProbe;
+        return shmProbe();
+    }
+    else
+        return null;
+}
+
 /// Why a probe of the sandbox launcher failed, or null when it succeeded:
 /// a non-zero exit, with the launcher's first output line for the reason.
 string probeFailure(int status, string output) pure
@@ -737,6 +751,9 @@ struct ReadPlan
 immutable string[] deviceNodes = ["/dev/null", "/dev/zero", "/dev/tty", "/dev/stdout", "/dev/stderr",
     "/dev/ptmx", "/dev/dtracehelper"];
 
+/// The default byte cap of a command's private `/dev/shm` (1 GiB).
+enum ulong defaultShmSize = 1UL << 30;
+
 /// Device directories granted as a subtree. Only `/dev/fd`: its entries are the
 /// process's own open descriptors. `/dev/pts` and `/dev/shm` are host-shared and
 /// deliberately excluded; grant them through `writable` if really needed.
@@ -760,12 +777,19 @@ struct SandboxConfig
     string[] denyRead;
     /// Extra readable paths in `read_confine = "workspace"` (`readable`).
     string[] readable;
+    /// Linux: the byte cap of each command's private `/dev/shm` tmpfs
+    /// (`shm_size`; issue #437).
+    ulong shmSize = defaultShmSize;
+    /// Linux: whether the startup probe (`nano.landlock.shmProbe`) found a
+    /// private `/dev/shm` possible; set by the caller, never from config.
+    bool privateShm;
 
     /// A copy with its own arrays (hooks keep one for the session).
     SandboxConfig dup() const pure
     {
         SandboxConfig c = { mode: mode, writable: writable.dup, network: network, toolCaches: toolCaches,
-            modeSet: modeSet, readConfine: readConfine, denyRead: denyRead.dup, readable: readable.dup };
+            modeSet: modeSet, readConfine: readConfine, denyRead: denyRead.dup, readable: readable.dup, shmSize: shmSize,
+            privateShm: privateShm };
         return c;
     }
 
@@ -781,6 +805,12 @@ struct SandboxConfig
         if (auto x = "read_confine" in v) c.readConfine = parseReadConfine(x.str);
         if (auto x = "deny_read" in v) foreach (w; x.arrayNoRef) c.denyRead ~= w.str;
         if (auto x = "readable" in v) foreach (w; x.arrayNoRef) c.readable ~= w.str;
+        if (auto x = "shm_size" in v)
+        {
+            if (x.type != JSONType.integer || x.integer <= 0)
+                throw new Exception("sandbox.shm_size must be a positive number of bytes");
+            c.shmSize = x.integer;
+        }
         return c;
     }
 
@@ -1101,7 +1131,7 @@ struct SandboxConfig
             auto writes = plan.confine == ReadConfine.off ? roots
                 : landlockWriteRoots(roots, plan.denied, (string d) => listDir(d),
                     (string d) => isDir(d), (string d) => isSymlink(d));
-            return argv(network, writes, plan.confine != ReadConfine.off, reads, shell, script);
+            return argv(network, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, shell, script);
         }
         else
             throw new Exception("sandbox unavailable on this platform");
@@ -1742,6 +1772,81 @@ unittest // device directories only in workspace mode, never /dev/shm or /dev/pt
     if (exists("/dev/fd")) assert(wr.canFind(canonicalize("/dev/fd")), wr.join(" "));
     assert(!wr.canFind("/dev/shm") && !wr.canFind("/dev/pts"));
     assert(!w.allowsWrite("/dev/shm/x", ws));
+}
+
+/// Whether `python3` is on PATH (the multiprocessing tests need it).
+version (unittest) bool hasPython3()
+{
+    import std.process : execute;
+    return execute(["/bin/sh", "-c", "command -v python3"]).status == 0;
+}
+
+unittest // issue #437: POSIX semaphores work in the sandbox; /dev/shm stays private
+{
+    import std.file : exists, getcwd;
+    import nano.safeio : stdErr;
+    if (skipUnderTempRoot("sandbox shm test") || skipInsideOsSandbox("sandbox shm test")) return;
+    version (OSX) {} else version (linux)
+    {
+        import nano.landlock : check;
+        if (check(true) !is null) return; // no usable Landlock: command() fails closed anyway
+    }
+    else return;
+    auto why = shmNote();
+    // The fallback: no private /dev/shm, which stays denied (never unsandboxed).
+    version (linux)
+    {
+        import nano.landlock : shmUnavailable;
+        assert(why is null || why.startsWith(shmUnavailable), why);
+        auto ws = outsideDir();
+        scope (exit) rmTree(ws);
+        SandboxConfig fb = { mode: SandboxMode.workspace, toolCaches: false };
+        bool ok;
+        string text;
+        if (!run(fb, ws, "echo x > /dev/shm/nano-fallback-$$", ok, text)) return;
+        assert(!ok, "fallback sandbox wrote /dev/shm: " ~ text);
+    }
+    if (why !is null)
+    {
+        stdErr.writefln("note: skipped private /dev/shm assertions: %s", why);
+        return;
+    }
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, privateShm: true };
+    bool ok;
+    string text;
+    if (hasPython3())
+    {
+        if (!run(c, ws, "python3 -c 'import multiprocessing as m; m.Lock()'", ok, text)) return;
+        assert(ok, "multiprocessing.Lock failed in the sandbox: " ~ text);
+    }
+    version (linux)
+    {
+        import std.process : thisProcessID;
+        auto name = format("/dev/shm/nano-437-%s", thisProcessID);
+        if (!run(c, ws, "echo x > " ~ name ~ " && test -f " ~ name, ok, text)) return;
+        assert(ok, "private /dev/shm not writable: " ~ text);
+        assert(!exists(name), "a sandboxed /dev/shm write reached the host");
+        // Gone with the command: a second command sees a fresh tmpfs.
+        if (!run(c, ws, "test ! -e " ~ name, ok, text)) return;
+        assert(ok, "private /dev/shm outlived its command: " ~ text);
+        // Writes elsewhere outside the workspace stay denied.
+        auto other = outsideDir();
+        scope (exit) rmTree(other);
+        if (!run(c, ws, "echo x > " ~ other ~ "/f", ok, text)) return;
+        assert(!ok && !exists(other ~ "/f"), "wrote outside the workspace: " ~ text);
+    }
+}
+
+unittest // issue #437: shm_size parses as a positive byte count and survives dup
+{
+    import std.exception : collectExceptionMsg;
+    assert(SandboxConfig.fromJSON(parseJSON(`{}`)).shmSize == defaultShmSize);
+    auto c = SandboxConfig.fromJSON(parseJSON(`{"shm_size": 4096}`));
+    assert(c.shmSize == 4096 && c.dup.shmSize == 4096);
+    assert(collectExceptionMsg(SandboxConfig.fromJSON(parseJSON(`{"shm_size": 0}`))).length);
+    assert(collectExceptionMsg(SandboxConfig.fromJSON(parseJSON(`{"shm_size": "1G"}`))).length);
 }
 
 // rust: sandbox.rs::external_git_dir_is_not_granted

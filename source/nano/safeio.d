@@ -525,6 +525,59 @@ else version (OSX)
     private extern (C) int getpeereid(socket_t, uid_t*, gid_t*) nothrow @nogc @system;
 }
 
+version (linux)
+{
+    private extern (C) int unshare(int flags) nothrow @nogc @system;
+    private extern (C) int mount(const(char)* src, const(char)* target, const(char)* fs, ulong flags, const(void)* data) nothrow @nogc @system;
+}
+
+/// Linux: move this process into a new user and mount namespace (its uid and
+/// gid mapped to themselves, so file ownership is unchanged) and mount a fresh
+/// tmpfs of at most `bytes` on `/dev/shm`, giving it and its children a
+/// private `/dev/shm` (issue #437). Returns "step: error" on failure, or null.
+/// Call it single-threaded (a threaded process can't enter a user namespace).
+/// `@trusted`: unshare/mount take string literals or NUL-terminated copies
+/// that outlive the call, and write(2) gets a D slice's own pointer and length.
+string enterPrivateShm(ulong bytes) @trusted
+{
+    version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_WRONLY;
+        import core.sys.posix.unistd : getuid, getgid, write, close;
+        import std.format : format;
+        import std.string : toStringz;
+        enum int cloneNewns = 0x00020000, cloneNewuser = 0x10000000;
+        enum ulong msNosuid = 2, msNodev = 4, msRec = 16384, msPrivate = 1 << 18;
+        string lastErrno()
+        {
+            import core.stdc.errno : errno;
+            import core.stdc.string : strerror;
+            import std.string : fromStringz;
+            return strerror(errno).fromStringz.idup;
+        }
+        string writeProc(string path, string text)
+        {
+            auto fd = open(path.toStringz, O_WRONLY);
+            if (fd < 0) return format("open %s: %s", path, lastErrno());
+            scope (exit) close(fd);
+            auto n = write(fd, text.ptr, text.length);
+            if (n < 0 || n != text.length) return format("write %s: %s", path, lastErrno());
+            return null;
+        }
+        auto uid = getuid(), gid = getgid();
+        if (unshare(cloneNewuser | cloneNewns) != 0) return "unshare: " ~ lastErrno();
+        if (auto e = writeProc("/proc/self/setgroups", "deny")) return e;
+        if (auto e = writeProc("/proc/self/uid_map", format("%s %s 1\n", uid, uid))) return e;
+        if (auto e = writeProc("/proc/self/gid_map", format("%s %s 1\n", gid, gid))) return e;
+        if (mount(null, "/", null, msRec | msPrivate, null) != 0) return "mount: make / private: " ~ lastErrno();
+        if (mount("tmpfs", "/dev/shm", "tmpfs", msNosuid | msNodev, format("mode=1777,size=%s", bytes).toStringz) != 0)
+            return "mount: tmpfs on /dev/shm: " ~ lastErrno();
+        return null;
+    }
+    else
+        return "unsupported on this platform";
+}
+
 /// How a non-blocking lock attempt ended.
 enum LockResult { acquired, contended, unsupported }
 
