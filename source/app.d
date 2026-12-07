@@ -46,7 +46,7 @@ import core.time : MonoTime, seconds;
 import std.sumtype : match;
 import nano.trajectory : terminalSafe;
 import nano.question : QuestionBroker, Question, Answer, Answered, Away, Dismissed, questionDefinition = definition;
-import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
+import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, tweetLimit, tweetCommand, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
 import nano.frameui : FrameUi;
 import nano.settings_dialog : SettingsUi, SettingsHost, runSettings, pickModel, onVerbosity;
 import nano.commands : helpText, isCommand, unescapePrompt;
@@ -5501,6 +5501,7 @@ int runMain(string[] args)
         }
         startProgramStatus(cfg.programStatus, (string b) { if (auto f = gFrame) f.report(b); });
         editor = some(makeEditor(console.link, agent.control.nonNull));
+        if (cfg.tweetMode) editor.ifSome((LineEditor e) { e.charLimit = tweetLimit; });
         seedInputHistory(editor);
         questions.interactive = true;
         refreshStatus();
@@ -6119,6 +6120,20 @@ int runMain(string[] args)
                     if (imported!"std.algorithm.searching".canFind(said, "; saved to ")) runtimeDefaults.subagents = cfg.subagents;
                     if (showLog.length) showSubagentLog(arg.strip["show".length .. $].strip, showLog, console);
                     else writeln(escapeMarks(sanitizeBlock(said)));
+                    continue;
+                }
+                case "/tweet":
+                {
+                    bool has;
+                    editor.ifSome((LineEditor e) {
+                        has = true;
+                        auto r = tweetCommand(arg, e.charLimit != 0);
+                        if (!r.isOk) { writeln(r.unwrapErr("checked")); return; }
+                        e.charLimit = r.unwrap("checked") ? tweetLimit : 0;
+                        writeln(e.charLimit ? "Tweet mode on: messages you type are held to 140 characters (slash commands are exempt)"
+                            : "Tweet mode off");
+                    });
+                    if (!has) writeln("Tweet mode limits what you type at the interactive prompt; there is none here");
                     continue;
                 }
                 case "/name":

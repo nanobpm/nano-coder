@@ -123,6 +123,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `session_retention_days` | integer | `0` | Delete logs untouched this long (0 = keep; named sessions are kept) |
 | `session_titles` | boolean | `false` | Ask the model for a few-word title per session (`--resume` picker) |
 | `title_model` | string |  | Model for titles (default: the session's model) |
+| `tweet_mode` | boolean | `false` | Start with tweet mode on: messages you type are held to 140 characters (`/tweet` toggles it) |
 | `cross_session_history` | boolean | `true` | sessions_list and a session argument on the history tools: read other sessions' logs |
 | `session_messages` | boolean | `false` | Listen for messages from other sessions and offer session_send |
 | `session_messages_confirm` | boolean | `true` | Ask before an incoming session message is queued or run |

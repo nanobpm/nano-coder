@@ -98,6 +98,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 | `/messages` | `[on\|off\|confirm on\|off] [--save]` | Show or switch inter-session messages (session_send) and confirmation |
 | `/model` | `[provider/model]` | Show the model and pick a new one (or switch directly) |
 | `/mode` | `[normal\|plan\|auto]` | Show or set the agent mode (Shift+Tab cycles) |
+| `/tweet` | `[on\|off]` | Toggle tweet mode (or set on\|off): messages you type are held to 140 characters |
 | `/thinking` | `[level\|default\|off\|reset]` | Show or set the thinking level for this session |
 | `/providers` |  | List configured providers |
 | `/session` |  | Show the session ID, handle and log path |
