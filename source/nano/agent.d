@@ -3,6 +3,7 @@
 module nano.agent;
 
 @safe:
+import nano.heapreclaim : HeapReclaim;
 import nano.safeio : jsonText, jsonPretty;
 import nano.clock : monoNow, since, sleepFor, stdTimeNow, wallNow;
 import core.time : MonoTime;
@@ -698,9 +699,12 @@ class Agent
             });
             throw e;
         }
+        // The turn's garbage is dead now: a quiet point to hand freed
+        // pools back to the OS (throttled; see nano.heapreclaim).
+        auto heap = heapReclaim.atQuietPoint(turnSerial);
         log.ifSome((SessionLog l) {
             l.turnEnd(inputId, response, lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
-                turnHistoryCalls);
+                turnHistoryCalls, heap);
             indexTurn(l, from);
         });
         hasPending = false;
@@ -4861,6 +4865,8 @@ class Agent
     bool settingsTools = true;
     /// Turns started in this process, for the settings cooldown.
     private size_t turnSerial;
+    /// Gives freed GC heap back to the OS when a turn ends (issue #431).
+    private HeapReclaim heapReclaim;
     /// The turn each setting was last changed by the agent.
     private size_t[string] settingChangedAt;
     /// A `compact_now` waiting for the next request boundary.

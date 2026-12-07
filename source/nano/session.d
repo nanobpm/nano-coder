@@ -4,6 +4,7 @@ module nano.session;
 
 @safe:
 
+import nano.heapreclaim : HeapStats;
 import std.conv : to;
 import nano.summary_dag : SummaryNode, unescapeJsonKey;
 import nano.option : unwrap;
@@ -1373,10 +1374,13 @@ class SessionLog
 
     /// The turn for `inputId` finished. `stopReason` is omitted for `end_turn`.
     /// `historyCalls`: history_search / history_read calls in the turn.
+    /// `heap`: the GC heap after the turn-end reclaim, logged as `gc`
+    /// (`used`/`free` bytes) so a large process shows live data vs held pools.
     void turnEnd(string inputId, string response, string stopReason, JSONValue outcome = JSONValue.init,
-        uint historyCalls = 0)
+        uint historyCalls = 0, HeapStats heap = HeapStats.init)
     {
         JSONValue d = ["input_id": inputId, "response": response];
+        if (heap.total) d["gc"] = ["used": JSONValue(heap.used), "free": JSONValue(heap.free)];
         if (outcome.type == JSONType.object) d["outcome"] = outcome;
         if (historyCalls) d["history_calls"] = historyCalls;
         d["recorded_at"] = nowStamp();

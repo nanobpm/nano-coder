@@ -20,6 +20,10 @@ Record times and each message's `timestamp` are RFC 3339 with the local UTC offs
 
 - Truncated tool output is kept whole in `<session_dir>/<id>.spill/`, so the paths in the
   log stay valid after the process exits (temporary directory when sessions are not persisted).
+- When a turn ends, nano-coder runs a garbage collection and returns free memory to the
+  OS (at most once per turn and every 30 s, and only after the heap grew by 4 MB), so a
+  long-running session shrinks back after a busy moment. The `turn_end` record's `gc`
+  field holds the heap's `used` (live) and `free` (held, unused) bytes after that point.
 - An unsupported format version is an explicit error on resume.
 - Only records ending in a newline count as committed. A half-written last line from a
   crash is discarded and truncated before the next write.
