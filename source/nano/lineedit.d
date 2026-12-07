@@ -985,12 +985,18 @@ final class LineEditor
                     if (digit && key.text[0] != '0' && key.text[0] - '1' < labels.length) at = key.text[0] - '1';
                     break;
                 case K.backspace:
-                    if (onType && text.length) text = text[0 .. $ - 1];
+                    if (!onType || !text.length) break;
+                    // Remove a base character with any combining marks after it as one,
+                    // as `EditState.backspace` does.
+                    size_t cut = text.length - 1;
+                    while (cut > 0 && charWidth(text[cut]) == 0) --cut;
+                    text = text[0 .. cut];
                     break;
                 case K.eraseWord:
                     if (!onType) break;
-                    while (text.length && text[$ - 1] == ' ') text = text[0 .. $ - 1];
-                    while (text.length && text[$ - 1] != ' ') text = text[0 .. $ - 1];
+                    // Pasted newlines and tabs separate words too, as in `EditState.eraseWord`.
+                    while (text.length && isWhite(text[$ - 1])) text = text[0 .. $ - 1];
+                    while (text.length && !isWhite(text[$ - 1])) text = text[0 .. $ - 1];
                     break;
                 case K.clearLine:
                     if (onType) text = null;
@@ -1365,6 +1371,12 @@ unittest // select: a free-text row is typed in place
     assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "one three", typed);
     e = editor("junk\x15ok\r", screen);
     assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "ok", typed);
+    // Backspace removes a base character with its combining marks.
+    e = editor("xe\xcc\x81\x7f\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "x", typed);
+    // Ctrl-W stops at a pasted newline.
+    e = editor("\x1b[200~one\ntwo\x1b[201~\x17\r", screen);
+    assert(e.select("Q", labels, 0, null, null, 2, typed) == 2 && typed == "one\n", typed);
     e = editor("abc\x1b\xff", screen);
     assert(e.select("Q", labels, 0, null, null, 2, typed) == -1 && typed == "");
     // Without a text row, letters do nothing.
