@@ -35,7 +35,7 @@ checklist then shows "(N earlier completed items rolled to the session log)". Ro
 not reused, and `after` links to rolled items are dropped, since those items are finished. A plan
 holds at most 200 items. `plan_add` rolls completed items first to make room, so only 200
 *active* items make a plan full (a new item may still name a rolled item in `after`). Once items
-have rolled, the history tools are offered so the model can read them back. Without a session log
+have rolled (or a finished plan was archived), the history tools stay offered for the rest of the session, also after a new plan or a resume, so the model can read them back. An `after` id that was never issued (0, or a gap in a sparse plan) is still rejected. Without a session log
 (`--no-session` or `persist_sessions = false`) nothing rolls: completed items stay in the plan.
 Each item keeps at most 4 KB of notes; older ones are replaced by
 "(older notes dropped)".

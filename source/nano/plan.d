@@ -177,6 +177,47 @@ struct Plan
     /// The next item id when it must stay above rolled items' ids (0: none
     /// rolled, ids follow the highest live one).
     uint nextId;
+    /// The ids of rolled items as sorted, merged, inclusive ranges, so an
+    /// `after` link to a rolled item is told apart from a never-issued id
+    /// (a gap in a sparse plan, or 0). Runs of consecutive ids share one
+    /// range, so this stays small.
+    uint[2][] rolledIds;
+
+    /// `id` belongs to a rolled item.
+    bool wasRolled(uint id) pure const nothrow @nogc
+    {
+        foreach (r; rolledIds) if (id >= r[0] && id <= r[1]) return true;
+        return false;
+    }
+
+    private void noteRolled(uint id) pure nothrow
+    {
+        import std.algorithm : sort;
+        foreach (ref r; rolledIds)
+        {
+            if (id >= r[0] && id <= r[1]) return;
+            if (r[1] != uint.max && id == r[1] + 1) { r[1] = id; mergeRolled(); return; }
+            if (r[0] && id == r[0] - 1) { r[0] = id; mergeRolled(); return; }
+        }
+        rolledIds ~= [id, id];
+        rolledIds.sort!((a, b) => a[0] < b[0]);
+    }
+
+    private void mergeRolled() pure nothrow
+    {
+        import std.algorithm : sort;
+        rolledIds.sort!((a, b) => a[0] < b[0]);
+        uint[2][] merged;
+        foreach (r; rolledIds)
+        {
+            if (merged.length && r[0] <= merged[$ - 1][1] + 1)
+            {
+                if (r[1] > merged[$ - 1][1]) merged[$ - 1][1] = r[1];
+            }
+            else merged ~= r;
+        }
+        rolledIds = merged;
+    }
 
     Plan dup() pure const
     {
@@ -184,13 +225,15 @@ struct Plan
         p.goal = goal;
         p.rolled = rolled;
         p.nextId = nextId;
+        p.rolledIds = rolledIds.dup;
         foreach (ref i; items) p.items ~= i.dup;
         return p;
     }
 
     bool opEquals(const Plan o) pure const
     {
-        if (goal != o.goal || items.length != o.items.length || rolled != o.rolled || nextId != o.nextId) return false;
+        if (goal != o.goal || items.length != o.items.length || rolled != o.rolled || nextId != o.nextId
+            || rolledIds != o.rolledIds) return false;
         foreach (k, ref i; items)
         {
             auto j = &o.items[k];
@@ -255,6 +298,7 @@ struct Plan
         uint top = items.map!(i => i.id).maxElement;
         nextId = nextId > top ? nextId : top + 1;
         rolled += out_.items.length.to!uint;
+        foreach (id; gone) noteRolled(id);
         items = live;
         out_.goal = goal;
         return out_;
@@ -347,10 +391,9 @@ struct Plan
             else return R.err("each item must be a title string or an object with a `title`");
             title = title.strip;
             if (!title.length) return R.err(format!"item %s has an empty title"(offset + 1));
-            // An id below `nextId` that is not live was rolled out, by this
-            // call or an earlier one: a link to it is met (it is closed).
-            bool rolledDep(uint dep) => !plan.items.any!(i => i.id == dep)
-                && (rolledOut.items.any!(i => i.id == dep) || (plan.rolled && dep < plan.nextId));
+            // A rolled-out id (by this call or an earlier one) is met: it is
+            // closed. Ids never issued (0, gaps in a sparse plan) are not.
+            bool rolledDep(uint dep) => !plan.items.any!(i => i.id == dep) && plan.wasRolled(dep);
             foreach (dep; after)
                 if (dep >= id || !(plan.items.any!(i => i.id == dep) || rolledDep(dep)))
                     return R.err(format!"item %s: `after` must name earlier items, not %s"(
@@ -527,6 +570,12 @@ struct Plan
         if (goal.length) o["goal"] = JSONValue(goal);
         if (rolled) o["rolled"] = JSONValue(rolled);
         if (nextId) o["next_id"] = JSONValue(nextId);
+        if (rolledIds.length)
+        {
+            JSONValue[] rs;
+            foreach (r; rolledIds) rs ~= JSONValue([JSONValue(r[0]), JSONValue(r[1])]);
+            o["rolled_ids"] = JSONValue(rs);
+        }
         return o;
     }
 
@@ -543,6 +592,15 @@ struct Plan
             uint count;
             if (auto x = field(v, "rolled")) if (idOf(*x, count)) plan.rolled = count;
             if (auto x = field(v, "next_id")) if (idOf(*x, count) && count <= maxId + 1) plan.nextId = count;
+            if (auto x = field(v, "rolled_ids")) if (x.type == JSONType.array)
+                foreach (r; x.arrayNoRef)
+                {
+                    uint lo, hi;
+                    if (r.type == JSONType.array && r.arrayNoRef.length == 2 && idOf(r[0], lo) && idOf(r[1], hi)
+                        && lo && lo <= hi && hi <= maxId && plan.rolledIds.length < maxItems * 4)
+                        plan.rolledIds ~= [lo, hi];
+                }
+            plan.mergeRolled();
             if (v["items"].type != JSONType.array) return R.err(shape);
             foreach (it; v["items"].arrayNoRef)
             {
@@ -1043,4 +1101,31 @@ unittest // without a session log nothing rolls: completed items stay in the pla
     string ups = "[" ~ iota(1, 46).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
     auto o = plan.apply("plan_update", parseJSON(`{"updates":` ~ ups ~ `}`), false).unwrap("valid");
     assert(!o.rolledOut.items.length && plan.rolled == 0 && plan.items.length == 45);
+}
+
+unittest // after a roll, ids never issued (0, gaps in a sparse plan) are still rejected
+{
+    import std.range : iota;
+    // A sparse client plan: ids 10-54, with 10-50 done.
+    string items = "[" ~ iota(10, 55).map!(i => format!`{"id":%s,"title":"s%s","status":"%s"}`(
+            i, i, i <= 50 ? "completed" : "pending")).join(",") ~ "]";
+    auto plan = Plan.fromJSON(parseJSON(`{"items":` ~ items ~ `}`)).unwrap("valid");
+    plan.apply("plan_update", parseJSON(`{"updates":[{"id":51,"status":"in_progress"}]}`)).unwrap("valid");
+    assert(plan.rolled > 0 && plan.wasRolled(10) && !plan.wasRolled(1));
+    assert(plan.apply("plan_add", parseJSON(`{"items":[{"title":"z","after":[0]}]}`)).isErr);
+    assert(plan.apply("plan_add", parseJSON(`{"items":[{"title":"g","after":[1]}]}`)).isErr);
+    plan.apply("plan_add", parseJSON(`{"items":[{"title":"ok","after":[10]}]}`)).unwrap("valid");
+    assert(plan.items[$ - 1].after.length == 0);
+    // The rolled ranges survive a round trip, so a resumed plan decides the same.
+    auto back = Plan.fromJSON(plan.toJSON).unwrap("valid");
+    assert(back == plan && back.wasRolled(10) && !back.wasRolled(1));
+}
+
+unittest // rolled ranges merge, and malformed ones are ignored on load
+{
+    Plan p;
+    foreach (id; [5u, 3, 4, 9, 7, 8]) p.noteRolled(id);
+    assert(p.rolledIds == [[3u, 5u], [7u, 9u]], p.rolledIds.to!string);
+    auto q = Plan.fromJSON(parseJSON(`{"items":[],"rolled_ids":[[0,3],[5,4],[2,3],"x",[1,2]]}`)).unwrap("valid");
+    assert(q.rolledIds == [[1u, 3u]], q.rolledIds.to!string);
 }

@@ -887,4 +887,12 @@ unittest
     resumed.loadRestored(r, some(new SessionLog(log.path)));
     assert(resumed.plan == agent.plan, "the snapshot and delta rebuild the rolled plan");
     assert(resumed.historyEnabled, "a resumed rolled plan keeps the history tools");
+    // A new plan resets the rolled count, but the archive is still there.
+    resumed.plan = typeof(resumed.plan).init;
+    assert(resumed.historyEnabled, "archived items keep the history tools after a new plan");
+    auto fresh = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    auto r2 = restore(log.path);
+    r2.plan = JSONValue.init;
+    fresh.loadRestored(r2, some(new SessionLog(log.path)));
+    assert(fresh.plan.rolled == 0 && fresh.historyEnabled, "a resume restores archive availability from the log");
 }
