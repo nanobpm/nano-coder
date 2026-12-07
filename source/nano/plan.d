@@ -370,6 +370,9 @@ struct Plan
             summary ~= format!"rolled %s completed items to the session log"(rolledOut.items.length);
         if (list.length > maxItems || plan.items.length + list.length > maxItems)
             return R.err(format!"a plan holds at most %s items; drop or merge some first"(maxItems));
+        // Ids above maxId would not survive a resume (the decoder rejects them).
+        if (ulong(firstId) + list.length - 1 > maxId)
+            return R.err(format!"plan item ids are exhausted (the limit is %s); start a new plan"(maxId));
         uint[] added;
         foreach (offset, it; list)
         {
@@ -1128,4 +1131,15 @@ unittest // rolled ranges merge, and malformed ones are ignored on load
     assert(p.rolledIds == [[3u, 5u], [7u, 9u]], p.rolledIds.to!string);
     auto q = Plan.fromJSON(parseJSON(`{"items":[],"rolled_ids":[[0,3],[5,4],[2,3],"x",[1,2]]}`)).unwrap("valid");
     assert(q.rolledIds == [[1u, 3u]], q.rolledIds.to!string);
+}
+
+unittest // additions never allocate ids above maxId, which a resume would reject
+{
+    auto plan = Plan.fromJSON(parseJSON(`{"items":[{"id":999999,"title":"a","status":"pending"}],"next_id":1000001}`))
+        .unwrap("valid");
+    assert(plan.apply("plan_add", parseJSON(`{"items":["x"]}`)).isErr);
+    auto near = Plan.fromJSON(parseJSON(`{"items":[{"id":999999,"title":"a","status":"pending"}]}`)).unwrap("valid");
+    assert(near.apply("plan_add", parseJSON(`{"items":["x","y"]}`)).isErr);
+    near.apply("plan_add", parseJSON(`{"items":["x"]}`)).unwrap("fits");
+    assert(Plan.fromJSON(near.toJSON).unwrap("valid") == near);
 }
