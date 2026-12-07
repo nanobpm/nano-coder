@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.46.2", "date": "2026-12-07", "items": [
+      {"type":"fix","scope":"bash","title":"kill a command's whole session on timeout, exit and nano-coder's death","pr":439}
+    ]},
     {"version": "1.46.1", "date": "2026-12-07", "items": [
       {"type":"fix","scope":"sandbox","title":"give each Linux sandboxed command a private /dev/shm","pr":441}
     ]},
@@ -440,9 +443,6 @@
       {"type":"feat","scope":"d","title":"port the shell parser and full permission guards","pr":null},
       {"type":"fix","scope":"d","title":"keep bounds checks in release, decode bash output lossily; add REVIEW.md","pr":null},
       {"type":"feat","scope":"d","title":"port the nano-coder core to D","pr":null}
-    ]},
-    {"version": "0.69.0", "date": "2026-11-19", "items": [
-      {"type":"feat","scope":"update","title":"tell cargo installs how to switch to npm or homebrew","pr":191}
     ]}
   ]
 }
