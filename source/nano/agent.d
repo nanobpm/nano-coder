@@ -5037,7 +5037,7 @@ class Agent
             // As for timers: a change that cannot be recorded is rolled back
             // (the rollback itself lives in `planChanged`, which disarms it
             // once the change is persisted).
-            planChanged(before, o.restarted);
+            planChanged(before, o.restarted, o.rolledOut);
         }
         return o.text;
     }
@@ -5049,7 +5049,7 @@ class Agent
     private enum size_t planSnapshotEvery = 20;
     private size_t planDeltasSinceSnapshot;
 
-    private void planChanged(Plan before, bool restarted = false)
+    private void planChanged(Plan before, bool restarted = false, Plan rolledOut = Plan.init)
     {
         import std.algorithm : canFind;
         // Only persistence may roll the plan back: once the change is
@@ -5061,7 +5061,11 @@ class Agent
             // Keep the finished plan findable by the history tools; a failed
             // write rolls the restart back with the rest.
             if (restarted) l.planArchive(before.toJSON);
-            if (++planDeltasSinceSnapshot >= planSnapshotEvery || restarted
+            // Completed items rolled out of a live plan: archive them, then
+            // snapshot so no delta has to describe the cut.
+            bool rolled = rolledOut.items.length > 0;
+            if (rolled) l.planArchive(rolledOut.toJSON);
+            if (++planDeltasSinceSnapshot >= planSnapshotEvery || restarted || rolled
                 || (before.items.length == 0 && plan.items.length > 1))
             {
                 l.plan(plan.toJSON);

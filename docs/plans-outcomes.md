@@ -26,7 +26,15 @@ call (unknown id, bad status) changes nothing.
 
 A finished plan (every item done or dropped) is history: `plan_add` then starts a new plan
 (ids from 1, new goal) and the finished one is kept in the session log as a `plan_archive`
-record. Each item keeps at most 4 KB of notes; older ones are replaced by
+record.
+
+A plan still in progress is split into active and completed items. Once more than 40 items
+are done or dropped, the oldest completed ones are rolled to the session log (also as a
+`plan_archive` record, which `history_search` finds), keeping the newest 20 in view. The
+checklist then shows "(N earlier completed items rolled to the session log)". Rolled ids are
+not reused, and `after` links to rolled items are dropped, since those items are finished. A plan
+holds at most 200 items. `plan_add` rolls completed items first to make room, so only 200
+*active* items make a plan full. Each item keeps at most 4 KB of notes; older ones are replaced by
 "(older notes dropped)".
 
 The harness keeps the plan in front of the model:

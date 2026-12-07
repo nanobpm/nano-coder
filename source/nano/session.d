@@ -2772,7 +2772,13 @@ private void applyPlanDelta(ref Plan p, JSONValue data)
         }
         merged = Plan.fromJSON(JSONValue(["goal": JSONValue(p.goal), "items": JSONValue(items)]));
     }
-    if (!merged.isErr) p = merged.unwrap("checked");
+    if (merged.isErr) return;
+    // A delta never rolls items (a roll writes a snapshot), so the rolled
+    // count and reserved ids carry over from the plan it applies to.
+    auto keep = p;
+    p = merged.unwrap("checked");
+    p.rolled = keep.rolled;
+    p.nextId = keep.nextId;
 }
 
 import std.datetime.systime : SysTime;

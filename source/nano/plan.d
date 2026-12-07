@@ -30,6 +30,12 @@ enum uint maxId = 1_000_000;
 enum contextChars = 8_000;
 /// Most bytes of notes kept per item; older notes are dropped beyond it.
 enum maxNotesBytes = 4_096;
+/// Completed items a plan keeps in view after rolling the older ones to the
+/// session log (`Plan.roll`).
+enum keepClosed = 20;
+/// Completed items that trigger a roll: well above `keepClosed`, so rolling
+/// (and the full snapshot it costs) happens once per batch, not per update.
+enum rollAt = 2 * keepClosed;
 /// Stands for the notes dropped to keep an item under `maxNotesBytes`.
 enum droppedNotesMarker = "(older notes dropped)";
 
@@ -157,24 +163,34 @@ struct Outcome
     /// `plan_add` found the plan finished and started a new one: the
     /// caller archives the old plan and records the new one as a snapshot.
     bool restarted;
+    /// Completed items rolled out of the plan by this call (`Plan.roll`):
+    /// the caller writes them to the session log as an archive.
+    Plan rolledOut;
 }
 
 struct Plan
 {
     string goal;
     PlanItem[] items;
+    /// Completed items rolled to the session log so far (`roll`).
+    uint rolled;
+    /// The next item id when it must stay above rolled items' ids (0: none
+    /// rolled, ids follow the highest live one).
+    uint nextId;
 
     Plan dup() pure const
     {
         Plan p;
         p.goal = goal;
+        p.rolled = rolled;
+        p.nextId = nextId;
         foreach (ref i; items) p.items ~= i.dup;
         return p;
     }
 
     bool opEquals(const Plan o) pure const
     {
-        if (goal != o.goal || items.length != o.items.length) return false;
+        if (goal != o.goal || items.length != o.items.length || rolled != o.rolled || nextId != o.nextId) return false;
         foreach (k, ref i; items)
         {
             auto j = &o.items[k];
@@ -208,6 +224,40 @@ struct Plan
         foreach (k, ref i; items) if (i.id == id) return R.ok(k);
         if (!items.length) return R.err(format!"no item %s: the plan is empty; add items with plan_add"(id));
         return R.err(format!"no item %s; items are %s"(id, items.map!(i => i.id.to!string).join(", ")));
+    }
+
+    /// Move the oldest completed items out once more than `rollAt` are
+    /// done or dropped, keeping the newest `keepClosed` (all of them when
+    /// `room` items must fit under `maxItems`). Returns the rolled items as a
+    /// plan (with this goal) for the caller to archive; ids stay reserved
+    /// and `after` links to rolled items are dropped (they are closed).
+    Plan roll(size_t room = 0) pure
+    {
+        import std.algorithm : canFind;
+        size_t closedCount = items.count!(i => i.status.closed);
+        import std.algorithm : max, min;
+        import nano.arith : saturatingSub;
+        // Items that must go for `room` new ones to fit.
+        size_t needed = saturatingSub(items.length + room, maxItems);
+        Plan out_;
+        if (closedCount <= rollAt && !needed) return out_;
+        size_t drop = min(closedCount, max(saturatingSub(closedCount, keepClosed), needed));
+        if (!drop) return out_;
+        PlanItem[] live;
+        foreach (ref i; items)
+        {
+            if (drop && i.status.closed) { out_.items ~= i.dup; --drop; }
+            else live ~= i;
+        }
+        uint[] gone = out_.items.map!(i => i.id).array;
+        foreach (ref i; live) i.after = i.after.filter!(a => !gone.canFind(a)).array;
+        foreach (ref i; out_.items) i.after = i.after.filter!(a => gone.canFind(a)).array;
+        uint top = items.map!(i => i.id).maxElement;
+        nextId = nextId > top ? nextId : top + 1;
+        rolled += out_.items.length.to!uint;
+        items = live;
+        out_.goal = goal;
+        return out_;
     }
 
     private bool isReady(const ref PlanItem it) pure const
@@ -267,7 +317,11 @@ struct Plan
             return R.err("plan_add needs `items` (a list of step titles or {title, after} objects) or a `goal`");
         // Only real work restarts a finished plan; the notice is not work.
         if (restart) summary = format!"started a new plan (the previous one, %s items, is finished)"(items.length) ~ summary;
+        auto rolledOut = restart ? Plan.init : plan.roll(list.length);
         uint firstId = (plan.items.length ? plan.items.map!(i => i.id).maxElement : 0) + 1;
+        if (plan.nextId > firstId) firstId = plan.nextId;
+        if (rolledOut.items.length)
+            summary ~= format!"rolled %s completed items to the session log"(rolledOut.items.length);
         if (list.length > maxItems || plan.items.length + list.length > maxItems)
             return R.err(format!"a plan holds at most %s items; drop or merge some first"(maxItems));
         uint[] added;
@@ -305,6 +359,7 @@ struct Plan
         this = plan;
         auto o = outcome(summary.join(", "));
         o.restarted = restart;
+        o.rolledOut = rolledOut;
         return R.ok(o);
     }
 
@@ -357,8 +412,13 @@ struct Plan
             if (!did.length) return R.err(format!"item %s: give a `status`, `note` or `title` to change"(id));
             summary ~= format!"%s %s"(id, did.join(" + "));
         }
+        auto rolledOut = plan.roll();
+        if (rolledOut.items.length)
+            summary ~= format!"rolled %s completed items to the session log"(rolledOut.items.length);
         this = plan;
-        return R.ok(outcome("updated " ~ summary.join(", ")));
+        auto o = outcome("updated " ~ summary.join(", "));
+        o.rolledOut = rolledOut;
+        return R.ok(o);
     }
 
     private Outcome outcome(string summary) pure const
@@ -388,6 +448,9 @@ struct Plan
         if (goal.length) out_ ~= "Goal: " ~ goal.replace("\n", "\n      ") ~ "\n";
         auto pr = progress();
         out_ ~= format!"Plan (%s/%s done):\n"(pr[0], pr[1]);
+        if (rolled)
+            out_ ~= format!"(%s earlier completed item%s rolled to the session log; history_search finds them)\n"(
+                    rolled, rolled == 1 ? "" : "s");
         foreach (ref it; items)
         {
             auto after = it.after.length ? " (after " ~ it.after.map!(a => a.to!string).join(", ") ~ ")" : "";
@@ -455,6 +518,8 @@ struct Plan
         foreach (ref i; items) list ~= i.toJSON;
         auto o = JSONValue(["items": JSONValue(list)]);
         if (goal.length) o["goal"] = JSONValue(goal);
+        if (rolled) o["rolled"] = JSONValue(rolled);
+        if (nextId) o["next_id"] = JSONValue(nextId);
         return o;
     }
 
@@ -468,6 +533,9 @@ struct Plan
         if (v.type == JSONType.object && "items" in v)
         {
             if (auto g = field(v, "goal")) if (g.type == JSONType.string) plan.goal = g.str;
+            uint count;
+            if (auto x = field(v, "rolled")) if (idOf(*x, count)) plan.rolled = count;
+            if (auto x = field(v, "next_id")) if (idOf(*x, count) && count <= maxId + 1) plan.nextId = count;
             if (v["items"].type != JSONType.array) return R.err(shape);
             foreach (it; v["items"].arrayNoRef)
             {
@@ -876,4 +944,57 @@ unittest // finished_plan_ignores_an_empty_add_and_caps_loaded_notes
     auto q = Plan.fromJSON(j).unwrap("valid");
     assert(q.items[0].notes.map!(n => n.length).sum <= maxNotesBytes);
     assert(q.items[0].notes[0] == droppedNotesMarker);
+}
+
+unittest // completed items roll out once more than rollAt are closed; ids stay reserved
+{
+    import std.range : iota;
+    Plan plan;
+    string titles = "[" ~ iota(1, 46).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    plan.apply("plan_add", parseJSON(`{"goal":"g","items":` ~ titles ~ `}`)).unwrap("valid");
+    plan.apply("plan_add", parseJSON(`{"items":[{"title":"t46","after":[1,45]}]}`)).unwrap("valid");
+    // 40 closed is not enough to roll.
+    string ups(int from, int to) { return "[" ~ iota(from, to + 1).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]"; }
+    auto o = plan.apply("plan_update", parseJSON(`{"updates":` ~ ups(1, 40) ~ `}`)).unwrap("valid");
+    assert(!o.rolledOut.items.length && plan.items.length == 46);
+    o = plan.apply("plan_update", parseJSON(`{"id":41,"status":"done"}`)).unwrap("valid");
+    // The oldest 21 roll out, the newest 20 completed stay in view.
+    assert(o.rolledOut.items.length == 21 && o.rolledOut.items[0].id == 1 && o.rolledOut.goal == "g");
+    assert(plan.rolled == 21 && plan.items.length == 25 && plan.items[0].id == 22);
+    assert(o.text.canFind("rolled 21 completed items to the session log"), o.text);
+    assert(plan.render(true, size_t.max).canFind("(21 earlier completed items rolled to the session log"));
+    // A link to a rolled item is dropped from the live plan.
+    assert(plan.items[$ - 1].id == 46 && plan.items[$ - 1].after == [45u]);
+    // The archive is a valid plan on its own (history_search renders it).
+    assert(!Plan.fromJSON(o.rolledOut.toJSON).isErr);
+    // The counters survive a snapshot round trip.
+    auto back = Plan.fromJSON(plan.toJSON).unwrap("valid");
+    assert(back == plan && back.rolled == 21 && back.nextId == 47);
+}
+
+unittest // a full plan rolls completed items to make room; only active items make it full
+{
+    import std.range : iota;
+    Plan plan;
+    string titles = "[" ~ iota(1, maxItems + 1).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    plan.apply("plan_add", parseJSON(`{"items":` ~ titles ~ `}`)).unwrap("valid");
+    assert(plan.apply("plan_add", parseJSON(`{"items":["x"]}`)).isErr);
+    // 30 done: under rollAt, so updates keep them; an add needing room rolls.
+    string ups = "[" ~ iota(1, 31).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
+    plan.apply("plan_update", parseJSON(`{"updates":` ~ ups ~ `}`)).unwrap("valid");
+    auto o = plan.apply("plan_add", parseJSON(`{"items":["x","y"]}`)).unwrap("valid");
+    assert(o.rolledOut.items.length == 10 && plan.items.length == maxItems - 8);
+    assert(plan.items[$ - 2].id == 201 && plan.items[$ - 2].title == "x");
+    // Asking for more room than the completed items free still fails, unchanged.
+    auto before = plan.dup;
+    assert(plan.apply("plan_add", parseJSON(`{"items":` ~ titles ~ `}`)).isErr && plan == before);
+}
+
+unittest // ids keep counting past rolled items even when every live one is newer
+{
+    Plan plan;
+    plan.rolled = 3;
+    plan.nextId = 10;
+    plan.apply("plan_add", parseJSON(`{"items":["a"]}`)).unwrap("valid");
+    assert(plan.items[0].id == 10);
 }
