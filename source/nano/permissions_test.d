@@ -2308,3 +2308,94 @@ unittest // a loop's redirect target is confined after every symlink is followed
     assert(Policy.init.checkIn("bash", cmdArgs("for f in a; do echo x > /usr/x; done"), joinPath(root, "etc"))
         .canFind("outside"));
 }
+
+// Issue #426: every block names the offending fragment and gives the concrete
+// rewrite for its rule, and keeps the "don't circumvent, ask the user" advice.
+unittest
+{
+    // `$(cmd)` used as an argument: run it first, pass the literal value.
+    auto sub = blocked(`bash -c "$(cat payload)"`);
+    assert(sub.canFind("`$(cat payload)`") && sub.canFind("Run `cat payload` first in its own call, then pass the "
+        ~ "literal value"), sub);
+    // Several substitutions: don't name one that may not be the blocked one.
+    auto two = blocked(`echo $(date); bash -c "$(cat payload)"`);
+    assert(!two.canFind("Run `date`") && two.canFind("`$(...)`"), two);
+    // An earlier identical plain command is not a substitution.
+    auto plain = blocked(`cat payload; bash -c "$(cat payload)"`);
+    assert(plain.canFind("Run `cat payload` first"), plain);
+    // Another substitution anywhere (nested, or single-quoted for a nested
+    // shell) could be the blocked one: name none rather than the wrong one.
+    foreach (c; [`echo '$(x)'; bash -c "$(cat payload)"`, `echo $(bash -c "$(cat payload)")`,
+        `echo $(date); bash -c 'bash -c "$(cat payload)"'`])
+        assert(!blocked(c).canFind("Run `date`") && !blocked(c).canFind("Run `bash -c")
+            && !blocked(c).canFind("Run `x`"), blocked(c));
+    // A case-pattern `)` would truncate the recovered command: keep the placeholder.
+    auto cased = blocked(`bash -c "$(case x in x) printf 'echo hi';; esac)"`);
+    assert(!cased.canFind("Run `case x in x`"), cased);
+    // A loop block whose reason (not hint) has the placeholder is named too.
+    auto loop = blocked(`for f in a; do $(cat payload); done`);
+    assert(!loop.canFind("$(...)"), loop);
+    // A computed-script block from an expanded program keeps its own hint.
+    auto expanded = blocked(`CMD=bash; $CMD -c "$(cat payload)"`);
+    assert(expanded.canFind("Run `cat payload` first"), expanded);
+    // A quoted `)` inside the substitution does not end it.
+    auto quoted = blocked(`bash -c "$(printf 'echo )')"`);
+    assert(quoted.canFind("Run `printf 'echo )'` first"), quoted);
+    // A placeholder embedded in a larger script is named too.
+    auto embedded = blocked(`bash -c "echo $(cat payload)"`);
+    assert(embedded.canFind("Run `cat payload` first") && !embedded.canFind("$(...)"), embedded);
+}
+
+unittest
+{
+    // A loop write blocked by another command on the line (not its target)
+    // gets the expand-the-loop hint, not the redirect-target one.
+    auto m = Policy.init.checkIn("bash", cmdArgs("cd /etc; for f in a; do echo x > /work/project/o; done"),
+        "/work/project");
+    assert(m.canFind("changes directory") && m.canFind("chained with `;`")
+        && !m.canFind("Redirect to an absolute literal path"), m);
+}
+
+unittest
+{
+    // `$VAR` in command position: use the literal path.
+    auto prog = blocked(`"$CMD" -rf x`);
+    assert(prog.canFind("`$CMD` runs a command computed at run time")
+        && prog.canFind("Use the literal path of the program instead of `$CMD`"), prog);
+}
+
+unittest
+{
+    // A loop with a non-read-only body: write explicit commands chained with `;`.
+    auto v = Policy.init.verdictIn("bash", cmdArgs(`while read -r f; do rm "$f"; done < list`), "/work/project");
+    auto reason = v.match!((PermAsk a) => a.reason, (PermDeny d) => "DENY " ~ d.message, _ => "ALLOW");
+    assert(reason.canFind("`rm $f`") && reason.canFind("chained with `;` (the guard checks each one)"), reason);
+    auto hard = blocked(`for f in a b; do echo x > "$f"; done`);
+    assert(hard.canFind("`echo x`") && hard.canFind("chained with `;`"), hard);
+}
+
+unittest
+{
+    // A redirect to a computed or relative path: an absolute literal path.
+    auto computed = blocked(`echo x > "$OUT"`);
+    assert(computed.canFind("`$OUT`") && computed.canFind("Redirect to an absolute literal path under the workspace "
+        ~ "or `$TMPDIR`"), computed);
+    auto sub = blocked("echo x > `mktemp`");
+    assert(sub.canFind("`$(mktemp)`") && sub.canFind("Redirect to an absolute literal path"), sub);
+    auto relative = blocked(`cd "$D" && echo x > out`);
+    assert(relative.canFind("`out`") && relative.canFind("Redirect to an absolute literal path"), relative);
+}
+
+unittest
+{
+    // The full message keeps the "do not circumvent, ask the user" advice after the hint.
+    auto m = blockedMessage(blocked(`"$CMD" x`));
+    assert(m.canFind("instead of `$CMD`. Do not try to get around this") && m.canFind("stop and tell the user"), m);
+}
+
+unittest // an unverifiable loop's ask reason names the real substitution
+{
+    auto r = asks(`while read -r f; do touch "$(printf x)"; done`);
+    assert(!r.canFind("$(...)"), r);
+    assert(r.canFind("$(printf x)"), r);
+}

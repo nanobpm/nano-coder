@@ -505,19 +505,29 @@ struct Policy
     /// reason it can't be verified (an unverifiable loop), or null.
     string checkCommand(string command, string cwd)
     {
+        string ask;
+        try ask = checkCommandIn(command, cwd);
+        catch (Blocked b) throw namingSubstitution(b, command);
+        // The returned loop reason carries the same placeholder.
+        return ask is null ? null : namingSubstitution(new Blocked(ask, loopHint), command).reason;
+    }
+
+    private string checkCommandIn(string command, string cwd)
+    {
         auto denyRules = deny.filter!(r => r.subject == Subject.command).array;
         foreach (r; denyRules)
-            if (r.matches(command.strip)) throw new Blocked(format("rule `%s` denies this command", r.source));
+            if (r.matches(command.strip)) throw new Blocked(format("rule `%s` denies this command", r.source), denyHint);
         Expansion e;
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
-        catch (Exception ex) throw new Blocked(format("could not inspect this command (%s); simplify it", ex.msg));
+        catch (Blocked b) throw b;
+        catch (Exception ex) throw new Blocked(format("could not inspect this command (%s)", ex.msg), simplifyHint);
         if (e.loopWrites.length) confineLoopWrites(command, e, cwd);
         auto commands = e.commands;
         foreach (cmd; commands)
         {
             auto text = commandText(cmd);
             foreach (r; denyRules)
-                if (r.matches(text)) throw new Blocked(format("rule `%s` denies `%s`", r.source, text));
+                if (r.matches(text)) throw new Blocked(format("rule `%s` denies `%s`", r.source, text), denyHint);
         }
         // An unverified loop command carries run-time arguments: a deny rule
         // that could match it for some value denies the loop (a dynamic or
@@ -530,16 +540,16 @@ struct Policy
             auto text = commandText(item.command);
             foreach (r; denyRules)
                 if (r.matches(text))
-                    throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
+                    throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
             if (runtime(item.command) && denyRules.length)
-                throw new Blocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
+                throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
                     text));
         }
         string ask;
         foreach (item; e.unverified)
             if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
             {
-                ask = item.reason;
+                ask = item.reason ~ ". " ~ loopHint;
                 break;
             }
         Guard guard;
@@ -586,18 +596,25 @@ struct Policy
 void confineLoopWrites(string command, const Expansion e, string cwd)
 {
     import std.file : tempDir;
-    string refuse(string target, string why)
+    Blocked refuse(string target, string why)
     {
-        return format("cannot allow the loop's write redirect to `%s`: %s; loops may only redirect to a literal "
-            ~ "absolute path inside the working directory or the temp dir", target, why);
+        return new Blocked(format("cannot allow the loop's write redirect to `%s`: %s", target, why),
+            redirectHint(target));
+    }
+    // A failure caused by another command on the line, not by the target:
+    // moving the target can't fix it, expanding the loop can.
+    Blocked refuseContext(string target, string why)
+    {
+        return new Blocked(format("cannot allow the loop's write redirect to `%s`: %s", target, why),
+            loopHint);
     }
     auto first = e.loopWrites[0];
     if (command.canFind('(') || command.canFind('`'))
-        throw new Blocked(refuse(first, "the command uses a subshell or substitution"));
+        throw refuseContext(first, "the command uses a subshell or substitution");
     foreach (cmd; e.guardSource)
         foreach (w; cmd.words)
             if (["cd", "pushd", "popd"].canFind(w.text))
-                throw new Blocked(refuse(first, format("the command changes directory with `%s`", w.text)));
+                throw refuseContext(first, format("the command changes directory with `%s`", w.text));
     // The confinement below reads the filesystem before the line runs, so
     // any command on the same line that could create, move or replace a
     // path (a symlink in particular) would change what the write resolves
@@ -617,8 +634,8 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
         if (i == cmd.words.length) continue;
         auto prog = cmd.words[i].text;
         if (!safe.canFind(prog))
-            throw new Blocked(refuse(first, format("`%s` on the same line could change the path before the write",
-                prog)));
+            throw refuseContext(first, format("`%s` on the same line could change the path before the write",
+                prog));
     }
     string[] roots;
     foreach (root; [cwd, tempDir])
@@ -629,11 +646,30 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
     foreach (t; e.loopWrites)
     {
         auto real_ = resolveFully(t);
-        if (real_ is null) throw new Blocked(refuse(t, "its symlinks loop"));
+        if (real_ is null) throw refuse(t, "its symlinks loop");
         if (!roots.any!(r => real_.startsWith(r ~ "/")))
-            throw new Blocked(refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
-                real_)));
+            throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
+                real_));
     }
+}
+
+/// `b` with its hint naming the real command substitution from `command`:
+/// the parsed words only keep a `$(...)` placeholder, so a hint built from
+/// them can't say which command to run first. With several substitutions
+/// on the line the placeholder hint is kept, since naming one could name
+/// the wrong command.
+Blocked namingSubstitution(Blocked b, string command) pure
+{
+    import std.array : replace;
+    // The placeholder may fill a whole fragment or sit inside a script,
+    // program name or redirect path (`echo $(...)`): replace it anywhere.
+    if (!b.hint.canFind("$(...)") && !b.reason.canFind("$(...)")) return b;
+    auto sub = onlySubstitution(command);
+    if (sub is null) return b;
+    auto real_ = "$(" ~ sub ~ ")";
+    auto hint = b.hint.startsWith("Run the command inside") ? computedHint(real_)
+        : b.hint.replace("$(...)", real_);
+    return new Blocked(b.reason.replace("$(...)", real_), hint);
 }
 
 /// The message a blocked call returns to the model.
