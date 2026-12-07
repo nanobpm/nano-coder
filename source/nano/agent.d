@@ -4359,12 +4359,17 @@ class Agent
     bool historyAvailable;
     /// Append the "look in history" hint to the next failed tool result.
     bool historyHintPending;
-    bool historyEnabled() pure const { return log.isSome && historyAvailable; }
+    /// Plan items were archived to this session's log (rolled out or a
+    /// finished plan): the history tools stay offered for the rest of the
+    /// session, even after a new plan resets `plan.rolled`.
+    bool planArchived;
+    bool historyEnabled() pure const { return log.isSome && (historyAvailable || planArchived || plan.rolled > 0); }
     /// `sessions_list` is offered with history, and also whenever messaging
     /// is on so `session_send` targets can be discovered before history is.
+    /// It follows `historyEnabled`, so an archived plan offers it too.
     bool sessionsOffered() pure const
     {
-        return log.isSome && crossSessionHistory && (historyAvailable || messagesOn);
+        return crossSessionHistory && (historyEnabled || (log.isSome && messagesOn));
     }
 
     /// The messages a replay shows (Rust `replay_history`): the stashed
@@ -4442,6 +4447,7 @@ class Agent
         foreach (k, v; completedInputs) completedBytes += completedCost(k, v);
         evictCompleted();
         historyAvailable = r.historyAvailable;
+        planArchived = r.planArchived;
         historyHintPending = r.historyAvailable && !r.historyHintConsumed;
         // Only user requests are pinned (`pinnedUserRequests` ignores the
         // rest). An older log's stash also holds folded tool and assistant
@@ -4610,6 +4616,7 @@ class Agent
         replayRestated = Option!size_t.init;
         hasPending = false;
         historyAvailable = historyHintPending = false;
+        planArchived = false;
         recallState = mem.Recall.init;
         recallTurnNotes = 0;
         resetSessionCounters();
@@ -5031,13 +5038,13 @@ class Agent
     {
         auto before = plan.dup;
         // The plan's error is the tool's message to the model.
-        auto o = plan.apply(name, args).orThrow!(e => new ToolError(e));
+        auto o = plan.apply(name, args, log.isSome).orThrow!(e => new ToolError(e));
         if (o.changed)
         {
             // As for timers: a change that cannot be recorded is rolled back
             // (the rollback itself lives in `planChanged`, which disarms it
             // once the change is persisted).
-            planChanged(before, o.restarted);
+            planChanged(before, o.restarted, o.rolledOut);
         }
         return o.text;
     }
@@ -5049,7 +5056,7 @@ class Agent
     private enum size_t planSnapshotEvery = 20;
     private size_t planDeltasSinceSnapshot;
 
-    private void planChanged(Plan before, bool restarted = false)
+    private void planChanged(Plan before, bool restarted = false, Plan rolledOut = Plan.init)
     {
         import std.algorithm : canFind;
         // Only persistence may roll the plan back: once the change is
@@ -5060,8 +5067,12 @@ class Agent
         log.ifSome((SessionLog l) {
             // Keep the finished plan findable by the history tools; a failed
             // write rolls the restart back with the rest.
-            if (restarted) l.planArchive(before.toJSON);
-            if (++planDeltasSinceSnapshot >= planSnapshotEvery || restarted
+            if (restarted) { l.planArchive(before.toJSON); planArchived = true; }
+            // Completed items rolled out of a live plan: archive them, then
+            // snapshot so no delta has to describe the cut.
+            bool rolled = rolledOut.items.length > 0;
+            if (rolled) { l.planArchive(rolledOut.toJSON); planArchived = true; }
+            if (++planDeltasSinceSnapshot >= planSnapshotEvery || restarted || rolled
                 || (before.items.length == 0 && plan.items.length > 1))
             {
                 l.plan(plan.toJSON);

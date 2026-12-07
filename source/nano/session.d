@@ -1759,6 +1759,9 @@ struct Restored
     bool historyAvailable;
     /// The one-time history hint was already shown after that compaction.
     bool historyHintConsumed;
+    /// The log holds a `plan_archive` record (rolled or finished plan
+    /// items): the history tools stay offered so the model can reach them.
+    bool planArchived;
 }
 
 /// The end of the JSON value starting at `s[i]` (a raw scan: strings are
@@ -2621,6 +2624,9 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             break;
         case "plan_delta":
             break;
+        case "plan_archive":
+            r.planArchived = true;
+            break;
         case "timers":
             r.timers = data["timers"];
             break;
@@ -2772,7 +2778,14 @@ private void applyPlanDelta(ref Plan p, JSONValue data)
         }
         merged = Plan.fromJSON(JSONValue(["goal": JSONValue(p.goal), "items": JSONValue(items)]));
     }
-    if (!merged.isErr) p = merged.unwrap("checked");
+    if (merged.isErr) return;
+    // A delta never rolls items (a roll writes a snapshot), so the rolled
+    // count and reserved ids carry over from the plan it applies to.
+    auto keep = p;
+    p = merged.unwrap("checked");
+    p.rolled = keep.rolled;
+    p.nextId = keep.nextId;
+    p.rolledIds = keep.rolledIds.dup;
 }
 
 import std.datetime.systime : SysTime;

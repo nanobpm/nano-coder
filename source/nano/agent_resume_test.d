@@ -854,3 +854,47 @@ string replicateText(string s, size_t n) pure
     import std.array : replicate;
     return s.replicate(n);
 }
+
+// Completed items rolled out of a live plan are archived in the log, then a
+// snapshot and later deltas resume to the same plan, rolled count included.
+unittest
+{
+    import std.algorithm : count, map;
+    import std.array : join;
+    import std.format : format;
+    import std.range : iota;
+    import nano.plan : rollAt;
+    auto dir = freshDir("plan-roll");
+    auto titles = "[" ~ iota(1, rollAt + 4).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    auto ups = "[" ~ iota(1, rollAt + 2).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("p1", "plan_add", `{"goal":"Long","items":` ~ titles ~ `}`)]),
+        LLMResponse("", "", [ToolCall.fromRaw("p2", "plan_update", `{"updates":` ~ ups ~ `}`)]),
+        LLMResponse("", "", [ToolCall.fromRaw("p3", "plan_add", `{"items":["after the roll"]}`)]),
+        LLMResponse("done")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    log.append(agent.messages[0]);
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    assert(agent.plan.rolled == 21 && agent.plan.items[$ - 1].id == rollAt + 4);
+    assert(agent.historyEnabled, "a rolled archive offers the history tools");
+    assert(agent.sessionsOffered == agent.crossSessionHistory,
+        "sessions_list follows the history tools when a plan was archived");
+    auto text = readText(log.path);
+    assert(text.count(`{"type":"plan_archive"`) == 1 && text.count(`{"type":"plan"`) == 2
+        && text.count(`{"type":"plan_delta"`) == 1, text);
+    auto resumed = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    auto r = restore(log.path);
+    resumed.loadRestored(r, some(new SessionLog(log.path)));
+    assert(resumed.plan == agent.plan, "the snapshot and delta rebuild the rolled plan");
+    assert(resumed.historyEnabled, "a resumed rolled plan keeps the history tools");
+    // A new plan resets the rolled count, but the archive is still there.
+    resumed.plan = typeof(resumed.plan).init;
+    assert(resumed.historyEnabled, "archived items keep the history tools after a new plan");
+    auto fresh = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    auto r2 = restore(log.path);
+    r2.plan = JSONValue.init;
+    fresh.loadRestored(r2, some(new SessionLog(log.path)));
+    assert(fresh.plan.rolled == 0 && fresh.historyEnabled, "a resume restores archive availability from the log");
+}
