@@ -862,6 +862,25 @@ int killPid(int pid, int sig) @trusted nothrow @nogc
     return kill(pid, sig);
 }
 
+/// Whether child `pid` has exited, WITHOUT reaping it (`waitid` with
+/// `WNOWAIT`): the zombie keeps its pid reserved, so the caller can still
+/// signal the child's session or group without hitting a reused pid. True
+/// also when `pid` is no waitable child (nothing left to wait for).
+bool exitedUnreaped(int pid) @trusted nothrow @nogc
+{
+    import core.sys.posix.sys.wait : waitid, idtype_t, WEXITED, WNOHANG, WNOWAIT;
+    import core.sys.posix.signal : siginfo_t;
+    // druntime's Darwin siginfo_t is 72 bytes but the kernel writes 104:
+    // pad it so waitid can't overrun the stack.
+    static struct Padded { siginfo_t info; ubyte[64] slack; }
+    Padded b;
+    // waitid writes only into `b`, which is large enough for any platform's
+    // siginfo_t; WNOWAIT leaves the child waitable.
+    if (waitid(idtype_t.P_PID, pid, &b.info, WEXITED | WNOHANG | WNOWAIT) != 0)
+        return true;
+    return b.info.si_pid == pid;
+}
+
 /// `killpg(2)`.
 int killGroup(int pgrp, int sig) @trusted
 {

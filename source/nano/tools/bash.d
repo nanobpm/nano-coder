@@ -260,10 +260,24 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     import nano.procreap : track, untrack, sweepSession;
     immutable sid = pid.processID;
     track(sid);
-    scope (exit)
+    // Sweep only while the leader is still unreaped: once `wait` reaps it,
+    // its pid (= sid) can be reused by an unrelated session leader.
+    import nano.safeio : exitedUnreaped;
+    bool reaped;
+    void sweepThenReap()
     {
         sweepSession(sid);
         untrack(sid);
+        reaped = true;
+    }
+    scope (exit)
+    {
+        if (!reaped)
+        {
+            killPid(-sid, 9);
+            sweepThenReap();
+            wait(pid);
+        }
     }
     RunStatus r;
     auto started = monoNow;
@@ -276,10 +290,10 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     auto poll = 1.msecs;
     for (;;)
     {
-        auto st = tryWait(pid);
-        if (st.terminated)
+        if (exitedUnreaped(sid))
         {
-            r.exitCode = st.status;
+            sweepThenReap();
+            r.exitCode = wait(pid);
             break;
         }
         bool cancelled = cancelRequested();
@@ -287,7 +301,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         {
             import core.sys.posix.signal : SIGKILL;
             killPid(-sid, SIGKILL);
-            sweepSession(sid);
+            sweepThenReap();
             r.exitCode = wait(pid);
             r.cancelled = cancelled;
             r.timedOut = !cancelled;
@@ -399,15 +413,28 @@ unittest
     import std.string : strip;
     import nano.safeio : killPid;
     auto marker = "nano436-" ~ thisProcessID.to!string;
-    auto t = run(`timeout 60 sh -c "echo \$\$; sleep 300 & echo \$!; wait" #` ~ marker, 300.msecs);
+    // Killed orphans are zombies until init reaps them: poll, bounded by
+    // the 1 s per-module budget, rather than probe once.
+    static bool gone(int p)
+    {
+        foreach (_; 0 .. 50)
+        {
+            if (killPid(p, 0) != 0) return true;
+            sleepFor(10.msecs);
+        }
+        return false;
+    }
+    // `set -m` (portable, unlike coreutils `timeout`) puts the background
+    // job in a process group of its own.
+    auto t = run(`set -m; sh -c "echo \$\$; sleep 300 & echo \$!; wait" & wait #` ~ marker, 300.msecs);
     assert(t.timedOut);
     import std.string : splitLines;
     assert(t.stdout_.splitLines.length == 2, t.stdout_);
     foreach (l; t.stdout_.splitLines)
-        assert(killPid(l.strip.to!int, 0) != 0, "survivor " ~ l);
+        assert(gone(l.strip.to!int), "survivor " ~ l);
     auto b = run(`sleep 300 & echo $!`, 5.seconds);
     assert(b.exitCode == 0);
-    assert(killPid(b.stdout_.strip.to!int, 0) != 0, "background helper survived");
+    assert(gone(b.stdout_.strip.to!int), "background helper survived");
 }
 
 // rust: bash.rs::validates_arguments, output.rs::validates_limits
