@@ -30,7 +30,7 @@ version (OSX) version = HasOsSandbox;
 version (linux) version = HasOsSandbox;
 
 @safe:
-import nano.safeio : jsonText, jsonPretty, utf8Text;
+import nano.safeio : jsonText, jsonPretty, utf8Text, Locked;
 
 enum SandboxMode { off, workspace, readOnly }
 
@@ -155,6 +155,160 @@ immutable string[] toolCacheDirs = [
     ".gradle", ".m2/repository", "go/pkg/mod", ".bun/install/cache", ".pnpm-store", "Library/pnpm",
     ".local/share/pnpm", ".yarn/berry/cache", ".deno", ".dub",
 ];
+
+/// Toolchain caches a sandboxed command is pointed at through its environment
+/// rather than granted under `$HOME` (issue #434): NuGet, uv and goose write
+/// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, which the sandbox
+/// denies. Each entry is a variable and the subdirectory of the per-run cache
+/// root it names; a variable the user already set is left alone.
+immutable string[2][] redirectedCaches = [
+    ["NUGET_PACKAGES", "nuget/packages"], ["NUGET_HTTP_CACHE_PATH", "nuget/http-cache"],
+    ["UV_CACHE_DIR", "uv/cache"], ["GOOSE_HOME", "goose"],
+];
+
+/// The variables to add to a sandboxed command's environment so toolchain
+/// caches land under `root` (a writable per-run directory): each
+/// `redirectedCaches` entry not already in `current`, plus
+/// `UV_PYTHON_DOWNLOADS=never` so uv uses the host Python instead of
+/// downloading one into `$HOME`. Pure: the caller creates the directories.
+string[string] toolCacheEnv(string root, const string[string] current) pure nothrow
+{
+    string[string] env;
+    foreach (e; redirectedCaches)
+        if (e[0] !in current) env[e[0]] = joinPath(root, e[1]);
+    if ("UV_PYTHON_DOWNLOADS" !in current) env["UV_PYTHON_DOWNLOADS"] = "never";
+    return env;
+}
+
+/// `toolCacheEnv` for the current process, rooted in a private per-user
+/// directory under the temp directory (writable in the sandbox; a worker's
+/// TMPDIR sits inside its run directory). Only the root is created here, by
+/// the unsandboxed parent, and only trusted when `privateDir` confirms it is a
+/// real 0700 directory we own: a shared `/tmp` can't hand us another user's
+/// cache or a symlink (#434). The subdirectories are left to the tools, which
+/// create them inside the sandboxed child, so a symlink planted under the root
+/// never makes the parent write outside the sandbox's grants. When the root
+/// can't be trusted, the caches are not redirected (only uv downloads stay off).
+string[string] sandboxCacheEnv()
+{
+    import std.process : environment;
+    import core.sys.posix.unistd : getuid;
+    import std.conv : to;
+    string[string] current;
+    foreach (e; redirectedCaches)
+        if (auto v = environment.get(e[0])) current[e[0]] = v;
+    if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
+    immutable uid = getuid();
+    import std.path : absolutePath, isAbsolute;
+    import nano.safeio : realPath;
+    auto tmp = tempDirectory();
+    // A relative TMPDIR would follow the child's cwd: anchor it now (#434).
+    if (!tmp.isAbsolute) tmp = tmp.absolutePath;
+    // Resolve system symlinks (macOS /tmp, /var) once per process, on the
+    // first call, before any sandboxed command has run: re-resolving later
+    // would follow a symlink a command swapped in for a writable TMPDIR and
+    // let the unsandboxed parent create the root wherever it points. With
+    // the path pinned, privateDir refuses any later symlink in it (#434).
+    tmp = pinnedTempDir(tmp, (string t) => realPath(t));
+    auto root = joinPath(tmp, "nano-toolcache-" ~ uid.to!string);
+    if (!privateDir(root, uid))
+        foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
+    auto env = toolCacheEnv(root, current);
+    return env;
+}
+
+private struct PinnedTmp { string raw; string canon; }
+
+private shared Locked!PinnedTmp pinnedTmpCell;
+
+shared static this() { pinnedTmpCell = new shared Locked!PinnedTmp; }
+
+/// `tmp` canonicalised by `resolve` the first time it is seen in this
+/// process, and the same answer for it ever after, so a symlink planted in
+/// the temp path later is never followed (#434). Falls back to `tmp` itself
+/// when it can't be resolved.
+string pinnedTempDir(string tmp, scope string delegate(string) @safe resolve)
+{
+    return pinnedTmpCell.update((ref PinnedTmp p) {
+        if (p.raw != tmp || p.canon is null)
+        {
+            auto c = resolve(tmp);
+            p = PinnedTmp(tmp, c.length ? c : tmp);
+        }
+        return p.canon;
+    });
+}
+
+unittest // issue #434: TMPDIR is canonicalised once, not on every call
+{
+    int calls;
+    auto first = pinnedTempDir("/pin-test-tmp", (string t) { ++calls; return "/real/tmp"; });
+    assert(first == "/real/tmp");
+    // A command then swaps the directory for a symlink to ~/.ssh: re-resolving
+    // would return the attacker's target; the pinned answer must stand.
+    auto again = pinnedTempDir("/pin-test-tmp", (string t) { ++calls; return "/home/u/.ssh"; });
+    assert(again == "/real/tmp" && calls == 1);
+}
+
+/// Create `dir` (absolute) as a 0700 directory if absent, then whether it
+/// is a private directory owned by `uid` (rwx for its owner, no group/other
+/// access) reached with no symlink in any component (#434).
+bool privateDir(string dir, uint uid) nothrow
+{
+    import nano.safeio : makePrivateDirNoFollow;
+    return makePrivateDirNoFollow(dir, uid);
+}
+
+unittest // issue #434: the cache root must be a private real directory we own
+{
+    import std.file : tempDir, rmdirRecurse, symlink, exists, mkdir;
+    import nano.safeio : chmodPath;
+    import core.sys.posix.unistd : getuid, getpid;
+    import std.conv : to, octal;
+    import nano.safeio : realPath;
+    auto base = joinPath(realPath(tempDir), "nano-privdir-" ~ getpid().to!string);
+    scope (exit) if (exists(base)) rmdirRecurse(base);
+    mkdir(base);
+    auto d = joinPath(base, "root");
+    assert(privateDir(d, getuid()));            // created 0700
+    assert(privateDir(d, getuid()));            // reused
+    assert(!privateDir(d, getuid() + 1));       // someone else's
+    auto open = joinPath(base, "open");
+    mkdir(open);
+    chmodPath(open, octal!777);
+    assert(!privateDir(open, getuid()));        // group/other can plant files
+    auto ro = joinPath(base, "ro");
+    mkdir(ro);
+    chmodPath(ro, octal!500);
+    scope (exit) chmodPath(ro, octal!700);
+    assert(!privateDir(ro, getuid()));          // ours but unwritable
+    auto link = joinPath(base, "link");
+    symlink(d, link);
+    assert(!privateDir(link, getuid()));        // a symlink is never trusted
+    // A symlinked ancestor (a TMPDIR a command replaced) is refused and
+    // nothing is created at its target.
+    auto target = joinPath(base, "target");
+    mkdir(target);
+    auto anc = joinPath(base, "anc");
+    symlink(target, anc);
+    assert(!privateDir(joinPath(anc, "root"), getuid()));
+    assert(!exists(joinPath(target, "root")));
+    assert(!privateDir("relative/root", getuid()));
+    assert(!privateDir(joinPath(base, "../x"), getuid()));
+}
+
+unittest // issue #434: caches are redirected under the run's root, user settings win
+{
+    auto env = toolCacheEnv("/run/x/tmp/nano-toolcache", ["UV_CACHE_DIR": "/mine"]);
+    assert(env["NUGET_PACKAGES"] == "/run/x/tmp/nano-toolcache/nuget/packages");
+    assert(env["NUGET_HTTP_CACHE_PATH"] == "/run/x/tmp/nano-toolcache/nuget/http-cache");
+    assert(env["GOOSE_HOME"] == "/run/x/tmp/nano-toolcache/goose");
+    assert(env["UV_PYTHON_DOWNLOADS"] == "never");
+    assert("UV_CACHE_DIR" !in env);
+    foreach (k, v; env)
+        if (k != "UV_PYTHON_DOWNLOADS") assert(within(v, "/run/x/tmp/nano-toolcache"));
+    assert("UV_PYTHON_DOWNLOADS" !in toolCacheEnv("/r", ["UV_PYTHON_DOWNLOADS": "automatic"]));
+}
 
 /// Cache *files* under `$HOME` that build tools write to: cargo's lock files.
 /// They are granted as files and created empty when absent, never as
@@ -1639,6 +1793,43 @@ version (HasOsSandbox) unittest // workspace mode confines writes
     assert(c.allowsWrite("new/dir/file", ws));
     assert(!c.allowsWrite(victim, ws));
     assert(!c.allowsWrite("../x", ws));
+}
+
+version (HasOsSandbox) unittest // redirected toolchain caches are writable in the sandbox (#434)
+{
+    import std.file : exists;
+    import std.process : execute, Config;
+    if (skipUnderTempRoot("sandbox cache test")) return;
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    import core.sys.posix.unistd : getuid, getpid;
+    import std.process : environment;
+    import nano.safeio : processIsSandboxed;
+    import std.conv : to;
+    // A fresh private root and an empty inherited environment, so every
+    // redirected cache is exercised whatever the host sets.
+    import nano.safeio : realPath;
+    auto root = joinPath(realPath(tempDirectory()), "nano-toolcache-test-" ~ getpid().to!string);
+    scope (exit) rmTree(root);
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    auto env = toolCacheEnv(root, none);
+    string script;
+    foreach (e; redirectedCaches)
+    {
+        assert(e[0] in env, e[0]);
+        script ~= format(`mkdir -p "$%s" && echo ok > "$%s"/nano-sbx-$$ && rm "$%s"/nano-sbx-$$ && `, e[0], e[0], e[0]);
+    }
+    script ~= "echo cache-writes-ok";
+    auto r = execute(c.command("bash", script, ws), env, Config.none, size_t.max, ws);
+    if (r.output.canFind("sandbox_apply: Operation not permitted"))
+    {
+        // Same rule as `run`: only a confirmed-sandboxed process or an explicit opt-out may skip.
+        assert(environment.get("NANO_SKIP_UNAVAILABLE_SANDBOX_TESTS") !is null || processIsSandboxed(), r.output);
+        return;
+    }
+    assert(r.status == 0 && r.output.canFind("cache-writes-ok"), r.output);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
