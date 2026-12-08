@@ -39,6 +39,7 @@ immutable Command[] commands = [
     Command("/messages", "[on|off|confirm on|off] [--save]", "Show or switch inter-session messages (session_send) and confirmation"),
     Command("/model", "[provider/model]", "Show the model and pick a new one (or switch directly)"),
     Command("/mode", "[normal|plan|auto]", "Show or set the agent mode (Shift+Tab cycles)"),
+    Command("/tweet", "[on|off]", "Toggle tweet mode (or set on|off): messages you type are held to 140 characters"),
     Command("/thinking", "[level|default|off|reset]", "Show or set the thinking level for this session"),
     Command("/providers", "", "List configured providers"),
     Command("/session", "", "Show the session ID, handle and log path"),
@@ -262,6 +263,9 @@ Suggestion[] suggestions(string line)
                 foreach (v; allVerbosities) all ~= Suggestion(v.vname, v.vdescribe);
                 break;
             }
+        case "/tweet":
+            all = [Suggestion("on", "hold messages to 140 characters"), Suggestion("off", "no limit")];
+            break;
         case "/thinking":
             all = [Suggestion("default", "send no level; the model decides"),
                 Suggestion("off", "turn thinking off, where the model allows it"),
@@ -291,7 +295,7 @@ bool hasArgumentMenu(string line) pure
 {
     bool ok;
     auto parts = splitCommand(line, ok);
-    return ok && ["/model", "/mode", "/verbosity", "/thinking", "/subagents"].canFind(parts[0]);
+    return ok && ["/model", "/mode", "/verbosity", "/thinking", "/subagents", "/tweet"].canFind(parts[0]);
 }
 
 /// What Tab turns the line into: a `/command` completes like `complete`; its

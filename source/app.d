@@ -46,7 +46,7 @@ import core.time : MonoTime, seconds;
 import std.sumtype : match;
 import nano.trajectory : terminalSafe;
 import nano.question : QuestionBroker, Question, Answer, Answered, Away, Dismissed, questionDefinition = definition;
-import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
+import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, tweetLimit, applyTweetCommand, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
 import nano.frameui : FrameUi;
 import nano.settings_dialog : SettingsUi, SettingsHost, runSettings, pickModel, onVerbosity;
 import nano.commands : helpText, isCommand, unescapePrompt;
@@ -898,6 +898,14 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
     {
         if (isCommand(text))
         {
+            // `/tweet` changes this editor's limit: apply it now, so the
+            // next steer or queued message in this turn sees it.
+            auto cmd = splitCmd(text);
+            if (cmd[0] == "/tweet")
+            {
+                console.note(applyTweetCommand(editor, cmd[1]));
+                return;
+            }
             // Read-only commands and settings run now (turn_commands.rs).
             if (auto shown = midTurnCommand(text, mid))
             {
@@ -1538,6 +1546,11 @@ Answer askQuestions(LineEditor editor, const Question[] qs, bool delegate() @saf
         if (at == custom && typed.strip.length) answers ~= typed; // typed in place
         else if (at == custom)
         {
+            // Tweet mode limits messages, not answers: the answer typed in
+            // place above is never limited, so this fallback isn't either.
+            immutable limit = editor.charLimit;
+            editor.charLimit = 0;
+            scope (exit) editor.charLimit = limit;
             auto r = editor.readLine("Answer: ", "\x1b[1mAnswer:\x1b[0m ", false, away);
             if (r.outcome == Outcome.stopped) return Answer(Away());
             if (r.outcome != Outcome.line) return Answer(Dismissed());
@@ -5501,6 +5514,7 @@ int runMain(string[] args)
         }
         startProgramStatus(cfg.programStatus, (string b) { if (auto f = gFrame) f.report(b); });
         editor = some(makeEditor(console.link, agent.control.nonNull));
+        if (cfg.tweetMode) editor.ifSome((LineEditor e) { e.charLimit = tweetLimit; });
         seedInputHistory(editor);
         questions.interactive = true;
         refreshStatus();
@@ -6119,6 +6133,16 @@ int runMain(string[] args)
                     if (imported!"std.algorithm.searching".canFind(said, "; saved to ")) runtimeDefaults.subagents = cfg.subagents;
                     if (showLog.length) showSubagentLog(arg.strip["show".length .. $].strip, showLog, console);
                     else writeln(escapeMarks(sanitizeBlock(said)));
+                    continue;
+                }
+                case "/tweet":
+                {
+                    bool has;
+                    editor.ifSome((LineEditor e) {
+                        has = true;
+                        writeln(applyTweetCommand(e, arg));
+                    });
+                    if (!has) writeln("Tweet mode limits what you type at the interactive prompt; there is none here");
                     continue;
                 }
                 case "/name":

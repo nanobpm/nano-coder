@@ -658,6 +658,109 @@ struct Result
 /// Max rows of the command menu.
 enum menuRows = 8;
 
+/// Tweet mode's limit on a message (`/tweet`, `tweet_mode`).
+enum tweetLimit = 140;
+
+/// A message's length as tweet mode counts it: user-perceived characters
+/// (grapheme clusters), so an accented letter or a flag emoji counts once.
+size_t tweetLength(const(char)[] text) pure
+{
+    import std.range : walkLength;
+    import std.uni : byGrapheme;
+    return text.byGrapheme.walkLength;
+}
+
+/// Why `text` can't be sent under a `limit` (0 = no limit), or null. A slash
+/// command (`nano.commands.isCommand`) is never limited, so `/tweet off`
+/// always gets through; a `//…` escape or a path-like `/tmp/x …` line is a
+/// prompt and is limited like any other.
+string tweetRejection(const(char)[] text, size_t limit) pure
+{
+    import std.format : format;
+    if (!limit || commands.isCommand(text.idup)) return null;
+    auto n = tweetLength(text);
+    if (n <= limit) return null;
+    return format("Tweet mode: %s/%s characters; trim %s to send (/tweet off lifts the limit)", n, limit, n - limit);
+}
+
+/// The countdown row under a tweet-mode draft: characters left, red when
+/// over; null for no limit, an empty draft or a slash command.
+string tweetCounter(const(char)[] text, size_t limit) pure
+{
+    import std.format : format;
+    if (!limit || !text.length || commands.isCommand(text.idup)) return null;
+    auto n = tweetLength(text);
+    return n <= limit ? format("\x1b[2m%s left\x1b[0m", limit - n)
+        : format("\x1b[31m%s over the %s-character limit\x1b[0m", n - limit, limit);
+}
+
+/// `/tweet [on|off]`: the new state (a bare `/tweet` toggles `on`), or why
+/// the argument is wrong.
+imported!"nano.result".Result!(bool, string) tweetCommand(string arg, bool on) pure
+{
+    import nano.result : Result;
+    import std.string : strip, toLower;
+    alias R = Result!(bool, string);
+    switch (arg.strip.toLower)
+    {
+        case "": return R.ok(!on);
+        case "on": return R.ok(true);
+        case "off": return R.ok(false);
+        default: return R.err("Usage: /tweet [on|off] (bare /tweet toggles)");
+    }
+}
+
+/// Run `/tweet [on|off]` against `e` and say what happened. One place for the
+/// prompt loop and the mid-turn key reader, so a toggle typed during a turn
+/// takes effect at once on the editor that is reading the next message.
+string applyTweetCommand(LineEditor ed, string arg)
+{
+    import nano.result : unwrap, unwrapErr;
+    auto r = tweetCommand(arg, ed.charLimit != 0);
+    if (!r.isOk) return r.unwrapErr("checked");
+    ed.charLimit = r.unwrap("checked") ? tweetLimit : 0;
+    return ed.charLimit ? "Tweet mode on: messages you type are held to 140 characters (slash commands are exempt)"
+        : "Tweet mode off";
+}
+
+unittest // only real slash commands are exempt; slash-led prompts are limited
+{
+    import std.array : replicate;
+    auto over = "x".replicate(200);
+    assert(tweetRejection("/tweet off", 140) is null);
+    assert(tweetRejection("/help " ~ over, 140) is null);
+    assert(tweetRejection("//" ~ over, 140) !is null);
+    assert(tweetRejection("/tmp/a " ~ over, 140) !is null);
+    assert(tweetRejection("/foo\n" ~ over, 140) !is null);
+    assert(tweetCounter("//" ~ over, 140) !is null);
+    assert(tweetCounter("/tmp/a " ~ over, 140) !is null);
+    assert(tweetCounter("/tweet", 140) is null);
+}
+
+unittest // /tweet toggles, or sets on|off
+{
+    import nano.result : unwrap;
+    assert(tweetCommand("", false).unwrap("ok") && !tweetCommand("", true).unwrap("ok"));
+    assert(tweetCommand(" ON ", false).unwrap("ok") && !tweetCommand("off", true).unwrap("ok"));
+    assert(!tweetCommand("maybe", false).isOk);
+}
+
+unittest // tweet mode counts characters, exempts commands and says how much to trim
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    assert(tweetLength("héllo") == 5 && tweetLength("e\u0301") == 1 && tweetLength("🇦🇺") == 1);
+    auto exact = "a".replicate(140), over = "a".replicate(152);
+    assert(tweetRejection(exact, tweetLimit) is null);
+    assert(tweetRejection(over, tweetLimit).canFind("152/140") && tweetRejection(over, tweetLimit).canFind("trim 12"));
+    assert(tweetRejection(over, 0) is null, "off: no limit");
+    assert(tweetRejection("/compact " ~ over, tweetLimit) is null, "commands are exempt");
+    assert(tweetCounter("", tweetLimit) is null && tweetCounter("/tweet off", tweetLimit) is null);
+    assert(tweetCounter("hi", tweetLimit).canFind("138 left"));
+    assert(tweetCounter(over, tweetLimit).canFind("12 over"));
+    assert(tweetCounter("hi", 0) is null);
+}
+
 final class LineEditor
 {
     EditState state;
@@ -685,6 +788,10 @@ final class LineEditor
     /// Every key read (the app turns a `done` status report into `idle`
     /// once the user types). Null: nothing.
     void delegate() @safe onKey;
+    /// Tweet mode: the most characters (`tweetLength`) a message, steer or
+    /// queued message may have; 0 = no limit. Over it, Enter is refused with
+    /// a notice and the draft is kept to be trimmed. Slash commands are exempt.
+    size_t charLimit;
     /// On submit, the styled prompt to redraw the line with (Rust's
     /// `restamp_prompt`: the timestamp becomes the submission time). It must
     /// keep the prompt's visible width.
@@ -809,6 +916,11 @@ final class LineEditor
                         notice = "\x1b[2m" ~ note ~ "\x1b[0m";
                         break;
                     }
+                    if (auto note = tweetRejection(state.text, charLimit))
+                    {
+                        notice = "\x1b[31m" ~ note ~ "\x1b[0m";
+                        break;
+                    }
                     if (turn) erase(); else finish();
                     return Result(Outcome.line, state.take());
                 case K.newline:
@@ -821,6 +933,11 @@ final class LineEditor
                     if (auto note = commands.rejection(state.text))
                     {
                         notice = "\x1b[2m" ~ note ~ "\x1b[0m";
+                        break;
+                    }
+                    if (auto note = tweetRejection(state.text, charLimit))
+                    {
+                        notice = "\x1b[31m" ~ note ~ "\x1b[0m";
                         break;
                     }
                     erase();
@@ -1097,7 +1214,10 @@ final class LineEditor
     private void render()
     {
         string[] extra;
+        // Skip the full-buffer UTF-8 conversion when tweet mode is off.
+        auto counter = plain || charLimit == 0 ? null : tweetCounter(state.text, charLimit);
         if (notice.length) extra = [notice];
+        else if (counter.length) extra = [counter];
         // No command menu during a turn (Rust): the line there is a steer.
         else if (!plain && !inTurn) extra = state.menu(max(width(), 2), menuRows);
         drawFrame(extra);
@@ -1320,6 +1440,54 @@ unittest // Return on an empty prompt is ignored; a value prompt may submit ""
     assert(e.readLine("", "", true) == Result(Outcome.line, "ok"));
     e = editor("\r", screen);
     assert(e.readValue("v: ", "v: ", "", false).outcome == Outcome.line);
+}
+
+unittest // tweet mode: over the limit Enter and Ctrl-J are refused until trimmed; commands pass
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    auto screen = new Screen;
+    auto over = "x".replicate(tweetLimit + 2);
+    // Enter over the limit is refused (the notice says so); two Backspaces fit it.
+    auto e = editor(over ~ "\r\x7f\x7f\r", screen);
+    e.charLimit = tweetLimit;
+    assert(e.readLine("> ", "> ") == Result(Outcome.line, "x".replicate(tweetLimit)));
+    assert(screen.text.canFind("trim 2"), "the refusal says how much to trim");
+    assert(screen.text.canFind("2 over the 140-character limit") && screen.text.canFind("0 left"), "the countdown");
+    // A steer (Enter in a turn) and a queued message (Ctrl-J) are limited too.
+    e = editor(over ~ "\n\x15ok\n", screen);
+    e.charLimit = tweetLimit;
+    assert(e.readLine("", "", true) == Result(Outcome.queue, "ok"));
+    // A slash command is exempt, and a value prompt (settings) is never limited.
+    e = editor("/compact " ~ over ~ "\r", screen);
+    e.charLimit = tweetLimit;
+    assert(e.readLine("> ", "> ").text == "/compact " ~ over);
+    e = editor("\r", screen);
+    e.charLimit = tweetLimit;
+    assert(e.readValue("v: ", "v: ", over, false) == Result(Outcome.line, over));
+    // Off: no limit.
+    e = editor(over ~ "\r", screen);
+    assert(e.readLine("> ", "> ").text == over);
+}
+
+unittest // /tweet toggles the editor at once, so a message in the same turn sees the new limit
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    auto screen = new Screen;
+    auto over = "x".replicate(tweetLimit + 2);
+    // Off mid-turn: the next long steer and queued message go through.
+    auto e = editor(over ~ "\r" ~ over ~ "\n", screen);
+    e.charLimit = tweetLimit;
+    assert(applyTweetCommand(e, "off") == "Tweet mode off" && e.charLimit == 0);
+    assert(e.readLine("", "", true) == Result(Outcome.line, over));
+    assert(e.readLine("", "", true) == Result(Outcome.queue, over));
+    // On mid-turn: the next long steer is refused until trimmed.
+    e = editor(over ~ "\r\x7f\x7f\r", screen);
+    assert(applyTweetCommand(e, "").canFind("Tweet mode on") && e.charLimit == tweetLimit);
+    assert(e.readLine("", "", true) == Result(Outcome.line, "x".replicate(tweetLimit)));
+    // A bad argument changes nothing.
+    assert(applyTweetCommand(e, "maybe").canFind("Usage") && e.charLimit == tweetLimit);
 }
 
 // rust: lineedit.rs::up_down_recalls_submitted_lines_and_the_draft

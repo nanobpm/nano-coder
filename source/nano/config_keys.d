@@ -50,6 +50,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("session_retention_days", "integer", "0", "Delete logs untouched this long (0 = keep; named sessions are kept)"),
     ConfigKey("session_titles", "boolean", "false", "Ask the model for a few-word title per session (`--resume` picker)"),
     ConfigKey("title_model", "string", "", "Model for titles (default: the session's model)"),
+    ConfigKey("tweet_mode", "boolean", "false", "Start with tweet mode on: messages you type are held to 140 characters (`/tweet` toggles it)"),
     ConfigKey("cross_session_history", "boolean", "true", "sessions_list and a session argument on the history tools: read other sessions' logs"),
     ConfigKey("session_messages", "boolean", "false", "Listen for messages from other sessions and offer session_send"),
     ConfigKey("session_messages_confirm", "boolean", "true", "Ask before an incoming session message is queued or run"),

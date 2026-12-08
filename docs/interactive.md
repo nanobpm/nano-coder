@@ -75,6 +75,18 @@ other row also jumps there, so you can just start typing; digits still pick opti
 you are on that row. Backspace, Ctrl-W and Ctrl-U edit the answer. Pressing Enter on the row
 without typing anything asks for the answer on a separate `Answer:` line, as before.
 
+### Tweet mode
+
+`/tweet` toggles tweet mode (`/tweet on` and `/tweet off` set it), and `tweet_mode = true` in
+the config starts every session with it on. In tweet mode, each message you type (a prompt,
+a steer during a turn or a queued message) can be at most 140 characters. A line under the
+prompt counts down the characters left, and turns red when you go over. Enter (or Ctrl-J)
+on a message that is too long does nothing except say how many characters to trim. Your
+text stays in the editor so you can shorten it. Characters are counted as you see them, so
+an accented letter or an emoji counts as one. Slash commands are never limited, so
+`/tweet off` always works, and neither are the value prompts in `/settings` or your answers to the agent's questions. `/tweet` typed
+during a turn takes effect at once, so the next steer or queued message sees the new limit.
+
 ## Output and Verbosity
 
 In the interactive CLI, answers stream in as the model writes them. Output detail is set

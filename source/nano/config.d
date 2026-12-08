@@ -466,6 +466,9 @@ struct Config
     string systemPrompt;
     /// Ask a model for a few-word title per session (`session_titles`).
     bool sessionTitles;
+    /// Start with tweet mode on (`tweet_mode`): messages typed at the prompt
+    /// are held to 140 characters; `/tweet` toggles it per session.
+    bool tweetMode;
     /// The model titles come from (`title_model`); null uses the session's.
     string titleModel;
     /// Offer the `agent` tool (read-only sub-agents, `subagents`).
@@ -618,6 +621,7 @@ struct Config
         if (auto v = "verbosity" in doc) c.verbosity = imported!"nano.ui".parseVerbosity(v.str);
         if (auto v = "max_iterations" in doc) c.maxIterations = v.integer;
         if (auto v = "session_titles" in doc) c.sessionTitles = v.boolean;
+        if (auto v = "tweet_mode" in doc) c.tweetMode = v.boolean;
         if (auto v = "title_model" in doc) c.titleModel = v.str;
         if (auto v = "subagents" in doc) c.subagents = v.boolean;
         if (auto v = "subagent_model" in doc) c.subagentModel = v.str;
