@@ -130,6 +130,20 @@ string shmNote()
         return null;
 }
 
+/// Linux: why sandboxed commands can still signal processes outside the
+/// sandbox (Landlock ABI < 6), or null when signals are scoped or the
+/// platform confines them already (issue #446).
+string signalNote()
+{
+    version (linux)
+    {
+        import nano.landlock : signalNote;
+        return signalNote();
+    }
+    else
+        return null;
+}
+
 /// Why a probe of the sandbox launcher failed, or null when it succeeded:
 /// a non-zero exit, with the launcher's first output line for the reason.
 string probeFailure(int status, string output) pure
@@ -2028,6 +2042,36 @@ unittest // issue #437: POSIX semaphores work in the sandbox; /dev/shm stays pri
         if (!run(c, ws, "echo x > " ~ other ~ "/f", ok, text)) return;
         assert(!ok && !exists(other ~ "/f"), "wrote outside the workspace: " ~ text);
     }
+}
+
+unittest // issue #446: a sandboxed command can kill its own child, but not a process outside the sandbox
+{
+    import std.process : spawnProcess, wait, tryWait;
+    import nano.safeio : stdErr, killProcess;
+    if (skipUnderTempRoot("sandbox signal test") || skipInsideOsSandbox("sandbox signal test")) return;
+    version (linux)
+    {
+        import nano.landlock : check;
+        if (check(true) !is null) return;
+    }
+    else return;
+    if (auto why = signalNote())
+    {
+        stdErr.writefln("note: skipped signal scoping assertions: %s", why);
+        return;
+    }
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    bool ok;
+    string text;
+    if (!run(c, ws, "sleep 30 & p=$!; kill -9 $p && wait $p; test $? -eq 137", ok, text)) return;
+    assert(ok, "sandboxed command could not SIGKILL its own child: " ~ text);
+    auto outside = spawnProcess(["sleep", "30"]);
+    scope (exit) { if (!tryWait(outside).terminated) { killProcess(outside); wait(outside); } }
+    if (!run(c, ws, format("kill -9 %s 2>&1; echo rc=$?", outside.processID), ok, text)) return;
+    assert(text.canFind("rc=1") && text.canFind("not permitted"), "kill outside the sandbox: " ~ text);
+    assert(!tryWait(outside).terminated, "a sandboxed command killed a process outside the sandbox");
 }
 
 unittest // issue #437: shm_size parses as a positive byte count and survives dup

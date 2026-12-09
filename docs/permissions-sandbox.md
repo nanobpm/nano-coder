@@ -151,6 +151,22 @@ Also on Linux, in `secrets` mode the ancestors of denied paths are not listable:
 `ls ~/.config` or `ls /etc` fail and shell globs can't enumerate those directories, though
 their other children stay readable by full path.
 
+**Signal isolation** (Linux 6.12+, Landlock ABI 6): a sandboxed command can signal only
+processes inside its own sandbox, its children and their process trees, so a test that kills
+its own child keeps working, but `kill` on any other process of your user (your shell, the
+nano-coder session, `systemd --user`) fails with "Operation not permitted". The same scope
+stops sandboxed commands from connecting to abstract Unix sockets (names starting with
+`@`, such as an X11 display's or some D-Bus sessions') created outside the sandbox;
+filesystem-path Unix sockets and TCP are unaffected. Build tools such as cargo, npm and
+gradle don't need either. On older kernels the sandbox runs as before, without signal
+isolation, and nano-coder prints once at startup:
+
+```
+nano-coder: note: signal isolation unavailable: Landlock ABI 5 < 6 (needs Linux 6.12+), ...
+```
+
+On macOS the Seatbelt sandbox does not restrict signals.
+
 **POSIX semaphores and shared memory** (`sem_open`, `shm_open`: Python `multiprocessing`
 locks and queues, `gnatprove`'s `why3server`) live in `/dev/shm`. That directory is shared with
 the whole host, so the sandbox never grants it. Instead, on Linux each sandboxed command gets a

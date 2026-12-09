@@ -49,10 +49,25 @@ enum ulong writeFile = 1UL << 1, removeDir = 1UL << 4, removeFile = 1UL << 5, ma
     makeDir = 1UL << 7, makeReg = 1UL << 8, makeSock = 1UL << 9, makeFifo = 1UL << 10, makeBlock = 1UL << 11,
     makeSym = 1UL << 12, refer = 1UL << 13, truncate = 1UL << 14, ioctlDev = 1UL << 15;
 enum ulong bindTcp = 1UL << 0, connectTcp = 1UL << 1;
+// Landlock ABI 6 (Linux 6.12) scopes (issue #446).
+enum ulong scopeAbstractUnixSocket = 1UL << 0, scopeSignal = 1UL << 1;
 
 struct RulesetAttr
 {
-    ulong handledAccessFs, handledAccessNet;
+    ulong handledAccessFs, handledAccessNet, scoped;
+}
+
+/// The ruleset attribute size the kernel at `abiVersion` understands.
+size_t attrSize(long abiVersion) pure nothrow @nogc
+{
+    return abiVersion >= 6 ? RulesetAttr.sizeof : abiVersion >= 4 ? 2 * ulong.sizeof : ulong.sizeof;
+}
+
+/// The IPC scopes to restrict at `abiVersion`: signals and abstract Unix
+/// sockets stay inside the sandbox's own domain (issue #446).
+ulong scopes(long abiVersion) pure nothrow @nogc
+{
+    return abiVersion >= 6 ? scopeSignal | scopeAbstractUnixSocket : 0;
 }
 
 align(1) struct PathBeneathAttr
@@ -85,6 +100,12 @@ string lastError() @trusted
 string rights(bool network, out long abiVersion, out ulong fs, out ulong net)
 {
     abiVersion = abi();
+    return rightsAt(abiVersion, network, fs, net);
+}
+
+/// `rights` for a given ABI version (pure, so tests can fake the kernel).
+string rightsAt(long abiVersion, bool network, out ulong fs, out ulong net) pure
+{
     if (abiVersion < 1)
         return "sandbox unavailable: this kernel does not support Landlock (Linux 5.13+ with Landlock enabled)";
     // Without REFER (ABI 2) cross-directory renames, and without TRUNCATE
@@ -153,6 +174,25 @@ string check(bool network)
     long v;
     ulong fs, net;
     return rights(network, v, fs, net);
+}
+
+/// The prefix of the note shown when signals can't be scoped (issue #446).
+enum signalUnavailable = "signal isolation unavailable";
+
+/// Why sandboxed commands can still signal processes outside the sandbox at
+/// Landlock `abiVersion` (scoping needs ABI 6, Linux 6.12+), or null. The
+/// sandbox still runs on older kernels: this is only reported.
+string signalNote(long abiVersion) pure
+{
+    if (abiVersion < 1 || scopes(abiVersion) & scopeSignal) return null;
+    return format("%s: Landlock ABI %s < 6 (needs Linux 6.12+), so sandboxed commands can signal "
+        ~ "(e.g. kill) other processes of this user", signalUnavailable, abiVersion);
+}
+
+/// `signalNote` for this kernel.
+string signalNote()
+{
+    return signalNote(abi());
 }
 
 /// The executable that re-runs this binary as the sandbox helper. The
@@ -233,9 +273,8 @@ string restrict(bool network, const string[] roots, bool confineReads, const str
     ulong fs, net;
     if (auto e = rights(network, v, fs, net)) return e;
     if (confineReads) fs |= readFile | readDir;
-    auto attr = RulesetAttr(fs, net);
-    auto size = v >= 4 ? RulesetAttr.sizeof : ulong.sizeof;
-    auto fd = syscall(sysCreateRuleset, &attr, size, 0u).to!int;
+    auto attr = RulesetAttr(fs, net, scopes(v));
+    auto fd = syscall(sysCreateRuleset, &attr, attrSize(v), 0u).to!int;
     if (fd < 0) return "sandbox unavailable: landlock_create_ruleset: " ~ lastError();
     scope (exit) close(fd);
     foreach (r; ruleSet(fs, roots, confineReads, reads, (string p) => isDir(p)))
@@ -395,4 +434,20 @@ unittest // issue #437: the fallback note names the user-namespace restriction
     // The probe either succeeds or explains itself with the same prefix.
     auto why = shmProbe();
     assert(why is null || why.startsWith(shmUnavailable), why);
+}
+
+unittest // issue #446: ABI 6 scopes signals and abstract sockets; older ABIs keep working and are reported
+{
+    import std.algorithm.searching : canFind, startsWith;
+    assert(scopes(6) == (scopeSignal | scopeAbstractUnixSocket) && scopes(7) == scopes(6));
+    assert(scopes(5) == 0 && scopes(3) == 0);
+    assert(attrSize(6) == 24 && attrSize(5) == 16 && attrSize(4) == 16 && attrSize(3) == 8);
+    assert(signalNote(6) is null && signalNote(8) is null);
+    assert(signalNote(-1) is null, "no Landlock at all is reported by check(), not here");
+    auto n = signalNote(5);
+    assert(n.startsWith(signalUnavailable) && n.canFind("6.12"), n);
+    // A faked ABI 5 kernel still gets a sandbox (never fail closed on scopes).
+    ulong fs, net;
+    assert(rightsAt(5, false, fs, net) is null && fs != 0 && net != 0);
+    assert(rightsAt(3, true, fs, net) is null);
 }

@@ -4165,6 +4165,10 @@ int runMain(string[] args)
             stdErr.writefln("nano-coder: note: %s; sandboxed commands can't write /dev/shm (POSIX semaphores, "
                 ~ "shared memory)", why);
     }
+    // Linux: note once when the kernel can't keep signals inside the sandbox (issue #446).
+    if (cfg.sandbox.active)
+        if (auto why = imported!"nano.sandbox".signalNote())
+            stdErr.writefln("nano-coder: note: %s", why);
     policy.sandbox = cfg.sandbox;
     // Search walks hide what the sandbox won't let commands read (#333):
     // Policy.readDenyScan/readDenySources add its rules for the current cwd.
