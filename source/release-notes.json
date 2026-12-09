@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.48.0", "date": "2026-12-09", "items": [
+      {"type":"feat","scope":"sandbox","title":"scope Landlock signals so sandboxed commands cannot kill outside processes","pr":447}
+    ]},
     {"version": "1.47.0", "date": "2026-12-08", "items": [
       {"type":"feat","scope":"input","title":"tweet mode holds typed messages to 140 characters","pr":444}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.2.0", "date": "2026-11-20", "items": [
       {"type":"feat","scope":"","title":"pick up instruction file changes at the next turn without a restart","pr":201}
-    ]},
-    {"version": "1.1.0", "date": "2026-11-20", "items": [
-      {"type":"feat","scope":"bash","title":"emit a supervisor-visible heartbeat during long commands","pr":198}
     ]}
   ]
 }
