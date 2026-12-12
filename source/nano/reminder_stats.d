@@ -55,12 +55,62 @@ private bool asked(ReminderKind k, string tool, out bool measurable) pure nothro
     }
 }
 
-/// One assistant step: the tools it called, and for the loop warning the
-/// full calls.
+/// One assistant step: the tools it called, and for the loop warning a
+/// hash of each full call (the arguments can be megabytes; only equality
+/// matters).
 private struct Step
 {
     string[] tools;
-    string[] calls; /// name + arguments, to tell a changed call from a repeat
+    size_t[] calls; /// hash of name + arguments, to tell a changed call from a repeat
+}
+
+/// One session reduced as its messages stream past: steps, reminder hits
+/// and byte counts, never the messages themselves, so a session's footprint
+/// does not grow with its tool output.
+struct SessionTally
+{
+    private Step[] steps;
+    private size_t[ReminderKind.max + 1] seen, bytes;
+    // (kind, index of the next step, the call that got the reminder)
+    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; }
+    private Hit[] hits;
+    private size_t[string] callOf; // tool call id -> hash of name + args
+    private size_t tagged;
+
+    /// Add the next message of the session (in log order).
+    void add(const ref Message m) pure
+    {
+        if (m.role == Role.assistant)
+        {
+            if (!m.toolCalls.length) return;
+            Step s;
+            foreach (ref c; m.toolCalls)
+            {
+                s.tools ~= c.name;
+                immutable h = callHash(c.name, c.encodedArguments);
+                s.calls ~= h;
+                callOf[c.id] = h;
+            }
+            steps ~= s;
+            return;
+        }
+        if (m.role != Role.tool) return;
+        if (m.reminders.length) ++tagged;
+        foreach (k; EnumMembers!ReminderKind)
+        {
+            auto n = occurrences(m, k);
+            if (!n) continue;
+            seen[k] += n;
+            bytes[k] += reminderBytes(m.content, k);
+            auto call = m.toolCallId in callOf;
+            foreach (_; 0 .. n) hits ~= Hit(k, steps.length, call ? *call : 0, call !is null);
+        }
+    }
+}
+
+private size_t callHash(string name, string args) pure nothrow @nogc
+{
+    return hashOf(args, hashOf(name));
 }
 
 /// The counts for one kind.
@@ -87,49 +137,26 @@ struct ReminderStats
     /// Add one session's messages (in log order).
     void addSession(const Message[] messages) pure
     {
+        SessionTally t;
+        foreach (ref m; messages) t.add(m);
+        addSession(t);
+    }
+
+    /// Add one session already reduced by a `SessionTally`.
+    void addSession(const ref SessionTally t) pure
+    {
         ++sessions;
-        Step[] steps;
-        size_t[ReminderKind.max + 1] seen;
-        // (kind, index of the next step, the call that got the reminder)
-        static struct Hit { ReminderKind kind; size_t next; string call; }
-        Hit[] hits;
-        string[string] callOf; // tool call id -> name + args
-        foreach (ref m; messages)
-        {
-            if (m.role == Role.assistant)
-            {
-                if (!m.toolCalls.length) continue;
-                Step s;
-                foreach (ref c; m.toolCalls)
-                {
-                    s.tools ~= c.name;
-                    auto full = c.name ~ " " ~ c.encodedArguments;
-                    s.calls ~= full;
-                    callOf[c.id] = full;
-                }
-                steps ~= s;
-                continue;
-            }
-            if (m.role != Role.tool) continue;
-            if (m.reminders.length) ++tagged;
-            foreach (k; EnumMembers!ReminderKind)
-            {
-                auto n = occurrences(m, k);
-                if (!n) continue;
-                seen[k] += n;
-                kinds[k].bytes += n * reminderBytes(m.content, k);
-                auto call = m.toolCallId in callOf;
-                hits ~= Hit(k, steps.length, call ? *call : null);
-            }
-        }
+        tagged += t.tagged;
+        const steps = t.steps;
         foreach (k; EnumMembers!ReminderKind)
         {
-            kinds[k].count += seen[k];
-            if (seen[k]) ++kinds[k].sessions;
+            kinds[k].count += t.seen[k];
+            kinds[k].bytes += t.bytes[k];
+            if (t.seen[k]) ++kinds[k].sessions;
             bool measurable;
             asked(k, "", measurable);
             kinds[k].measurable = measurable || k == ReminderKind.loopWarning;
-            if (!seen[k] || !measurable) continue;
+            if (!t.seen[k] || !measurable) continue;
             // Baseline: every window of the same length in this session.
             foreach (a; 0 .. steps.length)
             {
@@ -138,7 +165,7 @@ struct ReminderStats
                 if (windowDoes(k, steps[a .. a + followUpWindow])) ++kinds[k].baseHits;
             }
         }
-        foreach (h; hits)
+        foreach (h; t.hits)
         {
             if (h.next >= steps.length) continue;
             auto end = h.next + followUpWindow < steps.length ? h.next + followUpWindow : steps.length;
@@ -146,7 +173,7 @@ struct ReminderStats
             {
                 // Followed: the next step is not the same call again.
                 ++kinds[h.kind].followable;
-                if (h.call is null || !steps[h.next].calls.canFind(h.call)) ++kinds[h.kind].followed;
+                if (!h.hasCall || !steps[h.next].calls.canFind(h.call)) ++kinds[h.kind].followed;
                 continue;
             }
             bool measurable;
@@ -205,40 +232,60 @@ private size_t occurrences(const ref Message m, ReminderKind k) pure
 {
     import std.algorithm : count;
     auto name = kindName(k);
-    if (m.reminders.length)
-    {
-        if (!m.reminders.canFind(name)) return 0;
-        auto n = m.content.count(marker(k));
-        return n ? n : 1;
-    }
+    // Tagged: one tag per injection, so tool output that merely quotes a
+    // reminder's wording is not counted.
+    if (m.reminders.length) return m.reminders.count(name);
     // Untagged (older logs): the verify bounce is the whole error text, so
     // it only counts on a report_outcome result.
     if (k == ReminderKind.verifyBeforeComplete && m.toolName != "report_outcome") return 0;
     return m.content.count(marker(k));
 }
 
-/// Bytes of one reminder of kind `k` in `content`: its `<system-reminder>`
-/// block, or the paragraph holding the marker when it isn't wrapped.
+/// Bytes of the reminders of kind `k` in `content`: the sum over each
+/// marker of its `<system-reminder>` block, or the paragraph holding it
+/// when it isn't wrapped.
 private size_t reminderBytes(string content, ReminderKind k) pure
 {
     import std.string : indexOf, lastIndexOf;
-    auto at = content.indexOf(marker(k));
-    if (at < 0) return 0;
     enum open = "<system-reminder>", close = "</system-reminder>";
-    auto o = content[0 .. at].lastIndexOf(open);
-    auto c = content[at .. $].indexOf(close);
-    if (o >= 0 && c >= 0 && content[o .. at].indexOf(close) < 0) return at + c + close.length - o;
-    auto start = content[0 .. at].lastIndexOf("\n\n");
-    auto end = content[at .. $].indexOf("\n\n");
-    return (end < 0 ? content.length : at + end) - (start < 0 ? 0 : start + 2);
+    size_t total, from;
+    while (from < content.length)
+    {
+        auto rel = content[from .. $].indexOf(marker(k));
+        if (rel < 0) break;
+        immutable at = from + rel;
+        size_t start, end;
+        auto o = content[0 .. at].lastIndexOf(open);
+        auto c = content[at .. $].indexOf(close);
+        if (o >= 0 && c >= 0 && content[o .. at].indexOf(close) < 0)
+        {
+            start = o;
+            end = at + c + close.length;
+        }
+        else
+        {
+            auto ps = content[0 .. at].lastIndexOf("\n\n");
+            auto pe = content[at .. $].indexOf("\n\n");
+            start = ps < 0 ? 0 : ps + 2;
+            end = pe < 0 ? content.length : at + pe;
+        }
+        // A block already counted (two markers in one) is not counted again.
+        if (start >= from) total += end - start;
+        from = end > at ? end : at + 1;
+    }
+    return total;
 }
 
 /// Whether any step in `window` does what kind `k` asks.
+/// For the verify bounce the window ends at the next report: a bash call
+/// after the model reported again is not a follow-up.
 private bool windowDoes(ReminderKind k, const Step[] window) pure nothrow
 {
+    import nano.goal : outcomeTool = toolName;
     foreach (ref s; window)
         foreach (t; s.tools)
         {
+            if (k == ReminderKind.verifyBeforeComplete && t == outcomeTool) return false;
             bool measurable;
             if (asked(k, t, measurable)) return true;
         }
@@ -250,25 +297,22 @@ private string percent(size_t a, size_t b) pure
     return format("%.1f%%", 100.0 * a / b);
 }
 
-/// The messages of a session log's `message` records, with each tool
-/// result's content kept only as far as the stats need it.
-Message[] logMessages(string path)
+/// One session log reduced to its tally, a record at a time: no message
+/// outlives its line.
+SessionTally logTally(string path)
 {
     import nano.session : streamLogLines, messageFromRecord;
-    Message[] out_;
+    SessionTally t;
     streamLogLines(path, (const(char)[] line) {
         if (!line.canFind(`"type":"message"`)) return;
         auto j = parseJSON(line);
         if (auto d = "data" in j)
         {
             auto m = messageFromRecord(*d);
-            m.thinking = null; // not needed: keep one session's footprint down
-            m.thinkingBlocks = null;
-            m.attachments = null;
-            out_ ~= m;
+            t.add(m);
         }
     });
-    return out_;
+    return t;
 }
 
 /// Read every session log in `dir` (`.jsonl` and compressed) into stats.
@@ -292,15 +336,15 @@ ReminderStats collect(string dir)
         if (id.length == 0 || id[0] == '.') continue;
         // After an interrupted resume both forms can exist; count the plain one.
         if (compressed && buildPath(dir, id ~ ".jsonl").exists) continue;
-        Message[] msgs;
-        try msgs = logMessages(e.name);
+        SessionTally t;
+        try t = logTally(e.name);
         catch (Exception ex)
         {
             ++st.unreadable;
             st.lastError = e.name ~ ": " ~ ex.msg;
             continue;
         }
-        st.addSession(msgs);
+        st.addSession(t);
     }
     return st;
 }
@@ -386,4 +430,30 @@ unittest // collect skips the session index and a compressed twin of a plain log
     write(buildPath(dir, "s1.jsonl.gz"), "not gzip");
     auto st = collect(dir);
     assert(st.sessions == 1 && st.unreadable == 0);
+}
+
+unittest // tagged counts come from the tags, bytes sum every block, verify stops at the next report
+{
+    import nano.reminders : wrap;
+    auto a = wrap("A note from an earlier session: short."),
+        b = wrap("A note from an earlier session: a much longer one, with more words in it.");
+    ReminderStats st;
+    st.addSession([call("1", "read_file"),
+        result("1", "read_file", "doc quoting: Your plan has not changed in 3 tool calls\n\n" ~ a ~ "\n\n" ~ b,
+            ["memory_recall", "memory_recall"])]);
+    auto r = st.kinds[ReminderKind.memoryRecall];
+    assert(r.count == 2 && r.bytes == a.length + b.length, format("%s", r));
+    assert(st.kinds[ReminderKind.planNudge].count == 0);
+    // Untagged: both blocks still add up.
+    ReminderStats u;
+    u.addSession([call("1", "bash"), result("1", "bash", "ok\n\n" ~ a ~ "\n\n" ~ b)]);
+    assert(u.kinds[ReminderKind.memoryRecall].bytes == a.length + b.length);
+    // A bash call after the model reported again is not a follow-up.
+    ReminderStats v;
+    v.addSession([call("1", "report_outcome"),
+        result("1", "report_outcome", "You changed files after your last check", ["verify_before_complete"]),
+        call("2", "report_outcome"), result("2", "report_outcome", "ok"),
+        call("3", "bash"), result("3", "bash", "ok")]);
+    auto k = v.kinds[ReminderKind.verifyBeforeComplete];
+    assert(k.followable == 1 && k.followed == 0, format("%s", k));
 }
