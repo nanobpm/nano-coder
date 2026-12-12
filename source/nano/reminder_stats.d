@@ -64,6 +64,7 @@ private struct Step
     string[] tools;
     size_t[] calls; /// hash of name + arguments, to tell a changed call from a repeat
     string[] commands; /// a bash call's command (null otherwise), for the detector's equivalence
+    size_t[] rests; /// hash of a bash call's other arguments, which must match as in the detector
 }
 
 /// The longest bash command kept for the loop-warning comparison; a longer
@@ -79,6 +80,18 @@ private string bashCommand(const ref ToolCall c) pure
     return null;
 }
 
+/// Hash of a bash call's arguments other than `command` (timeout and the
+/// like): the detector's fingerprint includes them, so a retry that changes
+/// one is a changed call, not a repeat.
+private size_t bashRest(const ref ToolCall c) pure
+{
+    if (c.arguments.type != JSONType.object) return 0;
+    JSONValue[string] rest;
+    foreach (k, v; c.arguments.objectNoRef) if (k != "command") rest[k] = v;
+    import nano.safeio : jsonText;
+    return hashOf(JSONValue(rest).jsonText);
+}
+
 /// One session reduced as its messages stream past: steps, reminder hits
 /// and byte counts, never the messages themselves, so a session's footprint
 /// does not grow with its tool output.
@@ -87,10 +100,11 @@ struct SessionTally
     private Step[] steps;
     private size_t[ReminderKind.max + 1] seen, bytes;
     // (kind, index of the next step, the call that got the reminder)
-    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; string command; }
+    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; string command; size_t rest; }
     private Hit[] hits;
     private size_t[string] callOf; // tool call id -> hash of name + args
     private string[string] commandOf; // tool call id -> bash command
+    private size_t[string] restOf; // tool call id -> hash of the other bash arguments
     private size_t tagged;
 
     /// Add the next message of the session (in log order).
@@ -109,7 +123,13 @@ struct SessionTally
                 callOf[c.id] = h;
                 auto cmd = bashCommand(c);
                 s.commands ~= cmd;
-                if (cmd !is null) commandOf[c.id] = cmd;
+                immutable rest = cmd !is null ? bashRest(c) : 0;
+                s.rests ~= rest;
+                if (cmd !is null)
+                {
+                    commandOf[c.id] = cmd;
+                    restOf[c.id] = rest;
+                }
             }
             steps ~= s;
             return;
@@ -124,21 +144,24 @@ struct SessionTally
             bytes[k] += reminderBytes(m.content, k, n);
             auto call = m.toolCallId in callOf;
             auto cmd = m.toolCallId in commandOf;
-            foreach (_; 0 .. n) hits ~= Hit(k, steps.length, call ? *call : 0, call !is null, cmd ? *cmd : null);
+            auto rest = m.toolCallId in restOf;
+            foreach (_; 0 .. n)
+                hits ~= Hit(k, steps.length, call ? *call : 0, call !is null, cmd ? *cmd : null, rest ? *rest : 0);
         }
     }
 }
 
 /// Whether `s` repeats the warned call by the loop detector's rules: the
 /// same call, or the same bash command with only read-only diagnostic
-/// stages (`| wc -l`) added or removed.
+/// stages (`| wc -l`) added or removed and every other argument unchanged.
 private bool repeats(const ref Step s, const ref SessionTally.Hit h) pure
 {
     import nano.reminders : isDiagnosticExtension;
     foreach (i, c; s.calls)
     {
         if (c == h.call) return true;
-        if (h.command !is null && s.commands[i] !is null && isDiagnosticExtension(h.command, s.commands[i]))
+        if (h.command !is null && s.commands[i] !is null && s.rests[i] == h.rest
+                && isDiagnosticExtension(h.command, s.commands[i]))
             return true;
     }
     return false;
@@ -578,6 +601,23 @@ unittest // review of #452: final answers, diagnostic-extension repeats, nested 
     d.addSession([bash("1", "make"), result("1", "bash", warn, ["loop_warning"]), bash("2", "make test"),
         result("2", "bash", "1")]);
     assert(d.kinds[ReminderKind.loopWarning].followed == 1);
+    // The same command with a changed timeout is a changed call, as in the detector.
+    Message bashT(string id, string cmd, long timeout)
+    {
+        ToolCall c;
+        c.id = id;
+        c.name = "bash";
+        c.arguments = JSONValue(["command": JSONValue(cmd), "timeout_seconds": JSONValue(timeout)]);
+        return Message.assistant("", [c]);
+    }
+    ReminderStats t;
+    t.addSession([bashT("1", "make test", 10), result("1", "bash", warn, ["loop_warning"]),
+        bashT("2", "make test | wc -l", 60), result("2", "bash", "1")]);
+    assert(t.kinds[ReminderKind.loopWarning].followed == 1);
+    ReminderStats u;
+    u.addSession([bashT("1", "make test", 10), result("1", "bash", warn, ["loop_warning"]),
+        bashT("2", "make test | wc -l", 10), result("2", "bash", "1")]);
+    assert(u.kinds[ReminderKind.loopWarning].followed == 0);
 
     import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
     import std.path : buildPath;
