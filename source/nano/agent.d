@@ -1658,7 +1658,9 @@ class Agent
             // Memory recall (Rust #167): a note for each memory whose
             // anchors appear in this call's arguments and whose full
             // text is not already in context. Only calls that ran.
-            if (dispatched && reminderOn(ReminderKind.memoryRecall))
+            // A memory tool's own bookkeeping (seen notes, `used` events)
+            // runs even with recall off; it never returns notes.
+            if (dispatched && (reminderOn(ReminderKind.memoryRecall) || mem.isMemoryTool(call.name)))
                 foreach (note; recallMemories(call.name, withPaths(effectiveArgs, patched), !isError, result))
                 {
                     result ~= "\n\n" ~ wrap(note);
@@ -1679,6 +1681,7 @@ class Agent
         ev.toolEnd(call, toolResultDisplay(result, attachments), isError);
         auto msg = Message.toolResult(call.id, call.name, result, isError);
         msg.reminders = tags;
+        msg.remindersTagged = true;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result

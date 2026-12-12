@@ -17,6 +17,7 @@ import std.json;
 import std.traits : EnumMembers;
 import nano.llm : Message, Role;
 import nano.reminders : ReminderKind, kindName, parseKind;
+import nano.arith : saturatingSub;
 
 /// Calls after a reminder in which a follow-up counts.
 enum size_t followUpWindow = 2;
@@ -95,13 +96,13 @@ struct SessionTally
             return;
         }
         if (m.role != Role.tool) return;
-        if (m.reminders.length) ++tagged;
+        if (m.remindersTagged || m.reminders.length) ++tagged;
         foreach (k; EnumMembers!ReminderKind)
         {
             auto n = occurrences(m, k);
             if (!n) continue;
             seen[k] += n;
-            bytes[k] += reminderBytes(m.content, k);
+            bytes[k] += reminderBytes(m.content, k, n);
             auto call = m.toolCallId in callOf;
             foreach (_; 0 .. n) hits ~= Hit(k, steps.length, call ? *call : 0, call !is null);
         }
@@ -234,21 +235,23 @@ private size_t occurrences(const ref Message m, ReminderKind k) pure
     auto name = kindName(k);
     // Tagged: one tag per injection, so tool output that merely quotes a
     // reminder's wording is not counted.
-    if (m.reminders.length) return m.reminders.count(name);
+    if (m.remindersTagged || m.reminders.length) return m.reminders.count(name);
     // Untagged (older logs): the verify bounce is the whole error text, so
     // it only counts on a report_outcome result.
     if (k == ReminderKind.verifyBeforeComplete && m.toolName != "report_outcome") return 0;
     return m.content.count(marker(k));
 }
 
-/// Bytes of the reminders of kind `k` in `content`: the sum over each
-/// marker of its `<system-reminder>` block, or the paragraph holding it
-/// when it isn't wrapped.
-private size_t reminderBytes(string content, ReminderKind k) pure
+/// Bytes of the last `n` reminders of kind `k` in `content`: each one's
+/// `<system-reminder>` block, or the paragraph holding it when it isn't
+/// wrapped. Reminders are appended after the tool output, so the last `n`
+/// blocks are the injections and earlier matches are output quoting them.
+private size_t reminderBytes(string content, ReminderKind k, size_t n) pure
 {
     import std.string : indexOf, lastIndexOf;
     enum open = "<system-reminder>", close = "</system-reminder>";
-    size_t total, from;
+    size_t[] blocks;
+    size_t from;
     while (from < content.length)
     {
         auto rel = content[from .. $].indexOf(marker(k));
@@ -270,9 +273,11 @@ private size_t reminderBytes(string content, ReminderKind k) pure
             end = pe < 0 ? content.length : at + pe;
         }
         // A block already counted (two markers in one) is not counted again.
-        if (start >= from) total += end - start;
+        if (start >= from) blocks ~= end - start;
         from = end > at ? end : at + 1;
     }
+    size_t total;
+    foreach (b; blocks[saturatingSub(blocks.length, n) .. $]) total += b;
     return total;
 }
 
@@ -301,17 +306,20 @@ private string percent(size_t a, size_t b) pure
 /// outlives its line.
 SessionTally logTally(string path)
 {
-    import nano.session : streamLogLines, messageFromRecord;
+    import nano.session : streamLogLinesUntil, messageFromRecord;
     SessionTally t;
-    streamLogLines(path, (const(char)[] line) {
-        if (!line.canFind(`"type":"message"`)) return;
+    // A record too large to read would silently drop out of the counts and
+    // windows; reject the whole log instead of reporting a partial tally.
+    streamLogLinesUntil(path, (const(char)[] line) {
+        if (!line.canFind(`"type":"message"`)) return true;
         auto j = parseJSON(line);
         if (auto d = "data" in j)
         {
             auto m = messageFromRecord(*d);
             t.add(m);
         }
-    });
+        return true;
+    }, null, (size_t b) { throw new Exception(format("a record of %s bytes is too large to read", b)); });
     return t;
 }
 
@@ -456,4 +464,39 @@ unittest // tagged counts come from the tags, bytes sum every block, verify stop
         call("3", "bash"), result("3", "bash", "ok")]);
     auto k = v.kinds[ReminderKind.verifyBeforeComplete];
     assert(k.followable == 1 && k.followed == 0, format("%s", k));
+}
+
+unittest // review of #452: bytes skip quoted reminder text, an empty tag is not a legacy record
+{
+    import nano.reminders : wrap;
+    auto quoted = wrap("Your plan has not changed in 9 tool calls (quoted in a file)."),
+        real_ = wrap("Your plan has not changed in 12 tool calls and #1 is still in progress.");
+    ReminderStats st;
+    st.addSession([call("1", "read_file"),
+        result("1", "read_file", "file:\n\n" ~ quoted ~ "\n\n" ~ real_, ["plan_nudge"])]);
+    auto p = st.kinds[ReminderKind.planNudge];
+    assert(p.count == 1 && p.bytes == real_.length, format("%s", p));
+    // Tagged with no reminder: quoted text is not counted.
+    auto m = result("2", "read_file", "file:\n\n" ~ quoted);
+    m.remindersTagged = true;
+    ReminderStats e;
+    e.addSession([call("2", "read_file"), m]);
+    assert(e.kinds[ReminderKind.planNudge].count == 0 && e.kinds[ReminderKind.planNudge].bytes == 0);
+    assert(e.tagged == 1);
+}
+
+unittest // review of #452: a log with an oversized record is unreadable, not a partial tally
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    import nano.session : maxRecordBytes;
+    auto dir = buildPath(tempDir, "nano-d-reminder-stats-oversized");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    write(buildPath(dir, "s1.jsonl"), `{"type":"message","data":{"role":"tool","content":"`
+        ~ "x".replicate(maxRecordBytes + 1) ~ "\"}}\n");
+    auto st = collect(dir);
+    assert(st.sessions == 0 && st.unreadable == 1, format("%s", st.lastError));
 }

@@ -790,7 +790,7 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.hookContext) j["hook_context"] = true;
     if (m.pinText.length) j["pin_text"] = m.pinText;
     if (m.subLog.length) j["sub_log"] = m.subLog;
-    if (m.reminders.length) j["reminders"] = m.reminders;
+    if (m.reminders.length || m.remindersTagged) j["reminders"] = m.reminders.length ? JSONValue(m.reminders) : JSONValue(JSONValue[].init);
     return j;
 }
 
@@ -859,6 +859,7 @@ Message messageFromRecord(JSONValue j) pure
         case "pin_text": if (v.type == JSONType.string) m.pinText = v.str; break;
         case "sub_log": if (v.type == JSONType.string) m.subLog = v.str; break;
         case "reminders":
+            m.remindersTagged = v.type == JSONType.array;
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.reminders ~= r.str;
             break;
@@ -880,6 +881,14 @@ unittest // a tool result's reminder kinds round-trip through the log record (is
     assert(back.reminders == ["plan_nudge", "memory_recall"]);
     auto plain = Message.toolResult("c2", "bash", "ok");
     assert(messageFromRecord(messageRecord(plain)).reminders.length == 0);
+    assert(!messageFromRecord(messageRecord(plain)).remindersTagged);
+    // A tagged result with no reminder keeps the (empty) field, so it is
+    // not mistaken for an untagged legacy record.
+    plain.remindersTagged = true;
+    auto rec = messageRecord(plain);
+    assert("reminders" in rec);
+    auto again = messageFromRecord(rec);
+    assert(again.remindersTagged && again.reminders.length == 0);
 }
 
 /// One log line. `type` comes first and `/` is not escaped, byte-for-byte
