@@ -31,7 +31,7 @@ import nano.question : QuestionError, QuestionBroker, Question, QuestionOption, 
 import std.sumtype : match;
 import nano.mode : AgentMode, planAllows;
 import nano.goal : Outcome, OutcomeStatus, verifyReminder, outcomeToolName = toolName, outcomeDefinition = definition;
-import nano.reminders : Reminders, wrap;
+import nano.reminders : Reminders, wrap, ReminderKind, ReminderSwitches, kindName;
 import mem = nano.memory;
 import ctx = nano.context;
 import dag = nano.summary_dag;
@@ -1612,6 +1612,7 @@ class Agent
         bool dispatched = c.dispatched;
         auto effectiveArgs = c.effectiveArgs;
         Attachment[] attachments;
+        string[] tags; // reminder kinds appended to this result (issue #449)
         if (c.ran)
         {
             {
@@ -1657,19 +1658,27 @@ class Agent
             // Memory recall (Rust #167): a note for each memory whose
             // anchors appear in this call's arguments and whose full
             // text is not already in context. Only calls that ran.
-            if (dispatched)
+            if (dispatched && reminderKinds.on(ReminderKind.memoryRecall))
                 foreach (note; recallMemories(call.name, withPaths(effectiveArgs, patched), !isError, result))
+                {
                     result ~= "\n\n" ~ wrap(note);
+                    tagReminder(tags, ReminderKind.memoryRecall);
+                }
             if (hist.isHistoryTool(call.name)) historyHintPending = false;
-            else if (historyHintPending && historyEnabled && hist.looksFailed(call.name, !isError, result))
+            else if (historyHintPending && historyEnabled && reminderKinds.on(ReminderKind.historyHint)
+                && hist.looksFailed(call.name, !isError, result))
             {
                 historyHintPending = false;
                 result ~= "\n\n" ~ hist.failedToolHint;
+                tagReminder(tags, ReminderKind.historyHint);
             }
-            if (remindersEnabled) result ~= remind(call, !isError, result, loopStop);
+            if (isError && call.name == outcomeToolName && result == verifyReminder)
+                tagReminder(tags, ReminderKind.verifyBeforeComplete);
+            if (remindersEnabled) result ~= remind(call, !isError, result, loopStop, tags);
         }
         ev.toolEnd(call, toolResultDisplay(result, attachments), isError);
         auto msg = Message.toolResult(call.id, call.name, result, isError);
+        msg.reminders = tags;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result
@@ -1685,9 +1694,17 @@ class Agent
         if (recallState != c.recallBefore) recallChanged();
     }
 
+    /// Record that a reminder of `kind` was appended (once per kind).
+    private static void tagReminder(ref string[] tags, ReminderKind kind) pure
+    {
+        import std.algorithm : canFind;
+        auto name = kindName(kind);
+        if (!tags.canFind(name)) tags ~= name;
+    }
+
     /// System reminders for one finished call: plan/memory nudges and the
     /// loop detector, whose hard stop sets `loopStop`. Returns text to append.
-    private string remind(const ref ToolCall call, bool ok, string result, ref string loopStop)
+    private string remind(const ref ToolCall call, bool ok, string result, ref string loopStop, ref string[] tags)
     {
         if ((planTools && isPlanTool(call.name)) || (outcomeTool && call.name == outcomeToolName)
             || (timerTools && isTimerTool(call.name)) || (settingsTools && call.name == settings.toolName))
@@ -1699,13 +1716,22 @@ class Agent
         import nano.memory : saveTool;
         if (ok && call.name == saveTool) reminders.memorySaved();
         string extra;
-        foreach (note; reminders.afterToolCall(plan, tools.has(saveTool))) extra ~= "\n\n" ~ wrap(note);
+        foreach (note; reminders.afterToolCall(plan, tools.has(saveTool), reminderKinds))
+        {
+            extra ~= "\n\n" ~ wrap(note.text);
+            tagReminder(tags, note.kind);
+        }
         auto v = reminders.afterRepeatCall(call.name, call.arguments,
                 call.invalidArguments.length ? call.invalidArguments : null, ok, result ~ extra);
-        if (v.warning) extra ~= "\n\n" ~ wrap(v.text);
-        else if (v.hardStop)
+        if (v.warning && reminderKinds.on(ReminderKind.loopWarning))
+        {
+            extra ~= "\n\n" ~ wrap(v.text);
+            tagReminder(tags, ReminderKind.loopWarning);
+        }
+        else if (v.hardStop && reminderKinds.on(ReminderKind.loopHardStop))
         {
             extra ~= "\n\n" ~ wrap(loopHardStopNote);
+            tagReminder(tags, ReminderKind.loopHardStop);
             loopStop = v.text;
         }
         return extra;
@@ -2974,7 +3000,7 @@ class Agent
                 auto o = Outcome.fromArgs(args).orThrow!(e => new OutcomeError(e));
                 // Verify-before-complete (Rust #158): `completed` after an
                 // edit with no later bash check is bounced once per turn.
-                if (verifyBeforeComplete && o.status == OutcomeStatus.completed && editsSinceCheck && !verifyReminderFired)
+                if (verifyBeforeComplete && reminderKinds.on(ReminderKind.verifyBeforeComplete) && o.status == OutcomeStatus.completed && editsSinceCheck && !verifyReminderFired)
                 {
                     verifyReminderFired = true;
                     throw new OutcomeError(verifyReminder);
@@ -4723,6 +4749,9 @@ class Agent
     private bool editsSinceCheck, verifyReminderFired;
     /// System reminders and the loop detector (config `reminders`).
     bool remindersEnabled = true;
+    /// Which reminder kinds may be injected (config `reminders` as a table,
+    /// issue #449): all by default.
+    ReminderSwitches reminderKinds;
     private Reminders reminders;
     /// Asks the user (question tool, turn-cap prompt); null or not
     /// interactive means headless: a hard cap and no prompts.

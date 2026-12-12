@@ -36,6 +36,87 @@ enum size_t repeatHardStopAfter = repeatWarnAfter + repeatMaxWarnings;
 /// Tools where repeating a call is legitimate (waiting on a person).
 immutable string[] repeatExemptTools = ["question"];
 
+/// The kinds of note the harness injects into the model's context on its
+/// own initiative (issue #449). Each injection is tagged with its kind in
+/// the session log (`reminders` on the message record), so
+/// `nano-coder stats reminders` counts them without matching text, and each
+/// kind can be switched off on its own (config `reminders`) to A/B it.
+enum ReminderKind
+{
+    memoryRecall, /// a saved memory recalled by a tool call's arguments
+    planNudge, /// "Your plan has not changed in N tool calls"
+    planSuggest, /// "This task has taken N tool calls so far"
+    memorySave, /// "N tool calls without a memory save"
+    historyHint, /// the history-tools hint on a failed call after compaction
+    loopWarning, /// the repeated-call warning
+    loopHardStop, /// the repeated-call hard stop
+    verifyBeforeComplete, /// report_outcome(completed) bounced after unchecked edits
+}
+
+/// The config and log name of a kind, e.g. `plan_nudge`.
+string kindName(ReminderKind k) pure nothrow @nogc
+{
+    final switch (k)
+    {
+        case ReminderKind.memoryRecall: return "memory_recall";
+        case ReminderKind.planNudge: return "plan_nudge";
+        case ReminderKind.planSuggest: return "plan_suggest";
+        case ReminderKind.memorySave: return "memory_save";
+        case ReminderKind.historyHint: return "history_hint";
+        case ReminderKind.loopWarning: return "loop_warning";
+        case ReminderKind.loopHardStop: return "loop_hard_stop";
+        case ReminderKind.verifyBeforeComplete: return "verify_before_complete";
+    }
+}
+
+/// The kind a config or log name names, if any.
+bool parseKind(string name, out ReminderKind k) pure nothrow
+{
+    import std.traits : EnumMembers;
+    foreach (m; EnumMembers!ReminderKind)
+        if (kindName(m) == name) { k = m; return true; }
+    return false;
+}
+
+unittest
+{
+    import std.traits : EnumMembers;
+    foreach (m; EnumMembers!ReminderKind)
+    {
+        ReminderKind back;
+        assert(parseKind(kindName(m), back) && back == m);
+    }
+    ReminderKind k;
+    assert(!parseKind("nope", k));
+}
+
+/// Which reminder kinds are on (config `reminders`): all by default.
+struct ReminderSwitches
+{
+    private bool[ReminderKind.max + 1] off;
+
+    /// Whether `k` may be injected.
+    bool on(ReminderKind k) pure const nothrow @nogc { return !off[k]; }
+
+    /// Switch `k` on or off.
+    void set(ReminderKind k, bool enabled) pure nothrow @nogc { off[k] = !enabled; }
+}
+
+unittest
+{
+    ReminderSwitches s;
+    assert(s.on(ReminderKind.planNudge));
+    s.set(ReminderKind.historyHint, false);
+    assert(!s.on(ReminderKind.historyHint) && s.on(ReminderKind.planNudge));
+}
+
+/// One reminder note and its kind.
+struct Note
+{
+    ReminderKind kind;
+    string text;
+}
+
 /// Wrap reminder text in `<system-reminder>` tags.
 string wrap(string text) pure
 {
@@ -92,26 +173,29 @@ struct Reminders
     }
 
     /// Count a (non-plan) tool call and return any reminders for its result.
-    string[] afterToolCall(const ref Plan plan, bool memoryWritable) pure
+    /// Kinds switched off in `switches` are counted but never returned.
+    Note[] afterToolCall(const ref Plan plan, bool memoryWritable, ReminderSwitches switches = ReminderSwitches.init) pure
     {
         ++sincePlanChange;
         ++thisTurn;
         ++sinceMemorySave;
-        string[] notes;
+        Note[] notes;
+        if (!switches.on(ReminderKind.memorySave)) suggestedMemory = true;
+        if (!switches.on(ReminderKind.planSuggest)) suggestedPlan = true;
         if (memoryWritable && !suggestedMemory && sinceMemorySave >= suggestMemoryAfter)
         {
             suggestedMemory = true;
-            notes ~= format("%s tool calls without a memory save. If this work taught you something durable that a future "
+            notes ~= Note(ReminderKind.memorySave, format("%s tool calls without a memory save. If this work taught you something durable that a future "
                     ~ "session would have to rediscover (a correction from the user, a preference, a decision, costly "
-                    ~ "setup), save it with memory_save. If not, carry on.", sinceMemorySave);
+                    ~ "setup), save it with memory_save. If not, carry on.", sinceMemorySave));
         }
         if (plan.empty)
         {
             if (!suggestedPlan && thisTurn >= suggestPlanAfter)
             {
                 suggestedPlan = true;
-                notes ~= format("This task has taken %s tool calls so far. If several steps remain, record them with plan_add: "
-                        ~ "the plan survives when older messages are summarized away.", thisTurn);
+                notes ~= Note(ReminderKind.planSuggest, format("This task has taken %s tool calls so far. If several steps remain, record them with plan_add: "
+                        ~ "the plan survives when older messages are summarized away.", thisTurn));
             }
         }
         else if (sincePlanChange % planStaleAfter == 0)
@@ -125,9 +209,9 @@ struct Reminders
             }
             if (active >= 0) focus = format(`#%s "%s" is still in progress`, plan.items[active].id, plan.items[active].title);
             else if (next >= 0) focus = format(`no item is in progress; next is #%s "%s"`, plan.items[next].id, plan.items[next].title);
-            if (focus.length)
-                notes ~= format("Your plan has not changed in %s tool calls and %s. Use plan_update to mark finished "
-                        ~ "items done and to note findings you will need later.", sincePlanChange, focus);
+            if (focus.length && switches.on(ReminderKind.planNudge))
+                notes ~= Note(ReminderKind.planNudge, format("Your plan has not changed in %s tool calls and %s. Use plan_update to mark finished "
+                        ~ "items done and to note findings you will need later.", sincePlanChange, focus));
         }
         return notes;
     }
@@ -463,9 +547,9 @@ unittest // suggests a plan once per session; memory once unless saved
 {
     Plan plan;
     Reminders r;
-    string[] notes;
+    Note[] notes;
     foreach (_; 0 .. suggestPlanAfter) notes ~= r.afterToolCall(plan, false);
-    assert(notes.length == 1 && notes[0].canFind("plan_add"));
+    assert(notes.length == 1 && notes[0].text.canFind("plan_add") && notes[0].kind == ReminderKind.planSuggest);
     r.startTurn();
     foreach (_; 0 .. suggestPlanAfter * 2) assert(!r.afterToolCall(plan, false).length);
 
@@ -473,7 +557,7 @@ unittest // suggests a plan once per session; memory once unless saved
     {
         size_t n;
         foreach (_; 0 .. suggestMemoryAfter * 2)
-            foreach (note; m.afterToolCall(plan, writable)) if (note.canFind("memory_save")) ++n;
+            foreach (note; m.afterToolCall(plan, writable)) if (note.text.canFind("memory_save")) ++n;
         return n;
     }
     Reminders a, b, c;
@@ -496,10 +580,29 @@ unittest // nudges a stale plan until it changes
     r.planChanged();
     plan.apply("plan_update", parseJSON(`{"id": 1, "status": "done"}`)).unwrap("valid");
     string note;
-    foreach (_; 0 .. planStaleAfter) foreach (n; r.afterToolCall(plan, false)) note = n;
+    foreach (_; 0 .. planStaleAfter) foreach (n; r.afterToolCall(plan, false)) note = n.text;
     assert(note.canFind(`next is #2 "fix"`), note);
     plan.apply("plan_update", parseJSON(`{"id": 2, "status": "done"}`)).unwrap("valid");
     foreach (_; 0 .. planStaleAfter * 2) assert(!r.afterToolCall(plan, false).length);
+}
+
+unittest // a kind switched off is never returned
+{
+    Plan plan;
+    ReminderSwitches off;
+    off.set(ReminderKind.planSuggest, false);
+    off.set(ReminderKind.memorySave, false);
+    Reminders r;
+    foreach (_; 0 .. suggestMemoryAfter * 2) assert(!r.afterToolCall(plan, true, off).length);
+    plan.apply("plan_add", parseJSON(`{"items": ["read"]}`)).unwrap("valid");
+    ReminderSwitches noNudge;
+    noNudge.set(ReminderKind.planNudge, false);
+    Reminders q;
+    foreach (_; 0 .. planStaleAfter * 2) assert(!q.afterToolCall(plan, false, noNudge).length);
+    Reminders on;
+    Note[] got;
+    foreach (_; 0 .. planStaleAfter) got ~= on.afterToolCall(plan, false);
+    assert(got.length == 1 && got[0].kind == ReminderKind.planNudge);
 }
 
 // rust: reminders.rs::caps_the_warning_then_hard_stops

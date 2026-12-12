@@ -790,6 +790,7 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.hookContext) j["hook_context"] = true;
     if (m.pinText.length) j["pin_text"] = m.pinText;
     if (m.subLog.length) j["sub_log"] = m.subLog;
+    if (m.reminders.length) j["reminders"] = m.reminders;
     return j;
 }
 
@@ -857,6 +858,10 @@ Message messageFromRecord(JSONValue j) pure
         case "hook_context": m.hookContext = v.type == JSONType.true_; break;
         case "pin_text": if (v.type == JSONType.string) m.pinText = v.str; break;
         case "sub_log": if (v.type == JSONType.string) m.subLog = v.str; break;
+        case "reminders":
+            if (v.type == JSONType.array)
+                foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.reminders ~= r.str;
+            break;
         // Sub-kinds of an automatic turn.
         case "continuation": m.continuation = v.type == JSONType.true_; break;
         case "timer": m.timer = v.type == JSONType.true_; break;
@@ -865,6 +870,15 @@ Message messageFromRecord(JSONValue j) pure
     }
     if (extra.objectNoRef.length) m.extra = extra;
     return m;
+}
+
+unittest // a tool result's reminder kinds round-trip through the log record (issue #449)
+{
+    auto m = Message.toolResult("c1", "bash", "ok");
+    m.reminders = ["plan_nudge", "memory_recall"];
+    auto back = messageFromRecord(messageRecord(m));
+    assert(back.reminders == ["plan_nudge", "memory_recall"]);
+    assert(messageFromRecord(messageRecord(Message.toolResult("c2", "bash", "ok"))).reminders.length == 0);
 }
 
 /// One log line. `type` comes first and `/` is not escaped, byte-for-byte
