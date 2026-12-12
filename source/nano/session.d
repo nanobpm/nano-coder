@@ -1886,6 +1886,10 @@ private const(char)[] skimField(const(char)[] obj, string key)
 /// or the skim scan and `restore` disagree on the record.
 private const(char)[] skimType(const(char)[] line) => skimString(line, "type");
 
+/// The decoded top-level `type` of a log record line (null when unreadable),
+/// so a reader matches the record's own type, not text in its payload.
+const(char)[] recordType(const(char)[] line) => skimType(line);
+
 /// The decoded string value of top-level `key` in `obj`, or null when it is
 /// not a readable string; escapes are decoded so comparisons match what the
 /// full decoder sees.

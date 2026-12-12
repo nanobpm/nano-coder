@@ -15,7 +15,7 @@ import std.algorithm : canFind, startsWith;
 import std.format : format;
 import std.json;
 import std.traits : EnumMembers;
-import nano.llm : Message, Role;
+import nano.llm : Message, Role, ToolCall;
 import nano.reminders : ReminderKind, kindName, parseKind;
 import nano.arith : saturatingSub;
 
@@ -63,6 +63,20 @@ private struct Step
 {
     string[] tools;
     size_t[] calls; /// hash of name + arguments, to tell a changed call from a repeat
+    string[] commands; /// a bash call's command (null otherwise), for the detector's equivalence
+}
+
+/// The longest bash command kept for the loop-warning comparison; a longer
+/// one is compared by hash only, so a tally stays small.
+private enum size_t maxCommandBytes = 4096;
+
+/// A bash call's command, or null (other tools, or too long to keep).
+private string bashCommand(const ref ToolCall c) pure
+{
+    if (c.name != "bash" || c.arguments.type != JSONType.object) return null;
+    if (auto v = "command" in c.arguments.objectNoRef)
+        if (v.type == JSONType.string && v.str.length <= maxCommandBytes) return v.str;
+    return null;
 }
 
 /// One session reduced as its messages stream past: steps, reminder hits
@@ -73,9 +87,10 @@ struct SessionTally
     private Step[] steps;
     private size_t[ReminderKind.max + 1] seen, bytes;
     // (kind, index of the next step, the call that got the reminder)
-    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; }
+    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; string command; }
     private Hit[] hits;
     private size_t[string] callOf; // tool call id -> hash of name + args
+    private string[string] commandOf; // tool call id -> bash command
     private size_t tagged;
 
     /// Add the next message of the session (in log order).
@@ -83,7 +98,8 @@ struct SessionTally
     {
         if (m.role == Role.assistant)
         {
-            if (!m.toolCalls.length) return;
+            // A final answer (no tools) is still an observed step: a
+            // reminder it follows was not acted on, rather than unmeasured.
             Step s;
             foreach (ref c; m.toolCalls)
             {
@@ -91,6 +107,9 @@ struct SessionTally
                 immutable h = callHash(c.name, c.encodedArguments);
                 s.calls ~= h;
                 callOf[c.id] = h;
+                auto cmd = bashCommand(c);
+                s.commands ~= cmd;
+                if (cmd !is null) commandOf[c.id] = cmd;
             }
             steps ~= s;
             return;
@@ -104,9 +123,25 @@ struct SessionTally
             seen[k] += n;
             bytes[k] += reminderBytes(m.content, k, n);
             auto call = m.toolCallId in callOf;
-            foreach (_; 0 .. n) hits ~= Hit(k, steps.length, call ? *call : 0, call !is null);
+            auto cmd = m.toolCallId in commandOf;
+            foreach (_; 0 .. n) hits ~= Hit(k, steps.length, call ? *call : 0, call !is null, cmd ? *cmd : null);
         }
     }
+}
+
+/// Whether `s` repeats the warned call by the loop detector's rules: the
+/// same call, or the same bash command with only read-only diagnostic
+/// stages (`| wc -l`) added or removed.
+private bool repeats(const ref Step s, const ref SessionTally.Hit h) pure
+{
+    import nano.reminders : isDiagnosticExtension;
+    foreach (i, c; s.calls)
+    {
+        if (c == h.call) return true;
+        if (h.command !is null && s.commands[i] !is null && isDiagnosticExtension(h.command, s.commands[i]))
+            return true;
+    }
+    return false;
 }
 
 private size_t callHash(string name, string args) pure nothrow @nogc
@@ -174,7 +209,7 @@ struct ReminderStats
             {
                 // Followed: the next step is not the same call again.
                 ++kinds[h.kind].followable;
-                if (!h.hasCall || !steps[h.next].calls.canFind(h.call)) ++kinds[h.kind].followed;
+                if (!h.hasCall || !repeats(steps[h.next], h)) ++kinds[h.kind].followed;
                 continue;
             }
             bool measurable;
@@ -306,12 +341,13 @@ private string percent(size_t a, size_t b) pure
 /// outlives its line.
 SessionTally logTally(string path)
 {
-    import nano.session : streamLogLinesUntil, messageFromRecord;
+    import nano.session : streamLogLinesUntil, messageFromRecord, recordType;
     SessionTally t;
     // A record too large to read would silently drop out of the counts and
     // windows; reject the whole log instead of reporting a partial tally.
     streamLogLinesUntil(path, (const(char)[] line) {
-        if (!line.canFind(`"type":"message"`)) return true;
+        // The record's own type, not a match inside a nested payload.
+        if (recordType(line) != "message") return true;
         auto j = parseJSON(line);
         if (auto d = "data" in j)
         {
@@ -332,7 +368,18 @@ ReminderStats collect(string dir)
     import std.path : buildPath;
     import nano.session : isCompressedLog, logIdOf;
     ReminderStats st;
-    if (!dir.exists || !dir.isDir) return st;
+    collectInto(dir, st);
+    return st;
+}
+
+/// `collect` for one directory and, below it, the sub-agent logs a session
+/// owns (a directory named after the log's id, `agent.d` SubSpec.logDir).
+private void collectInto(string dir, ref ReminderStats st, size_t depth = 0)
+{
+    import std.file : dirEntries, SpanMode, exists, isDir;
+    import std.path : buildPath;
+    import nano.session : isCompressedLog, logIdOf;
+    if (depth > 16 || !dir.exists || !dir.isDir) return;
     foreach (e; dirEntries(dir, SpanMode.shallow))
     {
         if (!e.isFile) continue;
@@ -344,6 +391,8 @@ ReminderStats collect(string dir)
         if (id.length == 0 || id[0] == '.') continue;
         // After an interrupted resume both forms can exist; count the plain one.
         if (compressed && buildPath(dir, id ~ ".jsonl").exists) continue;
+        // Children of this session (once per id, whichever form is counted).
+        collectInto(buildPath(dir, id), st, depth + 1);
         SessionTally t;
         try t = logTally(e.name);
         catch (Exception ex)
@@ -354,7 +403,6 @@ ReminderStats collect(string dir)
         }
         st.addSession(t);
     }
-    return st;
 }
 
 private bool endsWithAny(string s, string suffix) pure nothrow @nogc
@@ -499,4 +547,50 @@ unittest // review of #452: a log with an oversized record is unreadable, not a 
         ~ "x".replicate(maxRecordBytes + 1) ~ "\"}}\n");
     auto st = collect(dir);
     assert(st.sessions == 0 && st.unreadable == 1, format("%s", st.lastError));
+}
+
+unittest // review of #452: final answers, diagnostic-extension repeats, nested types, child logs
+{
+    import nano.llm : ToolCall;
+    // A reminder followed by a final answer is a non-follow-up.
+    auto nudge = "Your plan has not changed in 12 tool calls";
+    ReminderStats st;
+    st.addSession([call("1", "bash"), result("1", "bash", nudge, ["plan_nudge"]), call("2", "plan_update"),
+        result("2", "plan_update", "ok"), call("3", "bash"), result("3", "bash", nudge, ["plan_nudge"]),
+        Message.assistant("done", null)]);
+    auto p = st.kinds[ReminderKind.planNudge];
+    assert(p.followable == 2 && p.followed == 1, format("%s", p));
+    // A bash call with `| wc -l` appended is still the same loop.
+    Message bash(string id, string cmd)
+    {
+        ToolCall c;
+        c.id = id;
+        c.name = "bash";
+        c.arguments = JSONValue(["command": cmd]);
+        return Message.assistant("", [c]);
+    }
+    enum warn = "You have now made this same `bash` call 3 times";
+    ReminderStats l;
+    l.addSession([bash("1", "make"), result("1", "bash", warn, ["loop_warning"]), bash("2", "make | wc -l"),
+        result("2", "bash", "1")]);
+    assert(l.kinds[ReminderKind.loopWarning].followed == 0);
+    ReminderStats d;
+    d.addSession([bash("1", "make"), result("1", "bash", warn, ["loop_warning"]), bash("2", "make test"),
+        result("2", "bash", "1")]);
+    assert(d.kinds[ReminderKind.loopWarning].followed == 1);
+
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    auto dir = buildPath(tempDir, "nano-d-reminder-stats-children");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(buildPath(dir, "s1"));
+    scope (exit) rmdirRecurse(dir);
+    // A replace record whose payload quotes a message type is not a message.
+    write(buildPath(dir, "s1.jsonl"), `{"type":"replace","data":{"x":{"type":"message"}}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"tool","content":"x","reminders":["memory_recall"]}}` ~ "\n");
+    write(buildPath(dir, "s1", "sub-1.jsonl"),
+        `{"type":"message","data":{"role":"tool","content":"x","reminders":["memory_recall"]}}` ~ "\n");
+    auto c = collect(dir);
+    assert(c.unreadable == 0 && c.sessions == 2, format("%s %s", c.sessions, c.lastError));
+    assert(c.kinds[ReminderKind.memoryRecall].count == 2);
 }
