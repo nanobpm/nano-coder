@@ -2484,6 +2484,31 @@ bool[string] mutedIds(const size_t[2][string] stats) pure
     return r;
 }
 
+/// The muted ids (`muted`, from `mutedIds`) a memory tool call uses: named
+/// by `memory_verify` / `memory_forget`, or shown as a `memory_search` hit or
+/// save confirmation in its output. A muted memory never fires, so the fired-id
+/// use tracking of `Recall` can't see these; counting them lifts the mute.
+string[] mutedUsedBy(string tool, const JSONValue args, bool ok, string output, const bool[string] muted)
+{
+    import std.regex : matchFirst, regex;
+    string[] used;
+    if (!muted.length || !isMemoryTool(tool)) return used;
+    if (tool == verifyTool || tool == forgetTool)
+    {
+        auto haystack = argumentText(args);
+        foreach (id, _; muted) if (haystack.canFind(id)) used ~= id;
+    }
+    if (ok)
+    {
+        auto line_ = regex(`^(?:(?:user|project) \[|remembered \((?:user|project), )(mem-[0-9a-f]+)[\]),]`);
+        foreach (line; output.splitLines)
+            if (auto m = matchFirst(line, line_))
+                if (m[1] in muted && !used.canFind(m[1])) used ~= m[1];
+    }
+    sort(used);
+    return used;
+}
+
 /// Tool calls after a recall in which acting on the note counts as a use.
 enum recallUseWindowCalls = 3;
 

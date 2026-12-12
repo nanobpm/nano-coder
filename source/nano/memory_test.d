@@ -1512,6 +1512,25 @@ unittest // /memory marks a muted memory
     assert(memoryCommand(s, "", true, false, true).canFind("[muted"));
 }
 
+unittest // a muted memory is unmuted by memory_verify, memory_forget or a search hit
+{
+    auto s = store(tmp("recall-unmute"));
+    auto e = s.save(Scope.user, "a noisy fact", null, null);
+    foreach (_; 0 .. recallMuteAfterFires) logRecall(s, "fired", e.id, "bash", "sess");
+    auto muted = mutedIds(recallStats(s));
+    assert(e.id in muted);
+    auto args = parseJSON(`{"id":"` ~ e.id ~ `"}`);
+    assert(mutedUsedBy(verifyTool, args, true, "", muted) == [e.id]);
+    assert(mutedUsedBy(forgetTool, args, true, "", muted) == [e.id]);
+    assert(mutedUsedBy("memory_search", parseJSON(`{"pattern":"noisy"}`), true,
+        "user [" ~ e.id ~ "] (2026-01-01) a noisy fact", muted) == [e.id]);
+    assert(!mutedUsedBy("memory_search", parseJSON(`{"pattern":"noisy"}`), false,
+        "user [" ~ e.id ~ "] (2026-01-01) a noisy fact", muted).length);
+    assert(!mutedUsedBy("bash", parseJSON(`{"command":"echo ` ~ e.id ~ `"}`), true, "", muted).length);
+    logRecall(s, "used", e.id, verifyTool, "sess");
+    assert(e.id !in mutedIds(recallStats(s)));
+}
+
 unittest // entity recall: a rule fired repeatedly is recorded once per entity
 {
     auto s = store(tmp("recall-entity-rule-once"));

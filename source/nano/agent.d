@@ -4713,6 +4713,10 @@ class Agent
         foreach (id; recallState.noteActedOn(tool, args)) used(id);
         if (mem.isMemoryTool(tool))
         {
+            // A muted memory never fires, so the fired-id tracking can't see
+            // it: searching, verifying or forgetting it is a use that lifts
+            // the mute.
+            foreach (id; mem.mutedUsedBy(tool, args, ok, result, mem.mutedIds(recallCounts))) used(id);
             if (ok)
                 foreach (id; recallState.noteSeenIn(result)) used(id);
             return null;

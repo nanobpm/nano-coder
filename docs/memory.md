@@ -80,7 +80,7 @@ with no matching anchor is found through `memory_search` and the index instead.
 
 A memory recalled 20 times and never used is **muted**: it stops being recalled (rules still
 fire), stays in the index and `memory_search`, and `/memory` marks it `[muted: no longer
-recalled]`. A recall counts as used when `memory_search` shows the memory, when one of its
+recalled]` until it is used again (a use lifts the mute). A recall counts as used when `memory_search` shows the memory, when one of its
 distinctive strings (a backticked command, a path, a URL or its id) appears in one of the next 3
 tool calls when it was not already in the call that recalled it, or when `memory_verify` /
 `memory_forget` names it. The counts live in `recall.jsonl` beside the memory files. The note names the
