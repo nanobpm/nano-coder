@@ -1637,3 +1637,16 @@ unittest // plan_update ranks like a planning tool
     auto notes = recallEntities(s, "plan_update", parseJSON(`{"note":"check http://merlin/x"}`), "a/b", st, shown, 5);
     assert(notes.length == 2 && notes[0].id == d.id, notes.length.to!string);
 }
+
+unittest // liveRecallStats drops forgotten ids, so the counts stay bounded by the store
+{
+    auto s = store(tmp("recall-live"));
+    auto kept = s.save(Scope.user, "a kept fact", null, null);
+    auto gone = s.save(Scope.user, "a gone fact", null, null);
+    logRecall(s, "fired", kept.id, "bash", "sess");
+    logRecall(s, "fired", gone.id, "bash", "sess");
+    s.forget(gone.id);
+    auto live = liveRecallStats(s);
+    assert(kept.id in live && gone.id !in live);
+    assert(gone.id in recallStats(s), "the log itself keeps history");
+}

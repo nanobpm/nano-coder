@@ -2609,6 +2609,18 @@ size_t[2][string] recallStats(Store store)
     return stats;
 }
 
+/// `recallStats` limited to the store's live memories: what muting needs,
+/// bounded by the store rather than by the append-only log.
+size_t[2][string] liveRecallStats(Store store)
+{
+    auto stats = recallStats(store);
+    bool[string] live;
+    foreach (x; store.all()) live[x.e.id] = true;
+    size_t[2][string] r;
+    foreach (id, c; stats) if (id in live) r[id] = c;
+    return r;
+}
+
 /// The complete text on one line: line breaks and control characters become
 /// spaces and whitespace collapses, but nothing is clipped (a note marks the
 /// entry seen, so it must show all of it).
