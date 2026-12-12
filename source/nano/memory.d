@@ -1106,9 +1106,13 @@ final class Store
 
     /// `all` for recall: best-effort, never throws — an unreadable store
     /// recalls nothing rather than failing a tool call.
-    Scoped[] allForRecall() nothrow
+    Scoped[] allForRecall() nothrow { bool _; return allForRecall(_); }
+
+    /// `allForRecall`, also saying whether the store read: an empty result
+    /// with `readOk` true is a store with no live memories.
+    Scoped[] allForRecall(out bool readOk) nothrow
     {
-        try return all();
+        try { auto r = all(); readOk = true; return r; }
         catch (Exception) return null; // recall is best effort: an unreadable store recalls nothing
     }
 
@@ -2196,7 +2200,49 @@ struct Recall
     /// Entity id -> tool calls left before its facts may be recalled again.
     size_t[string] entityCooldown;
 
+    /// Fired ids awaiting a use: the note's specifics (`recallSpecifics`)
+    /// and the calls left in which one counts (not persisted).
+    string[][string] useSpecifics;
+    /// ditto
+    size_t[string] useCallsLeft;
+
     bool empty() pure const { return !seen.length && !fired.length; }
+
+    /// Start watching the next `recallUseWindowCalls` calls for `specifics`
+    /// of a just-fired note; those already in the firing call's `haystack`
+    /// prove nothing.
+    void watchUse(string id, string[] specifics, string haystack) pure
+    {
+        string[] fresh;
+        foreach (x; specifics) if (!haystack.canFind(x)) fresh ~= x;
+        if (!fresh.length) return;
+        useSpecifics[id] = fresh;
+        useCallsLeft[id] = recallUseWindowCalls;
+    }
+
+    /// The fired ids a call acts on (returned, and no longer fired): a fresh
+    /// specific of the note in its arguments, or `memory_verify` /
+    /// `memory_forget` naming the id. Ages every watch by one call.
+    string[] noteActedOn(string tool, const JSONValue args)
+    {
+        auto haystack = argumentText(args);
+        string[] used;
+        if (tool == verifyTool || tool == forgetTool)
+            foreach (id, _; fired) if (haystack.canFind(id)) used ~= id;
+        foreach (id, sp; useSpecifics)
+            if (!used.canFind(id) && id in fired && sp.any!(x => haystack.canFind(x))) used ~= id;
+        foreach (id; used)
+        {
+            fired.remove(id);
+            useSpecifics.remove(id);
+            useCallsLeft.remove(id);
+        }
+        string[] expired;
+        foreach (id, ref left; useCallsLeft) if (--left == 0) expired ~= id;
+        foreach (id; expired) { useSpecifics.remove(id); useCallsLeft.remove(id); }
+        sort(used);
+        return used;
+    }
 
     bool opEquals(const Recall o) pure const
     {
@@ -2210,6 +2256,8 @@ struct Recall
         foreach (k, _; fired) r.fired[k] = true;
         foreach (k, v; entityFired) r.entityFired[k] = v.dup;
         foreach (k, v; entityCooldown) r.entityCooldown[k] = v;
+        foreach (k, v; useSpecifics) r.useSpecifics[k] = v.dup;
+        foreach (k, v; useCallsLeft) r.useCallsLeft[k] = v;
         return r;
     }
 
@@ -2270,6 +2318,8 @@ struct RecallNote
     string id, text;
     /// The entity that triggered the recall (`entity` mode); null in `anchor` mode.
     string entity;
+    /// The memory's distinctive strings (`recallSpecifics`), to detect use.
+    string[] specifics;
 }
 
 /// The notes for a tool call: memories whose anchors appear in its arguments,
@@ -2297,7 +2347,7 @@ RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall s
     {
         state.seen[x.e.id] = true;
         state.fired[x.e.id] = true;
-        notes ~= RecallNote(x.e.id, recallNoteText(x.s, x.e, now));
+        notes ~= RecallNote(x.e.id, recallNoteText(x.s, x.e, now), null, recallSpecifics(x.e));
     }
     return notes;
 }
@@ -2320,9 +2370,16 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
     Store.Scoped[] all_ = store.allForRecall();
     // Resolve per scope: each registry's aliases apply to its own entries.
     auto byScope = store.entitiesByScope();
-    auto callEntities = entitiesFromCall(tool, args, repoName);
+    // Only entities the call names explicitly trigger (issue #448): the tool
+    // it runs (`tool:gh`) and the repository (`repo:…`, from `-R` or the
+    // working directory) match nearly every call, so facts tagged only with
+    // them are found through `memory_search` and the index, not pushed.
+    auto callEntities = entitiesFromCall(tool, args, repoName).filter!(e => !isBroadEntity(e)).array;
     string[][Scope] resolvedIn;
-    foreach (s, recs; byScope) resolvedIn[s] = resolveCallEntities(recs, callEntities);
+    // Filter after resolution too: a relation (`host:x part_of repo:a/b`)
+    // must not bring back the broad entities filtered out above.
+    foreach (s, recs; byScope)
+        resolvedIn[s] = resolveCallEntities(recs, callEntities).filter!(e => !isBroadEntity(e)).array;
     auto now = wallNow;
     // Age every entity cooldown by one call.
     foreach (k, ref v; state.entityCooldown) if (v > 0) v--;
@@ -2334,6 +2391,12 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
     foreach (x; all_)
     {
         if (!x.e.isRule && (x.e.id in state.seen || x.e.id in shown)) continue;
+        // A memory's own anchors recall it whether or not it is tagged.
+        if (anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
+        {
+            cands ~= Cand(x, firstEntity(byScope.get(x.s, null), x.e.entities, resolvedIn.get(x.s, null)));
+            continue;
+        }
         if (x.e.entities.length)
         {
             auto records = byScope.get(x.s, null);
@@ -2355,8 +2418,6 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
                 break;
             }
         }
-        else if (anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
-            cands ~= Cand(x, null);
     }
     // Rank: rules first; then fact_kind weighted by context (pitfall and
     // procedure for command execution, decision and preference when planning
@@ -2387,9 +2448,106 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
                 state.entityFired[c.entity] ~= c.x.e.id;
             state.entityCooldown[c.entity] = recallEntityCooldownCalls;
         }
-        notes ~= RecallNote(c.x.e.id, text, c.entity);
+        notes ~= RecallNote(c.x.e.id, text, c.entity, recallSpecifics(c.x.e));
     }
     return notes;
+}
+
+/// Whether an entity id is too broad to trigger a recall by itself: a
+/// `tool:` or `repo:` tag matches almost every call that runs that command
+/// or works in that repository (issue #448).
+bool isBroadEntity(string id) pure nothrow
+{
+    return id.startsWith("tool:") || id.startsWith("repo:");
+}
+
+/// The first of `entities` (resolved) the call touches, else null: names the
+/// entity an anchor-matched note is about, for the cooldown.
+private string firstEntity(const EntityRecord[] records, const string[] entities, const string[] resolved)
+{
+    foreach (en; entities)
+    {
+        auto id = resolveEntity(records, en);
+        if (resolved.canFind(id)) return id;
+    }
+    return null;
+}
+
+/// Fires without a use after which a memory stops being recalled (issue
+/// #448): it is still listed by the index and found by `memory_search`.
+enum recallMuteAfterFires = 20;
+
+/// Whether `[fired, used]` recall counts mean the memory is muted.
+bool isMuted(const size_t[2] counts) pure nothrow @nogc
+{
+    return counts[1] == 0 && counts[0] >= recallMuteAfterFires;
+}
+
+/// The ids muted by the per-id `[fired, used]` counts (`recallStats`).
+bool[string] mutedIds(const size_t[2][string] stats) pure
+{
+    bool[string] r;
+    foreach (id, c; stats) if (isMuted(c)) r[id] = true;
+    return r;
+}
+
+/// The muted ids (`muted`, from `mutedIds`) a memory tool call uses: named
+/// by `memory_verify` / `memory_forget`, or shown as a `memory_search` hit or
+/// save confirmation in its output. A muted memory never fires, so the fired-id
+/// use tracking of `Recall` can't see these; counting them lifts the mute.
+string[] mutedUsedBy(string tool, const JSONValue args, bool ok, string output, const bool[string] muted)
+{
+    import std.regex : matchFirst, regex;
+    string[] used;
+    if (!muted.length || !isMemoryTool(tool)) return used;
+    if (tool == verifyTool || tool == forgetTool)
+    {
+        auto haystack = argumentText(args);
+        foreach (id, _; muted) if (haystack.canFind(id)) used ~= id;
+    }
+    if (ok)
+    {
+        auto line_ = regex(`^(?:(?:user|project) \[|remembered \((?:user|project), )(mem-[0-9a-f]+)[\]),]`);
+        foreach (line; output.splitLines)
+            if (auto m = matchFirst(line, line_))
+                if (m[1] in muted && !used.canFind(m[1])) used ~= m[1];
+    }
+    sort(used);
+    return used;
+}
+
+/// Tool calls after a recall in which acting on the note counts as a use.
+enum recallUseWindowCalls = 3;
+
+/// Distinctive strings of a memory (lowercased): backticked spans, paths,
+/// URLs and its id. One appearing in the model's next calls shows it acted
+/// on the note (issue #448).
+string[] recallSpecifics(const Entry e)
+{
+    import std.array : split;
+    import std.uni : uniToLower = toLower;
+    static Regex!char rePath, reUrl;
+    if (rePath.empty)
+    {
+        rePath = regex(`(?:~|/)[\w.\-/]{6,}`);
+        reUrl = regex(`https?://\S{8,}`);
+    }
+    string[] out_;
+    void add(string raw)
+    {
+        auto t = raw.strip.strip(".,;:)").uniToLower;
+        if (t.length >= 6 && t.length <= 200 && !out_.canFind(t)) out_ ~= t;
+    }
+    string[] sources = [e.text];
+    if (e.evidence !is null) sources ~= e.evidence;
+    foreach (source; sources)
+    {
+        foreach (i, span; source.split('`')) if (i % 2 == 1) add(span);
+        foreach (m; source.matchAll(rePath)) add(m.hit);
+        foreach (m; source.matchAll(reUrl)) add(m.hit);
+    }
+    add(e.id);
+    return out_;
 }
 
 private bool isExecutionTool(string tool) pure
@@ -2436,26 +2594,85 @@ void logRecall(Store store, string event, string id, string tool, string session
     catch (Exception) {} // the recall log is best-effort statistics
 }
 
-/// Per-id `[fired, used]` counts from the recall log (for `/memory`).
-size_t[2][string] recallStats(Store store)
+/// Per-id `[fired, used]` counts from the whole recall log, forgotten ids
+/// included (for `/memory`).
+size_t[2][string] recallStats(Store store) nothrow
 {
-    size_t[2][string] stats;
-    string text;
-    try text = readText(buildPath(store.root, recallLog));
-    catch (Exception) return stats; // no recall log yet: no statistics
-    foreach (line; text.splitLines)
+    RecallTally t;
+    refreshRecallTally(store, t, false);
+    return t.counts;
+}
+
+/// Per-id `[fired, used]` recall counts kept current incrementally: each
+/// refresh reads only the recall log's bytes appended since the last one,
+/// so refreshing every input costs the new events, not the whole history.
+struct RecallTally
+{
+    /// Bytes of the recall log already counted (always at a line end).
+    ulong offset;
+    /// Counts for live memories only, so bounded by the store.
+    size_t[2][string] counts;
+}
+
+/// Fold the recall log's new complete lines into `t` and drop ids no longer
+/// in the store (unless `prune` is false), pruning on every call since a
+/// forget logs nothing. Best-effort: an unreadable log or store leaves `t` as it
+/// was (an unreadable store skips only the pruning), so muting never fails
+/// a tool call. A log shorter than `t.offset` (replaced) is re-read whole.
+void refreshRecallTally(Store store, ref RecallTally t, bool prune = true) nothrow
+{
+    try foldNewRecallLines(store, t);
+    catch (Exception) {} // muting statistics are best effort: an unreadable log counts nothing new
+    if (!prune) return;
+    // Prune even when the log is unchanged: `/memory forget` removes entries
+    // without logging. A store read that fails keeps the counts; one that
+    // succeeds with no live memories clears them all.
+    bool readOk;
+    auto live_ = store.allForRecall(readOk);
+    if (!readOk) return; // an unreadable store keeps the counts unpruned until it reads again
+    bool[string] live;
+    foreach (x; live_) live[x.e.id] = true;
+    foreach (id; t.counts.keys) if (id !in live) t.counts.remove(id);
+}
+
+/// Count the recall log's complete lines appended since `t.offset` into `t`.
+private void foldNewRecallLines(Store store, ref RecallTally t)
+{
+    import std.file : exists, getSize;
+    import nano.safeio : readFrom;
+    import std.string : assumeUTF;
+    auto path = buildPath(store.root, recallLog);
+    if (!exists(path)) return; // no recall log yet: nothing new to count
+    auto size = getSize(path);
+    if (size < t.offset) t = RecallTally.init;
+    if (size == t.offset) return;
+    auto bytes = readFrom(path, t.offset);
+    // Only whole lines: a record being appended is counted next time.
+    size_t end = bytes.length;
+    while (end > 0 && bytes[end - 1] != '\n') end--;
+    if (end == 0) return;
+    t.offset += end;
+    foreach (line; assumeUTF(bytes[0 .. end]).splitLines)
     {
         JSONValue v;
         // A torn or corrupt log line is skipped.
-        if (!tryParseJson(line, v) || v.type != JSONType.object) continue;
+        if (!tryParseJson(line.idup, v) || v.type != JSONType.object) continue;
         auto id = "id" in v, event = "event" in v;
         if (id is null || event is null || id.type != JSONType.string || event.type != JSONType.string) continue;
-        auto slot = id.str in stats;
-        if (slot is null) { stats[id.str] = [0, 0]; slot = id.str in stats; }
+        auto slot = id.str in t.counts;
+        if (slot is null) { t.counts[id.str] = [0, 0]; slot = id.str in t.counts; }
         if (event.str == "fired") (*slot)[0]++;
         else if (event.str == "used") (*slot)[1]++;
     }
-    return stats;
+}
+
+/// `recallStats` limited to the store's live memories: what muting needs,
+/// bounded by the store rather than by the append-only log.
+size_t[2][string] liveRecallStats(Store store) nothrow
+{
+    RecallTally t;
+    refreshRecallTally(store, t);
+    return t.counts;
 }
 
 /// The complete text on one line: line breaks and control characters become
@@ -2546,7 +2763,11 @@ private string memoryCommandText(Store store, string arg, bool writable, bool pl
         if (x.e.isRule) row ~= " [rule]";
         // Recall noise: how often a memory was recalled from a tool call,
         // and how often that was followed by reading it.
-        if (auto st = x.e.id in stats) row ~= format(" (recalled %s×, used %s×)", (*st)[0], (*st)[1]);
+        if (auto st = x.e.id in stats)
+        {
+            row ~= format(" (recalled %s×, used %s×)", (*st)[0], (*st)[1]);
+            if (!x.e.isRule && isMuted(*st)) row ~= " [muted: no longer recalled]";
+        }
         o ~= row ~ "\n";
     }
     return o;

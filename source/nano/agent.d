@@ -959,6 +959,13 @@ class Agent
         reminders.outcomeTool = outcomeTool;
         reminders.startTurn();
         recallTurnNotes = resuming ? pending.recallNotes : 0;
+        // Re-read the recall counts each input: other sessions' fires and
+        // uses change muting, and forgotten ids drop out.
+        // Load them now, before any tool of this input runs: a
+        // `memory_forget` would otherwise delete a memory before the
+        // deferred load, which would prune its history and miss its use.
+        recallCountsLoaded = false;
+        foreach (store; memory) loadRecallCounts(store);
         string pinText;
         auto typed = input;
         // Where a resume `SessionStart` context message lands (size_t.max: none).
@@ -4649,6 +4656,13 @@ class Agent
     /// recall treats them as in context. Derived, never persisted; replaced
     /// whenever the app installs a system prompt (`installSystem`).
     bool[string] indexShown;
+    /// Per-memory `[fired, used]` recall counts, re-read from the recall log
+    /// at each input (limited to live memories, so bounded by the store) and
+    /// kept current by this session's events (muting, issue #448).
+    private size_t[2][string] recallCounts;
+    private bool recallCountsLoaded;
+    /// The recall log's counts so far, refreshed from only its new bytes.
+    private mem.RecallTally recallTally;
 
     /// Install `system` as the system message, with the ids its memory index
     /// renders in full.
@@ -4690,23 +4704,65 @@ class Agent
         return null;
     }
 
+    /// Read the recall counts from the log once per input.
+    private void loadRecallCounts(mem.Store memory) nothrow
+    {
+        if (recallCountsLoaded) return;
+        mem.refreshRecallTally(memory, recallTally);
+        recallCounts = recallTally.counts.dup;
+        recallCountsLoaded = true;
+    }
+
     private string[] recallMemories(mem.Store memory, string tool, const JSONValue args, bool ok, string result)
     {
         string session = log.match!(l => l.id, () => string.init);
+        loadRecallCounts(memory);
+        // One use per id per call, however many signals name it.
+        bool[string] counted;
+        void used(string id)
+        {
+            if (id in counted) return;
+            counted[id] = true;
+            mem.logRecall(memory, "used", id, tool, session);
+            if (auto c = id in recallCounts) (*c)[1]++;
+            else recallCounts[id] = [0, 1];
+        }
+        // A memory tool's output first: a search hit of a fired id counts once.
+        if (mem.isMemoryTool(tool) && ok)
+            foreach (id; recallState.noteSeenIn(result)) used(id);
+        // Acting on a recalled note (a specific of it in this call, or
+        // verifying/forgetting it) counts as using it (issue #448).
+        foreach (id; recallState.noteActedOn(tool, args)) used(id);
         if (mem.isMemoryTool(tool))
         {
-            if (ok)
-                foreach (id; recallState.noteSeenIn(result)) mem.logRecall(memory, "used", id, tool, session);
+            // A muted memory never fires, so the fired-id tracking can't see
+            // it: searching, verifying or forgetting it is a use that lifts
+            // the mute.
+            foreach (id; mem.mutedUsedBy(tool, args, ok, result, mem.mutedIds(recallCounts))) used(id);
+            // Searching, verifying or forgetting any memory recalled before
+            // (in any session) is a use too, so it doesn't mute right after.
+            bool[string] recalled;
+            foreach (k, c; recallCounts) if (c[0]) recalled[k] = true;
+            foreach (id; mem.mutedUsedBy(tool, args, ok, result, recalled)) used(id);
             return null;
         }
         auto budget = saturatingSub(mem.recallNotesPerTurn, recallTurnNotes);
+        // A memory fired often and never used is muted: skipped like one the
+        // index already shows in full (a rule still fires).
+        bool[string] skip;
+        foreach (k, v; indexShown) skip[k] = v;
+        foreach (k, c; recallCounts) if (mem.isMuted(c)) skip[k] = true;
         auto notes = memoryRecallMode == mem.RecallMode.entity
-            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, indexShown, budget)
-            : mem.recall(memory, tool, args, recallState, indexShown, budget);
+            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, skip, budget)
+            : mem.recall(memory, tool, args, recallState, skip, budget);
         string[] texts;
+        auto haystack = mem.argumentText(args);
         foreach (n; notes)
         {
             mem.logRecall(memory, "fired", n.id, tool, session);
+            if (auto c = n.id in recallCounts) (*c)[0]++;
+            else recallCounts[n.id] = [1, 0];
+            recallState.watchUse(n.id, n.specifics, haystack);
             texts ~= n.text;
         }
         recallTurnNotes += notes.length;
@@ -6275,6 +6331,23 @@ unittest // a hint fires once per context, a rule every time; compaction resets 
     assert(stats[hint.id][0] == 2, "fired twice");
 }
 
+unittest // verifying a memory recalled before (no current fire) logs one use, so it doesn't mute next
+{
+    import nano.providers.mock : MockClient;
+    auto store = recallStore("verify-use");
+    auto e = store.save(mem.Scope.user, "a nearly muted fact", null, null);
+    foreach (_; 1 .. mem.recallMuteAfterFires) mem.logRecall(store, "fired", e.id, "bash", "old");
+    auto call = LLMResponse("", "", [ToolCall.fromRaw("v1", mem.verifyTool, JSONValue(["id": e.id]).jsonText)]);
+    auto reg = new ToolRegistry;
+    reg.register(ToolDefinition(mem.verifyTool, "", parseJSON(`{}`)), (JSONValue a) => "verified");
+    auto agent = new Agent(new MockClient([call, LLMResponse("done")]), reg, Policy.init, "sys");
+    agent.memory = some(store);
+    agent.run("check it", new NullEvents);
+    auto st = mem.recallStats(store)[e.id];
+    assert(st[1] == 1, "exactly one use");
+    assert(!mem.isMuted([st[0] + 1, st[1]]), "the next fire does not mute it");
+}
+
 // rust: agent.rs::memories_rendered_in_full_by_the_index_do_not_refire
 unittest // the installed index's fully rendered memories don't refire; clipped ones do
 {
@@ -6653,4 +6726,25 @@ unittest
         assert(!agent.collectTitleSpend(), "nothing more arrived");
         rmdirRecurse(dir);
     }
+}
+
+unittest // forgetting a recalled memory as an input's first call still counts its use
+{
+    import std.algorithm : canFind, count;
+    import std.file : readText;
+    import std.path : buildPath;
+    import std.string : splitLines;
+    import nano.providers.mock : MockClient;
+    auto store = recallStore("forget-first");
+    auto e = store.save(mem.Scope.user, "a fact about to go", null, null);
+    mem.logRecall(store, "fired", e.id, "bash", "old");
+    auto call = LLMResponse("", "", [ToolCall.fromRaw("f1", mem.forgetTool, JSONValue(["id": e.id]).jsonText)]);
+    auto reg = new ToolRegistry;
+    // The tool really deletes the memory before the recall bookkeeping runs.
+    reg.register(ToolDefinition(mem.forgetTool, "", parseJSON(`{}`)), (JSONValue a) => store.forget(e.id));
+    auto agent = new Agent(new MockClient([call, LLMResponse("done")]), reg, Policy.init, "sys");
+    agent.memory = some(store);
+    agent.run("forget it", new NullEvents);
+    auto log = readText(buildPath(store.root, mem.recallLog));
+    assert(log.splitLines.count!(l => l.canFind(`"used"`) && l.canFind(e.id)) == 1, log);
 }

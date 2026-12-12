@@ -1420,12 +1420,12 @@ unittest // entity recall: rules fire every call, superseded never, fallback for
 unittest // entity recall: planning/editing tools rank decisions and preferences first
 {
     auto s = store(tmp("recall-entity-edit"));
-    auto pitfall = saveTagged(s, "repo pitfall: do not edit generated files", ["repo:nanobpm/nano-coder"], "pitfall");
-    auto decision = saveTagged(s, "repo decision: use dub not make", ["repo:nanobpm/nano-coder"], "decision");
+    auto pitfall = saveTagged(s, "host pitfall: do not edit generated files", ["host:merlin"], "pitfall");
+    auto decision = saveTagged(s, "host decision: use dub not make", ["host:merlin"], "decision");
     Recall st;
     bool[string] shown;
-    // A `-R` flag resolves the repo; an edit tool ranks the decision first.
-    auto notes = recallEntities(s, "edit_file", parseJSON(`{"path":"source/app.d","note":"gh -R nanobpm/nano-coder"}`), "", st, shown, 5);
+    // A URL resolves the host; an edit tool ranks the decision first.
+    auto notes = recallEntities(s, "edit_file", parseJSON(`{"path":"source/app.d","note":"http://merlin/x"}`), "", st, shown, 5);
     assert(notes.length == 2, notes.length.to!string);
     assert(notes[0].id == decision.id, "decision before pitfall when editing");
 }
@@ -1451,15 +1451,84 @@ unittest // memory entities view groups facts under their entity
     assert(view.canFind("1 untagged"), view);
 }
 
-unittest // entity recall works for an argumentless call (tool and repo entities)
+unittest // entity recall: broad tool and repo tags never push a fact; its anchors do (issue #448)
 {
-    auto s = store(tmp("recall-entity-noargs"));
+    auto s = store(tmp("recall-entity-broad"));
     auto r = saveTagged(s, "plan_show lists every note", ["tool:plan_show"], "fact");
     auto q = saveTagged(s, "nano-coder builds with dub", ["repo:nanobpm/nano-coder"], "decision");
+    auto g = saveTagged(s, "gh CI only runs on opened PRs", ["tool:gh"], "pitfall");
     Recall st;
     bool[string] shown;
-    auto notes = recallEntities(s, "plan_show", parseJSON(`{}`), "nanobpm/nano-coder", st, shown, 5);
-    assert(notes.any!(n => n.id == r.id) && notes.any!(n => n.id == q.id), notes.length.to!string);
+    assert(!recallEntities(s, "plan_show", parseJSON(`{}`), "nanobpm/nano-coder", st, shown, 5).length);
+    assert(!recallEntities(s, "bash", parseJSON(`{"command":"gh -R nanobpm/nano-coder pr list"}`), "", st, shown, 5).length);
+    // An anchored, tool-tagged fact fires on its anchor.
+    SaveOptions o;
+    o.entities = ["tool:gh"];
+    auto a = s.saveFact(Scope.user, "gh pr checks needs --watch", null, null, null, ["pr checks"], true, o);
+    auto notes = recallEntities(s, "bash", parseJSON(`{"command":"gh pr checks 12"}`), "", st, shown, 5);
+    assert(notes.length == 1 && notes[0].id == a.entry.id, notes.length.to!string);
+    assert(!notes.any!(n => n.id == r.id || n.id == q.id || n.id == g.id));
+}
+
+unittest // isBroadEntity, isMuted, mutedIds
+{
+    assert(isBroadEntity("tool:gh") && isBroadEntity("repo:a/b") && !isBroadEntity("host:merlin"));
+    size_t[2] fresh = [recallMuteAfterFires - 1, 0], noisy = [recallMuteAfterFires, 0], useful = [100, 1];
+    assert(!isMuted(fresh) && isMuted(noisy) && !isMuted(useful));
+    size_t[2][string] stats;
+    stats["mem-a"] = noisy;
+    stats["mem-b"] = useful;
+    auto m = mutedIds(stats);
+    assert("mem-a" in m && "mem-b" !in m);
+}
+
+unittest // acting on a recalled note counts as a use (issue #448)
+{
+    auto s = store(tmp("recall-acted"));
+    auto e = s.save(Scope.user, "logs on omarchy.local: run `journalctl -u nano-worker` (see ~/.local/share/nano)", null, null);
+    auto spec = recallSpecifics(e);
+    assert(spec.canFind("journalctl -u nano-worker") && spec.canFind("~/.local/share/nano") && spec.canFind(e.id), spec.join("|"));
+    Recall st;
+    st.fired[e.id] = true;
+    st.watchUse(e.id, spec, "ssh omarchy.local");
+    // An unrelated call is not a use; the window ages.
+    assert(!st.noteActedOn("bash", parseJSON(`{"command":"ls"}`)).length);
+    assert(st.noteActedOn("bash", parseJSON(`{"command":"journalctl -u nano-worker -n 50"}`)) == [e.id]);
+    assert(e.id !in st.fired);
+    // The window closes after recallUseWindowCalls calls.
+    st.fired[e.id] = true;
+    st.watchUse(e.id, spec, "");
+    foreach (_; 0 .. recallUseWindowCalls) st.noteActedOn("bash", parseJSON(`{"command":"ls"}`));
+    assert(!st.noteActedOn("bash", parseJSON(`{"command":"journalctl -u nano-worker"}`)).length);
+    // memory_verify on a fired id is a use.
+    assert(st.noteActedOn(verifyTool, parseJSON(`{"id":"` ~ e.id ~ `"}`)) == [e.id]);
+}
+
+unittest // /memory marks a muted memory
+{
+    auto s = store(tmp("recall-muted-view"));
+    auto e = s.save(Scope.user, "a noisy fact", null, null);
+    foreach (_; 0 .. recallMuteAfterFires) logRecall(s, "fired", e.id, "bash", "sess");
+    assert(memoryCommand(s, "", true, false, true).canFind("[muted"));
+}
+
+unittest // a muted memory is unmuted by memory_verify, memory_forget or a search hit
+{
+    auto s = store(tmp("recall-unmute"));
+    auto e = s.save(Scope.user, "a noisy fact", null, null);
+    foreach (_; 0 .. recallMuteAfterFires) logRecall(s, "fired", e.id, "bash", "sess");
+    auto muted = mutedIds(recallStats(s));
+    assert(e.id in muted);
+    auto args = parseJSON(`{"id":"` ~ e.id ~ `"}`);
+    assert(mutedUsedBy(verifyTool, args, true, "", muted) == [e.id]);
+    assert(mutedUsedBy(forgetTool, args, true, "", muted) == [e.id]);
+    assert(mutedUsedBy("memory_search", parseJSON(`{"pattern":"noisy"}`), true,
+        "user [" ~ e.id ~ "] (2026-01-01) a noisy fact", muted) == [e.id]);
+    assert(!mutedUsedBy("memory_search", parseJSON(`{"pattern":"noisy"}`), false,
+        "user [" ~ e.id ~ "] (2026-01-01) a noisy fact", muted).length);
+    assert(!mutedUsedBy("bash", parseJSON(`{"command":"echo ` ~ e.id ~ `"}`), true, "", muted).length);
+    logRecall(s, "used", e.id, verifyTool, "sess");
+    assert(e.id !in mutedIds(recallStats(s)));
 }
 
 unittest // entity recall: a rule fired repeatedly is recorded once per entity
@@ -1558,13 +1627,78 @@ unittest // aliases resolve within their own scope
     assert(notes.any!(n => n.id == r.entry.id), notes.length.to!string);
 }
 
-unittest // plan_show ranks like a planning tool
+unittest // plan_update ranks like a planning tool
 {
     auto s = store(tmp("recall-entity-planshow"));
-    auto p = saveTagged(s, "merlin pitfall", ["repo:a/b"], "pitfall");
-    auto d = saveTagged(s, "merlin decision", ["repo:a/b"], "decision");
+    auto p = saveTagged(s, "merlin pitfall", ["host:merlin"], "pitfall");
+    auto d = saveTagged(s, "merlin decision", ["host:merlin"], "decision");
     Recall st;
     bool[string] shown;
-    auto notes = recallEntities(s, "plan_show", parseJSON(`{}`), "a/b", st, shown, 5);
+    auto notes = recallEntities(s, "plan_update", parseJSON(`{"note":"check http://merlin/x"}`), "a/b", st, shown, 5);
     assert(notes.length == 2 && notes[0].id == d.id, notes.length.to!string);
+}
+
+unittest // liveRecallStats drops forgotten ids, so the counts stay bounded by the store
+{
+    auto s = store(tmp("recall-live"));
+    auto kept = s.save(Scope.user, "a kept fact", null, null);
+    auto gone = s.save(Scope.user, "a gone fact", null, null);
+    logRecall(s, "fired", kept.id, "bash", "sess");
+    logRecall(s, "fired", gone.id, "bash", "sess");
+    s.forget(gone.id);
+    auto live = liveRecallStats(s);
+    assert(kept.id in live && gone.id !in live);
+    assert(gone.id in recallStats(s), "the log itself keeps history");
+}
+
+unittest // entity recall: a relation never brings back a broad entity (issue #448)
+{
+    auto s = store(tmp("recall-entity-broad-rel"));
+    s.addRelation(Scope.user, "host:merlin", "part_of", "repo:a/b");
+    auto q = saveTagged(s, "a/b deploys from main", ["repo:a/b"], "fact");
+    Recall st;
+    bool[string] shown;
+    auto notes = recallEntities(s, "bash", parseJSON(`{"command":"ssh merlin uptime"}`), "", st, shown, 5);
+    assert(!notes.any!(n => n.id == q.id), "a broad entity reached through a relation does not trigger");
+}
+
+unittest // refreshRecallTally reads only appended lines and skips a partial record
+{
+    import std.file : append;
+    auto s = store(tmp("recall-tally"));
+    auto a = s.save(Scope.user, "a tallied fact", null, null);
+    RecallTally t;
+    refreshRecallTally(s, t);
+    assert(!t.counts.length && t.offset == 0, "no log yet");
+    logRecall(s, "fired", a.id, "bash", "sess");
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 0]);
+    auto off = t.offset;
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 0] && t.offset == off, "nothing new is counted once");
+    append(buildPath(s.root, "recall.jsonl"), `{"event":"used","id":"` ~ a.id ~ `"`);
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 0] && t.offset == off, "a partial line waits");
+    append(buildPath(s.root, "recall.jsonl"), "}\n");
+    logRecall(s, "used", a.id, "bash", "sess");
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 2]);
+}
+
+unittest // refreshRecallTally prunes a forgotten id with no new log line, and clears all when the store is empty
+{
+    auto s = store(tmp("recall-tally-prune"));
+    auto a = s.save(Scope.user, "a kept fact", null, null);
+    auto b = s.save(Scope.user, "a forgotten fact", null, null);
+    logRecall(s, "fired", a.id, "bash", "sess");
+    logRecall(s, "fired", b.id, "bash", "sess");
+    RecallTally t;
+    refreshRecallTally(s, t);
+    assert(a.id in t.counts && b.id in t.counts);
+    s.forget(b.id);
+    refreshRecallTally(s, t);
+    assert(a.id in t.counts && b.id !in t.counts, "forget prunes though the log is unchanged");
+    s.forget(a.id);
+    refreshRecallTally(s, t);
+    assert(!t.counts.length, "an empty but readable store clears every count");
 }

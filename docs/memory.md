@@ -65,16 +65,25 @@ before they existed load unchanged.
 
 **Recall from tool calls.** After a tool runs, memories relevant to its arguments are attached
 to the result as a `<system-reminder>` note. With `memory_recall = "entity"` (the default) the
-call resolves to the entities it touches — hosts (URLs, `ssh`/`scp` targets), repos (`-R o/r`,
-the working directory's git remote) and the tool (the command name) — through the registry's
-aliases, following `reached_via` / `runs_on` / `part_of` one hop
+call resolves to the entities it names explicitly — hosts (URLs, `ssh`/`scp` targets) and
+other non-broad entities — through the registry's aliases, following `reached_via` / `runs_on` / `part_of` one hop
 (`merlin.local:8080` → `host:merlin` and the services on it). At most 3 facts within 1,500 bytes
 are recalled, ranked: rules first, then `fact_kind` weighted by context (`pitfall` and
 `procedure` for command execution, `decision` and `preference` when planning or editing), then
 `verified_at` recency, then last-used. A superseded memory is never recalled, a hint already in
 context is not repeated, and an entity's other facts stay quiet for a few calls once one was
-recalled (unless a different fact would be chosen). Memories with no entities yet keep the older
-anchor-substring recall, so nothing regresses before they are migrated. The note names the
+recalled (unless a different fact would be chosen). A memory's own anchors (its explicit
+`anchors`, else the backticked spans, paths and hosts in its text) recall it whether or not it is
+tagged. Broad tags — `tool:…` (any `gh` call) and `repo:…` (`-R o/r` or the working
+directory's repository) — never push a memory on their own: a memory tagged only with them and
+with no matching anchor is found through `memory_search` and the index instead.
+
+A memory recalled 20 times and never used is **muted**: it stops being recalled (rules still
+fire), stays in the index and `memory_search`, and `/memory` marks it `[muted: no longer
+recalled]` until it is used again (a use lifts the mute). A recall counts as used when `memory_search` shows the memory, when one of its
+distinctive strings (a backticked command, a path, a URL or its id) appears in one of the next 3
+tool calls when it was not already in the call that recalled it, or when `memory_verify` /
+`memory_forget` names it. The counts live in `recall.jsonl` beside the memory files. The note names the
 entity that triggered it (`📌 host:merlin — …`), and `/memory entities` lists each entity's
 facts. Set `memory_recall = "anchor"` to compare or roll back to the pre-entity substring match.
 
