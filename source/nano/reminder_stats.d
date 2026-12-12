@@ -277,13 +277,21 @@ Message[] logMessages(string path)
 ReminderStats collect(string dir)
 {
     import std.file : dirEntries, SpanMode, exists, isDir;
-    import nano.session : isCompressedLog;
+    import std.path : buildPath;
+    import nano.session : isCompressedLog, logIdOf;
     ReminderStats st;
     if (!dir.exists || !dir.isDir) return st;
     foreach (e; dirEntries(dir, SpanMode.shallow))
     {
         if (!e.isFile) continue;
-        if (!(e.name.endsWithAny(".jsonl") || isCompressedLog(e.name))) continue;
+        immutable compressed = isCompressedLog(e.name);
+        if (!(e.name.endsWithAny(".jsonl") || compressed)) continue;
+        // Hidden files are not session logs: this skips the session index
+        // (`.index.jsonl`) and its temp files.
+        immutable id = logIdOf(e.name);
+        if (id.length == 0 || id[0] == '.') continue;
+        // After an interrupted resume both forms can exist; count the plain one.
+        if (compressed && buildPath(dir, id ~ ".jsonl").exists) continue;
         Message[] msgs;
         try msgs = logMessages(e.name);
         catch (Exception ex)
@@ -362,4 +370,20 @@ unittest // a tag without its marker still counts once; a loop warning is follow
     ReminderStats v;
     v.addSession([call("1", "bash"), result("1", "bash", "You changed files after your last check")]);
     assert(v.kinds[ReminderKind.verifyBeforeComplete].count == 0);
+}
+
+unittest // collect skips the session index and a compressed twin of a plain log
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    import nano.session_index : indexFile;
+    auto dir = buildPath(tempDir, "nano-d-reminder-stats-collect");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    write(buildPath(dir, "s1.jsonl"), "");
+    write(buildPath(dir, indexFile), "{\"id\":\"s1\"}\n");
+    write(buildPath(dir, "s1.jsonl.gz"), "not gzip");
+    auto st = collect(dir);
+    assert(st.sessions == 1 && st.unreadable == 0);
 }
