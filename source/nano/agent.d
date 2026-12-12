@@ -961,7 +961,11 @@ class Agent
         recallTurnNotes = resuming ? pending.recallNotes : 0;
         // Re-read the recall counts each input: other sessions' fires and
         // uses change muting, and forgotten ids drop out.
+        // Load them now, before any tool of this input runs: a
+        // `memory_forget` would otherwise delete a memory before the
+        // deferred load, which would prune its history and miss its use.
         recallCountsLoaded = false;
+        foreach (store; memory) loadRecallCounts(store);
         string pinText;
         auto typed = input;
         // Where a resume `SessionStart` context message lands (size_t.max: none).
@@ -4700,15 +4704,19 @@ class Agent
         return null;
     }
 
+    /// Read the recall counts from the log once per input.
+    private void loadRecallCounts(mem.Store memory) nothrow
+    {
+        if (recallCountsLoaded) return;
+        mem.refreshRecallTally(memory, recallTally);
+        recallCounts = recallTally.counts.dup;
+        recallCountsLoaded = true;
+    }
+
     private string[] recallMemories(mem.Store memory, string tool, const JSONValue args, bool ok, string result)
     {
         string session = log.match!(l => l.id, () => string.init);
-        if (!recallCountsLoaded)
-        {
-            mem.refreshRecallTally(memory, recallTally);
-            recallCounts = recallTally.counts.dup;
-            recallCountsLoaded = true;
-        }
+        loadRecallCounts(memory);
         // One use per id per call, however many signals name it.
         bool[string] counted;
         void used(string id)
