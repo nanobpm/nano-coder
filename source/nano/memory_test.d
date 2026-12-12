@@ -1684,3 +1684,21 @@ unittest // refreshRecallTally reads only appended lines and skips a partial rec
     refreshRecallTally(s, t);
     assert(t.counts[a.id] == [1, 2]);
 }
+
+unittest // refreshRecallTally prunes a forgotten id with no new log line, and clears all when the store is empty
+{
+    auto s = store(tmp("recall-tally-prune"));
+    auto a = s.save(Scope.user, "a kept fact", null, null);
+    auto b = s.save(Scope.user, "a forgotten fact", null, null);
+    logRecall(s, "fired", a.id, "bash", "sess");
+    logRecall(s, "fired", b.id, "bash", "sess");
+    RecallTally t;
+    refreshRecallTally(s, t);
+    assert(a.id in t.counts && b.id in t.counts);
+    s.forget(b.id);
+    refreshRecallTally(s, t);
+    assert(a.id in t.counts && b.id !in t.counts, "forget prunes though the log is unchanged");
+    s.forget(a.id);
+    refreshRecallTally(s, t);
+    assert(!t.counts.length, "an empty but readable store clears every count");
+}

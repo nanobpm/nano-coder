@@ -1106,9 +1106,13 @@ final class Store
 
     /// `all` for recall: best-effort, never throws — an unreadable store
     /// recalls nothing rather than failing a tool call.
-    Scoped[] allForRecall() nothrow
+    Scoped[] allForRecall() nothrow { bool _; return allForRecall(_); }
+
+    /// `allForRecall`, also saying whether the store read: an empty result
+    /// with `readOk` true is a store with no live memories.
+    Scoped[] allForRecall(out bool readOk) nothrow
     {
-        try return all();
+        try { auto r = all(); readOk = true; return r; }
         catch (Exception) return null; // recall is best effort: an unreadable store recalls nothing
     }
 
@@ -2611,48 +2615,55 @@ struct RecallTally
 }
 
 /// Fold the recall log's new complete lines into `t` and drop ids no longer
-/// in the store (unless `prune` is false). Best-effort: an unreadable log or store leaves `t` as it
+/// in the store (unless `prune` is false), pruning on every call since a
+/// forget logs nothing. Best-effort: an unreadable log or store leaves `t` as it
 /// was (an unreadable store skips only the pruning), so muting never fails
 /// a tool call. A log shorter than `t.offset` (replaced) is re-read whole.
 void refreshRecallTally(Store store, ref RecallTally t, bool prune = true) nothrow
 {
+    try foldNewRecallLines(store, t);
+    catch (Exception) {} // muting statistics are best effort: an unreadable log counts nothing new
+    if (!prune) return;
+    // Prune even when the log is unchanged: `/memory forget` removes entries
+    // without logging. A store read that fails keeps the counts; one that
+    // succeeds with no live memories clears them all.
+    bool readOk;
+    auto live_ = store.allForRecall(readOk);
+    if (!readOk) return; // an unreadable store keeps the counts unpruned until it reads again
+    bool[string] live;
+    foreach (x; live_) live[x.e.id] = true;
+    foreach (id; t.counts.keys) if (id !in live) t.counts.remove(id);
+}
+
+/// Count the recall log's complete lines appended since `t.offset` into `t`.
+private void foldNewRecallLines(Store store, ref RecallTally t)
+{
     import std.file : exists, getSize;
     import nano.safeio : readFrom;
     import std.string : assumeUTF;
-    try
+    auto path = buildPath(store.root, recallLog);
+    if (!exists(path)) return; // no recall log yet: nothing new to count
+    auto size = getSize(path);
+    if (size < t.offset) t = RecallTally.init;
+    if (size == t.offset) return;
+    auto bytes = readFrom(path, t.offset);
+    // Only whole lines: a record being appended is counted next time.
+    size_t end = bytes.length;
+    while (end > 0 && bytes[end - 1] != '\n') end--;
+    if (end == 0) return;
+    t.offset += end;
+    foreach (line; assumeUTF(bytes[0 .. end]).splitLines)
     {
-        auto path = buildPath(store.root, recallLog);
-        if (!exists(path)) return; // no recall log yet: nothing new to count
-        auto size = getSize(path);
-        if (size < t.offset) t = RecallTally.init;
-        if (size == t.offset) return;
-        auto bytes = readFrom(path, t.offset);
-        // Only whole lines: a record being appended is counted next time.
-        size_t end = bytes.length;
-        while (end > 0 && bytes[end - 1] != '\n') end--;
-        if (end == 0) return;
-        t.offset += end;
-        foreach (line; assumeUTF(bytes[0 .. end]).splitLines)
-        {
-            JSONValue v;
-            // A torn or corrupt log line is skipped.
-            if (!tryParseJson(line.idup, v) || v.type != JSONType.object) continue;
-            auto id = "id" in v, event = "event" in v;
-            if (id is null || event is null || id.type != JSONType.string || event.type != JSONType.string) continue;
-            auto slot = id.str in t.counts;
-            if (slot is null) { t.counts[id.str] = [0, 0]; slot = id.str in t.counts; }
-            if (event.str == "fired") (*slot)[0]++;
-            else if (event.str == "used") (*slot)[1]++;
-        }
-        // An unreadable (or empty) store keeps the counts unpruned until it reads again.
-        if (!prune) return;
-        auto live_ = store.allForRecall();
-        if (!live_.length) return;
-        bool[string] live;
-        foreach (x; live_) live[x.e.id] = true;
-        foreach (id; t.counts.keys) if (id !in live) t.counts.remove(id);
+        JSONValue v;
+        // A torn or corrupt log line is skipped.
+        if (!tryParseJson(line.idup, v) || v.type != JSONType.object) continue;
+        auto id = "id" in v, event = "event" in v;
+        if (id is null || event is null || id.type != JSONType.string || event.type != JSONType.string) continue;
+        auto slot = id.str in t.counts;
+        if (slot is null) { t.counts[id.str] = [0, 0]; slot = id.str in t.counts; }
+        if (event.str == "fired") (*slot)[0]++;
+        else if (event.str == "used") (*slot)[1]++;
     }
-    catch (Exception) {} // muting statistics are best effort
 }
 
 /// `recallStats` limited to the store's live memories: what muting needs,
