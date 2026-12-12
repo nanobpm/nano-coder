@@ -113,7 +113,15 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `bash_heartbeat_secs` | integer | `0` | Interval of the supervisor-visible "still running" note of a long bash call (0: the built-in interval; or NANO_CODER_BASH_HEARTBEAT_SECS) |
 | `plan_tools` | boolean | `true` | Offer the plan_* tools (see Task Plans) |
 | `outcome_tool` | boolean | `true` | Offer report_outcome (see Outcomes) |
-| `reminders` | boolean | `true` | Append &lt;system-reminder&gt; notes to tool results |
+| `reminders` | boolean | `true` | Append &lt;system-reminder&gt; notes to tool results (false: none, and no loop detector); or a table of kind = boolean, below |
+| `reminders.memory_recall` | boolean | `true` | Recall saved memories that a tool call's arguments mention |
+| `reminders.plan_nudge` | boolean | `true` | Remind about a plan that has not changed in a while |
+| `reminders.plan_suggest` | boolean | `true` | Suggest a plan once a task has taken many tool calls |
+| `reminders.memory_save` | boolean | `true` | Suggest saving a memory after many tool calls without one |
+| `reminders.history_hint` | boolean | `true` | After compaction, point a failed call at the history tools |
+| `reminders.loop_warning` | boolean | `true` | Warn about the same tool call repeated with the same result |
+| `reminders.loop_hard_stop` | boolean | `true` | End the turn when the repeated call goes on after the warnings |
+| `reminders.verify_before_complete` | boolean | `true` | Bounce report_outcome(completed) once after unchecked edits |
 | `verify_before_complete` | boolean | `true` | Remind the agent to verify edits before it finishes |
 | `check_updates` | boolean | `true` | Check for a newer release at startup |
 | `show_release_notes` | boolean | `true` | After an update, show what changed |

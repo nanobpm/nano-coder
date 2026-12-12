@@ -21,7 +21,7 @@ import nano.llm;
 import nano.option : some;
 import nano.permissions : Policy, parseRule;
 import nano.providers.mock : MockClient;
-import nano.reminders : planStaleAfter;
+import nano.reminders : planStaleAfter, ReminderKind;
 import nano.tools : ToolRegistry;
 
 private:
@@ -84,6 +84,31 @@ unittest
     auto reminded = results[$ - 1].content;
     assert(reminded.startsWith(format("pong %s\n\n<system-reminder>\n", planStaleAfter - 1))
         && reminded.canFind(`#1 "Find it" is still in progress`), reminded);
+}
+
+// Issue #449: the reminder's kind is tagged on the result, and a kind
+// switched off is never injected.
+unittest
+{
+    LLMResponse[] script()
+    {
+        LLMResponse[] s = [call("p1", "plan_add", `{"items":["Find it"]}`),
+            call("p2", "plan_update", `{"id":1,"status":"in_progress"}`)];
+        foreach (i; 0 .. planStaleAfter)
+            s ~= call("c" ~ i.to!string, "echo", format(`{"text":"pong %s"}`, i));
+        return s ~ LLMResponse("done");
+    }
+    auto on = new MockClient(script);
+    auto a = new Agent(on, echoTools, Policy.init, "sys");
+    a.run("go", new NullEvents);
+    auto tagged = a.messages.filter!(m => m.role == Role.tool && m.reminders.length).array;
+    assert(tagged.length == 1 && tagged[0].reminders == ["plan_nudge"], tagged.to!string);
+
+    auto off = new MockClient(script);
+    auto b = new Agent(off, echoTools, Policy.init, "sys");
+    b.reminderKinds.set(ReminderKind.planNudge, false);
+    b.run("go", new NullEvents);
+    assert(!b.messages.canFind!(m => m.content.canFind("<system-reminder>") || m.reminders.length));
 }
 
 // rust: agent.rs::pre_tool_use_context_survives_a_deny

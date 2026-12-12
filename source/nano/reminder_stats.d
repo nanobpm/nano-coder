@@ -343,7 +343,7 @@ unittest // counts tagged and untagged reminders, bytes and follow-ups against a
     assert(k.baseWindows == 5 && k.baseHits == 2);
     assert(st.kinds[ReminderKind.historyHint].count == 0);
     assert(st.toText.canFind("plan_nudge") && st.toText.canFind("50.0%"));
-    assert(st.toJson["kinds"]["plan_nudge"]["count"].integer == 2);
+    assert(st.toJson["kinds"]["plan_nudge"]["count"].uinteger == 2);
 }
 
 unittest // a tag without its marker still counts once; a loop warning is followed by a different call

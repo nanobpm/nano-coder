@@ -878,7 +878,8 @@ unittest // a tool result's reminder kinds round-trip through the log record (is
     m.reminders = ["plan_nudge", "memory_recall"];
     auto back = messageFromRecord(messageRecord(m));
     assert(back.reminders == ["plan_nudge", "memory_recall"]);
-    assert(messageFromRecord(messageRecord(Message.toolResult("c2", "bash", "ok"))).reminders.length == 0);
+    auto plain = Message.toolResult("c2", "bash", "ok");
+    assert(messageFromRecord(messageRecord(plain)).reminders.length == 0);
 }
 
 /// One log line. `type` comes first and `/` is not escaped, byte-for-byte
