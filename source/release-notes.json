@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.50.0", "date": "2026-12-12", "items": [
+      {"type":"feat","scope":"reminders","title":"tag reminders by kind, switch each off, and count them with stats reminders","pr":452}
+    ]},
     {"version": "1.49.0", "date": "2026-12-12", "items": [
       {"type":"feat","scope":"","title":"nanobpm/nano-coder#448 issue-448 (recovered delivery)","pr":451}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.3.0", "date": "2026-11-21", "items": [
       {"type":"feat","scope":"compaction","title":"make smart compaction the default","pr":208}
-    ]},
-    {"version": "1.2.1", "date": "2026-11-20", "items": [
-      {"type":"fix","scope":"release","title":"scale unit-test time limits in release builds as ci.sh does","pr":202}
     ]}
   ]
 }
