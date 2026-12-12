@@ -1650,3 +1650,37 @@ unittest // liveRecallStats drops forgotten ids, so the counts stay bounded by t
     assert(kept.id in live && gone.id !in live);
     assert(gone.id in recallStats(s), "the log itself keeps history");
 }
+
+unittest // entity recall: a relation never brings back a broad entity (issue #448)
+{
+    auto s = store(tmp("recall-entity-broad-rel"));
+    s.addRelation(Scope.user, "host:merlin", "part_of", "repo:a/b");
+    auto q = saveTagged(s, "a/b deploys from main", ["repo:a/b"], "fact");
+    Recall st;
+    bool[string] shown;
+    auto notes = recallEntities(s, "bash", parseJSON(`{"command":"ssh merlin uptime"}`), "", st, shown, 5);
+    assert(!notes.any!(n => n.id == q.id), "a broad entity reached through a relation does not trigger");
+}
+
+unittest // refreshRecallTally reads only appended lines and skips a partial record
+{
+    import std.file : append;
+    auto s = store(tmp("recall-tally"));
+    auto a = s.save(Scope.user, "a tallied fact", null, null);
+    RecallTally t;
+    refreshRecallTally(s, t);
+    assert(!t.counts.length && t.offset == 0, "no log yet");
+    logRecall(s, "fired", a.id, "bash", "sess");
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 0]);
+    auto off = t.offset;
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 0] && t.offset == off, "nothing new is counted once");
+    append(buildPath(s.root, "recall.jsonl"), `{"event":"used","id":"` ~ a.id ~ `"`);
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 0] && t.offset == off, "a partial line waits");
+    append(buildPath(s.root, "recall.jsonl"), "}\n");
+    logRecall(s, "used", a.id, "bash", "sess");
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [1, 2]);
+}

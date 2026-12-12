@@ -4657,6 +4657,8 @@ class Agent
     /// kept current by this session's events (muting, issue #448).
     private size_t[2][string] recallCounts;
     private bool recallCountsLoaded;
+    /// The recall log's counts so far, refreshed from only its new bytes.
+    private mem.RecallTally recallTally;
 
     /// Install `system` as the system message, with the ids its memory index
     /// renders in full.
@@ -4703,7 +4705,8 @@ class Agent
         string session = log.match!(l => l.id, () => string.init);
         if (!recallCountsLoaded)
         {
-            recallCounts = mem.liveRecallStats(memory);
+            mem.refreshRecallTally(memory, recallTally);
+            recallCounts = recallTally.counts.dup;
             recallCountsLoaded = true;
         }
         // One use per id per call, however many signals name it.
@@ -4728,11 +4731,11 @@ class Agent
             // it: searching, verifying or forgetting it is a use that lifts
             // the mute.
             foreach (id; mem.mutedUsedBy(tool, args, ok, result, mem.mutedIds(recallCounts))) used(id);
-            // Verifying or forgetting any memory recalled before (in any
-            // session) is a use too, so it doesn't mute right after.
+            // Searching, verifying or forgetting any memory recalled before
+            // (in any session) is a use too, so it doesn't mute right after.
             bool[string] recalled;
             foreach (k, c; recallCounts) if (c[0]) recalled[k] = true;
-            foreach (id; mem.mutedUsedBy(tool, args, false, null, recalled)) used(id);
+            foreach (id; mem.mutedUsedBy(tool, args, ok, result, recalled)) used(id);
             return null;
         }
         auto budget = saturatingSub(mem.recallNotesPerTurn, recallTurnNotes);
