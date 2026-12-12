@@ -6727,3 +6727,24 @@ unittest
         rmdirRecurse(dir);
     }
 }
+
+unittest // forgetting a recalled memory as an input's first call still counts its use
+{
+    import std.algorithm : canFind, count;
+    import std.file : readText;
+    import std.path : buildPath;
+    import std.string : splitLines;
+    import nano.providers.mock : MockClient;
+    auto store = recallStore("forget-first");
+    auto e = store.save(mem.Scope.user, "a fact about to go", null, null);
+    mem.logRecall(store, "fired", e.id, "bash", "old");
+    auto call = LLMResponse("", "", [ToolCall.fromRaw("f1", mem.forgetTool, JSONValue(["id": e.id]).jsonText)]);
+    auto reg = new ToolRegistry;
+    // The tool really deletes the memory before the recall bookkeeping runs.
+    reg.register(ToolDefinition(mem.forgetTool, "", parseJSON(`{}`)), (JSONValue a) => store.forget(e.id));
+    auto agent = new Agent(new MockClient([call, LLMResponse("done")]), reg, Policy.init, "sys");
+    agent.memory = some(store);
+    agent.run("forget it", new NullEvents);
+    auto log = readText(buildPath(store.root, mem.recallLog));
+    assert(log.splitLines.count!(l => l.canFind(`"used"`) && l.canFind(e.id)) == 1, log);
+}
