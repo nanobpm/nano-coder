@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.49.0", "date": "2026-12-12", "items": [
+      {"type":"feat","scope":"","title":"nanobpm/nano-coder#448 issue-448 (recovered delivery)","pr":451}
+    ]},
     {"version": "1.48.0", "date": "2026-12-09", "items": [
       {"type":"feat","scope":"sandbox","title":"scope Landlock signals so sandboxed commands cannot kill outside processes","pr":447}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.2.1", "date": "2026-11-20", "items": [
       {"type":"fix","scope":"release","title":"scale unit-test time limits in release builds as ci.sh does","pr":202}
-    ]},
-    {"version": "1.2.0", "date": "2026-11-20", "items": [
-      {"type":"feat","scope":"","title":"pick up instruction file changes at the next turn without a restart","pr":201}
     ]}
   ]
 }
