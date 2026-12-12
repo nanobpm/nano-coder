@@ -68,6 +68,7 @@ enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] 
                     [--no-session] [--no-hooks] [--yolo] [--web|--no-web] [--wait-timers] [--verbosity quiet|normal|verbose|debug] [--acp [--session-messages]]
        nano-coder --list-sessions [--all] [--json]
        nano-coder --trajectory SESSION_ID [--json|--markdown]
+       nano-coder stats reminders [--json]   (or --stats reminders)
        nano-coder --list-models PROVIDER[/model]
        nano-coder --decide FILE|- [--model provider/model]
        nano-coder --memory-migrate [--dry-run]
@@ -135,9 +136,10 @@ immutable Flag[] flags = [
     Flag("--session-messages", [], "", "Let an `--acp` session send and receive inter-session messages"),
     Flag("--list-sessions", [], "", "List saved sessions for this directory"),
     Flag("--all", [], "", "With `--list-sessions`: list the sessions of every directory"),
-    Flag("--json", [], "", "With `--list-sessions` or `--trajectory`: print JSON"),
+    Flag("--json", [], "", "With `--list-sessions`, `--trajectory` or `--stats`: print JSON"),
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
+    Flag("--stats", [], "reminders", "Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it (`nano-coder stats reminders` does the same)"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
     Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON"),
     Flag("--memory-migrate", [], "", "Tag, merge and supersede saved memories with the model's help, asking before each change"),
@@ -192,6 +194,8 @@ struct Options
     bool memoryMigrate, dryRun;
     /// `--decide`: the decision input file (`-` for stdin); null when not given.
     string decide;
+    /// `--stats` / `stats`: which statistics to print (`reminders`); null when not given.
+    string stats;
     string[] allow, deny;
 }
 
@@ -206,6 +210,8 @@ Options parseArgs(string[] args)
 {
     static void fail(string msg) { throw new UsageError(msg); }
     Options o;
+    // `nano-coder stats reminders` is `--stats reminders`.
+    if (args.length > 1 && args[1] == "stats") args = args[0 .. 1] ~ "--stats" ~ args[2 .. $];
     for (size_t i = 1; i < args.length; i++)
     {
         auto a = args[i];
@@ -256,6 +262,10 @@ Options parseArgs(string[] args)
             case "--json": o.json = true; break;
             case "--markdown": o.markdown = true; break;
             case "--trajectory": o.trajectory = value(); break;
+            case "--stats":
+                o.stats = value();
+                if (o.stats != "reminders") fail("--stats takes reminders, got " ~ o.stats);
+                break;
             case "--no-session": o.noSession = true; break;
             case "--wait-timers": o.waitTimers = true; break;
             case "--no-hooks": o.noHooks = true; break;
@@ -276,7 +286,11 @@ Options parseArgs(string[] args)
     }
     if (o.json && o.markdown) fail("--json and --markdown are mutually exclusive");
     if (o.markdown && o.trajectory is null) fail("--markdown requires --trajectory <id>");
-    if (o.json && o.trajectory is null && !o.listSessions) fail("--json requires --trajectory <id> or --list-sessions");
+    if (o.json && o.trajectory is null && !o.listSessions && o.stats is null)
+        fail("--json requires --trajectory <id>, --list-sessions or --stats");
+    if (o.stats !is null && (o.hasResume || o.acp || o.listModels.length || o.prompt.length || o.login.length
+            || o.listSessions || o.trajectory !is null || o.memoryMigrate || o.decide !is null || o.markdown))
+        fail("--stats can only be combined with --json and --config");
     if (o.all && !o.listSessions) fail("--all requires --list-sessions");
     if (o.listSessions && o.trajectory !is null) fail("--list-sessions and --trajectory are mutually exclusive");
     if (o.hasResume && o.trajectory !is null) fail("--resume and --trajectory are mutually exclusive");
@@ -308,6 +322,9 @@ unittest
         catch (UsageError) return false;
     }
     assert(ok("--list-sessions") && ok("--resume", "sess-1") && ok("--resume") && ok("--trajectory", "sess-1"));
+    assert(ok("stats", "reminders") && ok("stats", "reminders", "--json") && ok("--stats", "reminders"));
+    assert(parseArgs(["nano-coder", "stats", "reminders"]).stats == "reminders");
+    assert(!ok("stats", "tokens") && !ok("stats", "reminders", "-p", "x") && !ok("stats", "reminders", "--markdown"));
     assert(!ok("--list-sessions", "--resume", "sess-1") && !ok("--resume", "sess-1", "--list-sessions"));
     assert(!ok("--list-sessions", "--resume"));
     assert(!ok("--list-sessions", "--trajectory", "sess-1") && !ok("--trajectory", "sess-1", "--list-sessions", "--json"));
@@ -428,6 +445,16 @@ int printSessions(string sessionDir, bool all, bool json)
     import nano.resume : printList;
     try printList(sessionDir, getcwd(), all, json);
     catch (Exception e) die(e.msg);
+    return 0;
+}
+
+/// `stats reminders [--json]` (issue #449): per-kind reminder counts, bytes
+/// and follow-up rates over every saved session log.
+int printReminderStats(string sessionDir, bool json)
+{
+    static import nano.reminder_stats;
+    auto st = nano.reminder_stats.collect(sessionDir);
+    writeln(json ? st.toJson.jsonText : st.toText);
     return 0;
 }
 
@@ -4017,6 +4044,7 @@ int runMain(string[] args)
     if (!cfg.persistSessions) o.noSession = true;
     if (o.trajectory !is null) return printTrajectory(sessionDir, o.trajectory, o.json, o.markdown);
     if (o.listSessions) return printSessions(sessionDir, o.all, o.json);
+    if (o.stats !is null) return printReminderStats(sessionDir, o.json);
     if (o.hasResume)
     {
         import nano.resume : pickOutcome, Pick, printList, resumeLast = last;
@@ -4415,6 +4443,7 @@ int runMain(string[] args)
     agent.backgroundSubagents = !o.acp && isTerminal(0);
     agent.outcomeTool = cfg.outcomeTool;
     agent.remindersEnabled = cfg.reminders;
+    agent.reminderKinds = cfg.reminderKinds;
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
     HookManager loadHooks(string dir)

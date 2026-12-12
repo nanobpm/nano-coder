@@ -152,6 +152,14 @@ struct Message
     /// User role: the user-typed text when hook context was appended to
     /// `content` (`pin_text`); compaction pins this instead (issue #66).
     string pinText;
+    /// Tool role: the kinds of harness reminder appended to this result
+    /// (`reminders`, e.g. `["plan_nudge"]`; issue #449), so
+    /// `nano-coder stats reminders` counts them without matching text.
+    string[] reminders;
+    /// Whether `reminders` was recorded (a tool result logged since #449,
+    /// even with no reminder), so stats fall back to text matching only for
+    /// older, untagged records.
+    bool remindersTagged;
     /// Tool role (`agent`): the sub-agent's own session log (`sub_log`).
     string subLog;
     /// Assistant: provider reasoning items replayed on later requests.

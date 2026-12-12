@@ -344,6 +344,21 @@ MaxTokensSetting resolveMaxTokens(long global, const ref ProviderConfig p, strin
     return MaxTokensSetting(0, MaxTokensSource.unset);
 }
 
+unittest // reminders: a boolean, or a table of per-kind switches (issue #449)
+{
+    import nano.reminders : ReminderKind, ReminderSwitches;
+    bool all = true;
+    ReminderSwitches kinds;
+    string[] warnings;
+    Config.parseReminders(parseJSON(`false`), all, kinds, warnings);
+    assert(!all && kinds.on(ReminderKind.planNudge));
+    all = true;
+    Config.parseReminders(parseJSON(`{"history_hint": false, "plan_nudge": true, "bogus": false}`), all, kinds, warnings);
+    assert(all && !kinds.on(ReminderKind.historyHint) && kinds.on(ReminderKind.planNudge));
+    import std.algorithm : canFind;
+    assert(warnings.length == 1 && warnings[0].canFind("bogus"));
+}
+
 unittest // max_tokens and context_window: model > provider > top level > default
 {
     ProviderConfig p;
@@ -508,6 +523,8 @@ struct Config
     bool outcomeTool = true;
     /// System reminders and the repeated-call loop detector.
     bool reminders = true;
+    /// Per-kind reminder switches (`reminders` as a table, issue #449).
+    imported!"nano.reminders".ReminderSwitches reminderKinds;
     /// Compact automatically at `autoCompactThreshold` of the context window.
     bool autoCompact = true;
     /// Check for a newer release in the background (interactive sessions).
@@ -601,6 +618,26 @@ struct Config
             imported!"std.json".JSONValue(retiredRenderer).jsonText);
     }
 
+    /// `reminders`: a boolean (all kinds and the loop detector on or off) or a
+    /// table of kind = boolean, e.g. `{ history_hint = false }`; unlisted
+    /// kinds stay on. An unknown kind is a warning, not an error.
+    static void parseReminders(JSONValue v, ref bool all, ref imported!"nano.reminders".ReminderSwitches kinds,
+            ref string[] warnings)
+    {
+        import nano.reminders : ReminderKind, parseKind;
+        if (v.type != JSONType.object)
+        {
+            all = v.boolean;
+            return;
+        }
+        foreach (k, x; v.objectNoRef)
+        {
+            ReminderKind kind;
+            if (!parseKind(k, kind)) warnings ~= "Note: unknown reminder kind reminders." ~ k ~ " (ignored)";
+            else kinds.set(kind, x.boolean);
+        }
+    }
+
     static Config load(string path)
     {
         Config c;
@@ -634,7 +671,7 @@ struct Config
         if (auto v = "bash_heartbeat_secs" in doc) c.bashHeartbeatSecs = v.integer;
         if (auto v = "plan_tools" in doc) c.planTools = v.boolean;
         if (auto v = "outcome_tool" in doc) c.outcomeTool = v.boolean;
-        if (auto v = "reminders" in doc) c.reminders = v.boolean;
+        if (auto v = "reminders" in doc) parseReminders(*v, c.reminders, c.reminderKinds, c.warnings);
         if (auto v = "auto_compact" in doc) c.autoCompact = v.boolean;
         if (auto v = "check_updates" in doc) c.checkUpdates = v.boolean;
         if (auto v = "show_release_notes" in doc) c.showReleaseNotes = v.boolean;

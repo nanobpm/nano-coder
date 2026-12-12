@@ -41,9 +41,10 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--session-messages` |  |  | Let an `--acp` session send and receive inter-session messages |
 | `--list-sessions` |  |  | List saved sessions for this directory |
 | `--all` |  |  | With `--list-sessions`: list the sessions of every directory |
-| `--json` |  |  | With `--list-sessions` or `--trajectory`: print JSON |
+| `--json` |  |  | With `--list-sessions`, `--trajectory` or `--stats`: print JSON |
 | `--markdown` |  |  | With `--trajectory`: print Markdown |
 | `--trajectory` |  | `SESSION_ID` | Print a session's turn-by-turn trajectory |
+| `--stats` |  | `reminders` | Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it (`nano-coder stats reminders` does the same) |
 | `--list-models` |  | `PROVIDER[/model]` | List a provider's models |
 | `--decide` |  | `FILE\|-` | Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON |
 | `--memory-migrate` |  |  | Tag, merge and supersede saved memories with the model's help, asking before each change |

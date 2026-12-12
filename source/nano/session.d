@@ -790,6 +790,7 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.hookContext) j["hook_context"] = true;
     if (m.pinText.length) j["pin_text"] = m.pinText;
     if (m.subLog.length) j["sub_log"] = m.subLog;
+    if (m.reminders.length || m.remindersTagged) j["reminders"] = m.reminders.length ? JSONValue(m.reminders) : JSONValue(JSONValue[].init);
     return j;
 }
 
@@ -857,6 +858,11 @@ Message messageFromRecord(JSONValue j) pure
         case "hook_context": m.hookContext = v.type == JSONType.true_; break;
         case "pin_text": if (v.type == JSONType.string) m.pinText = v.str; break;
         case "sub_log": if (v.type == JSONType.string) m.subLog = v.str; break;
+        case "reminders":
+            m.remindersTagged = v.type == JSONType.array;
+            if (v.type == JSONType.array)
+                foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.reminders ~= r.str;
+            break;
         // Sub-kinds of an automatic turn.
         case "continuation": m.continuation = v.type == JSONType.true_; break;
         case "timer": m.timer = v.type == JSONType.true_; break;
@@ -865,6 +871,24 @@ Message messageFromRecord(JSONValue j) pure
     }
     if (extra.objectNoRef.length) m.extra = extra;
     return m;
+}
+
+unittest // a tool result's reminder kinds round-trip through the log record (issue #449)
+{
+    auto m = Message.toolResult("c1", "bash", "ok");
+    m.reminders = ["plan_nudge", "memory_recall"];
+    auto back = messageFromRecord(messageRecord(m));
+    assert(back.reminders == ["plan_nudge", "memory_recall"]);
+    auto plain = Message.toolResult("c2", "bash", "ok");
+    assert(messageFromRecord(messageRecord(plain)).reminders.length == 0);
+    assert(!messageFromRecord(messageRecord(plain)).remindersTagged);
+    // A tagged result with no reminder keeps the (empty) field, so it is
+    // not mistaken for an untagged legacy record.
+    plain.remindersTagged = true;
+    auto rec = messageRecord(plain);
+    assert("reminders" in rec);
+    auto again = messageFromRecord(rec);
+    assert(again.remindersTagged && again.reminders.length == 0);
 }
 
 /// One log line. `type` comes first and `/` is not escaped, byte-for-byte
@@ -1861,6 +1885,10 @@ private const(char)[] skimField(const(char)[] obj, string key)
 /// spelling (`"repla\u0063e"`) must decode to the type the full decoder sees,
 /// or the skim scan and `restore` disagree on the record.
 private const(char)[] skimType(const(char)[] line) => skimString(line, "type");
+
+/// The decoded top-level `type` of a log record line (null when unreadable),
+/// so a reader matches the record's own type, not text in its payload.
+const(char)[] recordType(const(char)[] line) => skimType(line);
 
 /// The decoded string value of top-level `key` in `obj`, or null when it is
 /// not a readable string; escapes are decoded so comparisons match what the

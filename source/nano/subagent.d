@@ -470,6 +470,11 @@ struct SubSpec
     SubLimits limits;
     /// Where to write the child log, and the id stem; null dir: no log.
     string logDir, logId, cwd;
+    /// The parent's reminder settings (config `reminders`), so a child
+    /// obeys the same all-off and per-kind switches.
+    bool remindersEnabled = true;
+    /// ditto
+    imported!"nano.reminders".ReminderSwitches reminderKinds;
 }
 
 /// Thrown out of the child's loop when it must stop now (limit or abort).
@@ -920,6 +925,8 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.settingsTools = false;
         agent.outcomeTool = true;
         agent.verifyBeforeComplete = false;
+        agent.remindersEnabled = spec.remindersEnabled;
+        agent.reminderKinds = spec.reminderKinds;
         agent.maxIterations = spec.limits.turns + 2;
         if (spec.logDir.length)
         {

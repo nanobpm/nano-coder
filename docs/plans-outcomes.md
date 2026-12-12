@@ -89,6 +89,42 @@ the result:
 
 Plan and outcome calls don't count. Set `reminders = false` to turn them off.
 
+**Reminder kinds.** Each note the harness adds on its own is one of these kinds, and the
+session log tags the tool result that carries it (`"reminders": ["plan_nudge"]` on the message
+record):
+
+| Kind | What it is |
+|---|---|
+| `memory_recall` | a saved memory that the call's arguments mention ([Memory](memory.md)) |
+| `plan_nudge` | the plan has not changed in 12 tool calls |
+| `plan_suggest` | a long task with no plan: suggests `plan_add` |
+| `memory_save` | many tool calls without a memory save |
+| `history_hint` | after compaction, a failed call is pointed at `history_search` |
+| `loop_warning` | the same call repeated with the same result |
+| `loop_hard_stop` | the repeat went on after the warnings: the turn ends as blocked |
+| `verify_before_complete` | `report_outcome(completed)` after edits with no later check, bounced once |
+
+`reminders` also takes a table that switches kinds off one at a time, so the same tasks can be
+run with and without a kind; kinds it doesn't name stay on:
+
+```toml
+[reminders]
+history_hint = false
+memory_save = false
+```
+
+`nano-coder stats reminders` (or `--stats reminders`, add `--json` for JSON) reads every saved
+session log and prints, per kind, how many times it fired, in how many sessions, its bytes,
+and how often the model did what it asked within the next 2 calls (`plan_*` for the plan
+kinds, `memory_save`, a history tool, `bash` before reporting again, or a different call after
+a loop warning), next to a baseline: the same action in any 2-call window of the sessions where
+the kind fired. Logs written before the tags existed are classified by the notes' text. A
+follow-up rate says whether the model obeyed, not whether the task went better; it picks the
+kinds worth an A/B run. A reminder counts against the call it was attached to in its own turn
+(tool-call ids that repeat across turns are not mixed up). A log that can't be read is left out
+and counted (`unreadable`); a directory that can't be listed or a broken symlink is skipped and
+counted (`skipped`), so one bad path never stops the report.
+
 ## Outcomes
 
 `report_outcome` is the model's explicit end-of-task signal: `status` is `completed` (the
