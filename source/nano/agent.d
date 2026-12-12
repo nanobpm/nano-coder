@@ -4649,6 +4649,10 @@ class Agent
     /// recall treats them as in context. Derived, never persisted; replaced
     /// whenever the app installs a system prompt (`installSystem`).
     bool[string] indexShown;
+    /// Per-memory `[fired, used]` recall counts, read once from the recall
+    /// log and kept current by this session's events (muting, issue #448).
+    private size_t[2][string] recallCounts;
+    private bool recallCountsLoaded;
 
     /// Install `system` as the system message, with the ids its memory index
     /// renders in full.
@@ -4693,20 +4697,43 @@ class Agent
     private string[] recallMemories(mem.Store memory, string tool, const JSONValue args, bool ok, string result)
     {
         string session = log.match!(l => l.id, () => string.init);
+        if (!recallCountsLoaded)
+        {
+            recallCounts = mem.recallStats(memory);
+            recallCountsLoaded = true;
+        }
+        void used(string id)
+        {
+            mem.logRecall(memory, "used", id, tool, session);
+            if (auto c = id in recallCounts) (*c)[1]++;
+            else recallCounts[id] = [0, 1];
+        }
+        // Acting on a recalled note (a specific of it in this call, or
+        // verifying/forgetting it) counts as using it (issue #448).
+        foreach (id; recallState.noteActedOn(tool, args)) used(id);
         if (mem.isMemoryTool(tool))
         {
             if (ok)
-                foreach (id; recallState.noteSeenIn(result)) mem.logRecall(memory, "used", id, tool, session);
+                foreach (id; recallState.noteSeenIn(result)) used(id);
             return null;
         }
         auto budget = saturatingSub(mem.recallNotesPerTurn, recallTurnNotes);
+        // A memory fired often and never used is muted: skipped like one the
+        // index already shows in full (a rule still fires).
+        bool[string] skip;
+        foreach (k, v; indexShown) skip[k] = v;
+        foreach (k, c; recallCounts) if (mem.isMuted(c)) skip[k] = true;
         auto notes = memoryRecallMode == mem.RecallMode.entity
-            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, indexShown, budget)
-            : mem.recall(memory, tool, args, recallState, indexShown, budget);
+            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, skip, budget)
+            : mem.recall(memory, tool, args, recallState, skip, budget);
         string[] texts;
+        auto haystack = mem.argumentText(args);
         foreach (n; notes)
         {
             mem.logRecall(memory, "fired", n.id, tool, session);
+            if (auto c = n.id in recallCounts) (*c)[0]++;
+            else recallCounts[n.id] = [1, 0];
+            recallState.watchUse(n.id, n.specifics, haystack);
             texts ~= n.text;
         }
         recallTurnNotes += notes.length;
