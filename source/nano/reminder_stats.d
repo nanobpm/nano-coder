@@ -102,51 +102,59 @@ struct SessionTally
     // (kind, index of the next step, the call that got the reminder)
     private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; string command; size_t rest; }
     private Hit[] hits;
-    private size_t[string] callOf; // tool call id -> hash of name + args
-    private string[string] commandOf; // tool call id -> bash command
-    private size_t[string] restOf; // tool call id -> hash of the other bash arguments
+    // Tool call id -> its index in the latest assistant step. Only that
+    // step's calls are kept: providers reuse ids across turns (`call_0`),
+    // so an id from an earlier turn must never claim a later result.
+    private size_t[string] callIndex;
     private size_t tagged;
 
     /// Add the next message of the session (in log order).
     void add(const ref Message m) pure
     {
+        if (m.role != Role.assistant && m.role != Role.tool)
+        {
+            // A new turn: the previous step's ids no longer carry results.
+            callIndex = null;
+            return;
+        }
         if (m.role == Role.assistant)
         {
             // A final answer (no tools) is still an observed step: a
             // reminder it follows was not acted on, rather than unmeasured.
             Step s;
+            callIndex = null;
             foreach (ref c; m.toolCalls)
             {
+                callIndex[c.id] = s.tools.length;
                 s.tools ~= c.name;
-                immutable h = callHash(c.name, c.encodedArguments);
-                s.calls ~= h;
-                callOf[c.id] = h;
+                s.calls ~= callHash(c.name, c.encodedArguments);
                 auto cmd = bashCommand(c);
                 s.commands ~= cmd;
-                immutable rest = cmd !is null ? bashRest(c) : 0;
-                s.rests ~= rest;
-                if (cmd !is null)
-                {
-                    commandOf[c.id] = cmd;
-                    restOf[c.id] = rest;
-                }
+                s.rests ~= cmd !is null ? bashRest(c) : 0;
             }
             steps ~= s;
             return;
         }
-        if (m.role != Role.tool) return;
         if (m.remindersTagged || m.reminders.length) ++tagged;
+        // The call that carried this result, in the step just taken.
+        auto idx = m.toolCallId in callIndex;
+        const Step* last = idx && steps.length ? &steps[$ - 1] : null;
         foreach (k; EnumMembers!ReminderKind)
         {
             auto n = occurrences(m, k);
             if (!n) continue;
             seen[k] += n;
             bytes[k] += reminderBytes(m.content, k, n);
-            auto call = m.toolCallId in callOf;
-            auto cmd = m.toolCallId in commandOf;
-            auto rest = m.toolCallId in restOf;
+            Hit h = Hit(k, steps.length);
+            if (last !is null)
+            {
+                h.hasCall = true;
+                h.call = last.calls[*idx];
+                h.command = last.commands[*idx];
+                h.rest = last.rests[*idx];
+            }
             foreach (_; 0 .. n)
-                hits ~= Hit(k, steps.length, call ? *call : 0, call !is null, cmd ? *cmd : null, rest ? *rest : 0);
+                hits ~= h;
         }
     }
 }
@@ -192,6 +200,8 @@ struct ReminderStats
     size_t tagged; /// tool results carrying a `reminders` tag
     size_t unreadable; /// logs left out because they could not be read
     string lastError; /// why the last of them could not be
+    size_t skipped; /// directory entries skipped because they could not be listed or inspected
+    string lastSkipped; /// why the last of them was skipped
 
     /// Add one session's messages (in log order).
     void addSession(const Message[] messages) pure
@@ -230,9 +240,11 @@ struct ReminderStats
             auto end = h.next + followUpWindow < steps.length ? h.next + followUpWindow : steps.length;
             if (h.kind == ReminderKind.loopWarning)
             {
-                // Followed: the next step is not the same call again.
+                // Followed: the next step is not the same call again. A
+                // warning with no call in its turn to compare is unmeasured.
+                if (!h.hasCall) continue;
                 ++kinds[h.kind].followable;
-                if (!h.hasCall || !repeats(steps[h.next], h)) ++kinds[h.kind].followed;
+                if (!repeats(steps[h.next], h)) ++kinds[h.kind].followed;
                 continue;
             }
             bool measurable;
@@ -256,6 +268,7 @@ struct ReminderStats
                 s.measurable && s.baseWindows ? percent(s.baseHits, s.baseWindows) : "-");
         }
         if (unreadable) o ~= format("\n%s log(s) could not be read and are left out (last: %s)\n", unreadable, lastError);
+        if (skipped) o ~= format("\n%s path(s) could not be listed or inspected and were skipped (last: %s)\n", skipped, lastSkipped);
         o ~= format("\nfollowed: the asked-for action within %s calls (plan_* for the plan kinds, memory_save, "
             ~ "history_search/history_read, bash before reporting again; for loop_warning, a different next call).\n"
             ~ "baseline: the same action in any %s-call window of the sessions where the kind fired.", followUpWindow, followUpWindow);
@@ -279,7 +292,7 @@ struct ReminderStats
             }
             k[kindName(kind)] = v;
         }
-        JSONValue j = ["sessions": sessions, "tagged": tagged, "unreadable": unreadable];
+        JSONValue j = ["sessions": sessions, "tagged": tagged, "unreadable": unreadable, "skipped": skipped];
         j["kinds"] = k;
         return j;
     }
@@ -399,21 +412,53 @@ ReminderStats collect(string dir)
 /// owns (a directory named after the log's id, `agent.d` SubSpec.logDir).
 private void collectInto(string dir, ref ReminderStats st, size_t depth = 0)
 {
-    import std.file : dirEntries, SpanMode, exists, isDir;
+    import std.file : dirEntries, SpanMode, exists, isDir, DirEntry;
     import std.path : buildPath;
     import nano.session : isCompressedLog, logIdOf;
-    if (depth > 16 || !dir.exists || !dir.isDir) return;
-    foreach (e; dirEntries(dir, SpanMode.shallow))
+    void skip(string path, string why)
     {
-        if (!e.isFile) continue;
+        ++st.skipped;
+        st.lastSkipped = path ~ ": " ~ why;
+    }
+    if (depth > 16) return;
+    // A path that can't be inspected or listed (permission denied, a broken
+    // symlink, removed mid-scan) is skipped and counted, never fatal.
+    DirEntry[] entries;
+    try
+    {
+        if (!dir.exists || !dir.isDir) return;
+        foreach (e; dirEntries(dir, SpanMode.shallow)) entries ~= e;
+    }
+    catch (Exception ex)
+    {
+        skip(dir, ex.msg);
+        return;
+    }
+    foreach (e; entries)
+    {
         immutable compressed = isCompressedLog(e.name);
         if (!(e.name.endsWithAny(".jsonl") || compressed)) continue;
         // Hidden files are not session logs: this skips the session index
         // (`.index.jsonl`) and its temp files.
         immutable id = logIdOf(e.name);
         if (id.length == 0 || id[0] == '.') continue;
-        // After an interrupted resume both forms can exist; count the plain one.
-        if (compressed && buildPath(dir, id ~ ".jsonl").exists) continue;
+        try
+        {
+            if (!e.isFile)
+            {
+                // A link to neither a file nor a directory (dangling, as
+                // `exists` checks the link itself) is a log that can't be read.
+                if (e.isSymlink && !e.isDir) skip(e.name, "broken symlink");
+                continue;
+            }
+            // After an interrupted resume both forms can exist; count the plain one.
+            if (compressed && buildPath(dir, id ~ ".jsonl").exists) continue;
+        }
+        catch (Exception ex)
+        {
+            skip(e.name, ex.msg);
+            continue;
+        }
         // Children of this session (once per id, whichever form is counted).
         collectInto(buildPath(dir, id), st, depth + 1);
         SessionTally t;
@@ -633,4 +678,67 @@ unittest // review of #452: final answers, diagnostic-extension repeats, nested 
     auto c = collect(dir);
     assert(c.unreadable == 0 && c.sessions == 2, format("%s %s", c.sessions, c.lastError));
     assert(c.kinds[ReminderKind.memoryRecall].count == 2);
+}
+
+unittest // review of #452: an unreadable directory or a broken symlink is skipped and counted, not fatal
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write, symlink, setAttributes;
+    import std.conv : octal;
+    import std.path : buildPath;
+    auto dir = buildPath(tempDir, "nano-d-reminder-stats-unreadable");
+    if (dir.exists) { setAttributes(buildPath(dir, "s1"), octal!755); rmdirRecurse(dir); }
+    mkdirRecurse(buildPath(dir, "s1"));
+    scope (exit) { setAttributes(buildPath(dir, "s1"), octal!755); rmdirRecurse(dir); }
+    enum rec = `{"type":"message","data":{"role":"tool","content":"x","reminders":["memory_recall"]}}` ~ "\n";
+    write(buildPath(dir, "s1.jsonl"), rec);
+    write(buildPath(dir, "s1", "sub-1.jsonl"), rec);
+    write(buildPath(dir, "s2.jsonl"), rec);
+    symlink(buildPath(dir, "gone.jsonl"), buildPath(dir, "s3.jsonl"));
+    setAttributes(buildPath(dir, "s1"), octal!0); // the child directory can't be listed
+    auto st = collect(dir);
+    // s1 and s2 are read; the child directory and the broken link are skipped.
+    assert(st.sessions == 2 && st.skipped == 2 && st.unreadable == 0,
+        format("%s %s %s %s", st.sessions, st.skipped, st.unreadable, st.lastSkipped));
+    assert(st.kinds[ReminderKind.memoryRecall].count == 2);
+    assert(st.toText.canFind("2 path(s) could not be listed") && st.toJson["skipped"].uinteger == 2);
+    // The top directory itself unreadable: nothing read, one skip, no throw.
+    auto top = collect(buildPath(dir, "s1"));
+    assert(top.sessions == 0 && top.skipped == 1);
+}
+
+unittest // review of #452: a reminder belongs to the call in its own turn, even when ids repeat
+{
+    import nano.llm : ToolCall;
+    Message bash(string id, string cmd)
+    {
+        ToolCall c;
+        c.id = id;
+        c.name = "bash";
+        c.arguments = JSONValue(["command": cmd]);
+        return Message.assistant("", [c]);
+    }
+    enum warn = "You have now made this same `bash` call 3 times";
+    // Turn 1 runs `make` as call_0; turn 2 reuses call_0 for read_file,
+    // which gets the warning, then repeats it. The stale `make` must not be
+    // the warned call (else the repeat would look like a change).
+    ReminderStats st;
+    st.addSession([bash("call_0", "make"), result("call_0", "bash", "ok"), Message.assistant("done", null),
+        Message.user("again"),
+        call("call_0", "read_file"), result("call_0", "read_file", warn, ["loop_warning"]),
+        call("call_0", "read_file"), result("call_0", "read_file", "x")]);
+    auto w = st.kinds[ReminderKind.loopWarning];
+    assert(w.count == 1 && w.followable == 1 && w.followed == 0, format("%s", w));
+    // A result whose id has no call in its turn is counted but not attributed.
+    ReminderStats u;
+    u.addSession([bash("call_0", "make"), result("call_0", "bash", "ok"), Message.user("next"),
+        result("call_0", "bash", warn, ["loop_warning"]), bash("call_1", "ls"), result("call_1", "bash", "x")]);
+    auto x = u.kinds[ReminderKind.loopWarning];
+    assert(x.count == 1 && x.followable == 0 && x.followed == 0, format("%s", x));
+    // Two turns, same ids: each warning is judged against its own turn's call.
+    ReminderStats t;
+    t.addSession([bash("call_0", "make"), result("call_0", "bash", warn, ["loop_warning"]),
+        bash("call_0", "make test"), result("call_0", "bash", warn, ["loop_warning"]),
+        bash("call_0", "make test"), result("call_0", "bash", "x")]);
+    auto y = t.kinds[ReminderKind.loopWarning];
+    assert(y.count == 2 && y.followable == 2 && y.followed == 1, format("%s", y));
 }

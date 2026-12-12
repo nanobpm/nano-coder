@@ -120,7 +120,10 @@ kinds, `memory_save`, a history tool, `bash` before reporting again, or a differ
 a loop warning), next to a baseline: the same action in any 2-call window of the sessions where
 the kind fired. Logs written before the tags existed are classified by the notes' text. A
 follow-up rate says whether the model obeyed, not whether the task went better; it picks the
-kinds worth an A/B run.
+kinds worth an A/B run. A reminder counts against the call it was attached to in its own turn
+(tool-call ids that repeat across turns are not mixed up). A log that can't be read is left out
+and counted (`unreadable`); a directory that can't be listed or a broken symlink is skipped and
+counted (`skipped`), so one bad path never stops the report.
 
 ## Outcomes
 
