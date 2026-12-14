@@ -846,4 +846,6 @@ unittest
     agent.run("go", new NullEvents);
     auto r = toolResultText(agent, "c");
     assert(r.canFind("failed") && !r.canFind("Kq7vZ2mPx9LwRtChild"), r);
+    // The child's detection reaches the parent's redaction note.
+    assert(r.canFind("redacted from this output") && r.canFind("provider:child"), r);
 }

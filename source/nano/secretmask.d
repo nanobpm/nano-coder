@@ -983,8 +983,22 @@ bool ordinaryValue(string v, bool quoted = false) pure
         if (v.startsWith(p)) return true;
     // A `<placeholder>`, quoted or not.
     if (v.startsWith("<") && v.endsWith(">") && !v[1 .. $ - 1].canFind('<')) return true;
+    // A YAML anchor or tag (`&creds hunter2pass`, `!!str hunter2pass`)
+    // prefixes a scalar that is still checked; alone it is structure.
+    if (!quoted && (v.startsWith("&") || v.startsWith("!")))
+    {
+        import std.string : indexOfAny, stripLeft;
+        const sp = v.indexOfAny(" \t");
+        if (sp < 0) return true;
+        // CloudFormation intrinsics name a resource or build a string.
+        static immutable cfn = ["!Ref", "!GetAtt", "!Sub", "!ImportValue", "!FindInMap", "!Join",
+            "!Select", "!If", "!Equals", "!Base64", "!Cidr", "!Split", "!GetAZs", "!Condition",
+            "!Not", "!And", "!Or"];
+        if (cfn.canFind(v[0 .. sp])) return true;
+        return ordinaryValue(v[sp .. $].stripLeft);
+    }
     if (!quoted)
-        foreach (p; ["{", "[", "|", ">", "!", "&", "*", "(", "<"])
+        foreach (p; ["{", "[", "|", ">", "*", "(", "<"])
             if (v.startsWith(p)) return true;
     // Numbers and versions (`^4.0.0`, `1.2.3-beta`).
     {
@@ -1003,6 +1017,24 @@ bool ordinaryValue(string v, bool quoted = false) pure
     if (!quoted && isDottedIdentifier(v)) return true;
     // No prose exemption: a passphrase or a cookie header has spaces too.
     return false;
+}
+
+unittest // a YAML anchor or tag does not exempt the scalar after it
+{
+    assert(!ordinaryValue("&creds q8Zr2LmNpXwV7tY1"));
+    assert(!ordinaryValue("!!str q8Zr2LmNpXwV7tY1"));
+    assert(!ordinaryValue("&a !!str q8Zr2LmNpXwV7tY1"));
+    assert(ordinaryValue("&anchor"));
+    assert(ordinaryValue("!!binary |"));
+    assert(ordinaryValue("!Ref DbPassword"));
+    assert(ordinaryValue("!Sub ${DbPassword}"));
+    assert(ordinaryValue("*alias"));
+    MaskOptions o;
+    foreach (line; ["password: &p q8Zr2LmNpXwV7tY1\n", "password: !!str q8Zr2LmNpXwV7tY1\n"])
+    {
+        auto m = maskSecrets(line, o);
+        assert(!m.text.canFind("q8Zr2LmNpXwV7tY1"), m.text);
+    }
 }
 
 private bool isDottedIdentifier(string v) pure

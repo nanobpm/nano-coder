@@ -306,4 +306,6 @@ https://github.com/nanobpm/nano-coder/issues/476:
 - a YAML plain scalar that starts on the key's line and continues on indented lines
   (`password: first` then `  second`): only the first line is masked;
 - unindented TOML multi-line string or PEM bodies whose opening line was cut off, or that a
-  paged or filtered read starts inside.
+  paged or filtered read starts inside;
+- a known secret value that itself spans lines, split by bash's head/tail cut of long output
+  (the spill file is still masked in full).

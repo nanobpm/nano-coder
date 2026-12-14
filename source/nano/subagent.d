@@ -430,6 +430,11 @@ struct SubResult
     string logPath;
     immutable(string)[] filesRead;
     string model;
+    /// Secrets masked in `report`/`truncatedReason` with the child's own
+    /// mask before they left the child: the parent's scan finds only the
+    /// markers, so it merges these into its redaction note, log tags and
+    /// stats (issue #463).
+    immutable(imported!"nano.secretmask".Redaction)[] redactions;
 
     /// The tool result the parent's model reads.
     string toolText() pure const
@@ -899,8 +904,11 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     scope (exit)
     {
         import nano.secretmask : maskSecrets;
-        res.report = maskSecrets(res.report, childMask).text;
-        res.truncatedReason = maskSecrets(res.truncatedReason, childMask).text;
+        auto r = maskSecrets(res.report, childMask);
+        auto t = maskSecrets(res.truncatedReason, childMask);
+        res.report = r.text;
+        res.truncatedReason = t.text;
+        res.redactions = (r.redactions ~ t.redactions).idup;
     }
     auto st = new ChildEvents(spec, up, down, abort);
     // Blocking work on this thread (the model's HTTP requests, its retry

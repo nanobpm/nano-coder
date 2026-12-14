@@ -3060,6 +3060,11 @@ class Agent
         bool isAgent = subagentsOffered && call.name == subToolName;
         bool isSend = messagesOn && call.name == peers.sendTool;
         string out_;
+        // A tool that masks before cutting (web_fetch) or a sub-agent that
+        // masked with its own mask reports what it masked through
+        // `notePreRedactions` while this call runs.
+        preRedactCall = call.id;
+        scope (exit) preRedactCall = null;
         try
         {
             if (isSend) out_ = runSessionSend(args);
@@ -3109,10 +3114,6 @@ class Agent
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
             else
             {
-                // A tool that masks before cutting (web_fetch) reports what it
-                // masked through `notePreRedactions` while this call runs.
-                preRedactCall = call.id;
-                scope (exit) preRedactCall = null;
                 out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
             }
             isError = false;
@@ -3970,6 +3971,8 @@ class Agent
         }
         auto res = subSlots[i].result;
         if (res.logPath.length) subLogs[call.id] = res.logPath;
+        // Secrets the child masked with its own mask (issue #463).
+        notePreRedactions(res.redactions);
         return res.toolText;
     }
 
@@ -4018,6 +4021,7 @@ class Agent
                 // parent log unseen otherwise (issue #463).
                 import nano.secretmask : maskSecrets, redactionNote;
                 auto masked = maskSecrets(s.result.toolText, secretMask);
+                masked.redactions = s.result.redactions.dup ~ masked.redactions;
                 const text = masked.redactions.length
                     ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
                 foreach (l; log) l.subagent(s.id, "stopped", text);
@@ -4059,12 +4063,14 @@ class Agent
     {
         string text;
         string[] ids;
+        imported!"nano.secretmask".Redaction[] childRedactions;
         foreach (ref s; subSlots)
             if (s.background && s.finished && !s.delivered)
             {
                 s.delivered = true;
                 ids ~= s.id;
                 text ~= (text.length ? "\n\n" : "") ~ resultText(s);
+                childRedactions ~= s.result.redactions;
             }
         pruneSubagents();
         if (!ids.length) return null;
@@ -4074,6 +4080,8 @@ class Agent
         // report from here: mask it once, before either sees it (issue #463).
         import nano.secretmask : maskSecrets, redactionNote;
         auto masked = maskSecrets(text, secretMask);
+        // Secrets each child masked with its own mask count too.
+        masked.redactions = childRedactions ~ masked.redactions;
         return masked.redactions.length ? masked.text ~ redactionNote(masked.redactions) : text;
     }
 
@@ -4219,6 +4227,7 @@ class Agent
         }
         subSlots[i].delivered = true;
         foreach (l; log) l.subagent(id, "cancelled", reason);
+        notePreRedactions(subSlots[i].result.redactions);
         auto text = resultText(subSlots[i]);
         pruneSubagents(); // cancelled slots count against the kept few too
         return text;
@@ -4260,6 +4269,7 @@ class Agent
             else
             {
                 subSlots[i].delivered = true;
+                notePreRedactions(subSlots[i].result.redactions);
                 part = resultText(subSlots[i]);
             }
             o ~= (o.length ? "\n\n" : "") ~ part;
