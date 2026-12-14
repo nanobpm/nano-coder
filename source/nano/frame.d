@@ -1929,6 +1929,37 @@ string promptStamp(TimeOfDay wall) pure
     return DIM ~ format("%02d:%02d:%02d", wall.hour, wall.minute, wall.second) ~ RESET ~ " ";
 }
 
+/// `row` with its (possibly clipped) stamp slot replaced by as many cells of
+/// the stamp as the slot kept, so a narrow editor that cut the slot short still
+/// shows the clipped time at the same width rather than the raw placeholder.
+string fillStamp(string row, TimeOfDay wall) pure
+{
+    import std.string : indexOf;
+    auto at = row.indexOf(stampMark);
+    if (at < 0) return row;
+    size_t end = at + stampMark.length, spaces = 0;
+    while (spaces < stampSlot.length - stampMark.length && end < row.length && row[end] == ' ') { ++end; ++spaces; }
+    if (spaces == stampSlot.length - stampMark.length) return row[0 .. at] ~ promptStamp(wall) ~ row[end .. $];
+    auto plain = format("%02d:%02d:%02d ", wall.hour, wall.minute, wall.second);
+    return row[0 .. at] ~ DIM ~ plain[0 .. spaces + 1] ~ RESET ~ row[end .. $];
+}
+
+unittest // a clipped stamp slot keeps its width and shows the clipped time (#479)
+{
+    auto t = TimeOfDay(3, 4, 5);
+    foreach (w; 2 .. 12)
+    {
+        foreach (r; decorate(editorLines(stampSlot ~ glyphMark ~ " ", "hello"d, 0, w), false, 0, w, t))
+        {
+            assert(!r.canFind(stampMark));
+            assert(visibleWidth(r) <= w);
+        }
+    }
+    auto clipped = stampMark ~ "   ";
+    auto r = fillStamp(clipped, t);
+    assert(visibleWidth(r) == 4 && r.canFind("03:0"));
+}
+
 /// Frames of the busy spinner drawn in place of the prompt glyph.
 immutable dchar[10] spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 /// How long each spinner frame shows, in ms; the frame is redrawn this often.
@@ -2000,7 +2031,7 @@ string[] decorate(const string[] rows, bool busy, long elapsedMs, size_t width, 
     foreach (i, r; rows)
     {
         string row = r.replace(glyphMark, promptGlyph(busy, elapsedMs));
-        if (row.canFind(stampMark)) row = row.replace(stampSlot, promptStamp(wall));
+        if (row.canFind(stampMark)) row = fillStamp(row, wall);
         if (row.endsWith(hintMark))
             row = fit(row[0 .. $ - hintMark.length] ~ " " ~ DIM ~ promptHint(busy, elapsedMs) ~ RESET, width);
         out_ ~= row;
