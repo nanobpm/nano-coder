@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.50.2", "date": "2026-12-14", "items": [
+      {"type":"fix","scope":"session","title":"say a locked session is open in another nano-coder","pr":461}
+    ]},
     {"version": "1.50.1", "date": "2026-12-14", "items": [
       {"type":"fix","scope":"sessions","title":"match session handles case-insensitively","pr":458}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.5.0", "date": "2026-11-22", "items": [
       {"type":"feat","scope":"herdr","title":"show a timer icon in Herdr while a timer is set","pr":215}
-    ]},
-    {"version": "1.4.0", "date": "2026-11-21", "items": [
-      {"type":"feat","scope":"herdr","title":"show the model's short name next to the agent in Herdr","pr":213}
     ]}
   ]
 }
