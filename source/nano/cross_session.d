@@ -112,8 +112,8 @@ private bool isLive(string path) @safe
 }
 
 /// Every session in `dir` with at least one prompt, newest first, with the
-/// live flag probed. `filter` keeps sessions whose id, title or working
-/// directory contains it (case-insensitive). The current session is included
+/// live flag probed. `filter` keeps sessions whose id, title, handle or
+/// working directory contains it (case-insensitive). The current session is included
 /// (marked live) so an id prefix can be checked against it too.
 ///
 /// Discovery is permission-aware (issue #271): a session another workspace's
@@ -121,6 +121,27 @@ private bool isLive(string path) @safe
 /// before any cached metadata (title, first request) is returned, so
 /// `sessions_list` can't leak a denied session's existence or contents. The
 /// check reads only each log's header line for its recorded cwd.
+/// Whether session `i` matches the already-lowercased filter `f`: its id,
+/// title (whole or shortened), handle or working directory contains `f`,
+/// ignoring case (issue #457: the handle was compared case-sensitively).
+bool sessionMatches(const ref SessionInfo i, string f) pure
+{
+    return i.id.toLower.canFind(f) || i.title.toLower.canFind(f)
+        || (i.title.length && shortTitle(i.title).toLower.canFind(f))
+        || (i.name.length && i.name.toLower.canFind(f))
+        || (i.cwd.length && i.cwd.toLower.canFind(f));
+}
+
+unittest
+{
+    SessionInfo i;
+    i.id = "sess-1";
+    i.name = "Steward";
+    assert(sessionMatches(i, "steward".toLower), "lowercase filter finds a mixed-case handle");
+    assert(sessionMatches(i, "STEWARD".toLower), "uppercase filter finds a mixed-case handle");
+    assert(!sessionMatches(i, "nope"));
+}
+
 SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string filter = null) @safe
 {
     import nano.session : logHeaderCwd;
@@ -135,12 +156,6 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
     {
         if (!locksRead) { locks = readLockIndex(); locksRead = true; }
         probeProcess(i, locks);
-    }
-    bool matches(const ref SessionInfo i, string f)
-    {
-        return i.id.toLower.canFind(f) || i.title.toLower.canFind(f)
-            || (i.title.length && shortTitle(i.title).toLower.canFind(f)) || (i.name.length && i.name.canFind(f))
-            || (i.cwd.length && i.cwd.toLower.canFind(f));
     }
     // Deny before the index opens or reports a log (issue #271): the header's
     // cwd decides whether the policy judges the log a foreign read.
@@ -162,7 +177,7 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
             probe(i);
         }
         if (!i.cwd.length) i.cwd = logHeaderCwd(s.path);
-        if (filter.length && !matches(i, filter.toLower)) continue;
+        if (filter.length && !sessionMatches(i, filter.toLower)) continue;
         out_ ~= i;
     }
     // A just-opened session listening for messages has no prompts yet, so
@@ -172,7 +187,7 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
     {
         i.name = handles.get(i.id, null);
         probe(i);
-        if (filter.length && !matches(i, filter.toLower)) continue;
+        if (filter.length && !sessionMatches(i, filter.toLower)) continue;
         out_ ~= i;
     }
     return out_;
@@ -527,9 +542,9 @@ SessionInfo resolve(string needle, SessionInfo[] sessions, scope const(SessionIn
     // it, then the newest (`sessions` is newest first).
     {
         Option!SessionInfo stopped;
-        immutable lowered = needle.toLower; // handles are always lowercase
+        immutable lowered = needle.toLower;
         foreach (i; sessions)
-            if (i.name.length && i.name == lowered)
+            if (i.name.length && i.name.toLower == lowered)
             {
                 if (i.live) return i;
                 if (stopped.isNone) stopped = some(i);
