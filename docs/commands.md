@@ -108,12 +108,27 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 | `/trajectory` | `[--json\|--markdown]` | Show this session's turn-by-turn trajectory in your pager (or export it) |
 | `/resume` | `[SESSION\|last]` | Switch to a saved session: pick one, or give its handle, ID or title |
 | `/restart` |  | Start a fresh session (clean context) without exiting |
-| `/update` |  | Install the latest release through the channel nano-coder was installed from |
+| `/update` | `[--no-relaunch]` | Install the latest release through the channel nano-coder was installed from, then relaunch into it |
 | `/relaunch` |  | Restart the binary, resuming this session (picks up a just-installed update) |
 | `/exit` |  | Exit the agent |
 | `/quit` |  | Exit the agent (alias for /exit) |
 
 <!-- END GENERATED -->
+
+### `/update` relaunches into the new version
+
+When `/update` installs a version newer than the one running, it prints
+`Updated 1.50.1 → 1.50.2; relaunching…` and relaunches exactly as `/relaunch`
+does, resuming this session (with the same fallback when the binary moved). It
+does not relaunch after a failed install, when nano-coder is already up to date,
+or when it can't update itself (install channel `other`); those keep their usual
+messages. In a session that isn't saved (`--no-session`) the update is installed
+but not loaded: exit and start nano-coder again to use it (`/restart` only
+clears the conversation and keeps the running version).
+
+To finish something first, run `/update --no-relaunch`, or set
+`[update] relaunch = false` in the config; either way the message says to run
+`/relaunch` when you are ready to switch.
 
 ### `/relaunch` when the binary moved
 

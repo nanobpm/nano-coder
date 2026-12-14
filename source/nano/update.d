@@ -847,6 +847,22 @@ string[] runInstaller(Channel channel, string exe, string running,
     string delegate(string exe) @safe versionOf = null, string delegate() @safe tapRepoOf = null,
     bool delegate(string dir) @safe writable = null, bool delegate(string program) @safe onPath = null)
 {
+    string installed;
+    auto lines = runInstaller(channel, exe, running, runner, installed, versionOf, tapRepoOf, writable, onPath);
+    // This caller doesn't relaunch, so it says how to switch by hand.
+    if (installed.length) lines ~= format("Updated to %s — /relaunch to restart into it; your session will resume.", installed);
+    return lines;
+}
+
+/// `/update`'s outcome: lines to print, and in `installed` the version the
+/// installer put in place when it is newer than `running` (else null), so
+/// the caller can decide to relaunch into it (issue #465). A newer install
+/// prints no line here: `afterUpdate` owns that single message.
+string[] runInstaller(Channel channel, string exe, string running,
+    int delegate(string program, string[] args, const string[string] env) @safe runner, out string installed,
+    string delegate(string exe) @safe versionOf = null, string delegate() @safe tapRepoOf = null,
+    bool delegate(string dir) @safe writable = null, bool delegate(string program) @safe onPath = null)
+{
     if (channel == Channel.other)
         return [format("This nano-coder was not installed with npm or Homebrew (install channel: other), so it cannot update itself. "
             ~ "Download the latest release from %s — a locally built binary is never overwritten.", releasesUrl)];
@@ -914,9 +930,90 @@ string[] runInstaller(Channel channel, string exe, string running,
     auto bare = v;
     while (bare.length && (bare[0] == 'v' || bare[0] == 'V')) bare = bare[1 .. $];
     if (bare != running)
+    {
+        if (isNewer(bare, running))
+        {
+            installed = bare;
+            return null;
+        }
         return [format("Updated to %s — /relaunch to restart into it; your session will resume.", v)];
+    }
     return [format("The installer succeeded but `nano-coder --version` still reports %s (this process is %s). "
         ~ "The new version takes effect on the next start.", v, running)];
+}
+
+/// Parses `/update`'s argument: empty or `--no-relaunch`; anything else
+/// (a typo) is rejected so the user's opt-out is never silently ignored.
+bool parseUpdateArg(string arg, out bool noRelaunch) pure
+{
+    import std.string : strip;
+    auto a = arg.strip;
+    noRelaunch = a == "--no-relaunch";
+    return a.length == 0 || noRelaunch;
+}
+
+unittest // parseUpdateArg rejects typos instead of relaunching anyway
+{
+    bool n;
+    assert(parseUpdateArg("", n) && !n);
+    assert(parseUpdateArg(" --no-relaunch ", n) && n);
+    assert(!parseUpdateArg("--no-relanch", n));
+    assert(!parseUpdateArg("--NO-RELAUNCH", n));
+}
+
+/// What `/update` does after the installer ran (issue #465).
+struct AfterUpdate
+{
+    /// Exec into the new binary, resuming this session.
+    bool relaunch;
+    /// A line to print after the installer's own lines (may be empty).
+    string message;
+}
+
+/// Decides whether `/update` relaunches: only when the installer put a
+/// newer version in place (`installed` non-empty), the session is saved
+/// (so it can resume) and the user hasn't opted out.
+AfterUpdate afterUpdate(string running, string installed, bool saved, bool optOut) pure
+{
+    if (!installed.length) return AfterUpdate(false, "");
+    if (!saved)
+        return AfterUpdate(false, format("Updated %s → %s. This session isn't saved (--no-session), so it can't be resumed; "
+            ~ "exit and start nano-coder again to use the new version.", running, installed));
+    if (optOut)
+        return AfterUpdate(false, format("Updated %s → %s; run /relaunch to switch.", running, installed));
+    return AfterUpdate(true, format("Updated %s → %s; relaunching…", running, installed));
+}
+
+unittest // afterUpdate: relaunch only after a successful install of a newer version
+{
+    import std.algorithm : canFind;
+    auto r = afterUpdate("1.50.1", "1.50.2", true, false);
+    assert(r.relaunch && r.message == "Updated 1.50.1 → 1.50.2; relaunching…", r.message);
+    // failure, up to date and Channel.other leave `installed` empty: today's messages only
+    assert(afterUpdate("1.50.1", null, true, false) == AfterUpdate(false, ""));
+    auto ns = afterUpdate("1.50.1", "1.50.2", false, false);
+    assert(!ns.relaunch && ns.message.canFind("exit and start nano-coder again"), ns.message);
+    auto o = afterUpdate("1.50.1", "1.50.2", true, true);
+    assert(!o.relaunch && o.message.canFind("run /relaunch to switch"), o.message);
+}
+
+unittest // runInstaller reports the installed version only when it is newer
+{
+    auto ok = delegate(string p, string[] a, const string[string] e) @safe => 0;
+    auto w = delegate(string d) @safe => true;
+    auto on = delegate(string p) @safe => true;
+    string got;
+    auto lines = runInstaller(Channel.npm, "/x", "0.1.0", ok, got, delegate(string e) @safe => "v0.2.0", null, w, on);
+    assert(got == "0.2.0", got);
+    // afterUpdate owns the only "Updated" line: no duplicate or contradicting one.
+    assert(lines.length == 0, lines[0]);
+    runInstaller(Channel.npm, "/x", "0.1.0", ok, got, delegate(string e) @safe => "0.1.0", null, w, on);
+    assert(got is null);
+    runInstaller(Channel.npm, "/x", "0.1.0", delegate(string p, string[] a, const string[string] e) @safe => 1, got,
+        delegate(string e) @safe => "0.2.0", null, w, on);
+    assert(got is null);
+    runInstaller(Channel.other, "/x", "0.1.0", ok, got);
+    assert(got is null);
 }
 
 /// The current user's login name, or null.

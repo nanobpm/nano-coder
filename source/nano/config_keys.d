@@ -96,6 +96,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("memory_dir", "string", "", "Where memories are kept (default: <platform data dir>/nano-coder/memory)"),
     ConfigKey("memory_expiry_days", "integer", "90", "Expire memories unused this long (0 = never)"),
     ConfigKey("memory_recall", "string", `"entity"`, "entity | anchor: how tool calls recall memories"),
+    ConfigKey("update.relaunch", "boolean", "true", "After /update installs a newer version, relaunch into it, resuming the session"),
     ConfigKey("terminal.program_status", "boolean", "true", "Report the session's state to the terminal (OSC 7501)"),
     ConfigKey("skills.enabled", "boolean", "true", "Load skills"),
     ConfigKey("skills.dirs", "array", `[".agents/skills", ".github/skills", ".claude/skills"]`, "Skill directories, relative to the git root"),

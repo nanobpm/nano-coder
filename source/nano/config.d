@@ -534,6 +534,9 @@ struct Config
     /// `[terminal] program_status`: report the session's state to the
     /// terminal with OSC 7501 (`nano.progstatus`).
     bool programStatus = true;
+    /// `[update] relaunch`: after `/update` installs a newer version,
+    /// relaunch into it automatically (issue #465).
+    bool updateRelaunch = true;
     /// Instruction files (AGENTS.md and friends, the user's own, rules).
     bool projectInstructions = true;
     string[] projectInstructionFiles = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", ".github/copilot-instructions.md"];
@@ -719,6 +722,8 @@ struct Config
         if (auto v = "memory_recall" in doc) { parseRecallMode(v.str); c.memoryRecall = v.str.strip; }
         if (auto t = "terminal" in doc)
             if (auto v = "program_status" in *t) c.programStatus = v.boolean;
+        if (auto u = "update" in doc)
+            if (auto v = "relaunch" in *u) c.updateRelaunch = v.boolean;
         if (auto v = "skills" in doc) c.skills = SkillsConfig.fromToml(*v);
         if (auto ps = "providers" in doc)
             foreach (name, table; ps.objectNoRef)
@@ -1232,6 +1237,17 @@ unittest // `[terminal] program_status`: on by default, `false` turns it off
     assert(Config.load(path).programStatus);
     write(path, "model = \"work/x\"\n[terminal]\nprogram_status = false\n");
     assert(!Config.load(path).programStatus);
+}
+
+unittest // `[update] relaunch`: on by default, `false` turns it off
+{
+    import std.file : write, tempDir, remove;
+    auto path = buildPath(tempDir, "nano-coder-update-relaunch-test.toml");
+    scope (exit) remove(path);
+    write(path, "model = \"work/x\"\n");
+    assert(Config.load(path).updateRelaunch);
+    write(path, "model = \"work/x\"\n[update]\nrelaunch = false\n");
+    assert(!Config.load(path).updateRelaunch);
 }
 
 unittest // a retired `renderer = "legacy"` still loads, with a notice
