@@ -241,6 +241,15 @@ private void maskShapes(ref Masked m, const ref MaskOptions o)
             m.redactions ~= Redaction("token_shape", "private_key");
             return mark("private_key");
         });
+    // A headless PEM tail: a paged read or a truncated tail that starts
+    // inside a key block. Everything before its END line is key material.
+    if (m.text.canFind("PRIVATE KEY-----"))
+    m.text = substitute(m.text, re(`^(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+        (Captures!string c) {
+            if (o.allow.canFind(c.hit) || o.allow.canFind(c.hit.strip)) return null;
+            m.redactions ~= Redaction("token_shape", "private_key");
+            return mark("private_key");
+        });
     foreach (ref s; secretShapes)
     {
         auto slug = s.slug;
@@ -610,7 +619,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     text = substitute(text, re(`(?i)(\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token|digest|bot)\s+)?)([^\s"',]+)`),
         (Captures!string c) => keep(c, "authorization", c[2], c[1], ""));
     if (hasCI(text, "cookie"))
-    text = substitute(text, re(`(?i)(\b(?:set-)?cookie\s*:\s*)([^\r\n"']+)`),
+    text = substitute(text, re(`(?i)(\b(?:set-)?cookie\s*:\s*)((?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n"'])+)`),
         (Captures!string c) => keep(c, "cookie", c[2].strip, c[1], c[2][c[2].strip.length .. $]));
     // A URL's password: scheme://user:PASS@host.
     if (hasCI(text, "://"))
@@ -931,6 +940,8 @@ unittest // HTTP headers and URL credentials
 {
     auto h = mk("> Authorization: Bearer abc.def-123456\n< Set-Cookie: sid=9f8e7d6c5b4a; Path=/\n");
     assert(h.text == "> Authorization: Bearer [redacted:authorization]\n< Set-Cookie: [redacted:cookie]\n", h.text);
+    auto qc = mk("Set-Cookie: session=\"q8Zr2LmNpXwV7tY1\"; Path=/\n");
+    assert(qc.text == "Set-Cookie: [redacted:cookie]\n", qc.text);
     auto u = mk("remote: https://bot:pa55w0rdXY@github.com/o/r.git");
     assert(u.text == "remote: https://bot:[redacted:url_password]@github.com/o/r.git", u.text);
     unchanged("see https://user:<password>@host and Authorization: Bearer $TOKEN");
@@ -944,6 +955,8 @@ unittest // token shapes, PEM blocks
     assert(p.text == "before\n[redacted:private_key]\nafter", p.text);
     auto t = mk("-----BEGIN RSA PRIVATE KEY-----\nMIIE (truncated");
     assert(t.text == "[redacted:private_key]");
+    auto h = mk("MIIEpAIBAAKCAQEA\nq8Zr2LmNpXwV7tY1\n-----END RSA PRIVATE KEY-----\nafter");
+    assert(h.text == "[redacted:private_key]\nafter", h.text);
 }
 
 unittest // known values, and their base64 and URL-encoded forms

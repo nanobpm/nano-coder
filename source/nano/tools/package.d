@@ -368,7 +368,10 @@ const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false)
         if (escaped) escaped = false;
         else if (tail[i] == '\\') escaped = true;
         else if (tail[i] == '"') odd = !odd;
-        if (isCutSeparator(tail[i]) && total == odd) return tail[i + 1 .. $];
+        // Not after whitespace: a tail cut mid-line may sit inside a
+        // multi-word value (`PASSWORD=correct horse battery staple`)
+        // whose key was cut off.
+        if (isCutSeparator(tail[i]) && !isWhite(tail[i]) && total == odd) return tail[i + 1 .. $];
     }
     return tail[$ .. $];
 }
@@ -435,6 +438,8 @@ private size_t lineEnd(const(char)[] s, size_t i) pure nothrow @nogc
     return i;
 }
 
+private bool isWhite(char c) pure nothrow @nogc { return c == ' ' || c == '\t' || c == '\r'; }
+
 private bool isCutSeparator(char c) pure nothrow @nogc
 {
     return c == ',' || c == ';' || c == '{' || c == '[' || c == ' ' || c == '\t' || c == '\r';
@@ -450,6 +455,7 @@ unittest // a cut lands on line boundaries, never inside a line
     assert(lineTail("PW='q8Zr, 2LmNpXwV7tY1'\n") == "");
     assert(lineTail("KEN123\nzzzzzzzzzz") == "zzzzzzzzzz");
     assert(lineTail("abcdefghij\nz") == ""); // no break early enough: dropped
+    assert(lineTail("orrect horse battery staple") == ""); // a value's words, keyless
     assert(lineTail("100000\n", true) == "100000\n" && lineHead("ééé", true) == "ééé"); // already whole lines
     // Minified JSON cut inside a value: the keyless fragment never survives.
     assert(lineTail(`:"q8Zr2LmNpXwV7tY1"}`) == "");
@@ -1004,7 +1010,7 @@ unittest
         raw ~= [0xE2, 0x82, 0xAC]; // '€' split across 64 KiB chunk boundary
         raw ~= [0xFF, 0xFE];       // invalid bytes -> U+FFFD each
         raw ~= cast(const(ubyte)[]) "Operation not permitted";
-        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "héllo😀 "; // separators: the tail is kept
+        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "héllo😀,"; // separators: the tail is kept
         write(p, raw);
 
         auto expectedText = lossyUtf8(raw);
