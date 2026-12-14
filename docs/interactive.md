@@ -127,7 +127,9 @@ support it. ACP mode doesn't stream text, but sends each response's reasoning as
 `agent_thought_chunk` update.
 
 Every message (your prompt, answers, tool calls and results, thinking, notes) starts with
-the local time as `HH:MM:SS`. The prompt's time is rewritten when you press Enter, so it
+the local time as `HH:MM:SS`. The prompt's time is a live clock, idle or while the agent
+works (it updates with the spinner, at most a tick late), and is fixed
+when you press Enter, so it
 shows when the message was sent. Turn this off with `timestamps = false`.
 
 **Renderer.** In a terminal nano-coder uses an **app-owned frame renderer**: it composes the whole screen — transcript, input

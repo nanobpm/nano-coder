@@ -41,7 +41,7 @@ import nano.mode : AgentMode, allModes, parseMode, planPromptNote, name, describ
 static import nano.herdr;
 static import nano.progstatus;
 import nano.progstatus : ProgSession = Session, ProgKind = Kind;
-import nano.frame : glyphMark, foldMark, refoldMark, expandedBody, expandedResult, dropSoftWraps, escapeMarks, rawModelText;
+import nano.frame : glyphMark, stampSlot, foldMark, refoldMark, expandedBody, expandedResult, dropSoftWraps, escapeMarks, rawModelText;
 import core.time : MonoTime, seconds;
 import std.sumtype : match;
 import nano.trajectory : terminalSafe;
@@ -1011,7 +1011,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
     while (!atomicLoad(*done))
     {
         // The glyph placeholder becomes the busy spinner (nano.frame).
-        auto r = editor.readLine("↪ ", .stamp(true) ~ glyphMark ~ " ", true,
+        auto r = editor.readLine("↪ ", liveStamp(true) ~ glyphMark ~ " ", true,
             () => atomicLoad(*done) || questions.pending !is null);
         final switch (r.outcome)
         {
@@ -1889,6 +1889,25 @@ private string formatStamp(T)(bool color, T t)
 {
     auto s = format("%02d:%02d:%02d", t.hour, t.minute, t.second);
     return color ? "\x1b[2m" ~ s ~ "\x1b[0m " : s ~ " ";
+}
+
+/// The stamp for an editor prompt: under the frame, a placeholder the frame
+/// fills with the current time at each draw, so it ticks while the prompt
+/// waits (#479); otherwise the fixed stamp. Empty with timestamps off.
+string liveStamp(bool color)
+{
+    if (!atomicLoad(gTimestamps)) return "";
+    return gFrame ? stampSlot : stamp(color);
+}
+
+unittest // the prompt passes the placeholder, not a fixed time
+{
+    auto was = atomicLoad(gTimestamps);
+    scope (exit) atomicStore(gTimestamps, was);
+    atomicStore(gTimestamps, false);
+    assert(liveStamp(true) == "");
+    atomicStore(gTimestamps, true);
+    if (!gFrame) assert(liveStamp(false).length == stampWidth);
 }
 
 /// The stamp for a saved message's RFC 3339 `timestamp`, in local time; the
@@ -5943,7 +5962,7 @@ int runMain(string[] args)
                 || idleNow()
                 || (updateHints && updateHints.tryTake(updateHint))
                 || (releaseNotice && releaseNotice.tryTake(fetchedNotice));
-            auto r = ed.readLine(.stamp(false) ~ "› ", console.stamp() ~ glyphMark ~ " ", false, lapse);
+            auto r = ed.readLine(.stamp(false) ~ "› ", liveStamp(console.color) ~ glyphMark ~ " ", false, lapse);
             ed.restyle = null;
             syncRuntimeSettings(); // Shift-Tab at the prompt switched the mode
             ed.onIdleEscEsc = null;
