@@ -984,6 +984,11 @@ class Agent
         if (resuming)
         {
             // UserPromptSubmit isn't re-run: the prompt was accepted already.
+            // A fork note (issue #460) logged after the input record sits
+            // where the request belongs: it precedes the request, it is not it.
+            while (pending.position < messages.length && messages[pending.position].hookContext
+                && messages[pending.position].role == Role.user)
+                pending.position++;
             auto pos = pending.position;
             if (pos >= messages.length || messages[pos].role != Role.user)
             {

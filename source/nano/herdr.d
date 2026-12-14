@@ -881,17 +881,59 @@ string[] runArgs(string pane, const string[] argv) pure
 /// command for the user to run instead.
 string openBeside(const string[] argv, string cwd)
 {
-    import std.process : execute;
     if (!active) return "not running in a Herdr pane";
     Pane pane;
     atomicLoad(gReporter).update((ref Reporter r) { pane = r.pane; });
-    auto split = execute([pane.bin] ~ splitArgs(pane.id, cwd));
-    if (split.status != 0) return "herdr pane split failed: " ~ split.output;
-    auto id = splitPaneId(split.output);
+    string output;
+    if (auto e = capture([pane.bin] ~ splitArgs(pane.id, cwd), output)) return "herdr pane split failed: " ~ e;
+    auto id = splitPaneId(output);
     if (!id.length) return "herdr pane split did not name the new pane";
-    auto run_ = execute([pane.bin] ~ runArgs(id, argv));
-    if (run_.status != 0) return "herdr pane run failed: " ~ run_.output;
+    if (auto e = capture([pane.bin] ~ runArgs(id, argv), output)) return "herdr pane run failed: " ~ e;
     return null;
+}
+
+/// Run `cmd`, putting its output (stderr included) in `output`, killing it
+/// after `timeout`. Returns null on a zero exit, else why it failed (it could
+/// not start, timed out or exited nonzero): never throws, so a caller can
+/// fall back.
+private string capture(const string[] cmd, out string output)
+{
+    import std.exception : collectException;
+    string err;
+    // A launch failure (a stale HERDR_BIN_PATH) is reported, so the caller can fall back.
+    if (auto e = collectException(err = captureOrThrow(cmd, output))) return e.msg;
+    return err;
+}
+
+/// `capture`, throwing when the process can't be started or waited on.
+private string captureOrThrow(const string[] cmd, out string output)
+{
+    import std.process : pipeProcess, tryWait, wait, Redirect;
+    import std.format : format;
+    import nano.safeio : killProcess;
+    {
+        auto p = pipeProcess(cmd, Redirect.stdout | Redirect.stderrToStdout | Redirect.stdin);
+        p.stdin.close();
+        auto deadline = monoNow + timeout;
+        for (;;)
+        {
+            auto w = tryWait(p.pid);
+            if (w.terminated)
+            {
+                import std.array : join;
+                import std.typecons : Yes;
+                output = p.stdout.byLineCopy(Yes.keepTerminator).join;
+                return w.status == 0 ? null : format("exit %s: %s", w.status, output);
+            }
+            if (monoNow >= deadline)
+            {
+                killProcess(p.pid);
+                wait(p.pid);
+                return format("no answer in %s", timeout);
+            }
+            sleepFor(10.msecs);
+        }
+    }
 }
 
 unittest // a fork opens in a pane split to the right of this one, running its resume command
@@ -901,4 +943,9 @@ unittest // a fork opens in a pane split to the right of this one, running its r
     assert(splitPaneId("warning: old config\n" ~ `{"result":{"pane":{"pane_id":"w1:p3"}}}` ~ "\n") == "w1:p3");
     assert(splitPaneId(`{"result":{}}`) is null && splitPaneId("not json") is null && splitPaneId(`[1]`) is null);
     assert(runArgs("w1:p2", ["nano-coder", "--resume", "f1"]) == ["pane", "run", "w1:p2", "nano-coder", "--resume", "f1"]);
+    import std.algorithm : canFind;
+    string output;
+    assert(capture(["/nonexistent/herdr-bin"], output).length, "a missing binary is an error, not an exception");
+    assert(capture(["sh", "-c", "echo hi; exit 3"], output).canFind("exit 3") && output == "hi\n");
+    assert(capture(["sh", "-c", "echo ok"], output) is null && output == "ok\n");
 }

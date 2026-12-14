@@ -3337,11 +3337,20 @@ Option!ulong parseForkAt(string arg) pure
 
 /// What `/fork` reports: the new session and how to reach it. `paneError`
 /// is null when the fork opened in a new Herdr pane.
-string forkedText(string id, string paneError, bool inHerdr) pure
+string forkedText(string id, const string[] extra, string paneError, bool inHerdr) pure
 {
+    import std.algorithm : all, canFind, map;
+    import std.array : join, replace;
+    import std.ascii : isAlphaNum;
+    static string quote(string a) pure
+    {
+        return a.length && a.all!(c => c.isAlphaNum || "-_./:=@%+,".canFind(c)) ? a : "'" ~ a.replace("'", `'\''`) ~ "'";
+    }
     if (inHerdr && paneError is null)
         return format("Forked this session into %s, opened in a new Herdr pane. This session continues here.", id);
-    auto how = format("Forked this session into %s; continue the copy with: nano-coder --resume %s", id, id);
+    // The startup --config goes along: it may move session_dir.
+    auto how = format("Forked this session into %s; continue the copy with: %s", id,
+        (["nano-coder", "--resume", id] ~ extra).map!quote.join(" "));
     return inHerdr ? how ~ "\n(could not open a Herdr pane: " ~ paneError ~ ")" : how;
 }
 
@@ -3350,9 +3359,11 @@ unittest // /fork takes nothing, N or #N, and says where the copy went
     import std.algorithm : canFind;
     assert(parseForkAt("").unwrap("") == 0 && parseForkAt("12").unwrap("") == 12 && parseForkAt("#7").unwrap("") == 7);
     assert(parseForkAt("#").isNone && parseForkAt("x").isNone && parseForkAt("0").isNone && parseForkAt("-3").isNone);
-    assert(forkedText("f1", null, true).canFind("new Herdr pane"));
-    assert(forkedText("f1", null, false).canFind("nano-coder --resume f1"));
-    assert(forkedText("f1", "split failed", true).canFind("split failed"));
+    assert(forkedText("f1", null, null, true).canFind("new Herdr pane"));
+    assert(forkedText("f1", null, null, false).canFind("nano-coder --resume f1"));
+    assert(forkedText("f1", ["--config", "/c d/it's.toml"], null, false)
+        .canFind(`nano-coder --resume f1 --config '/c d/it'\''s.toml'`), "the config is kept and shell-quoted");
+    assert(forkedText("f1", null, "split failed", true).canFind("split failed"));
 }
 
 /// `/timers`: the agent's active timers.
@@ -6405,9 +6416,14 @@ int runMain(string[] args)
                         writeln("Can't fork: ", e.msg);
                         continue;
                     }
-                    writeln(forkedText(forked, nano.herdr.active
-                        ? nano.herdr.openBeside(nano.herdr.resumeArgv(forked, null, null), cwd) : null,
-                        nano.herdr.active));
+                    string paneError;
+                    if (nano.herdr.active)
+                    {
+                        auto argv = nano.herdr.resumeArgv(forked, null, herdrExtra);
+                        paneError = argv is null ? "the resume command can't be passed to Herdr"
+                            : nano.herdr.openBeside(argv, cwd);
+                    }
+                    writeln(forkedText(forked, herdrExtra, paneError, nano.herdr.active));
                     continue;
                 }
                 case "/hooks":

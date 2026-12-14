@@ -940,3 +940,40 @@ unittest // loading a fork tells its model once that it is a copy, without the o
     assert(third.messages[$ - 1].content.canFind(format("forked from %s at", id)), third.messages[$ - 1].content);
     assert(third.messages.count!(m => m.content.canFind(forkNoteMarker)) == 2);
 }
+
+unittest // a fork that ends on an input record still answers that input, not the fork note (issue #460)
+{
+    import std.algorithm : canFind, count;
+    auto dir = freshDir("fork-pending");
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    auto sys = Message.system("sys");
+    log.append(sys);
+    log.input("msg-1", "do the thing");
+    log.close();
+    auto id = forkSession(log.path, dir);
+    auto path = buildPath(dir, id ~ ".jsonl");
+    foreach (pass; 0 .. 2) // first load writes the note; a second resume reads it back
+    {
+        auto mock = new MockClient([LLMResponse("done")]);
+        auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+        auto r = restore(path);
+        agent.loadRestored(r, some(new SessionLog(path)));
+        assert(agent.run("do the thing", new NullEvents, true, "msg-1") == "done");
+        assert(agent.messages.count!(m => m.role == Role.user && m.content == "do the thing") == 1,
+            "the accepted request is rebuilt beside the note");
+        assert(agent.messages.count!(m => m.content.canFind(forkNoteMarker)) == 1);
+        if (pass == 0)
+        {
+            // Make the second pass see the input still pending after the logged note.
+            import std.file : write;
+            import std.string : lineSplitter;
+            import std.array : join;
+            string[] keep;
+            foreach (l; readText(path).lineSplitter)
+                if (!l.canFind(`"do the thing"`) || l.canFind(`"type":"input"`)) keep ~= l.idup;
+                else break;
+            write(path, keep.join("\n") ~ "\n");
+        }
+    }
+}

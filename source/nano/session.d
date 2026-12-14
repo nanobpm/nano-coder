@@ -5330,9 +5330,45 @@ string forkSession(string sourcePath, string dir, ulong at = 0, string newId = n
         f.flush();
         if (index < last) throw new Exception("session " ~ sourceId ~ " changed while it was being forked");
     }
+    // Attachments first, checked: a fork published without its images would
+    // look complete but fail to show them.
+    import std.exception : collectException;
+    auto attachments = buildPath(dir, id ~ ".attachments");
+    bool published;
+    scope (exit) if (!published && attachments.exists) collectException(rmdirRecurse(attachments)); // cleanup is best effort; the original error propagates
+    copyAttachmentsChecked(buildPath(sourcePath.dirName, sourceId ~ ".attachments"), attachments);
     publishOver(tmp, dest);
-    copyAttachments(buildPath(sourcePath.dirName, sourceId ~ ".attachments"), buildPath(dir, id ~ ".attachments"));
+    published = true;
     return id;
+}
+
+/// Copy every file of the attachments dir `from` (if any) into `to`,
+/// throwing on the first failure (unlike `copyAttachments`, which recovery
+/// uses best-effort).
+private void copyAttachmentsChecked(string from, string to)
+{
+    import std.file : dirEntries, SpanMode, isDir, copy;
+    if (!from.exists || !from.isDir) return;
+    mkdirRecurse(to);
+    foreach (e; dirEntries(from, SpanMode.shallow))
+        if (e.isFile) copy(e.name, buildPath(to, e.name.baseName));
+}
+
+unittest // a fork whose attachment can't be copied fails whole: no log, no partial attachments
+{
+    import std.conv : octal;
+    import std.exception : assertThrown;
+    auto dir = buildPath(tempDir, format("nano-fork-att-%s", thisProcessID));
+    scope (exit) if (dir.exists) { setAttributes(buildPath(dir, "src.attachments", "a.png"), octal!600); rmdirRecurse(dir); }
+    mkdirRecurse(buildPath(dir, "src.attachments"));
+    std.file.write(buildPath(dir, "src.jsonl"), `{"type":"session","data":{"version":1,"id":"src","created_at":"x"}}` ~ "\n");
+    std.file.write(buildPath(dir, "src.attachments", "ok.png"), "1");
+    forkSession(buildPath(dir, "src.jsonl"), dir, 0, "f-ok");
+    assert(readText(buildPath(dir, "f-ok.attachments", "ok.png")) == "1");
+    std.file.write(buildPath(dir, "src.attachments", "a.png"), "2");
+    setAttributes(buildPath(dir, "src.attachments", "a.png"), 0);
+    assertThrown(forkSession(buildPath(dir, "src.jsonl"), dir, 0, "f-bad"));
+    assert(!buildPath(dir, "f-bad.jsonl").exists && !buildPath(dir, "f-bad.attachments").exists);
 }
 
 unittest // a fork copies records up to #N, neutralises timers and the handle, and records forked_from
