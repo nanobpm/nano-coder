@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.54.0", "date": "2026-12-15", "items": [
+      {"type":"feat","scope":"secrets","title":"learn known values from credential files and from earlier redactions","pr":482}
+    ]},
     {"version": "1.53.1", "date": "2026-12-15", "items": [
       {"type":"fix","scope":"ui","title":"keep the prompt line's timestamp live while the agent works","pr":480}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.6.3", "date": "2026-11-22", "items": [
       {"type":"fix","scope":"resume","title":"replay the loaded transcript on the frame after --resume, /resume and /relaunch","pr":218}
-    ]},
-    {"version": "1.6.2", "date": "2026-11-22", "items": [
-      {"type":"perf","scope":"session","title":"return the heap to the OS after a resume","pr":220}
     ]}
   ]
 }
