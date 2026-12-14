@@ -127,3 +127,7 @@ launcher itself, and relaunches with the first one found. A note names the new p
 and its version. If nothing is found, nothing is run: the message says the original
 binary is gone and gives the exact command to resume, for example
 `cd /path/to/project && nano-coder --resume=<session id>`.
+
+`/relaunch` always resumes the session that is running: the startup flags that
+create a session (`--fork`, `--at`, `--name`) are not replayed, so after
+`nano-coder --fork …` it resumes the fork rather than forking again.

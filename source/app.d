@@ -390,6 +390,13 @@ unittest
     assert(ok("--resume", "sess-1", "--name", "perf") && ok("--acp", "--name=perf"));
     // --fork (issue #460): a session to copy, optionally up to #N.
     assert(parseArgs(["nano-coder", "--fork", "s1", "--at", "#12"]).fork == "s1");
+    {
+        // /relaunch after --fork resumes the forked session instead of
+        // replaying --fork (which --resume rejects, so the relaunch would exit).
+        import nano.update : relaunchArgv;
+        auto re = parseArgs(["nano-coder"] ~ relaunchArgv(["--fork", "s1", "--at", "#12", "--name", "alt", "--yolo"], "forked"));
+        assert(re.fork is null && re.resume == "forked" && !re.at);
+    }
     assert(parseArgs(["nano-coder", "--fork=s1", "--at=12"]).at == 12);
     assert(ok("--fork", "s1", "--name", "alt") && ok("--fork", "last", "-p", "go"));
     assert(!ok("--at", "3") && !ok("--fork", "s1", "--at", "x") && !ok("--fork", "s1", "--at", "0"));
