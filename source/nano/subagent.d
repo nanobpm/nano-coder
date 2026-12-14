@@ -435,6 +435,10 @@ struct SubResult
     /// markers, so it merges these into its redaction note, log tags and
     /// stats (issue #463).
     immutable(imported!"nano.secretmask".Redaction)[] redactions;
+    /// Values the child's mask caught in `report`/`truncatedReason` by key
+    /// name or shape: the parent sees only markers, so it learns these to
+    /// mask a later bare copy (issue #467).
+    immutable(string)[] learned;
 
     /// The tool result the parent's model reads.
     string toolText() pure const
@@ -909,6 +913,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         res.report = r.text;
         res.truncatedReason = t.text;
         res.redactions = (r.redactions ~ t.redactions).idup;
+        res.learned = (r.learned ~ t.learned).idup;
     }
     auto st = new ChildEvents(spec, up, down, abort);
     // Blocking work on this thread (the model's HTTP requests, its retry

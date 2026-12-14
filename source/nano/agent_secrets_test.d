@@ -150,3 +150,11 @@ unittest // issue #467: values seeded from a credential file are masked, and nev
     assert(res[0].redactions == ["known_value/file:" ~ imported!"std.path".baseName(p)],
         imported!"std.conv".to!string(res[0].redactions));
 }
+
+unittest // issue #467: values a tool or sub-agent masked before finishCall are learned
+{
+    auto agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    // Outside a call the redactions are dropped, but the values are still learned.
+    agent.notePreRedactions(null, ["Wq8rTz5nLp3vKx7"]);
+    assert(agent.secretMask.frozen.known.canFind!(k => k.value == "Wq8rTz5nLp3vKx7"));
+}

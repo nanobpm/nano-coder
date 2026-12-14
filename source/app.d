@@ -4621,7 +4621,7 @@ int runMain(string[] args)
         webMask = (string s) @safe {
             import nano.secretmask : maskSecrets;
             auto m = maskSecrets(s, agent.secretMask);
-            agent.notePreRedactions(m.redactions);
+            agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
     }

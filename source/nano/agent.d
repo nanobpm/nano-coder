@@ -3991,7 +3991,7 @@ class Agent
         auto res = subSlots[i].result;
         if (res.logPath.length) subLogs[call.id] = res.logPath;
         // Secrets the child masked with its own mask (issue #463).
-        notePreRedactions(res.redactions);
+        notePreRedactions(res.redactions, res.learned);
         return res.toolText;
     }
 
@@ -4040,6 +4040,8 @@ class Agent
                 // parent log unseen otherwise (issue #463).
                 import nano.secretmask : maskSecrets, redactionNote;
                 auto masked = maskSecrets(s.result.toolText, secretMask);
+                secretMask.learn(s.result.learned);
+                secretMask.learn(masked.learned);
                 masked.redactions = s.result.redactions.dup ~ masked.redactions;
                 const text = masked.redactions.length
                     ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
@@ -4090,6 +4092,7 @@ class Agent
                 ids ~= s.id;
                 text ~= (text.length ? "\n\n" : "") ~ resultText(s);
                 childRedactions ~= s.result.redactions;
+                secretMask.learn(s.result.learned);
             }
         pruneSubagents();
         if (!ids.length) return null;
@@ -4099,6 +4102,7 @@ class Agent
         // report from here: mask it once, before either sees it (issue #463).
         import nano.secretmask : maskSecrets, redactionNote;
         auto masked = maskSecrets(text, secretMask);
+        secretMask.learn(masked.learned);
         // Secrets each child masked with its own mask count too.
         masked.redactions = childRedactions ~ masked.redactions;
         return masked.redactions.length ? masked.text ~ redactionNote(masked.redactions) : text;
@@ -4246,7 +4250,7 @@ class Agent
         }
         subSlots[i].delivered = true;
         foreach (l; log) l.subagent(id, "cancelled", reason);
-        notePreRedactions(subSlots[i].result.redactions);
+        notePreRedactions(subSlots[i].result.redactions, subSlots[i].result.learned);
         auto text = resultText(subSlots[i]);
         pruneSubagents(); // cancelled slots count against the kept few too
         return text;
@@ -4288,7 +4292,7 @@ class Agent
             else
             {
                 subSlots[i].delivered = true;
-                notePreRedactions(subSlots[i].result.redactions);
+                notePreRedactions(subSlots[i].result.redactions, subSlots[i].result.learned);
                 part = resultText(subSlots[i]);
             }
             o ~= (o.length ? "\n\n" : "") ~ part;
@@ -4971,8 +4975,11 @@ class Agent
     /// result's redaction note, record and stats still count them: the
     /// later scan of the cut result finds only markers. Attributed to the
     /// call running on this thread; ignored outside a call.
-    void notePreRedactions(const imported!"nano.secretmask".Redaction[] rs)
+    void notePreRedactions(const imported!"nano.secretmask".Redaction[] rs, const string[] learned = null)
     {
+        // Values masked by key name or shape before finishCall are
+        // remembered too, so a later bare copy is masked (issue #467).
+        secretMask.learn(learned);
         if (!preRedactCall.length || !rs.length) return;
         preRedactions[preRedactCall] ~= rs;
     }
