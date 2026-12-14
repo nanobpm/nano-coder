@@ -454,12 +454,27 @@ private struct Reader
     Options options;
     /// What this reader has read, by key.
     Graph graph;
+    /// `canonicalize` results for this read: a dense import graph resolves
+    /// the same paths thousands of times, each a `realpath` walk (issue #468).
+    private string[string] canonCache;
+
+    /// `canonicalize(p)`, memoised for the life of this reader.
+    private string canonical(string p)
+    {
+        if (auto c = p in canonCache) return *c;
+        auto c = canonicalize(p);
+        canonCache[p] = c;
+        return c;
+    }
+
+    /// `canonical(p)`, or `p` when it doesn't resolve.
+    private string canonOr(string p) { auto c = canonical(p); return c !is null ? c : p; }
 
     private string display(string path) { return st.display(path, root, home); }
 
     private bool inside(string path)
     {
-        auto real_ = canonicalize(path);
+        auto real_ = canonical(path);
         return real_ !is null && startsWithPath(real_, canonOr(root));
     }
 
@@ -526,7 +541,7 @@ private struct Reader
         if (target is null) return null;
         if (!user && !options.importsOutsideProject)
         {
-            auto real_ = canonicalize(target);
+            auto real_ = canonical(target);
             if (real_ is null) return null;
             if (!startsWithPath(real_, canonOr(root)))
             {

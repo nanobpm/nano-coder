@@ -934,11 +934,24 @@ unittest // entity listings stay within searchChars, cut on UTF-8 boundaries and
 {
     import std.utf : validate;
     auto s = store(tmp("facts-registry-cap"));
-    foreach (i; 0 .. 120)
+    // Write the registry in one go: 240 addAlias calls each rewrite it, which
+    // cost most of this module's CPU time (issue #468). The edit at the end
+    // still goes through addAlias.
     {
+        import std.file : mkdirRecurse, write;
         import std.format : format;
-        s.addAlias(Scope.user, "host:big", format("é-alias-%03d-", i) ~ "ü".replicate(40));
-        s.addAlias(Scope.user, format("host:h%03d", i), "x" ~ "y".replicate(100) ~ format("%03d", i));
+        import std.path : dirName;
+        auto big = EntityRecord("host:big");
+        string body_;
+        foreach (i; 0 .. 120)
+        {
+            big.aliases ~= format("é-alias-%03d-", i) ~ "ü".replicate(40);
+            body_ ~= EntityRecord(format("host:h%03d", i), ["x" ~ "y".replicate(100) ~ format("%03d", i)]).toJson ~ "\n";
+        }
+        auto p = s.registryPath(Scope.user);
+        mkdirRecurse(p.dirName);
+        write(p, big.toJson ~ "\n" ~ body_);
+        assert(s.entities(Scope.user).length == 121);
     }
     auto one = run(s, entityTool, parseJSON(`{"scope":"user","entity":"host:big"}`), null, true);
     assert(one.length <= searchChars && one.canFind("[truncated]"), one[$ - 40 .. $]);
@@ -1062,8 +1075,7 @@ unittest // resolved entity names are checked for credentials split across the t
 unittest // a long supersession chain is expiry-filtered in one pass, oldest or newest first
 {
     import std.format : format;
-    import std.range : iota, retro;
-    import std.algorithm : map;
+    import std.range : retro;
     import std.array : array;
     auto dir = tmp("facts-chain-order");
     foreach (oldestFirst; [true, false])
@@ -1085,13 +1097,11 @@ unittest // a long supersession chain is expiry-filtered in one pass, oldest or 
         writeAll(s.path(Scope.user), ordered, null);
         auto kept = s.all();
         assert(kept.length == 1 && kept[0].e.id == "mem-chain-0063");
-        foreach (i; 0 .. 64) assert(s.get(format("mem-chain-%04d", i)).isSome);
+        // Each get loads the whole file: probe the ends and the middle, not
+        // all 64 (issue #468: this module's CPU time).
+        foreach (i; [0, 31, 62, 63]) assert(s.get(format("mem-chain-%04d", i)).isSome);
         // Backdate the head: the whole chain expires with it.
-        Entry head;
-        foreach (x; s.get("mem-chain-0063")) head = x.e;
-        Entry[] rest;
-        foreach (i; 0 .. 63) foreach (x; s.get(format("mem-chain-%04d", i))) rest ~= x.e;
-        writeAll(s.path(Scope.user), rest ~ backdate(head, 95), null);
+        writeAll(s.path(Scope.user), es[0 .. 63] ~ backdate(es[63], 95), null);
         assert(s.get("mem-chain-0000").isNone);
     }
 }
