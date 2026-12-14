@@ -3761,6 +3761,8 @@ class Agent
                         : client.providerName ~ "/" ~ client.modelName, subagentLimits);
                     auto limits = picked.limits, model = picked.model;
                     auto seq = ++subSeq;
+                    // A following watch builds its paths on refresh: hand over the current ones.
+                    refreshSecretSeeds();
                     immutable spec = SubSpec(seq, call.id, a.task, model,
                         systemPrompt(cwd, wallNow.toISOExtString[0 .. 10]), defs, limits,
                         log.match!(l => l.path.stripExtension, () => string.init), format("sub-%s", seq), cwd,
@@ -4976,7 +4978,7 @@ class Agent
     void refreshSecretSeeds()
     {
         import nano.secretseed : seedPrefix;
-        if (!secretMask.enabled || !secretSeeds.paths.length) return;
+        if (!secretMask.enabled || !secretSeeds.active) return;
         if (secretSeeds.refresh()) secretMask.replaceKnown(seedPrefix, secretSeeds.values);
     }
 

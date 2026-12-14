@@ -437,6 +437,13 @@ struct SeedWatch
         return w;
     }
 
+    /// Whether there is anything to watch: fixed paths, or a following
+    /// watch whose paths are only built by its first `refresh`.
+    bool active() const pure nothrow @nogc
+    {
+        return paths.length || pathsFor !is null;
+    }
+
     /// Re-read the changed files; true when the values may have changed
     /// (`values` then has the new set). The values kept from all the files
     /// together stay within `maxSeedValues` and `maxSeedBytes`: a changed

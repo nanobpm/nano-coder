@@ -158,3 +158,19 @@ unittest // issue #467: values a tool or sub-agent masked before finishCall are 
     agent.notePreRedactions(null, ["Wq8rTz5nLp3vKx7"]);
     assert(agent.secretMask.frozen.known.canFind!(k => k.value == "Wq8rTz5nLp3vKx7"));
 }
+
+unittest // issue #467: a following watch (ACP, app startup) initialises its paths on the first refresh
+{
+    import std.file : remove, tempDir, write;
+    import std.path : buildPath;
+    import nano.secretseed : SeedWatch;
+    auto p = buildPath(tempDir, "nano-coder-agent-seed-follow-test.env");
+    write(p, "API_TOKEN=Zk4vQm8rTx2pLw9n\n");
+    scope (exit) remove(p);
+    auto agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretSeeds = SeedWatch.following((string ws) => [p], null);
+    assert(!agent.secretSeeds.paths.length);
+    agent.refreshSecretSeeds();
+    assert(agent.secretSeeds.paths == [p]);
+    assert(agent.secretMask.frozen.known.canFind!(k => k.value == "Zk4vQm8rTx2pLw9n"));
+}
