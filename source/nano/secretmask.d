@@ -26,7 +26,7 @@ import std.algorithm : all, any, canFind, endsWith, map, sort, startsWith, uniq;
 import std.array : Appender, array, split;
 import std.ascii : isAlpha, isAlphaNum, isDigit, isLower, isUpper;
 import std.json : JSONValue, JSONType;
-import std.regex : Captures, matchAll, Regex;
+import std.regex : Captures, matchAll, matchFirst, Regex;
 import std.string : strip, toLower;
 import nano.memsecret : re, secretShapes, isPlaceholder;
 
@@ -255,12 +255,33 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
     Appender!string all;
     size_t pos, done; // bytes read so far; bytes already copied into `all`
     bool changed;
+    // A YAML block scalar under a secret key (`password: |-`): its
+    // indented lines are the value, though no key is on them.
+    string blockKind; // the key's slug while inside one, else null
+    size_t blockIndent; // the key line's indent
+    bool blockCounted; // the open block's redaction is recorded
     foreach (line; m.text.lineSplitter!(KeepTerminator.yes))
     {
         const start = pos;
         pos += line.length;
-        if (!mightHoldKeyedSecret(line, o.extraKeys)) continue;
-        auto masked = maskKeyNamesIn(line, m, o);
+        string masked = line;
+        if (blockKind.length)
+        {
+            masked = blockLine(line, blockIndent, blockKind, o);
+            if (masked is null) blockKind = null;
+            else if (masked !is line && !blockCounted)
+            {
+                m.redactions ~= Redaction("key_name", blockKind);
+                blockCounted = true;
+            }
+        }
+        if (!blockKind.length)
+        {
+            if (!mightHoldKeyedSecret(line, o.extraKeys)) continue;
+            masked = maskKeyNamesIn(line, m, o);
+            blockKind = blockScalarKey(line, o.extraKeys, blockIndent);
+            blockCounted = false;
+        }
         if (masked is line) continue;
         all ~= m.text[done .. start];
         all ~= masked;
@@ -295,6 +316,39 @@ private bool mightHoldKeyedSecret(string line, const string[] extra) pure
     foreach (e; extra)
         if (hasCI(line, e)) return true;
     return false;
+}
+
+/// The slug of the secret key a YAML block scalar header (`password: |-`,
+/// `token: >`) names, with the line's indent (after a tool decoration) in
+/// `indent`; null for any other line.
+private string blockScalarKey(string line, const string[] extra, out size_t indent)
+{
+    import std.string : stripRight;
+    auto c = matchFirst(line.stripRight, re(`^(?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?([ \t]*)[+-]?[ \t]*(?:-[ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]*[|>][1-9]?[+-]?[1-9]?(?:[ \t]+#[^\r\n]*)?$`));
+    if (c.empty || !namesSecret(c[2], extra)) return null;
+    indent = c[1].length;
+    return slug(c[2]);
+}
+
+/// `line` inside a secret block scalar whose key line is indented
+/// `indent`: masked when indented deeper, itself when blank, or null when
+/// it ends the block. Every content line is masked, short ones too: each
+/// is a fragment of one value.
+private string blockLine(string line, size_t indent, string kind, const ref MaskOptions o)
+{
+    import std.string : stripRight;
+    auto p = toolPrefix(line);
+    auto content = line[p .. $];
+    auto body_ = content.stripRight;
+    if (!body_.strip.length) return line;
+    size_t i;
+    while (i < body_.length && (body_[i] == ' ' || body_[i] == '\t')) ++i;
+    // A unified diff's marker before the indent (`+  q8Zr…`).
+    if (i == 0 && body_.length > 1 && (body_[0] == '+' || body_[0] == '-'))
+        for (i = 1; i < body_.length && (body_[i] == ' ' || body_[i] == '\t');) ++i;
+    if (i <= indent) return null;
+    if (o.allow.canFind(body_[i .. $])) return line;
+    return line[0 .. p + i] ~ mark(kind) ~ content[body_.length .. $];
 }
 
 /// The key a `key: value` / `key = value` line starts with (after indent,
@@ -403,7 +457,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // TOML, .env, headers, `curl -v` lines).
     // Check both readings: `password:2024-x` looks like a grep decoration.
     if (namesSecret(leadingKey(text), o.extraKeys) || namesSecret(leadingKey(text, true), o.extraKeys))
-    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*[+-]?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
+    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*[+-]?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             && !shellPrefixAssignment(c[1], c[2], c[3]) ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
@@ -423,7 +477,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
 private bool shellPrefixAssignment(string prefix, string key, string value) pure
 {
     import std.string : stripRight;
-    import std.ascii : isUpper, isDigit, isLower;
+    import std.ascii : isUpper, isDigit;
     import std.algorithm : all;
     auto p = prefix.stripRight(" \t");
     if (!p.endsWith("=") || p.length != prefix.length) return false;
@@ -438,8 +492,17 @@ private bool shellPrefixAssignment(string prefix, string key, string value) pure
     while (e < rest.length && rest[e] != ' ' && rest[e] != '\t') ++e;
     auto cmd = rest[0 .. e];
     if (cmd.startsWith("/") || cmd.startsWith("./") || cmd.startsWith("../") || cmd.startsWith("~/")) return true;
-    return cmd.length && cmd[0].isLower && cmd.all!(ch => ch.isLower || ch.isDigit || ch == '-' || ch == '_' || ch == '.');
+    // Any lowercase word would do as a command, but then `printenv` output
+    // like `DB_PASSWORD=correct horse battery` keeps most of a passphrase:
+    // only a well-known program counts.
+    return shellPrograms.canFind(cmd);
 }
+
+/// Programs commonly run with an env-var prefix (`TOKEN=… gh pr list`).
+private static immutable shellPrograms = ["gh", "git", "curl", "wget", "npm", "npx", "node", "yarn", "pnpm", "bun",
+    "deno", "python", "python3", "pip", "pip3", "uv", "ruby", "bundle", "go", "cargo", "make", "docker", "kubectl",
+    "helm", "terraform", "aws", "gcloud", "az", "dub", "ldc2", "dmd", "env", "sh", "bash", "zsh", "exec", "sudo",
+    "java", "mvn", "gradle", "dotnet", "psql", "mysql", "redis-cli", "ssh", "scp", "rsync", "c8ctl", "nano-coder"];
 
 /// Whether `text` may hold a JSON key whose value starts on a later line:
 /// some line that names a secret ends with a quote or a colon.
@@ -871,4 +934,26 @@ unittest // round-4 review fixes for #463: literals, diffs, YAML flow, numbered 
     auto nj = mk("     1\t{\"token\":\n     2\t\"q8Zr2LmNpXwV7tY1\"}");
     assert(nj.text == "     1\t{\"token\":\n     2\t\"[redacted:token]\"}", nj.text);
     assert(!mk("a.json:1:{\"token\":\na.json:2-\"q8Zr2LmNpXwV7tY1\"}").text.canFind("q8Zr2"));
+}
+
+unittest // round-5 review fixes for #463: block scalars, quoted comments, printenv values
+{
+    import std.algorithm : canFind;
+    // YAML block scalars under a secret key, plain and tool-decorated.
+    auto b = mk("db:\n  password: |-\n    q8Zr2LmNpXwV7tY1\n    abc\n\n  host: x\n");
+    assert(b.text == "db:\n  password: |-\n    [redacted:password]\n    [redacted:password]\n\n  host: x\n", b.text);
+    assert(b.redactions.length == 1);
+    auto bd = mk("     1\tpassword: >\n     2\t  q8Zr2LmNpXwV7tY1\n     3\tname: y");
+    assert(!bd.text.canFind("q8Zr2") && bd.text.canFind("name: y"), bd.text);
+    assert(!mk("cfg.yml:3:token: |\ncfg.yml:4:  q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
+    unchanged("description: |\n  some text\n");
+    unchanged("password: !vault |\n");
+    // A `#` inside a quoted value is no comment.
+    assert(!mk(`password: "abc # q8Zr2LmNpXwV7tY1"`).text.canFind("q8Zr2"));
+    assert(!mk(`password: 'abc # q8Zr2LmNpXwV7tY1' # note`).text.canFind("q8Zr2"));
+    auto qc = mk(`password: "q8Zr2LmNpXwV7tY1" # note`);
+    assert(qc.text == `password: "[redacted:password]" # note`, qc.text);
+    // printenv output: a multiword value is no shell prefix.
+    assert(!mk("DB_PASSWORD=correct horse battery staple").text.canFind("horse"));
+    assert(mk("GITHUB_TOKEN=q8Zr2LmNpXwV git push").text == "GITHUB_TOKEN=[redacted:github_token] git push");
 }

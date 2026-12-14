@@ -91,3 +91,23 @@ unittest // a store-writing call is masked in the saved assistant message too, n
     assert(!args.canFind("q8Zr2LmNpXwV") && args.canFind("[redacted:github_token]"), args);
     assert(agent.plan.items[0].title == "log in with GITHUB_TOKEN=[redacted:github_token]");
 }
+
+unittest // secrets a tool masked before paging still reach the note, record and stats
+{
+    import nano.secretmask : Redaction;
+    Agent agent;
+    auto reg = new ToolRegistry;
+    reg.register(ToolDefinition("page", "page", parseJSON(`{"type":"object"}`)), (JSONValue a) {
+        agent.notePreRedactions([Redaction("token_shape", "github_token")]);
+        return "page with [redacted:github_token]";
+    });
+    auto mock = new MockClient([call("c1", "page", `{}`), LLMResponse("done")]);
+    agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.run("go", new NullEvents);
+    auto res = mock.seen[$ - 1].filter!(m => m.toolName == "page").array;
+    assert(res.length == 1 && res[0].redactions == ["token_shape/github_token"],
+        imported!"std.conv".to!string(res[0].redactions));
+    assert(res[0].content.canFind("1 value redacted"), res[0].content);
+    // Outside a call, a note is dropped rather than kept for a later one.
+    agent.notePreRedactions([Redaction("token_shape", "x")]);
+}

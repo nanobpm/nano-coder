@@ -1625,6 +1625,14 @@ class Agent
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
+        // Secrets the tool masked itself before cutting its output.
+        imported!"nano.secretmask".Redaction[] pre;
+        if (auto p = call.id in preRedactions)
+        {
+            pre = *p;
+            string id = call.id;
+            preRedactions.remove(id);
+        }
         // Text appended to the result after the tool ran (scoped
         // instructions, recalled memories) is masked too (issue #463).
         string maskExtra(string extra)
@@ -1643,6 +1651,7 @@ class Agent
             {
                 import nano.secretmask : maskSecrets, redactionNote;
                 auto masked = maskSecrets(result, secretMask);
+                masked.redactions = pre ~ masked.redactions;
                 if (masked.redactions.length)
                 {
                     result = masked.text ~ redactionNote(masked.redactions);
@@ -3088,7 +3097,14 @@ class Agent
                 out_ = readFile(args, childReadState.unwrap("checked isSome"));
             }
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
-            else out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
+            else
+            {
+                // A tool that masks before cutting (web_fetch) reports what it
+                // masked through `notePreRedactions` while this call runs.
+                preRedactCall = call.id;
+                scope (exit) preRedactCall = null;
+                out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
+            }
             isError = false;
         }
         catch (ToolError e) out_ = e.msg;
@@ -4876,6 +4892,22 @@ class Agent
 
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
+
+    /// Record secrets a tool masked itself before cutting its output
+    /// (web_fetch masks the whole page before paging it, issue #463), so the
+    /// result's redaction note, record and stats still count them: the
+    /// later scan of the cut result finds only markers. Attributed to the
+    /// call running on this thread; ignored outside a call.
+    void notePreRedactions(const imported!"nano.secretmask".Redaction[] rs)
+    {
+        if (!preRedactCall.length || !rs.length) return;
+        preRedactions[preRedactCall] ~= rs;
+    }
+    /// The call `notePreRedactions` attributes to, set while it runs.
+    private string preRedactCall;
+    /// Per call id, secrets its tool masked itself; taken by `finishCall`,
+    /// so it holds only calls of the current batch.
+    private imported!"nano.secretmask".Redaction[][string] preRedactions;
     /// Which reminder kinds may be injected (config `reminders` as a table,
     /// issue #449): all by default.
     ReminderSwitches reminderKinds;

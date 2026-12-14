@@ -323,9 +323,20 @@ const(char)[] lineHead(return scope const(char)[] head, bool endsLine = false) p
     if (endsLine) return head;
     foreach_reverse (i; head.length / 2 .. head.length)
         if (head[i] == '\n') return head[0 .. i + 1];
-    foreach_reverse (i; head.length / 2 .. head.length)
-        if (isCutSeparator(head[i]) && !inString(head[lineStart(head, i) .. i])) return head[0 .. i + 1];
-    return head[0 .. 0];
+    // No line break in the second half: every candidate shares one line.
+    // One forward pass tracks the quote state (linear, not a rescan per
+    // separator), keeping the last separator outside a string.
+    const half = head.length / 2;
+    size_t best = size_t.max;
+    bool odd, escaped;
+    foreach (i; lineStart(head, half) .. head.length)
+    {
+        if (i >= half && !odd && isCutSeparator(head[i])) best = i;
+        if (escaped) escaped = false;
+        else if (head[i] == '\\') escaped = true;
+        else if (head[i] == '"') odd = !odd;
+    }
+    return best == size_t.max ? head[0 .. 0] : head[0 .. best + 1];
 }
 
 /// `tail` starting after its first line break when one lies in its first
@@ -338,8 +349,20 @@ const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false)
     if (startsLine) return tail;
     foreach (i; 0 .. tail.length / 2)
         if (tail[i] == '\n') return tail[i + 1 .. $];
-    foreach (i; 0 .. tail.length / 2)
-        if (isCutSeparator(tail[i]) && !inString(tail[i + 1 .. lineEnd(tail, i + 1)])) return tail[i + 1 .. $];
+    // No line break in the first half: every candidate's line ends at the
+    // same place. A separator is outside a string when the quotes after it
+    // on that line are even: the line's total parity against the parity so
+    // far, two linear passes rather than a rescan per separator.
+    const half = tail.length / 2;
+    const end = lineEnd(tail, half);
+    bool total = inString(tail[0 .. end]), odd, escaped;
+    foreach (i; 0 .. half)
+    {
+        if (escaped) escaped = false;
+        else if (tail[i] == '\\') escaped = true;
+        else if (tail[i] == '"') odd = !odd;
+        if (isCutSeparator(tail[i]) && total == odd) return tail[i + 1 .. $];
+    }
     return tail[$ .. $];
 }
 
@@ -1105,4 +1128,14 @@ unittest // optInt rejects integral floats at and above 2^63
     assert(optInt(parseJSON(`{"n": 9223372036854774784.0}`), "n", 0) == 9223372036854774784L);
     assert(optInt(parseJSON(`{"n": -9223372036854775808.0}`), "n", 0) == long.min);
     assert(optInt(parseJSON(`{"n": 4096.0}`), "n", 0) == 4096);
+}
+
+unittest // a cut on one huge line inside a string is linear, not a rescan per separator
+{
+    import std.array : replicate;
+    auto big = `{"pw":"` ~ "a,".replicate(200_000) ~ `"}`;
+    assert(lineHead(big[0 .. big.length - 2]).length == 0); // every separator is in the value
+    assert(lineTail(big[2 .. $]).length == 0);
+    assert(lineHead(`{"a":"x,y","b":1,"c":2`) == `{"a":"x,y","b":1,`);
+    assert(lineTail(`x","b":1,"c":"p,q"}`) == `"b":1,"c":"p,q"}`);
 }
