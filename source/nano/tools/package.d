@@ -329,6 +329,10 @@ const(char)[] lineHead(return scope const(char)[] head, bool endsLine = false) p
     const half = head.length / 2;
     size_t best = size_t.max;
     bool odd, escaped;
+    // A single quote leaves the quoting unknown (a shell or YAML literal, or
+    // an apostrophe): no separator on this line is a safe cut, so drop it.
+    foreach (ch; head[lineStart(head, half) .. $])
+        if (ch == '\'') return head[0 .. 0];
     foreach (i; lineStart(head, half) .. head.length)
     {
         if (i >= half && !odd && isCutSeparator(head[i])) best = i;
@@ -355,6 +359,9 @@ const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false)
     // far, two linear passes rather than a rescan per separator.
     const half = tail.length / 2;
     const end = lineEnd(tail, half);
+    // A single quote leaves the quoting unknown: drop the fragment.
+    foreach (ch; tail[0 .. end])
+        if (ch == '\'') return tail[$ .. $];
     bool total = inString(tail[0 .. end]), odd, escaped;
     foreach (i; 0 .. half)
     {
@@ -432,6 +439,9 @@ unittest // a cut lands on line boundaries, never inside a line
     assert(lineHead("aaaaaaaa\nTOK") == "aaaaaaaa\n");
     assert(lineHead("ab\ncdefghijkl") == ""); // no break or separator late enough: dropped
     assert(lineHead("ab\ncdefg,hijkl") == "ab\ncdefg,");
+    // Single-quoted literals: no cut inside `'q8Z, rest'`.
+    assert(lineHead("ab\nPW='q8Zr, 2LmNpXwV7'") == "");
+    assert(lineTail("PW='q8Zr, 2LmNpXwV7tY1'\n") == "");
     assert(lineTail("KEN123\nzzzzzzzzzz") == "zzzzzzzzzz");
     assert(lineTail("abcdefghij\nz") == ""); // no break early enough: dropped
     assert(lineTail("100000\n", true) == "100000\n" && lineHead("ééé", true) == "ééé"); // already whole lines

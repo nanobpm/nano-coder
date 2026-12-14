@@ -4434,7 +4434,12 @@ int runMain(string[] args)
     agent.maxHops = cfg.sessionMessagesMaxHops;
     agent.maxSendsPerHour = cfg.sessionMessagesMaxPerHour;
     agent.titleModel = cfg.titleModel;
-    agent.titleClient = (string spec) => makeClient(resolve(cfg, spec));
+    agent.titleClient = (string spec) {
+        auto rp = resolve(cfg, spec);
+        // A title provider's `api_key_command` key is held here too: mask it.
+        agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
+        return makeClient(rp);
+    };
     // The provider the last switch resolved: a background probe builds its
     // client from a deep copy, so `api_key_command` doesn't run again on the
     // agent thread before the probe starts.

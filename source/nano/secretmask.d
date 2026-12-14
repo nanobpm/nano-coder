@@ -554,6 +554,12 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         auto sv = value.strip;
         const quoted = literal || shellLike || sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
         if (ordinaryValue(bare, quoted) || o.allow.canFind(bare)) return null;
+        // `Bearer <token>`: an allowed token stays allowed behind its scheme.
+        {
+            import std.string : lastIndexOf;
+            const sp = bare.lastIndexOf(' ');
+            if (sp >= 0 && o.allow.canFind(bare[sp + 1 .. $])) return null;
+        }
         if (shellLike && bare.canFind("(")) return null;
         m.redactions ~= Redaction("key_name", kind);
         // Keep the quotes, so JSON and shell syntax stay valid.
@@ -579,7 +585,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // A YAML flow mapping entry (`{password: x}`, `{a: 1, token: "y"}`) or
     // a TOML inline table's (`db = { password = "x" }`).
     if (hasCI(text, "{"))
-    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("[^"\n]*"|'[^'\n]*'|[^,}\r\n]*[^,}\s])`),
+    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("[^"\n]*"|'[^'\n]*'|[^,{}\r\n]*[^,{}\s])`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
@@ -1140,4 +1146,11 @@ unittest // round-8 review fixes for #463: grep paths with spaces, TOML inline t
     // A grep block ends at the next file.
     auto gf = mk("a.yaml:1:password: |\na.yaml:2:  q8Zr2LmNpXwV7tY1\nb.yaml:7:    host: db.local\n");
     assert(!gf.text.canFind("q8Zr2") && gf.text.canFind("host: db.local"), gf.text);
+}
+
+unittest // round-9 review fixes for #463: nested inline mappings, allowed header tokens
+{
+    assert(!mk("db: {connection: {password: q8Zr2LmNpXwV7tY1}}").text.canFind("q8Zr2"));
+    assert(!mk(`db = { connection = { password = "q8Zr2LmNpXwV7tY1" } }`).text.canFind("q8Zr2"));
+    assert(mk("Authorization: Bearer safe-for-tests-123", ["safe-for-tests-123"]).text.canFind("safe-for-tests-123"));
 }

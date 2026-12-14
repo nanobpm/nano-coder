@@ -304,10 +304,13 @@ string grep(JSONValue args, Denied denied = null)
             // show the line even when it is no hit, or the masker would take
             // later hits for the block's value.
             const shownOpen = mode == "content" && shownHeader && blocks.inBlock && blocks.headerNo == shownHeader;
-            const inBlock = mode == "content" && blocks.feed(line);
-            bool hit;
-            try hit = !matchFirst(line, re).empty;
-            catch (Exception) break; // invalid UTF-8
+            bool inBlock, hit;
+            try
+            {
+                inBlock = mode == "content" && blocks.feed(line);
+                hit = !matchFirst(line, re).empty;
+            }
+            catch (Exception) break; // invalid UTF-8: skip the rest of this file
             if (shownOpen && !inBlock)
             {
                 shownHeader = 0;
