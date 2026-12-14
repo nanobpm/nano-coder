@@ -6025,8 +6025,14 @@ int runMain(string[] args)
                 {
                     // A successful install relaunches into the new version
                     // (issue #465) through the /relaunch path below.
-                    import nano.update : afterUpdate;
-                    bool optOut = arg.strip == "--no-relaunch" || !cfg.updateRelaunch;
+                    import nano.update : afterUpdate, parseUpdateArg;
+                    bool noRelaunch;
+                    if (!parseUpdateArg(arg, noRelaunch))
+                    {
+                        writeln("Usage: /update [--no-relaunch]");
+                        continue;
+                    }
+                    bool optOut = noRelaunch || !cfg.updateRelaunch;
                     auto installed = updateCommand(editor.isSome);
                     auto after = afterUpdate(packageVersion, installed,
                         agent.log.match!(l => l.id.length > 0, () => false), optOut);

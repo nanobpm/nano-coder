@@ -848,12 +848,16 @@ string[] runInstaller(Channel channel, string exe, string running,
     bool delegate(string dir) @safe writable = null, bool delegate(string program) @safe onPath = null)
 {
     string installed;
-    return runInstaller(channel, exe, running, runner, installed, versionOf, tapRepoOf, writable, onPath);
+    auto lines = runInstaller(channel, exe, running, runner, installed, versionOf, tapRepoOf, writable, onPath);
+    // This caller doesn't relaunch, so it says how to switch by hand.
+    if (installed.length) lines ~= format("Updated to %s — /relaunch to restart into it; your session will resume.", installed);
+    return lines;
 }
 
 /// `/update`'s outcome: lines to print, and in `installed` the version the
 /// installer put in place when it is newer than `running` (else null), so
-/// the caller can decide to relaunch into it (issue #465).
+/// the caller can decide to relaunch into it (issue #465). A newer install
+/// prints no line here: `afterUpdate` owns that single message.
 string[] runInstaller(Channel channel, string exe, string running,
     int delegate(string program, string[] args, const string[string] env) @safe runner, out string installed,
     string delegate(string exe) @safe versionOf = null, string delegate() @safe tapRepoOf = null,
@@ -927,11 +931,34 @@ string[] runInstaller(Channel channel, string exe, string running,
     while (bare.length && (bare[0] == 'v' || bare[0] == 'V')) bare = bare[1 .. $];
     if (bare != running)
     {
-        if (isNewer(bare, running)) installed = bare;
+        if (isNewer(bare, running))
+        {
+            installed = bare;
+            return null;
+        }
         return [format("Updated to %s — /relaunch to restart into it; your session will resume.", v)];
     }
     return [format("The installer succeeded but `nano-coder --version` still reports %s (this process is %s). "
         ~ "The new version takes effect on the next start.", v, running)];
+}
+
+/// Parses `/update`'s argument: empty or `--no-relaunch`; anything else
+/// (a typo) is rejected so the user's opt-out is never silently ignored.
+bool parseUpdateArg(string arg, out bool noRelaunch) pure
+{
+    import std.string : strip;
+    auto a = arg.strip;
+    noRelaunch = a == "--no-relaunch";
+    return a.length == 0 || noRelaunch;
+}
+
+unittest // parseUpdateArg rejects typos instead of relaunching anyway
+{
+    bool n;
+    assert(parseUpdateArg("", n) && !n);
+    assert(parseUpdateArg(" --no-relaunch ", n) && n);
+    assert(!parseUpdateArg("--no-relanch", n));
+    assert(!parseUpdateArg("--NO-RELAUNCH", n));
 }
 
 /// What `/update` does after the installer ran (issue #465).
@@ -976,8 +1003,10 @@ unittest // runInstaller reports the installed version only when it is newer
     auto w = delegate(string d) @safe => true;
     auto on = delegate(string p) @safe => true;
     string got;
-    runInstaller(Channel.npm, "/x", "0.1.0", ok, got, delegate(string e) @safe => "v0.2.0", null, w, on);
+    auto lines = runInstaller(Channel.npm, "/x", "0.1.0", ok, got, delegate(string e) @safe => "v0.2.0", null, w, on);
     assert(got == "0.2.0", got);
+    // afterUpdate owns the only "Updated" line: no duplicate or contradicting one.
+    assert(lines.length == 0, lines[0]);
     runInstaller(Channel.npm, "/x", "0.1.0", ok, got, delegate(string e) @safe => "0.1.0", null, w, on);
     assert(got is null);
     runInstaller(Channel.npm, "/x", "0.1.0", delegate(string p, string[] a, const string[string] e) @safe => 1, got,
