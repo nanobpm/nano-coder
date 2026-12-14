@@ -3012,6 +3012,22 @@ unittest // a page that starts inside a YAML block scalar shows its key line, so
     assert(readFile(j("path", p, "offset", 2, "limit", 1), st).indexOf("     2\t") == 0);
 }
 
+unittest // a page starting inside a PEM private key shows its BEGIN line, so the page is masked
+{
+    import nano.secretmask : maskSecrets, MaskOptions;
+    MaskOptions o;
+    auto st = new ReadState;
+    auto p = tmpFile("key.pem", "x\n-----BEGIN RSA PRIVATE KEY-----\nMIIEq8Zr2LmNpXwV7tY1\nAAAAzzSecondLine\n-----END RSA PRIVATE KEY-----\ntail\n");
+    // Middle lines only, no END marker on the page.
+    auto mid = readFile(j("path", p, "offset", 4, "limit", 1), st);
+    assert(mid.indexOf("     2\t-----BEGIN") == 0, mid);
+    assert(maskSecrets(mid, o).text.indexOf("AAAAzzSecondLine") < 0, mid);
+    // With the END marker.
+    auto end = readFile(j("path", p, "offset", 3, "limit", 4), st);
+    auto m = maskSecrets(end, o).text;
+    assert(m.indexOf("q8Zr2") < 0 && m.indexOf("AAAAzz") < 0 && m.indexOf("tail") >= 0, m);
+}
+
 unittest // a page starting at a JSON value whose key ended the line before shows the key, so it is masked
 {
     import nano.secretmask : maskSecrets, MaskOptions;

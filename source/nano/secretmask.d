@@ -245,7 +245,7 @@ private void maskShapes(ref Masked m, const ref MaskOptions o)
     // inside a key block. Only a prefix made solely of base64 lines counts
     // as key material, so code or prose that names an END marker is kept.
     if (m.text.canFind("PRIVATE KEY-----"))
-    m.text = substitute(m.text, re(`^(?:[ \t]*[A-Za-z0-9+/=]*[ \t]*\r?\n)*-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+    m.text = substitute(m.text, re(`^(?:[ \t]*(?:[0-9]+\t)?[ \t]*[A-Za-z0-9+/=]*[ \t]*\r?\n)*(?:[ \t]*[0-9]+\t)?[ \t]*-----END [A-Z0-9 ]*PRIVATE KEY-----`),
         (Captures!string c) {
             if (o.allow.canFind(c.hit) || o.allow.canFind(c.hit.strip)) return null;
             m.redactions ~= Redaction("token_shape", "private_key");
@@ -377,6 +377,8 @@ struct BlockTracker
     private bool jsonPending_; // header_ is a JSON key line whose value hasn't come yet
     private bool jsonValue_; // the last line fed was that value
     private bool plainPending_; // header_ is a `key:` line with no value whose first content line is unseen
+    private string pem_; // an open PEM private key's BEGIN line (a copy), else null
+    private size_t pemNo_; // its 1-based line number
 
     /// Feed the next raw line (without its terminator). Returns whether it
     /// needs `header` as context: a content line of an open block (not the
@@ -385,6 +387,21 @@ struct BlockTracker
     bool feed(const(char)[] line)
     {
         ++lineNo_;
+        import std.algorithm.searching : canFind;
+        // A PEM private key: its lines need the BEGIN line as context, so a
+        // page or grep hit inside one is masked; the END line closes it.
+        if (pem_.length)
+        {
+            if (line.canFind("-----END ") && line.canFind("PRIVATE KEY-----")) { pem_ = null; return false; }
+            return true;
+        }
+        if (!header_.length && !matchFirst(line, re(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)).empty
+                && !line.canFind("-----END "))
+        {
+            pem_ = line.idup;
+            pemNo_ = lineNo_;
+            return false;
+        }
         auto body_ = stripTrailingWs(line);
         if (jsonValue_) { jsonValue_ = false; header_ = null; }
         if (jsonPending_)
@@ -427,12 +444,12 @@ struct BlockTracker
 
     /// The context line (an open block's key line, or a JSON key line whose
     /// value is pending or was just fed), or null when there is none.
-    string header() const pure nothrow @nogc { return header_; }
+    string header() const pure nothrow @nogc { return pem_.length ? pem_ : header_; }
     /// The context line's number (1-based); meaningful only when `header` is set.
-    size_t headerNo() const pure nothrow @nogc { return headerNo_; }
+    size_t headerNo() const pure nothrow @nogc { return pem_.length ? pemNo_ : headerNo_; }
     /// Whether the context is an open YAML block (it can span many lines and
     /// ends at a line `feed` reports false for).
-    bool inBlock() const pure nothrow @nogc { return header_.length && !jsonPending_ && !jsonValue_; }
+    bool inBlock() const pure nothrow @nogc { return pem_.length || (header_.length && !jsonPending_ && !jsonValue_); }
 }
 
 /// Whether a raw line ends with a JSON key and its colon (`  "token":`), the
@@ -597,7 +614,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     {
         auto bare = unquote(value);
         auto sv = value.strip;
-        const quoted = literal || shellLike || sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
+        const quoted = literal || shellLike || (sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0]);
         if (ordinaryValue(bare, quoted) || o.allow.canFind(bare)) return null;
         // `Bearer <token>`: an allowed token stays allowed behind its scheme.
         {
@@ -618,7 +635,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // HTTP headers: the credential after the scheme; a cookie, whole.
     if (hasCI(text, "authorization"))
     text = substitute(text, re(`(?i)(\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token|digest|bot)\s+)?)([^\s"',]+)`),
-        (Captures!string c) => keep(c, "authorization", c[2], c[1], ""));
+        (Captures!string c) => keep(c, "authorization", c[2], c[1], "", true));
     if (hasCI(text, "cookie"))
     text = substitute(text, re(`(?i)(\b(?:set-)?cookie\s*:\s*)((?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n"'])+)`),
         (Captures!string c) => keep(c, "cookie", c[2].strip, c[1], c[2][c[2].strip.length .. $]));
@@ -626,10 +643,12 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     if (hasCI(text, "://"))
     text = substitute(text, re(`([A-Za-z][A-Za-z0-9+.-]*://[^\s/:@"']*:)([^\s/@"']+)(@)`),
         (Captures!string c) => keep(c, "url_password", c[2], c[1], c[3], true));
-    // JSON: "key": "value", nested or minified.
+    // JSON: "key": "value", nested or minified. A string a tool cut off
+    // (`…`, `[line truncated]`, or the line's end: JSON strings never span
+    // lines) is masked up to the cut.
     // The regex judges the separator: any whitespace before the colon.
     if (hasCI(text, `"`) && hasCI(text, ":"))
-    text = substitute(text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
+    text = substitute(text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*"|"(?:[^"\\\r\n]|\\.)*?(?=…|\s\[line truncated\]|\r?\n|$))`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A YAML flow mapping entry (`{password: x}`, `{a: 1, token: "y"}`) or
     // a TOML inline table's (`db = { password = "x" }`).
@@ -1248,6 +1267,21 @@ unittest // round-11 review fixes for #463: next-line plain scalars, decorated s
     BlockTracker t;
     assert(!t.feed("password:"));
     assert(t.feed("  q8Zr2LmNpXwV7tY1"));
+    // Authorization values are literals: a dotted opaque token is masked.
+    assert(!mk("Authorization: q8Zr2LmN.pXwV7tY1").text.canFind("pXwV7"));
+    assert(!mk("Authorization: Bearer q8Zr2LmN.pXwV7tY1").text.canFind("pXwV7"));
+    // A JSON string a tool cut off is masked up to the cut.
+    assert(!mk(`{"a":1,"password":"q8Zr2LmNpXwV7tY1…`).text.canFind("q8Zr2"));
+    assert(!mk("     1\t{\"token\":\"q8Zr2LmNpXwV7tY1 [line truncated]\n").text.canFind("q8Zr2"));
+    assert(mk("     1\t{\"token\":\"q8Zr2LmNpXwV7tY1 [line truncated]\n").text.canFind("[line truncated]"));
+    assert(!mk("f.json:1:{\"secret\":\"q8Zr2LmNpXwV7tY1\nnext").text.canFind("q8Zr2"));
+    // A numbered page that starts inside a PEM key, ending at its END line.
+    assert(!mk("     5\tMIIEq8Zr2LmNpXwV7tY1\n     6\t-----END RSA PRIVATE KEY-----\n     7\tafter").text.canFind("q8Zr2"));
+    // The tracker gives a page inside a PEM key its BEGIN line as context.
+    BlockTracker k;
+    assert(!k.feed("-----BEGIN RSA PRIVATE KEY-----"));
+    assert(k.feed("MIIEq8Zr2LmNpXwV7tY1") && k.header.canFind("BEGIN") && k.headerNo == 1);
+    assert(!k.feed("-----END RSA PRIVATE KEY-----") && !k.header.length);
     BlockTracker n;
     n.feed("tokens:");
     assert(!n.feed("  github: x") && !n.header.length);
