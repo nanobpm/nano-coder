@@ -267,15 +267,30 @@ void streamLogLinesUntil(string path, scope bool delegate(const(char)[] line) @s
 StreamStats streamLogLinesWith(string path, scope bool delegate(const(char)[] line) @safe sink,
     scope StreamOptions o)
 {
+    ubyte[] carry;
+    bool skipping;
+    size_t dropped;
+    auto st = streamLogChunks(path, (const(ubyte)[] got) =>
+        feedChunk(carry, skipping, dropped, got, sink, o.keep, o.oversized, o.maxLine), o.maxFileBytes);
+    st.oversized = dropped;
+    return st;
+}
+
+/// The log at `path` (plain or compressed) as raw text chunks for `sink`,
+/// through one fixed 64 KiB buffer: a chunk is valid only during its call.
+/// `sink` returns false to stop. `maxFileBytes` (0: none) caps the file
+/// bytes read, as in `StreamOptions`. Used where a line can't be buffered
+/// whole (issue #460: a fork copies records of any size).
+StreamStats streamLogChunks(string path, scope bool delegate(const(ubyte)[] chunk) @safe sink,
+    ulong maxFileBytes = 0)
+{
     import std.stdio : File;
     auto f = File(path, "rb");
     scope (exit) f.close();
-    ubyte[] carry;
-    bool skipping;
     StreamStats st;
     bool budgetLeft()
     {
-        if (o.maxFileBytes && st.fileBytes >= o.maxFileBytes)
+        if (maxFileBytes && st.fileBytes >= maxFileBytes)
         {
             st.truncated = true;
             return false;
@@ -286,7 +301,7 @@ StreamStats streamLogLinesWith(string path, scope bool delegate(const(char)[] li
     if (isCompressedLog(path))
     {
         auto gz = GunzipStream(path);
-        gz.limit = o.maxFileBytes;
+        gz.limit = maxFileBytes;
         scope (exit) gz.close();
         for (;;)
         {
@@ -296,7 +311,7 @@ StreamStats streamLogLinesWith(string path, scope bool delegate(const(char)[] li
             if (gz.limitHit) st.truncated = true;
             if (!got.length) break;
             st.textBytes += got.length;
-            if (!feedChunk(carry, skipping, st.oversized, got, sink, o.keep, o.oversized, o.maxLine)) break;
+            if (!sink(got)) break;
         }
     }
     else
@@ -308,7 +323,7 @@ StreamStats streamLogLinesWith(string path, scope bool delegate(const(char)[] li
             st.fileBytes += got.length;
             if (!got.length) break;
             st.textBytes += got.length;
-            if (!feedChunk(carry, skipping, st.oversized, got, sink, o.keep, o.oversized, o.maxLine)) break;
+            if (!sink(got)) break;
         }
     }
     return st;
@@ -2982,6 +2997,133 @@ private void awaitLock(ref File f, string path)
     throw new Exception("session log " ~ path ~ " is locked by another process (tidy-up?); try again");
 }
 
+/// A running length and CRC-64 of bytes, for checking a fork's copy.
+private struct ForkSum
+{
+    import std.digest.crc : CRC64ECMA;
+    private CRC64ECMA crc;
+    /// Bytes added so far.
+    ulong length;
+    /// Add `bytes`.
+    void add(const(ubyte)[] bytes)
+    {
+        crc.put(bytes);
+        length += bytes.length;
+    }
+    /// The checksum of everything added (the digest is not reset).
+    ulong value()
+    {
+        auto copy = crc;
+        auto d = copy.finish();
+        ulong v;
+        foreach (b; d) v = (v << 8) | b;
+        return v;
+    }
+}
+
+/// Rewrites a log stream into a fork's, chunk by chunk, holding only a fixed
+/// buffer: the header (at most `maxHeaderBytes`) is parsed and renamed, a
+/// timers or name record is replaced by its neutral record, and every other
+/// line passes through byte for byte however large it is. Stops after line
+/// `last`.
+private struct ForkCopier
+{
+    string newId;
+    ForkOrigin origin;
+    string createdAt;
+    ulong last;
+    /// Where the rewritten bytes go.
+    void delegate(const(ubyte)[]) @safe put;
+    /// Lines finished so far.
+    ulong index;
+    private ForkSum sum;
+    private enum Mode { head, pass, drop }
+    private Mode mode;
+    private ubyte[] headBuf;
+    private size_t headLen;
+
+    /// Bytes written so far.
+    ulong written() const => sum.length;
+    /// The checksum of the bytes written so far.
+    ulong checksum() => sum.value;
+
+    private void emit(const(ubyte)[] bytes)
+    {
+        sum.add(bytes);
+        put(bytes);
+    }
+
+    private static immutable ubyte[] newline = ['\n'];
+
+    private size_t cap() const => index == 0 ? maxHeaderBytes : lineHeadBytes;
+
+    /// Decide what to do with the line whose start is buffered; `complete`
+    /// when the buffer holds the whole line (its newline not included).
+    private void decide(bool complete)
+    {
+        import nano.safeio : asChars;
+        import std.string : representation;
+        auto head = headBuf[0 .. headLen];
+        if (index == 0)
+        {
+            if (!complete) throw new Exception(format("the source log's header is over %s bytes", maxHeaderBytes));
+            emit(forkLine(asChars(head), 0, newId, origin, createdAt).representation);
+            mode = Mode.drop; // already written whole, newline included
+            return;
+        }
+        auto t = skimType(asChars(head));
+        if (t == "timers" || t == "name")
+        {
+            emit((t == "timers" ? forkNoTimers ~ "\n" : forkNoName ~ "\n").representation);
+            mode = Mode.drop;
+            return;
+        }
+        emit(head);
+        mode = Mode.pass;
+    }
+
+    /// Copy one chunk; false once line `last` is done.
+    bool feed(const(ubyte)[] chunk)
+    {
+        if (headBuf is null) headBuf = new ubyte[](maxHeaderBytes);
+        size_t pos;
+        while (pos < chunk.length)
+        {
+            if (index >= last) return false;
+            size_t nl = pos;
+            while (nl < chunk.length && chunk[nl] != '\n') ++nl;
+            immutable bool ends = nl < chunk.length;
+            auto seg = chunk[pos .. nl];
+            final switch (mode)
+            {
+                case Mode.head:
+                    immutable take = min(seg.length, cap - headLen);
+                    headBuf[headLen .. headLen + take] = seg[0 .. take];
+                    headLen += take;
+                    if (take < seg.length || (headLen == cap && !ends))
+                    {
+                        decide(false);
+                        if (mode == Mode.pass) emit(seg[take .. $]);
+                    }
+                    else if (ends) decide(true);
+                    break;
+                case Mode.pass:
+                    emit(seg);
+                    break;
+                case Mode.drop:
+                    break;
+            }
+            if (!ends) break;
+            if (mode == Mode.pass) emit(newline);
+            ++index;
+            mode = Mode.head;
+            headLen = 0;
+            pos = nl + 1;
+        }
+        return index < last;
+    }
+}
+
 /// Copy every file of the attachments dir `from` into `to` (best-effort:
 /// a failed copy leaves that image unavailable, never aborts recovery).
 private void copyAttachments(string from, string to)
@@ -5290,45 +5432,56 @@ string forkLine(const(char)[] line, size_t index, string newId, const ForkOrigin
 /// id. The source is only read, never locked, so a live session can be
 /// forked; its torn last line, if any, is not copied. Records are copied
 /// (not referenced) so a tidy-up of the source cannot break the fork, and
-/// the fork is published whole or not at all. Its attachments are copied
-/// too. Throws when the source is unreadable or `at` is past its end.
-string forkSession(string sourcePath, string dir, ulong at = 0, string newId = null)
+/// the fork is published whole or not at all: it is streamed through
+/// fixed buffers into a temp file in `dir`, read back and checked (length
+/// and checksum), fsynced, then linked into place. Its attachments are
+/// copied too. `progress`, if set, sees the bytes written after each write
+/// (tests use it to interrupt a fork). Throws when the source is unreadable or `at` is past its end.
+string forkSession(string sourcePath, string dir, ulong at = 0, string newId = null,
+    scope void delegate(ulong written) @safe progress = null)
 {
-    import std.array : appender;
     auto id = newId.length ? newId : newSessionId();
     validateId(id);
     mkdirRecurse(dir);
     auto dest = buildPath(dir, id ~ ".jsonl");
     if (dest.exists) throw new Exception("session log " ~ dest ~ " already exists");
     auto sourceId = logIdOf(sourcePath);
-    // Count first: the header records the line the copy ends at.
+    // Count first: the header records the line the copy ends at. Both
+    // passes read through one fixed chunk buffer, never a whole record.
     ulong total;
-    {
-        StreamOptions o;
-        o.maxLine = 0;
-        streamLogLinesWith(sourcePath, (const(char)[] _) { ++total; return true; }, o);
-    }
+    streamLogChunks(sourcePath, (const(ubyte)[] chunk) {
+        import std.algorithm : count;
+        total += chunk.count('\n');
+        return true;
+    });
     if (!total) throw new Exception("session " ~ sourceId ~ " has no committed records");
     if (at > total) throw new Exception(format("session %s has only %s log lines; can't fork at #%s", sourceId, total, at));
     immutable last = at ? at : total;
-    auto origin = ForkOrigin(sourceId, last);
     auto tmp = format("%s.tmp-%s", dest, thisProcessID);
     scope (exit) if (tmp.exists) remove(tmp);
+    ulong wrote, sum;
     {
         auto f = createPrivate(tmp);
         scope (exit) f.close();
-        immutable created = nowStamp();
-        size_t index;
-        StreamOptions o;
-        o.maxLine = 0; // copy every record whole, however large
-        streamLogLinesWith(sourcePath, (const(char)[] line) {
-            if (index >= last) return false;
-            f.write(forkLine(line, index, id, origin, created));
-            ++index;
-            return true;
-        }, o);
+        auto copier = ForkCopier(id, ForkOrigin(sourceId, last), nowStamp(), last);
+        copier.put = (const(ubyte)[] bytes) {
+            f.rawWrite(bytes);
+            if (progress !is null) progress(copier.written);
+        };
+        streamLogChunks(sourcePath, (const(ubyte)[] chunk) => copier.feed(chunk));
         f.flush();
-        if (index < last) throw new Exception("session " ~ sourceId ~ " changed while it was being forked");
+        if (copier.index < last) throw new Exception("session " ~ sourceId ~ " changed while it was being forked");
+        wrote = copier.written;
+        sum = copier.checksum;
+    }
+    // Read the copy back before publishing it: a short or corrupted write
+    // must never become a session that resume or recovery picks up.
+    {
+        auto check = ForkSum.init;
+        streamLogChunks(tmp, (const(ubyte)[] chunk) { check.add(chunk); return true; });
+        if (check.length != wrote || check.value != sum)
+            throw new Exception(format("the fork of %s did not read back as written (%s of %s bytes)", sourceId,
+                check.length, wrote));
     }
     // Attachments first, checked: a fork published without its images would
     // look complete but fail to show them.
@@ -5427,4 +5580,59 @@ unittest // the fork note names the source and the line, and starts with its mar
     import std.algorithm : startsWith, canFind;
     auto n = forkNote(ForkOrigin("sess-a", 42));
     assert(n.startsWith(forkNoteMarker) && n.canFind("sess-a at #42") && n.canFind("original continues separately"));
+}
+
+unittest // a fork streams records of any size through fixed buffers, verbatim
+{
+    import core.memory : GC;
+    import std.array : replicate;
+    auto dir = buildPath(tempDir, format("nano-fork-big-%s", thisProcessID));
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    auto src = buildPath(dir, "src.jsonl");
+    immutable big = `{"type":"message","data":{"role":"tool","content":"` ~ "x".replicate(8 << 20) ~ `"}}`;
+    // A timers record longer than the head the copier looks at is still dropped.
+    immutable bigTimers = `{"type":"timers","data":{"timers":{"items":[` ~ "1,".replicate(1000) ~ `1]}}}`;
+    std.file.write(src, `{"type":"session","data":{"version":1,"id":"src","created_at":"x"}}` ~ "\n"
+        ~ big ~ "\n" ~ bigTimers ~ "\n" ~ `{"type":"message","data":{"role":"user","content":"hi"}}` ~ "\n");
+    GC.collect();
+    immutable before = GC.stats.allocatedInCurrentThread;
+    forkSession(src, dir, 0, "f-big");
+    immutable used = GC.stats.allocatedInCurrentThread - before;
+    assert(used < 3 << 20, format("a fork of an 8 MiB record allocated %s bytes", used));
+    import std.string : splitLines;
+    auto lines = readText(buildPath(dir, "f-big.jsonl")).splitLines;
+    assert(lines.length == 4 && lines[1] == big && lines[2] == forkNoTimers);
+    assert(lines[3] == `{"type":"message","data":{"role":"user","content":"hi"}}`);
+}
+
+unittest // an interrupted fork leaves no visible session; resuming a fork reproduces the history
+{
+    import std.exception : assertThrown;
+    import std.array : replicate;
+    import std.algorithm : canFind, map, filter;
+    import std.file : dirEntries, SpanMode;
+    import nano.session_index : list;
+    auto dir = buildPath(tempDir, format("nano-fork-int-%s", thisProcessID));
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(buildPath(dir, "src.attachments"));
+    std.file.write(buildPath(dir, "src.attachments", "a.png"), "1");
+    auto src = buildPath(dir, "src.jsonl");
+    std.file.write(src, `{"type":"session","data":{"version":1,"id":"src","created_at":"x"}}` ~ "\n"
+        ~ `{"type":"input","data":{"id":"in-1","text":"hi"}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"user","content":"hi"}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"assistant","content":"` ~ "y".replicate(200_000) ~ `"}}` ~ "\n"
+        ~ `{"type":"turn_end","data":{"input_id":"in-1","response":"done"}}` ~ "\n");
+    assertThrown(forkSession(src, dir, 0, "f-cut", (ulong n) { if (n > 1000) throw new Exception("crash"); }));
+    assert(!buildPath(dir, "f-cut.jsonl").exists && !buildPath(dir, "f-cut.attachments").exists);
+    assert(!dirEntries(dir, SpanMode.shallow).map!(e => e.name.baseName).canFind!(n => n.canFind("f-cut")));
+    // A temp file left by a killed process is not a session either.
+    std.file.write(buildPath(dir, "f-dead.jsonl.tmp-1"), readText(src));
+    assert(!list(dir).map!(s => s.id).canFind!(i => i.canFind("f-dead") || i.canFind("f-cut")));
+    // A whole fork resumes to the source's history.
+    forkSession(src, dir, 0, "f-ok");
+    auto a = restore(src), b = restore(buildPath(dir, "f-ok.jsonl"));
+    assert(a.conversation.length == b.conversation.length);
+    foreach (i, m; a.conversation) assert(m.content == b.conversation[i].content && m.role == b.conversation[i].role);
+    assert("in-1" in b.completed && readText(buildPath(dir, "f-ok.attachments", "a.png")) == "1");
 }

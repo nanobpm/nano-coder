@@ -103,7 +103,10 @@ record or, with `--at N` (or `--at '#N'`), up to log line `#N` (the IDs `/trajec
 `history_read` and compaction summaries show). It then runs that copy as `--resume` would, so the
 other startup flags (`-m`, `-p`, `--name`, ...) work as usual. The source may be live: it is only
 read, never locked, and its owner keeps running. Records are copied rather than referenced, so the
-tidy-up of the source can't break the fork, and every copied record keeps its `#N`.
+tidy-up of the source can't break the fork, and every copied record keeps its `#N`. The copy is
+streamed through a fixed buffer however large the session is, written to a temporary file, read
+back and checked (length and checksum), synced, and only then put in place: an interrupted fork
+leaves no session behind for `--resume` or recovery to pick up.
 
 At the prompt, `/fork [#N]` forks the current session the same way. Under [Herdr](herdr.md) the
 copy opens in a new pane split off this one; elsewhere `/fork` prints the `nano-coder --resume`
