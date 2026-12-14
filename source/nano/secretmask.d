@@ -557,10 +557,14 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         // `Bearer <token>`: an allowed token stays allowed behind its scheme.
         {
             import std.string : lastIndexOf;
+            import std.uni : toLower;
             const sp = bare.lastIndexOf(' ');
-            if (sp >= 0 && o.allow.canFind(bare[sp + 1 .. $])) return null;
+            if (sp >= 0 && ["bearer", "basic", "token", "digest", "bot"].canFind(bare[0 .. sp].strip.toLower)
+                    && o.allow.canFind(bare[sp + 1 .. $])) return null;
         }
-        if (shellLike && bare.canFind("(")) return null;
+        // A call (`$(cmd)`), only unquoted: a quoted value is a literal.
+        const explicitlyQuoted = sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
+        if (shellLike && !explicitlyQuoted && bare.canFind("(")) return null;
         m.redactions ~= Redaction("key_name", kind);
         // Keep the quotes, so JSON and shell syntax stay valid.
         auto q = value.length >= 2 && (value[0] == '"' || value[0] == '\'') && value[$ - 1] == value[0];
@@ -585,7 +589,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // A YAML flow mapping entry (`{password: x}`, `{a: 1, token: "y"}`) or
     // a TOML inline table's (`db = { password = "x" }`).
     if (hasCI(text, "{"))
-    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("[^"\n]*"|'[^'\n]*'|[^,{}\r\n]*[^,{}\s])`),
+    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^,{}\r\n]*[^,{}\s])`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
@@ -597,7 +601,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             ? keep(c, slug(c[2]), c[3], c[1], c[4], false, envAssignment(c[1], c[2])) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
-    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
+    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "", false, cliFlag(c[1], c[2]) || envAssignment(c[1], c[2])) : null);
     return text;
@@ -810,7 +814,6 @@ bool ordinaryValue(string v, bool quoted = false) pure
     if (!quoted)
         foreach (p; ["{", "[", "|", ">", "!", "&", "*", "(", "<"])
             if (v.startsWith(p)) return true;
-    if (v.startsWith("$") && v.length > 1 && (isAlpha(v[1]) || v[1] == '_')) return true;
     // Numbers and versions (`^4.0.0`, `1.2.3-beta`).
     {
         auto s = v;
@@ -1139,6 +1142,21 @@ unittest // round-8 review fixes for #463: grep paths with spaces, TOML inline t
     assert(!mk("export DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
     assert(!mk("mysql --password=!Sup3rS3cret99 db").text.canFind("Sup3r"));
     assert(!mk("--password=!Sup3rS3cret99").text.canFind("Sup3r"));
+}
+
+unittest
+{
+    // Round-10 review: allow-list suffix only behind an auth scheme; quoted
+    // shell values with `(`; escaped quotes; `$`-prefixed literals.
+    MaskOptions o;
+    o.allow = ["public"];
+    assert(!maskSecrets("password: correct horse public", o).text.canFind("horse"));
+    MaskOptions d;
+    assert(!maskSecrets("DB_PASSWORD='R8mQ(9kPx!'", d).text.canFind("R8mQ"));
+    assert(!maskSecrets(`db = { password = "prefix123\"suffix456" }`, d).text.canFind("suffix456"));
+    assert(!maskSecrets(`{password: "prefix123\"suffix456"}`, d).text.canFind("suffix456"));
+    assert(!maskSecrets(`mysql --password="prefix123\"suffix456"`, d).text.canFind("suffix456"));
+    assert(!maskSecrets(`{"password":"$StrongPass99!"}`, d).text.canFind("StrongPass"));
     unchanged("DB_PASSWORD=${DB_PASSWORD}");
     unchanged("API_TOKEN=$API_TOKEN");
     unchanged("    password = self.settings.password");
