@@ -906,33 +906,39 @@ private string capture(const string[] cmd, out string output)
 }
 
 /// `capture`, throwing when the process can't be started or waited on.
+/// Output goes to a temp file rather than a pipe, so a child that writes
+/// more than a pipe buffer can't block and be mistaken for a timeout.
 private string captureOrThrow(const string[] cmd, out string output)
 {
-    import std.process : pipeProcess, tryWait, wait, Redirect;
+    import std.process : spawnProcess, tryWait, wait, thisProcessID, Config;
+    import std.stdio : File;
+    import std.file : tempDir, readText, remove, exists;
+    import std.path : buildPath;
     import std.format : format;
+    import core.atomic : atomicOp;
     import nano.safeio : killProcess;
+    static shared uint seq;
+    auto path = buildPath(tempDir, format("nano-herdr-%s-%s.out", thisProcessID, atomicOp!"+="(seq, 1)));
+    scope (exit) if (path.exists) remove(path);
+    auto outFile = File(path, "w");
+    auto pid = spawnProcess(cmd, File("/dev/null", "r"), outFile, outFile);
+    outFile.close();
+    auto deadline = monoNow + timeout;
+    for (;;)
     {
-        auto p = pipeProcess(cmd, Redirect.stdout | Redirect.stderrToStdout | Redirect.stdin);
-        p.stdin.close();
-        auto deadline = monoNow + timeout;
-        for (;;)
+        auto w = tryWait(pid);
+        if (w.terminated)
         {
-            auto w = tryWait(p.pid);
-            if (w.terminated)
-            {
-                import std.array : join;
-                import std.typecons : Yes;
-                output = p.stdout.byLineCopy(Yes.keepTerminator).join;
-                return w.status == 0 ? null : format("exit %s: %s", w.status, output);
-            }
-            if (monoNow >= deadline)
-            {
-                killProcess(p.pid);
-                wait(p.pid);
-                return format("no answer in %s", timeout);
-            }
-            sleepFor(10.msecs);
+            output = readText(path);
+            return w.status == 0 ? null : format("exit %s: %s", w.status, output);
         }
+        if (monoNow >= deadline)
+        {
+            killProcess(pid);
+            wait(pid);
+            return format("no answer in %s", timeout);
+        }
+        sleepFor(10.msecs);
     }
 }
 
@@ -948,4 +954,6 @@ unittest // a fork opens in a pane split to the right of this one, running its r
     assert(capture(["/nonexistent/herdr-bin"], output).length, "a missing binary is an error, not an exception");
     assert(capture(["sh", "-c", "echo hi; exit 3"], output).canFind("exit 3") && output == "hi\n");
     assert(capture(["sh", "-c", "echo ok"], output) is null && output == "ok\n");
+    // More than a pipe buffer of output doesn't block the child into a timeout.
+    assert(capture(["sh", "-c", "head -c 200000 /dev/zero"], output) is null && output.length == 200_000);
 }

@@ -5367,6 +5367,9 @@ unittest // a fork whose attachment can't be copied fails whole: no log, no part
     assert(readText(buildPath(dir, "f-ok.attachments", "ok.png")) == "1");
     std.file.write(buildPath(dir, "src.attachments", "a.png"), "2");
     setAttributes(buildPath(dir, "src.attachments", "a.png"), 0);
+    // Root reads a mode-0 file anyway; the failure can't be forced there.
+    import std.exception : collectException;
+    if (collectException(readText(buildPath(dir, "src.attachments", "a.png"))) is null) return;
     assertThrown(forkSession(buildPath(dir, "src.jsonl"), dir, 0, "f-bad"));
     assert(!buildPath(dir, "f-bad.jsonl").exists && !buildPath(dir, "f-bad.attachments").exists);
 }
