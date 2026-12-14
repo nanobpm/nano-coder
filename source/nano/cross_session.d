@@ -111,9 +111,30 @@ private bool isLive(string path) @safe
     return tryLockFile(path) == LockResult.contended;
 }
 
+/// Whether session `i` matches the already-lowercased filter `f`: its id,
+/// title (whole or shortened), handle or working directory contains `f`,
+/// ignoring case (issue #457: the handle was compared case-sensitively).
+bool sessionMatches(const ref SessionInfo i, string f) pure
+{
+    return i.id.toLower.canFind(f) || i.title.toLower.canFind(f)
+        || (i.title.length && shortTitle(i.title).toLower.canFind(f))
+        || (i.name.length && i.name.toLower.canFind(f))
+        || (i.cwd.length && i.cwd.toLower.canFind(f));
+}
+
+unittest
+{
+    SessionInfo i;
+    i.id = "sess-1";
+    i.name = "Steward";
+    assert(sessionMatches(i, "steward".toLower), "lowercase filter finds a mixed-case handle");
+    assert(sessionMatches(i, "STEWARD".toLower), "uppercase filter finds a mixed-case handle");
+    assert(!sessionMatches(i, "nope"));
+}
+
 /// Every session in `dir` with at least one prompt, newest first, with the
-/// live flag probed. `filter` keeps sessions whose id, title or working
-/// directory contains it (case-insensitive). The current session is included
+/// live flag probed. `filter` keeps sessions whose id, title, handle or
+/// working directory contains it (case-insensitive). The current session is included
 /// (marked live) so an id prefix can be checked against it too.
 ///
 /// Discovery is permission-aware (issue #271): a session another workspace's
@@ -136,12 +157,6 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
         if (!locksRead) { locks = readLockIndex(); locksRead = true; }
         probeProcess(i, locks);
     }
-    bool matches(const ref SessionInfo i, string f)
-    {
-        return i.id.toLower.canFind(f) || i.title.toLower.canFind(f)
-            || (i.title.length && shortTitle(i.title).toLower.canFind(f)) || (i.name.length && i.name.canFind(f))
-            || (i.cwd.length && i.cwd.toLower.canFind(f));
-    }
     // Deny before the index opens or reports a log (issue #271): the header's
     // cwd decides whether the policy judges the log a foreign read.
     bool deniedPath(string path)
@@ -162,7 +177,7 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
             probe(i);
         }
         if (!i.cwd.length) i.cwd = logHeaderCwd(s.path);
-        if (filter.length && !matches(i, filter.toLower)) continue;
+        if (filter.length && !sessionMatches(i, filter.toLower)) continue;
         out_ ~= i;
     }
     // A just-opened session listening for messages has no prompts yet, so
@@ -172,7 +187,7 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
     {
         i.name = handles.get(i.id, null);
         probe(i);
-        if (filter.length && !matches(i, filter.toLower)) continue;
+        if (filter.length && !sessionMatches(i, filter.toLower)) continue;
         out_ ~= i;
     }
     return out_;
@@ -527,9 +542,9 @@ SessionInfo resolve(string needle, SessionInfo[] sessions, scope const(SessionIn
     // it, then the newest (`sessions` is newest first).
     {
         Option!SessionInfo stopped;
-        immutable lowered = needle.toLower; // handles are always lowercase
+        immutable lowered = needle.toLower;
         foreach (i; sessions)
-            if (i.name.length && i.name == lowered)
+            if (i.name.length && i.name.toLower == lowered)
             {
                 if (i.live) return i;
                 if (stopped.isNone) stopped = some(i);
@@ -809,4 +824,29 @@ unittest
     // sessions_list shows the handle.
     auto named = mk("sess-9", "t", "nano-engine", true);
     assert(lineOf(named).canFind("[name: nano-engine]"), lineOf(named));
+}
+
+/// Issue #457: a stored mixed-case handle resolves from a query in any case,
+/// for both a running holder and a stopped one. Titles share nothing with the
+/// handle, so only the handle match can resolve these.
+unittest
+{
+    SessionInfo mk(string id, string title, string name, bool live)
+    {
+        SessionInfo i;
+        i.id = id;
+        i.title = title;
+        i.name = name;
+        i.live = live;
+        return i;
+    }
+    auto sessions = [
+        mk("sess-b", "older run", "PerfRun", false),
+        mk("sess-a", "matrix", "PerfRun", true),
+    ];
+    foreach (q; ["perfrun", "PERFRUN", "PerfRun"])
+        assert(resolve(q, sessions).id == "sess-a", "live holder resolves for " ~ q);
+    sessions[1].live = false;
+    foreach (q; ["perfrun", "PERFRUN", "PerfRun"])
+        assert(resolve(q, sessions).id == "sess-b", "stopped holder resolves for " ~ q);
 }
