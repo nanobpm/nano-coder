@@ -605,6 +605,11 @@ struct Config
     string[] secretsMaskKeys;
     /// `[secrets] allow`: values never masked.
     string[] secretsAllow;
+    /// `[secrets] files`: more credential files whose secret values are
+    /// masked wherever they appear (issue #467).
+    string[] secretsFiles;
+    /// `[secrets] fragments`: also mask each half of a long known value.
+    bool secretsFragments;
     /// `[web]`: the web_search backend and web_fetch's limits (issue #386).
     imported!"nano.tools.web".WebConfig web;
     string memoryDir;
@@ -638,6 +643,7 @@ struct Config
         o.enabled = secretsMask;
         o.extraKeys = secretsMaskKeys.dup;
         o.allow = secretsAllow.dup;
+        o.fragments = secretsFragments;
         o.known = envSecrets(env, secretsMaskKeys);
         foreach (name, p; providers)
         {
@@ -748,6 +754,8 @@ struct Config
             if (auto x = "mask" in *v) c.secretsMask = x.boolean;
             if (auto x = "mask_keys" in *v) c.secretsMaskKeys = strs(*x);
             if (auto x = "allow" in *v) c.secretsAllow = strs(*x);
+            if (auto x = "files" in *v) c.secretsFiles = strs(*x);
+            if (auto x = "fragments" in *v) c.secretsFragments = x.boolean;
         }
         if (auto v = "web" in doc) c.web = imported!"nano.tools.web".WebConfig.fromJSON(*v);
         if (auto v = "memory" in doc) c.memory = parseMemoryMode(v.str);
@@ -1098,10 +1106,12 @@ unittest // [secrets]: mask on by default; mask_keys and allow (issue #463)
     import std.file : write, tempDir, remove;
     assert(Config.init.secretsMask);
     auto path = buildPath(tempDir, "nano-coder-config-secrets-test.toml");
-    write(path, "[secrets]\nmask = false\nmask_keys = [\"webhook_sig\"]\nallow = [\"demo-token-123\"]\n");
+    write(path, "[secrets]\nmask = false\nmask_keys = [\"webhook_sig\"]\nallow = [\"demo-token-123\"]\n"
+        ~ "files = [\"~/creds.json\"]\nfragments = true\n");
     scope (exit) remove(path);
     auto c = Config.load(path);
     assert(!c.secretsMask && c.secretsMaskKeys == ["webhook_sig"] && c.secretsAllow == ["demo-token-123"]);
+    assert(c.secretsFiles == ["~/creds.json"] && c.secretsFragments);
     auto o = c.maskOptions(["WEBHOOK_SIG": "a1b2c3d4e5f6", "HOME": "/home/me"]);
     assert(!o.enabled && o.known.length == 1 && o.known[0].name == "WEBHOOK_SIG");
 }

@@ -1651,6 +1651,7 @@ class Agent
         {
             import nano.secretmask : maskSecrets;
             auto m = maskSecrets(extra, secretMask);
+            secretMask.learn(m.learned);
             foreach (r; m.redactions) redactions ~= r.tag;
             return m.text;
         }
@@ -1665,7 +1666,11 @@ class Agent
                 // Spill markers are read from the unmasked result: a PEM
                 // block spanning the head/tail cut swallows the marker.
                 const unmasked = result;
+                refreshSecretSeeds();
                 auto masked = maskSecrets(result, secretMask);
+                // A value masked by its key name or shape is masked later
+                // when printed bare (issue #467).
+                secretMask.learn(masked.learned);
                 masked.redactions = pre ~ masked.redactions;
                 if (masked.redactions.length)
                 {
@@ -1677,7 +1682,8 @@ class Agent
                 // not left on disk for a later read (issue #463).
                 {
                     import nano.tools : maskSpillFiles;
-                    maskSpillFiles(unmasked, secretMask);
+                    // Secrets found only in the cut middle are learned too.
+                    secretMask.learn(maskSpillFiles(unmasked, secretMask));
                 }
             }
             {
@@ -3755,10 +3761,13 @@ class Agent
                         : client.providerName ~ "/" ~ client.modelName, subagentLimits);
                     auto limits = picked.limits, model = picked.model;
                     auto seq = ++subSeq;
+                    // A following watch builds its paths on refresh: hand over the current ones.
+                    refreshSecretSeeds();
                     immutable spec = SubSpec(seq, call.id, a.task, model,
                         systemPrompt(cwd, wallNow.toISOExtString[0 .. 10]), defs, limits,
                         log.match!(l => l.path.stripExtension, () => string.init), format("sub-%s", seq), cwd,
-                        remindersEnabled, reminderKinds, secretMask.frozen);
+                        remindersEnabled, reminderKinds, secretMask.frozen,
+                        secretSeeds.paths.idup, secretSeeds.extraKeys.idup);
                     if (a.background && !backgroundSubagents)
                         throw new ToolError("agent: background sub-agents are not available here (nothing serves "
                             ~ "them between prompts); run it without background");
@@ -3901,6 +3910,9 @@ class Agent
                     {
                         bool dispatched;
                         JSONValue effectiveArgs;
+                        // The child masks the reply with its own mask;
+                        // refresh the parent's too, for its log (issue #467).
+                        refreshSecretSeeds();
                         rep.text = runTool(call, "tool_use", rep.isError, dispatched, effectiveArgs);
                         // Tell the child which path it actually read (after
                         // any hook rewrite); only a dispatched, successful
@@ -3986,7 +3998,7 @@ class Agent
         auto res = subSlots[i].result;
         if (res.logPath.length) subLogs[call.id] = res.logPath;
         // Secrets the child masked with its own mask (issue #463).
-        notePreRedactions(res.redactions);
+        notePreRedactions(res.redactions, res.learned);
         return res.toolText;
     }
 
@@ -4035,6 +4047,8 @@ class Agent
                 // parent log unseen otherwise (issue #463).
                 import nano.secretmask : maskSecrets, redactionNote;
                 auto masked = maskSecrets(s.result.toolText, secretMask);
+                secretMask.learn(s.result.learned);
+                secretMask.learn(masked.learned);
                 masked.redactions = s.result.redactions.dup ~ masked.redactions;
                 const text = masked.redactions.length
                     ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
@@ -4085,6 +4099,7 @@ class Agent
                 ids ~= s.id;
                 text ~= (text.length ? "\n\n" : "") ~ resultText(s);
                 childRedactions ~= s.result.redactions;
+                secretMask.learn(s.result.learned);
             }
         pruneSubagents();
         if (!ids.length) return null;
@@ -4094,6 +4109,7 @@ class Agent
         // report from here: mask it once, before either sees it (issue #463).
         import nano.secretmask : maskSecrets, redactionNote;
         auto masked = maskSecrets(text, secretMask);
+        secretMask.learn(masked.learned);
         // Secrets each child masked with its own mask count too.
         masked.redactions = childRedactions ~ masked.redactions;
         return masked.redactions.length ? masked.text ~ redactionNote(masked.redactions) : text;
@@ -4241,7 +4257,7 @@ class Agent
         }
         subSlots[i].delivered = true;
         foreach (l; log) l.subagent(id, "cancelled", reason);
-        notePreRedactions(subSlots[i].result.redactions);
+        notePreRedactions(subSlots[i].result.redactions, subSlots[i].result.learned);
         auto text = resultText(subSlots[i]);
         pruneSubagents(); // cancelled slots count against the kept few too
         return text;
@@ -4283,7 +4299,7 @@ class Agent
             else
             {
                 subSlots[i].delivered = true;
-                notePreRedactions(subSlots[i].result.redactions);
+                notePreRedactions(subSlots[i].result.redactions, subSlots[i].result.learned);
                 part = resultText(subSlots[i]);
             }
             o ~= (o.length ? "\n\n" : "") ~ part;
@@ -4548,6 +4564,9 @@ class Agent
         // before the conversation and log are replaced, for every loader
         // (`/resume`, ACP `session/load`).
         leaveSessionSubagents();
+        // Values learned in the session being left don't spend the loaded
+        // one's budget (issue #467); seeded values stay.
+        secretMask.forgetLearned();
         // Setting requests queued for the session being left (model, thinking,
         // sub-agents) must not apply to the loaded one on its next turn.
         control.takeModelRequest();
@@ -4727,6 +4746,8 @@ class Agent
     {
         // Sub-agents belong to the session being left (issue #266).
         leaveSessionSubagents();
+        // A new session gets its own learned-value budget (issue #467).
+        secretMask.forgetLearned();
         // Setting requests queued for the session being left must not apply
         // to the new one on its first turn (issue #297).
         control.takeModelRequest();
@@ -4948,13 +4969,29 @@ class Agent
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
 
+    /// The credential files whose secret values are masked (issue #467);
+    /// re-read by `refreshSecretSeeds` when one changes.
+    imported!"nano.secretseed".SeedWatch secretSeeds;
+
+    /// Re-read the changed credential files in `secretSeeds` and replace
+    /// their values in `secretMask` (only stats them when none changed).
+    void refreshSecretSeeds()
+    {
+        import nano.secretseed : seedPrefix;
+        if (!secretMask.enabled || !secretSeeds.active) return;
+        if (secretSeeds.refresh()) secretMask.replaceKnown(seedPrefix, secretSeeds.values);
+    }
+
     /// Record secrets a tool masked itself before cutting its output
     /// (web_fetch masks the whole page before paging it, issue #463), so the
     /// result's redaction note, record and stats still count them: the
     /// later scan of the cut result finds only markers. Attributed to the
     /// call running on this thread; ignored outside a call.
-    void notePreRedactions(const imported!"nano.secretmask".Redaction[] rs)
+    void notePreRedactions(const imported!"nano.secretmask".Redaction[] rs, const string[] learned = null)
     {
+        // Values masked by key name or shape before finishCall are
+        // remembered too, so a later bare copy is masked (issue #467).
+        secretMask.learn(learned);
         if (!preRedactCall.length || !rs.length) return;
         preRedactions[preRedactCall] ~= rs;
     }

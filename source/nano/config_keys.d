@@ -111,6 +111,8 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("secrets.mask", "boolean", "true", "Mask likely secrets (by key name, known value and token shape) in tool output before the model and the session log see it"),
     ConfigKey("secrets.mask_keys", "array", "[]", "More key names whose values are masked (case-insensitive)"),
     ConfigKey("secrets.allow", "array", "[]", "Values never masked (known-safe values that look like secrets)"),
+    ConfigKey("secrets.files", "array", "[]", "More credential files (JSON, YAML, TOML, INI, .env, netrc) whose secret values are masked wherever they appear"),
+    ConfigKey("secrets.fragments", "boolean", "false", "Also mask each half of a known value of 24 or more characters (a value split across a cut)"),
     ConfigKey("sandbox.mode", "string", "", "off | workspace | read-only (or `--sandbox`); unset: workspace headless, off interactive"),
     ConfigKey("sandbox.writable", "array", "[]", "Extra writable paths"),
     ConfigKey("sandbox.network", "boolean", "true", "false blocks outbound connections"),

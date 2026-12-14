@@ -4608,10 +4608,25 @@ int runMain(string[] args)
             StoredCredentials sc;
             if (loadCredentials(sc)) agent.secretMask.addKnown("provider:github-copilot", sc.oauthToken);
         }
+        // Secret values in the credential files, read here (outside the
+        // sandbox) and re-read when one changes (issue #467).
+        {
+            import nano.paths : homeDir;
+            import nano.sandbox : listDir;
+            import nano.secretseed : SeedWatch, seedPaths;
+            // The paths follow the working directory: ACP `session/new` and
+            // `session/load` adopt the session's workspace with `chdir`.
+            agent.secretSeeds = SeedWatch.following((string ws) => seedPaths(homeDir(), ws, cfg.sandbox.denyRead, cfg.secretsFiles,
+                (string d) => listDir(d)), cfg.secretsMaskKeys.dup);
+            agent.refreshSecretSeeds();
+        }
         webMask = (string s) @safe {
             import nano.secretmask : maskSecrets;
+            // web_fetch pages the masked text: a credential changed since
+            // the last refresh must be known before the cut (issue #467).
+            agent.refreshSecretSeeds();
             auto m = maskSecrets(s, agent.secretMask);
-            agent.notePreRedactions(m.redactions);
+            agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
     }
