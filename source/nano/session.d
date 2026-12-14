@@ -3324,7 +3324,15 @@ private void syncDirOf(string path) @trusted
 /// or the new file whole at `dest` (never a truncated one), and a failure
 /// before the link leaves the original intact. The caller deletes the
 /// replaced original (when there is one) only after this returns.
-private void publishOver(string tmp, string dest) @trusted
+private void publishOver(string tmp, string dest) @safe
+{
+    bool linked;
+    publishOver(tmp, dest, linked);
+}
+
+/// `publishOver`, reporting through `linked` whether `dest` became visible
+/// even when a later step (the directory sync) throws.
+private void publishOver(string tmp, string dest, out bool linked) @trusted
 {
     import core.sys.posix.fcntl : O_RDONLY;
     import core.sys.posix.unistd : link, unlink;
@@ -3335,6 +3343,7 @@ private void publishOver(string tmp, string dest) @trusted
     scope (exit) closeFd(fd);
     if (fsyncFd(fd) != 0) throw new Exception("cannot sync " ~ tmp);
     if (link(tmp.toStringz, dest.toStringz) != 0) throw new Exception("cannot publish " ~ dest);
+    linked = true;
     syncDirOf(dest);
     unlink(tmp.toStringz);
 }
@@ -5490,7 +5499,9 @@ string forkSession(string sourcePath, string dir, ulong at = 0, string newId = n
     bool published;
     scope (exit) if (!published && attachments.exists) collectException(rmdirRecurse(attachments)); // cleanup is best effort; the original error propagates
     copyAttachmentsChecked(buildPath(sourcePath.dirName, sourceId ~ ".attachments"), attachments);
-    publishOver(tmp, dest);
+    // Once linked the log is resumable, so its attachments stay even if the
+    // directory sync after the link throws.
+    publishOver(tmp, dest, published);
     published = true;
     return id;
 }

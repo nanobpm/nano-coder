@@ -313,6 +313,10 @@ Options parseArgs(string[] args)
                 || o.decide !is null || o.stats !is null)
             fail("--fork starts a session: it can't be combined with --list-sessions, --trajectory, --login, "
                 ~ "--list-models, --memory-migrate, --decide or --stats");
+        // ACP starts its own sessions and never loads the copy; --no-session
+        // opts out of writing any session file, which a fork is.
+        if (o.acp) fail("--fork can't be combined with --acp");
+        if (o.noSession) fail("--fork writes a new session: it can't be combined with --no-session");
     }
     if (o.json && o.markdown) fail("--json and --markdown are mutually exclusive");
     if (o.markdown && o.trajectory is null) fail("--markdown requires --trajectory <id>");
@@ -390,6 +394,7 @@ unittest
     assert(ok("--fork", "s1", "--name", "alt") && ok("--fork", "last", "-p", "go"));
     assert(!ok("--at", "3") && !ok("--fork", "s1", "--at", "x") && !ok("--fork", "s1", "--at", "0"));
     assert(!ok("--fork", "s1", "--resume", "s2") && !ok("--fork", "s1", "--list-sessions"));
+    assert(!ok("--fork", "s1", "--acp") && !ok("--fork", "s1", "--no-session"));
     assert(!ok("--name", "Perf") && !ok("--name", "sess-1") && !ok("--name"));
     assert(!ok("--list-sessions", "--name", "perf"));
     // `--decide`: only `--model` and `--config` combine with it.
@@ -4126,6 +4131,8 @@ int runMain(string[] args)
     if (o.trajectory !is null) return printTrajectory(sessionDir, o.trajectory, o.json, o.markdown);
     if (o.listSessions) return printSessions(sessionDir, o.all, o.json);
     if (o.stats !is null) return printReminderStats(sessionDir, o.json);
+    if (o.fork !is null && o.noSession)
+        die("--fork writes a new session, but persist_sessions = false saves none");
     if (o.fork !is null)
     {
         // A fork is a new session resumed from its copied log (issue #460).
@@ -6406,12 +6413,17 @@ int runMain(string[] args)
                 {
                     // A copy of this session to try something else in (issue #460).
                     import std.exception : collectException;
-                    auto from = agent.log.match!(l => l.path, () => string.init);
-                    if (!from.length) { writeln("Sessions aren't saved (--no-session), so there is nothing to fork"); continue; }
+                    if (agent.log.isNone) { writeln("Sessions aren't saved (--no-session), so there is nothing to fork"); continue; }
                     auto at = parseForkAt(arg);
                     if (at.isNone) { writeln("Usage: /fork [#N]"); continue; }
                     string forked;
-                    if (auto e = collectException(forked = forkSession(from, sessionDir, at.unwrap("checked above"))))
+                    // Revalidate first: if the path was replaced since the last
+                    // write, the held log recovers to a path holding its records.
+                    if (auto e = collectException({
+                            string from;
+                            agent.log.ifSome((SessionLog l) { l.revalidate(); from = l.path; });
+                            forked = forkSession(from, sessionDir, at.unwrap("checked above"));
+                        }()))
                     {
                         writeln("Can't fork: ", e.msg);
                         continue;

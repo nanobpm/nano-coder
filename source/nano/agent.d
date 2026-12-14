@@ -6160,7 +6160,9 @@ auto replayContinuation(const ref PendingInput snapshot, const Message[] tail) p
         {
             case Role.user:
                 if (m.continuation) r.count++;
-                else if (!m.timer) r.answer = null;
+                // A timer or a hook note (the fork note, issue #460) is not
+                // a new request: it keeps the prefix.
+                else if (!m.timer && !m.hookContext) r.answer = null;
                 break;
             case Role.assistant:
                 if (!m.toolCalls.length && isLengthStop(m.stopReason)) r.answer ~= m.content;
@@ -6170,6 +6172,18 @@ auto replayContinuation(const ref PendingInput snapshot, const Message[] tail) p
             case Role.system: break;
         }
     return r;
+}
+
+unittest // a fork note mid-turn keeps the recovered answer prefix (issue #460)
+{
+    auto note = Message.user("fork note");
+    note.hookContext = true;
+    auto cut = Message.assistant("half");
+    cut.stopReason = "length";
+    PendingInput p;
+    auto r = replayContinuation(p, [cut, note, continuationReminder(0), cut]);
+    assert(r.answer == "halfhalf" && r.count == 1);
+    assert(replayContinuation(p, [cut, Message.user("new"), cut]).answer == "half");
 }
 
 string truncatedContinuationNote(long completionTokens) pure

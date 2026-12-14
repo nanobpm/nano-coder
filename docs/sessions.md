@@ -101,7 +101,8 @@ nano-coder --fork last --at 42       # a copy of this directory's latest session
 starts a **new** session whose log is a copy of the source's records, up to its latest committed
 record or, with `--at N` (or `--at '#N'`), up to log line `#N` (the IDs `/trajectory`,
 `history_read` and compaction summaries show). It then runs that copy as `--resume` would, so the
-other startup flags (`-m`, `-p`, `--name`, ...) work as usual. The source may be live: it is only
+other startup flags (`-m`, `-p`, `--name`, ...) work as usual. It can't be combined with `--acp`,
+`--no-session` or `persist_sessions = false`. The source may be live: it is only
 read, never locked, and its owner keeps running. Records are copied rather than referenced, so the
 tidy-up of the source can't break the fork, and every copied record keeps its `#N`. The copy is
 streamed through a fixed buffer however large the session is, written to a temporary file, read
