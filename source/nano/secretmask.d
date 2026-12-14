@@ -332,6 +332,68 @@ private string blockScalarKey(string line, const string[] extra, out size_t inde
     return slug(c[2]);
 }
 
+/// Follows the YAML block scalars (`key: |`, `key: >-`) of a raw file read
+/// line by line, whatever the key. A tool that shows only part of a file (a
+/// page, a grep hit) feeds every line before it so it can show the open
+/// block's header as context: the masker sees one value's lines only after
+/// its key line, so a page or a hit that starts inside a `password: |` block
+/// would otherwise reach the model unmasked.
+struct BlockTracker
+{
+    private string header_; // the open block's key line (a copy), else null
+    private size_t headerNo_; // its 1-based line number
+    private size_t indent_; // its logical indent
+    private size_t lineNo_;
+
+    /// Feed the next raw line (without its terminator). Returns whether it
+    /// is a content line of an open block (not the header itself).
+    bool feed(const(char)[] line)
+    {
+        ++lineNo_;
+        if (header_.length)
+        {
+            auto body_ = stripTrailingWs(line);
+            if (!body_.length) return true;
+            size_t i;
+            while (i < body_.length && (body_[i] == ' ' || body_[i] == '	')) ++i;
+            if (i > indent_) return true;
+            header_ = null;
+        }
+        size_t ind;
+        if (isBlockHeader(line, ind))
+        {
+            header_ = line.idup;
+            headerNo_ = lineNo_;
+            indent_ = ind;
+        }
+        return false;
+    }
+
+    /// The open block's key line, or null when no block is open.
+    string header() const pure nothrow @nogc { return header_; }
+    /// The open block's key line number (1-based); meaningful only when `header` is set.
+    size_t headerNo() const pure nothrow @nogc { return headerNo_; }
+}
+
+private const(char)[] stripTrailingWs(const(char)[] s) pure nothrow @nogc
+{
+    while (s.length && (s[$ - 1] == ' ' || s[$ - 1] == '\t' || s[$ - 1] == '\r')) s = s[0 .. $ - 1];
+    return s;
+}
+
+/// Whether raw `line` opens a YAML block scalar under any key, with the
+/// key's logical indent (a sequence entry's `- ` counts) in `indent`.
+private bool isBlockHeader(const(char)[] line, out size_t indent)
+{
+    import std.string : indexOf;
+    // A cheap check before the regex: every header has `|` or `>`.
+    if (line.indexOf('|') < 0 && line.indexOf('>') < 0) return false;
+    auto c = matchFirst(stripTrailingWs(line), re(`^([ \t]*(?:-[ \t]+)?)["']?[A-Za-z_][A-Za-z0-9_.-]*["']?[ \t]*:[ \t]*[|>][1-9]?[+-]?[1-9]?(?:[ \t]+#.*)?$`));
+    if (c.empty) return false;
+    indent = c[1].length;
+    return true;
+}
+
 /// `line` inside a secret block scalar whose key line is indented
 /// `indent`: masked when indented deeper, itself when blank, or null when
 /// it ends the block. Every content line is masked, short ones too: each

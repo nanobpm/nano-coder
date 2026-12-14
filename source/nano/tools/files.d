@@ -162,10 +162,27 @@ string readFileDigest(JSONValue args, scope void delegate(string path, ubyte[32]
     ubyte[4] utf8Carry;
     size_t utf8CarryLen;
 
+    // The lines before the page feed `blocks`, so a page starting inside a
+    // YAML block scalar shows its key line first and the secret masker can
+    // tell the page's lines are that key's value.
+    import nano.secretmask : BlockTracker;
+    BlockTracker blocks;
     auto emitLine = (bool terminated) {
-        if (lineCount >= firstLine && lineCount < lastLine)
+        if (lineCount < firstLine)
         {
             auto l = curLine.data;
+            if (terminated && l.length && l[$ - 1] == '\r') l = l[0 .. $ - 1];
+            blocks.feed(l);
+        }
+        else if (lineCount < lastLine)
+        {
+            auto l = curLine.data;
+            auto probe = blocks; // whether the page's first line is still inside the block
+            if (lineCount == firstLine && blocks.header.length && probe.feed(l))
+            {
+                import std.format : formattedWrite;
+                formattedWrite(out_, "%6d\t%s\n", blocks.headerNo, blocks.header);
+            }
             // Only a `\r` right before `\n` is a line ending; a literal
             // trailing `\r` on an unterminated final line is content.
             if (terminated && !curTruncated && l.length && l[$ - 1] == '\r') l = l[0 .. $ - 1];
@@ -181,7 +198,7 @@ string readFileDigest(JSONValue args, scope void delegate(string path, ubyte[32]
     };
 
     auto pushLinePart = (const(char)[] part) {
-        if (lineCount < firstLine || lineCount >= lastLine || curTruncated || !part.length) return;
+        if (lineCount >= lastLine || curTruncated || !part.length) return;
         // Keep up to `maxLineChars + 1` bytes so a trailing `\r` right at
         // `maxLineChars` is stripped cleanly before deciding truncation.
         immutable cap = maxLineChars + 1;
@@ -2977,4 +2994,20 @@ unittest
         assert(got == "     1\t" ~ "z".replicate(maxLineChars) ~ " [line truncated]\n", got[0 .. min(got.length, 200)]);
         assert(allocated < 4 * 1024 * 1024, format("expected < 4 MiB allocated, got %s bytes", allocated));
     }
+}
+
+unittest // a page that starts inside a YAML block scalar shows its key line, so the value is masked
+{
+    import nano.secretmask : maskSecrets, MaskOptions;
+    MaskOptions o;
+    auto st = new ReadState;
+    auto p = tmpFile("block.yaml", "db:\n  password: |-\n    q8Zr2LmNpXwV7tY1\n    second-line-xyz\n  host: db.local\n");
+    auto page = readFile(j("path", p, "offset", 4, "limit", 2), st);
+    assert(page.indexOf("     2\t  password: |-\n     4\t    second-line-xyz\n") == 0, page);
+    auto m = maskSecrets(page, o).text;
+    assert(m.indexOf("second-line-xyz") < 0 && m.indexOf("host: db.local") >= 0, m);
+    // A page after the block closed gets no header.
+    assert(readFile(j("path", p, "offset", 5), st).indexOf("password") < 0);
+    // A page starting at the header itself is unchanged.
+    assert(readFile(j("path", p, "offset", 2, "limit", 1), st).indexOf("     2\t") == 0);
 }
