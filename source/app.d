@@ -139,7 +139,7 @@ immutable Flag[] flags = [
     Flag("--json", [], "", "With `--list-sessions`, `--trajectory` or `--stats`: print JSON"),
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
-    Flag("--stats", [], "reminders", "Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it (`nano-coder stats reminders` does the same)"),
+    Flag("--stats", [], "reminders", "Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output (`nano-coder stats reminders` does the same)"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
     Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON"),
     Flag("--memory-migrate", [], "", "Tag, merge and supersede saved memories with the model's help, asking before each change"),
@@ -4444,6 +4444,10 @@ int runMain(string[] args)
     agent.outcomeTool = cfg.outcomeTool;
     agent.remindersEnabled = cfg.reminders;
     agent.reminderKinds = cfg.reminderKinds;
+    {
+        import std.process : environment;
+        agent.secretMask = cfg.maskOptions(environment.toAA);
+    }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
     HookManager loadHooks(string dir)

@@ -475,6 +475,9 @@ struct SubSpec
     bool remindersEnabled = true;
     /// ditto
     imported!"nano.reminders".ReminderSwitches reminderKinds;
+    /// The parent's secret masking (`[secrets]`, issue #463), so a child's
+    /// log and results are masked too.
+    immutable(imported!"nano.secretmask".MaskOptions) secretMask;
 }
 
 /// Thrown out of the child's loop when it must stop now (limit or abort).
@@ -927,6 +930,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.verifyBeforeComplete = false;
         agent.remindersEnabled = spec.remindersEnabled;
         agent.reminderKinds = spec.reminderKinds;
+        agent.secretMask = spec.secretMask.mutableCopy;
         agent.maxIterations = spec.limits.turns + 2;
         if (spec.logDir.length)
         {

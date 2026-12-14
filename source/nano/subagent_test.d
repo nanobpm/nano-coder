@@ -428,7 +428,7 @@ unittest
     mkdirRecurse(dir);
     scope (exit) if (dir.exists) rmdirRecurse(dir);
     auto secret = buildPath(dir, ".env");
-    write(secret, "TOKEN=hunter2\n");
+    write(secret, "GREETING=hunter2\n"); // not secret-named, so the mask (issue #463) leaves it
     Policy p;
     p.deny ~= parseRule("Read(**/.env)");
     auto r = childReadReport(secret, p);
@@ -462,7 +462,7 @@ unittest
     auto ok = buildPath(dir, "ok.txt");
     auto secret = buildPath(dir, ".env");
     write(ok, "hi\n");
-    write(secret, "TOKEN=hunter2\n");
+    write(secret, "GREETING=hunter2\n"); // not secret-named, so the mask (issue #463) leaves it
     Policy p;
     p.deny ~= parseRule("Read(**/.env)");
     final class ReadThree : SubClientFactory

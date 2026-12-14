@@ -123,7 +123,9 @@ follow-up rate says whether the model obeyed, not whether the task went better; 
 kinds worth an A/B run. A reminder counts against the call it was attached to in its own turn
 (tool-call ids that repeat across turns are not mixed up). A log that can't be read is left out
 and counted (`unreadable`); a directory that can't be listed or a broken symlink is skipped and
-counted (`skipped`), so one bad path never stops the report.
+counted (`skipped`), so one bad path never stops the report. The report ends with the secrets
+masked in tool output, by detector and by tool (see
+[Secrets](permissions-sandbox.md#secrets)).
 
 ## Outcomes
 

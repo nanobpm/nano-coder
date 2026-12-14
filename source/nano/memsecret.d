@@ -18,12 +18,15 @@ import std.conv : to;
 /// them each time made a save cost milliseconds (issue #253).
 private Regex!char[string] compiled;
 
-private Regex!char re(string pattern)
+/// `pattern` compiled once per thread; a leading `(?i)`, `(?m)` or `(?im)`
+/// sets the case-insensitive and multi-line flags.
+Regex!char re(string pattern)
 {
     if (auto r = pattern in compiled) return *r;
     const key = pattern;
     auto flags = "";
-    if (pattern.startsWith("(?i)")) { pattern = pattern[4 .. $]; flags = "i"; }
+    foreach (f; ["(?im)", "(?i)", "(?m)"])
+        if (pattern.startsWith(f)) { flags = f[2 .. $ - 1]; pattern = pattern[f.length .. $]; break; }
     return compiled[key] = regex(pattern, flags);
 }
 
@@ -34,24 +37,37 @@ private string trimQuotes(string s, string set) pure
     return s;
 }
 
+/// A token shape: a regex for a credential with a recognisable prefix or
+/// structure, a human label and a short slug. Shared by the memory guard and
+/// the tool-output mask (`nano.secretmask`, issue #463).
+struct SecretShape
+{
+    string pattern; /// the regex; its whole match is the secret
+    string label; /// what it is, for a refusal message
+    string slug; /// a short kind name, for `[redacted:<slug>]`
+}
+
+/// The token shapes both guards recognise.
+static immutable SecretShape[] secretShapes = [
+    SecretShape(`\b(gh[pousr])_[A-Za-z0-9]{20,}`, "GitHub token", "github_token"),
+    SecretShape(`\bgithub_pat_[A-Za-z0-9_]{20,}`, "GitHub PAT", "github_token"),
+    SecretShape(`\bglpat-[A-Za-z0-9_-]{20,}`, "GitLab access token", "gitlab_token"),
+    SecretShape(`\bAKIA[0-9A-Z]{16}\b`, "AWS access key id", "aws_key"),
+    SecretShape(`\bxox[baprs]-[A-Za-z0-9-]{10,}`, "Slack token", "slack_token"),
+    SecretShape(`\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}`, "Stripe key", "stripe_key"),
+    SecretShape(`\bsk-[A-Za-z0-9]+-[A-Za-z0-9_-]{20,}`, "API secret key", "api_key"),
+    SecretShape(`\bsk-[A-Za-z0-9]{20,}`, "API secret key", "api_key"),
+    SecretShape(`\bAIza[0-9A-Za-z_\-]{35}\b`, "Google API key", "google_key"),
+    SecretShape(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`, "JWT", "jwt"),
+];
+
 /// Why `text` looks like it contains a secret, or null.
 string looksLikeSecret(string text)
 {
     if (text.canFind("PRIVATE KEY-----") || text.canFind("BEGIN OPENSSH PRIVATE KEY")) return "private key block";
-    static immutable string[2][] patterns = [
-        [`\b(gh[pousr])_[A-Za-z0-9]{20,}`, "GitHub token"],
-        [`\bgithub_pat_[A-Za-z0-9_]{20,}`, "GitHub PAT"],
-        [`\bglpat-[A-Za-z0-9_-]{20,}`, "GitLab access token"],
-        [`\bAKIA[0-9A-Z]{16}\b`, "AWS access key id"],
-        [`\bxox[baprs]-[A-Za-z0-9-]{10,}`, "Slack token"],
-        [`\bsk-[A-Za-z0-9]{20,}`, "API secret key"],
-        [`\bsk-[A-Za-z0-9]+-[A-Za-z0-9-]{20,}`, "API secret key"],
-        [`\bAIza[0-9A-Za-z_\-]{35}\b`, "Google API key"],
-        [`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`, "JWT"],
-        [`[A-Za-z][A-Za-z0-9+.-]*://[^\s/:]*:[^\s/@]+@`, "credential in URL authority"],
-    ];
-    foreach (p; patterns)
-        if (!matchFirst(text, re(p[0])).empty) return p[1];
+    foreach (p; secretShapes)
+        if (!matchFirst(text, re(p.pattern)).empty) return p.label;
+    if (!matchFirst(text, re(`[A-Za-z][A-Za-z0-9+.-]*://[^\s/:]*:[^\s/@]+@`)).empty) return "credential in URL authority";
     foreach (c; matchAll(text, re(`(?i)\bauthorization\s*:\s*(?:bearer|basic)\s+(\S+)`)))
         if (!isPlaceholder(c[1])) return "authorization header value";
     enum labels = `(?:secret|password|passwd|token|credential|api[_ -]?key|access[_ -]?key|private[_ -]?key|client[_ -]?secret)`;
@@ -126,8 +142,12 @@ bool evidenceStatesLabelValue(string text, string evidence)
     return looksLikeSecret(text ~ " is " ~ evidence) !is null;
 }
 
-private bool isPlaceholder(string value) pure
+/// Whether `value` is a placeholder (`<token>`, `$VAR`, `changeme`, `xxxx`)
+/// rather than a real secret.
+bool isPlaceholder(string value) pure
 {
+    // A value nano.secretmask already masked.
+    if (value.canFind("[redacted")) return true;
     if (value.length >= 2 && value[0] == '<' && value[$ - 1] == '>')
     {
         auto inner = value[1 .. $ - 1];

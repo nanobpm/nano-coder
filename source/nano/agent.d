@@ -1620,6 +1620,7 @@ class Agent
         auto effectiveArgs = c.effectiveArgs;
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
+        string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
         if (c.ran)
         {
             {
@@ -1637,6 +1638,17 @@ class Agent
                     && result.length > toolOutputLimit)
                     result = format("%s failed; its error message (%s bytes) was too long to show.",
                         call.name, result.length);
+            }
+            // Secrets the tool printed are masked before the model, the
+            // session log and every later copy see them (issue #463).
+            {
+                import nano.secretmask : maskSecrets, redactionNote;
+                auto masked = maskSecrets(result, secretMask);
+                if (masked.redactions.length)
+                {
+                    result = masked.text ~ redactionNote(masked.redactions);
+                    foreach (r; masked.redactions) redactions ~= r.tag;
+                }
             }
             // A successful edit marks the tree unchecked; a bash call
             // that started (even one exiting non-zero) is the check.
@@ -1689,6 +1701,7 @@ class Agent
         auto msg = Message.toolResult(call.id, call.name, result, isError);
         msg.reminders = tags;
         msg.remindersTagged = true;
+        msg.redactions = redactions;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result
@@ -2900,6 +2913,14 @@ class Agent
         string[] context;
         string refused;
         if (!admit(call, stopReason, refused, effectiveArgs, context)) return refused;
+        // What the agent writes to stores that outlive the turn (plans, peer
+        // messages, memories) is masked as tool output is (issue #463).
+        if (secretMask.enabled && (isPlanTool(call.name) || call.name == peers.sendTool || call.name == "memory_save"))
+        {
+            import nano.secretmask : maskJson, Redaction;
+            Redaction[] unused; // counted only in tool results
+            effectiveArgs = maskJson(effectiveArgs, secretMask, unused);
+        }
         auto args = effectiveArgs;
         // apply_patch: each touched path also passes the hooks as a direct
         // edit of it would (the policy already checked every path).
@@ -3681,7 +3702,7 @@ class Agent
                     immutable spec = SubSpec(seq, call.id, a.task, model,
                         systemPrompt(cwd, wallNow.toISOExtString[0 .. 10]), defs, limits,
                         log.match!(l => l.path.stripExtension, () => string.init), format("sub-%s", seq), cwd,
-                        remindersEnabled, reminderKinds);
+                        remindersEnabled, reminderKinds, secretMask.frozen);
                     if (a.background && !backgroundSubagents)
                         throw new ToolError("agent: background sub-agents are not available here (nothing serves "
                             ~ "them between prompts); run it without background");
@@ -4815,6 +4836,8 @@ class Agent
     private bool editsSinceCheck, verifyReminderFired;
     /// System reminders and the loop detector (config `reminders`).
     bool remindersEnabled = true;
+    /// What to mask in tool output (`[secrets]`, issue #463).
+    imported!"nano.secretmask".MaskOptions secretMask;
     /// Which reminder kinds may be injected (config `reminders` as a table,
     /// issue #449): all by default.
     ReminderSwitches reminderKinds;

@@ -240,3 +240,52 @@ alone is not enough: ssh also reads `~/.ssh/known_hosts` and `~/.ssh/config`, wh
 denied, so host-key verification fails unless you also point ssh at a known_hosts file
 outside `~/.ssh` (e.g. `GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/path/known_hosts'`). The harness
 process itself can still read those files.
+
+## Secrets
+
+Anything a tool prints is sent to the model provider and written to the session log, which
+lives for months, can be read by other sessions and is copied by a fork. So nano-coder masks
+likely secrets in every tool result (bash, read_file, grep, web_fetch, sub-agent reports and
+every other tool), interactive and over ACP, before the model, the screen and the session log
+see it. Each masked value becomes `[redacted:<kind>]`. The same masking applies to what the
+agent writes to stores that outlive the turn: plan items, memories and `session_send`
+messages. It does not depend on the sandbox, and it works on remote output (`ssh host cat
+config.json`) too.
+
+Three detectors find secrets:
+
+| Detector | Masks | Example |
+|---|---|---|
+| `key_name` | the value of a key that names a secret, whatever the value looks like: `token`, `secret`, `password`/`passwd`/`pwd`, `api_key`/`apiKey`, `auth`/`authorization`, `credential(s)`, `private_key`, `client_secret`, `access_key`, `session_key`, and UPPER_CASE names ending in `_KEY`. In JSON (nested or minified), YAML, `.env`/INI/TOML/shell (`export X=…`, `X=… cmd`, `--password=…`), HTTP headers (`Authorization: Bearer …`, `Cookie:`) and URLs (`https://user:pass@host`) | `"token": "[redacted:token]"` |
+| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys in the config (`api_key`, `api_key_env`), and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
+| `token_shape` | credentials with a recognisable shape: GitHub (`ghp_…`, `github_pat_…`), GitLab, AWS key ids, Slack, Stripe, `sk-…` API keys, Google API keys, JWTs and PEM private-key blocks (the same patterns the memory guard refuses) | `[redacted:github_token]` |
+
+To keep false positives low, ordinary values are left alone: values shorter than 6 characters,
+`null`, booleans, numbers and versions (`^4.0.0`), placeholders (`<token>`, `changeme`,
+`xxxx`), references (`$VAR`, `${VAR}`, `${{ secrets.X }}`), structures, code expressions
+(`os.getenv("X")`, `self.token`), and keys that name something *about* a secret
+(`token_url`, `password_file`, `max_tokens`, `SSH_AUTH_SOCK`). Typical `package.json`,
+`Cargo.toml`, docker-compose, GitHub Actions and kubeconfig files read unchanged.
+
+When a result was masked, the model is told so it doesn't keep trying to read the values:
+
+```
+[nano-coder: 2 values redacted from this output as likely secrets (password, token). This is deliberate: don't try to read them another way. If one is not a secret, the user can list it in [secrets] allow.]
+```
+
+The session log records each masked value's detector and kind on the tool result
+(`"redactions": ["key_name/token"]`), never the value. `nano-coder stats reminders` ends
+with a `secrets` section counting masked values by detector and by tool (a bash call by the
+program it ran, e.g. `bash: ssh`); `--json` has them under `secrets`.
+
+Configure it under `[secrets]`:
+
+```toml
+[secrets]
+mask = true                       # default; false turns masking off
+mask_keys = ["webhook_sig"]       # more key names whose values are secrets
+allow = ["public-demo-token-1"]   # known-safe values never masked
+```
+
+Masking is a safety net, not a guarantee: a secret with no telling key name, shape or known
+value still gets through. Avoid printing secrets in the first place.

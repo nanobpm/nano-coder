@@ -1,0 +1,629 @@
+/// Secret masking for text that enters the conversation (issue #463).
+///
+/// Once a tool prints a secret, it is sent to the model provider and written
+/// to the session log, which lives for months and can be read by other
+/// sessions. `maskSecrets` replaces likely secrets with `[redacted:<kind>]`
+/// before that happens, with three detectors:
+///
+/// $(UL
+///   $(LI `known_value`: the exact values of secrets nano-coder knows (its
+///     provider keys, secret-named environment variables), and their base64
+///     and URL-encoded forms;)
+///   $(LI `token_shape`: credentials with a recognisable shape (`ghp_…`,
+///     `AKIA…`, JWTs, PEM private keys), shared with the memory guard;)
+///   $(LI `key_name`: the value of a key that names a secret (`"token": …`,
+///     `DB_PASSWORD=…`, `Authorization: Bearer …`, `https://user:pass@host`),
+///     whatever the value looks like.))
+///
+/// Short, empty, boolean, numeric, placeholder and reference values
+/// (`${VAR}`, `${{ secrets.X }}`) are left alone, so ordinary configs read
+/// unchanged.
+module nano.secretmask;
+
+@safe:
+
+import std.algorithm : all, any, canFind, endsWith, map, sort, startsWith, uniq;
+import std.array : Appender, array, split;
+import std.ascii : isAlpha, isAlphaNum, isDigit, isLower, isUpper;
+import std.json : JSONValue, JSONType;
+import std.regex : Captures, matchAll, Regex;
+import std.string : strip, toLower;
+import nano.memsecret : re, secretShapes, isPlaceholder;
+
+/// One masked value: the detector that found it and the kind of secret
+/// (never the value itself).
+struct Redaction
+{
+    string detector; /// `known_value`, `token_shape` or `key_name`
+    string kind; /// what was masked, e.g. `github_token` or the key's name
+
+    /// `detector/kind`, the form logged in a session record.
+    string tag() const pure nothrow { return detector ~ "/" ~ kind; }
+}
+
+/// Masked text and what was masked in it.
+struct Masked
+{
+    string text; /// the input with every secret replaced
+    Redaction[] redactions; /// one per replaced value, in detection order
+}
+
+/// What to mask, from `[secrets]` and the process.
+struct MaskOptions
+{
+    bool enabled = true; /// `[secrets] mask`
+    string[] extraKeys; /// `[secrets] mask_keys`: more key names whose values are secret
+    string[] allow; /// `[secrets] allow`: values never masked
+    KnownSecret[] known; /// exact values to mask wherever they appear
+
+    /// An immutable copy, for a sub-agent's spec.
+    immutable(MaskOptions) frozen() const pure
+    {
+        return immutable MaskOptions(enabled, extraKeys.idup, allow.idup, known.idup);
+    }
+
+    /// A mutable copy of an immutable one.
+    MaskOptions mutableCopy() immutable pure
+    {
+        return MaskOptions(enabled, extraKeys.dup, allow.dup, known.dup);
+    }
+}
+
+/// A secret value nano-coder holds, with the name it is reported under.
+struct KnownSecret
+{
+    string name; /// e.g. `GITHUB_TOKEN` or `provider:openai`
+    string value; /// the value; never logged
+}
+
+/// The shortest known value masked: shorter ones would match ordinary text.
+enum size_t minKnownLength = 8;
+
+/// Replace the secrets in `text`. Returns `text` itself (no copy) when there
+/// is nothing to mask.
+Masked maskSecrets(string text, const ref MaskOptions o)
+{
+    Masked m;
+    m.text = text;
+    if (!o.enabled || !text.length) return m;
+    maskKnown(m, o);
+    maskShapes(m, o);
+    maskKeyNames(m, o);
+    return m;
+}
+
+/// The note appended to a tool result in which `rs` were masked, telling
+/// the model why so it doesn't loop trying to read the values.
+string redactionNote(const Redaction[] rs) pure
+{
+    import std.format : format;
+    if (!rs.length) return null;
+    string[] kinds;
+    foreach (r; rs) kinds ~= r.kind;
+    kinds = kinds.sort.uniq.array;
+    import std.array : join;
+    return format("\n\n[nano-coder: %s value%s redacted from this output as likely secrets (%s). "
+        ~ "This is deliberate: don't try to read them another way. If one is not a secret, "
+        ~ "the user can list it in [secrets] allow.]", rs.length, rs.length == 1 ? "" : "s", kinds.join(", "));
+}
+
+/// The secrets nano-coder can see in `env`: variables whose name names a
+/// secret and whose value is long enough to mask safely.
+KnownSecret[] envSecrets(const string[string] env, const string[] extraKeys = null) pure
+{
+    KnownSecret[] r;
+    foreach (k, v; env)
+        if (v.length >= minKnownLength && namesSecret(k, extraKeys) && !ordinaryValue(v))
+            r ~= KnownSecret(k, v);
+    r.sort!((a, b) => a.name < b.name);
+    return r;
+}
+
+/// `v` with every string in it masked (the arguments of a call that writes
+/// to a store outliving the turn: a plan, a memory, a peer message).
+JSONValue maskJson(JSONValue v, const ref MaskOptions o, ref Redaction[] rs)
+{
+    if (!o.enabled) return v;
+    final switch (v.type)
+    {
+        case JSONType.string:
+            auto m = maskSecrets(v.str, o);
+            rs ~= m.redactions;
+            return m.redactions.length ? JSONValue(m.text) : v;
+        case JSONType.object:
+            JSONValue[string] r;
+            foreach (k, x; v.objectNoRef) r[k] = maskJson(x, o, rs);
+            return JSONValue(r);
+        case JSONType.array:
+            JSONValue[] r;
+            foreach (x; v.arrayNoRef) r ~= maskJson(x, o, rs);
+            return JSONValue(r);
+        case JSONType.null_, JSONType.integer, JSONType.uinteger, JSONType.float_, JSONType.true_, JSONType.false_:
+            return v;
+    }
+}
+
+// ---- detectors ----
+
+private string mark(string kind) pure nothrow { return "[redacted:" ~ kind ~ "]"; }
+
+/// Replace each match of `r` in `text` with `fn(match)`; a null return keeps
+/// the match as it is. Positions come from `pre`, so no pointer arithmetic.
+private string substitute(string text, Regex!char r, scope string delegate(Captures!string) @safe fn)
+{
+    Appender!string o;
+    size_t pos;
+    bool changed;
+    foreach (c; matchAll(text, r))
+    {
+        auto start = c.pre.length;
+        auto end = start + c.hit.length;
+        if (start < pos) continue;
+        auto rep = fn(c);
+        if (rep is null) continue;
+        o ~= text[pos .. start];
+        o ~= rep;
+        pos = end;
+        changed = true;
+    }
+    if (!changed) return text;
+    o ~= text[pos .. $];
+    return o.data;
+}
+
+private void maskKnown(ref Masked m, const ref MaskOptions o)
+{
+    import std.array : replace;
+    import std.base64 : Base64;
+    import std.string : representation;
+    import std.uri : encodeComponent;
+    foreach (ref k; o.known)
+    {
+        if (k.value.length < minKnownLength || o.allow.canFind(k.value)) continue;
+        string[] forms = [k.value];
+        forms ~= Base64.encode(k.value.representation).idup;
+        auto url = encodeComponent(k.value);
+        if (url != k.value) forms ~= url;
+        foreach (f; forms)
+        {
+            if (!m.text.canFind(f)) continue;
+            auto n = countOf(m.text, f);
+            m.text = m.text.replace(f, mark(k.name));
+            foreach (_; 0 .. n) m.redactions ~= Redaction("known_value", k.name);
+        }
+    }
+}
+
+private size_t countOf(string hay, string needle) pure
+{
+    import std.algorithm : count;
+    return hay.count(needle);
+}
+
+private void maskShapes(ref Masked m, const ref MaskOptions o)
+{
+    // A PEM private key block, whole; a truncated one to the end of the text.
+    foreach (p; [`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`,
+                 `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*`])
+        m.text = substitute(m.text, re(p), (Captures!string c) {
+            m.redactions ~= Redaction("token_shape", "private_key");
+            return mark("private_key");
+        });
+    foreach (ref s; secretShapes)
+    {
+        auto slug = s.slug;
+        m.text = substitute(m.text, re(s.pattern), (Captures!string c) {
+            if (o.allow.canFind(c.hit)) return null;
+            m.redactions ~= Redaction("token_shape", slug);
+            return mark(slug);
+        });
+    }
+}
+
+private void maskKeyNames(ref Masked m, const ref MaskOptions o)
+{
+    // Only lines that mention a secret-ish word go through the regexes: a
+    // build log of megabytes would otherwise cost a second per result.
+    import std.string : lineSplitter, KeepTerminator;
+    Appender!string all;
+    size_t pos, done; // bytes read so far; bytes already copied into `all`
+    bool changed;
+    foreach (line; m.text.lineSplitter!(KeepTerminator.yes))
+    {
+        const start = pos;
+        pos += line.length;
+        if (!mightHoldKeyedSecret(line, o.extraKeys)) continue;
+        auto masked = maskKeyNamesIn(line, m, o);
+        if (masked is line) continue;
+        all ~= m.text[done .. start];
+        all ~= masked;
+        done = pos;
+        changed = true;
+    }
+    if (changed)
+    {
+        all ~= m.text[done .. $];
+        m.text = all.data;
+    }
+}
+
+/// Whether `line` mentions a word a secret's key or header contains (a cheap,
+/// case-insensitive scan before the regexes).
+private bool mightHoldKeyedSecret(string line, const string[] extra) pure
+{
+    static immutable stems = ["tok", "secret", "pass", "pwd", "key", "auth", "cred", "cookie", "://"];
+    foreach (s; stems)
+        if (hasCI(line, s)) return true;
+    foreach (e; extra)
+        if (hasCI(line, e)) return true;
+    return false;
+}
+
+/// The key a `key: value` / `key = value` line starts with (after indent,
+/// `export `, a YAML `- ` or a `curl -v` `< `/`> `), or null: a cheap check
+/// before the line regex.
+private string leadingKey(string line) pure nothrow @nogc
+{
+    size_t i;
+    void ws() { while (i < line.length && (line[i] == ' ' || line[i] == '\t')) ++i; }
+    ws();
+    if (line.length >= i + 7 && line[i .. i + 7] == "export ") { i += 7; ws(); }
+    else if (i + 1 < line.length && (line[i] == '-' || line[i] == '<' || line[i] == '>') && line[i + 1] == ' ') { i += 2; ws(); }
+    if (i < line.length && (line[i] == '"' || line[i] == '\'')) ++i;
+    const start = i;
+    while (i < line.length && (isAlphaNum(line[i]) || line[i] == '_' || line[i] == '.' || line[i] == '-')) ++i;
+    return line[start .. i];
+}
+
+/// Whether `hay` contains `needle`, ASCII case-insensitively, without
+/// allocating.
+private bool hasCI(string hay, string needle) pure nothrow @nogc
+{
+    import std.ascii : toLower;
+    if (!needle.length) return true;
+    if (hay.length < needle.length) return false;
+    const first = toLower(needle[0]);
+    outer: foreach (i; 0 .. hay.length - needle.length + 1)
+    {
+        if (toLower(hay[i]) != first) continue;
+        foreach (j; 1 .. needle.length)
+            if (toLower(hay[i + j]) != toLower(needle[j])) continue outer;
+        return true;
+    }
+    return false;
+}
+
+private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o)
+{
+    // Masks group `v` of a (prefix, value, suffix) match when the value is
+    // not ordinary; `kind` names it.
+    string keep(Captures!string c, string kind, string value, string prefix, string suffix)
+    {
+        auto bare = unquote(value);
+        if (ordinaryValue(bare) || o.allow.canFind(bare)) return null;
+        m.redactions ~= Redaction("key_name", kind);
+        // Keep the quotes, so JSON and shell syntax stay valid.
+        auto q = value.length >= 2 && (value[0] == '"' || value[0] == '\'') && value[$ - 1] == value[0];
+        return prefix ~ (q ? value[0 .. 1] ~ mark(kind) ~ value[0 .. 1] : mark(kind)) ~ suffix;
+    }
+    // HTTP headers: the credential after the scheme; a cookie, whole.
+    if (hasCI(text, "authorization"))
+    text = substitute(text, re(`(?i)(\b(?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token|digest|bot)\s+)?)([^\s"',]+)`),
+        (Captures!string c) => keep(c, "authorization", c[2], c[1], ""));
+    if (hasCI(text, "cookie"))
+    text = substitute(text, re(`(?i)(\b(?:set-)?cookie\s*:\s*)([^\r\n"']+)`),
+        (Captures!string c) => keep(c, "cookie", c[2].strip, c[1], c[2][c[2].strip.length .. $]));
+    // A URL's password: scheme://user:PASS@host.
+    if (hasCI(text, "://"))
+    text = substitute(text, re(`([A-Za-z][A-Za-z0-9+.-]*://[^\s/:@"']*:)([^\s/@"']+)(@)`),
+        (Captures!string c) => keep(c, "url_password", c[2], c[1], c[3]));
+    // JSON: "key": "value", nested or minified.
+    if (hasCI(text, `":`) || hasCI(text, `" :`))
+    text = substitute(text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
+        (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
+    // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
+    // TOML, .env, headers, `curl -v` lines).
+    if (namesSecret(leadingKey(text), o.extraKeys))
+    text = substitute(text, re(`(?m)^([ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
+        (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
+            ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
+    // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
+    if (hasCI(text, "="))
+    text = substitute(text, re(`((?:^|[\s;&|(])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
+        (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
+            ? keep(c, slug(c[2]), c[3], c[1], "") : null);
+    return text;
+}
+
+// ---- key names ----
+
+/// Single words that name a secret.
+private static immutable secretWords = ["token", "tokens", "secret", "secrets", "password", "passwords", "passwd",
+    "pwd", "passphrase", "apikey", "auth", "authorization", "credential", "credentials", "privatekey",
+    "clientsecret", "accesskey", "sessionkey", "cookie"];
+/// Word pairs that name a secret.
+private static immutable secretPairs = ["api key", "private key", "client secret", "access key", "session key",
+    "secret key", "client key", "signing key", "encryption key", "master key"];
+/// A last word after which the key names something about a secret, not the
+/// secret itself (`token_url`, `password_file`, `SSH_AUTH_SOCK`).
+private static immutable aboutWords = ["url", "uri", "urls", "endpoint", "path", "file", "dir", "type", "method",
+    "mode", "name", "id", "ids", "expiry", "expires", "expiration", "ttl", "length", "count", "limit", "limits",
+    "header", "env", "var", "sock", "socket", "provider", "kind", "scope", "scopes", "enabled", "required",
+    "host", "port", "user", "username", "format", "version", "timeout", "policy", "source", "command", "cmd",
+    "helper", "store", "prefix", "location", "issuer", "audience", "algorithm", "alg", "hint", "label", "at",
+    "domain", "realm", "level", "strategy", "plugin", "schemes", "scheme", "flow", "server", "service", "used"];
+
+/// Whether a key named `key` holds a secret: one of its words names a secret
+/// (`apiKey`, `client_secret`, `x-auth-token`), or an UPPER_CASE name ends in
+/// `_KEY`; or it is in `extra` (`[secrets] mask_keys`, case-insensitive).
+bool namesSecret(string key, const string[] extra = null) pure
+{
+    if (!key.length || key.length > 80) return false;
+    if (!key.all!(c => c < 0x80 && (isAlphaNum(c) || c == '_' || c == '-' || c == '.'))) return false;
+    auto lower = key.toLower;
+    foreach (e; extra)
+        if (e.toLower == lower) return true;
+    auto words = keyWords(key);
+    if (!words.length) return false;
+    if (aboutWords.canFind(words[$ - 1]) && words.length > 1) return false;
+    // A dotted key (`spring.datasource.password`) is judged by its last part.
+    foreach (i, w; words)
+    {
+        if (secretWords.canFind(w)) return true;
+        if (i + 1 < words.length && secretPairs.canFind(w ~ " " ~ words[i + 1])) return true;
+    }
+    bool upper = key.all!(c => !isLower(c));
+    return upper && words.length > 1 && words[$ - 1] == "key";
+}
+
+/// `key` split into lower-case words at `_`, `-`, `.` and camelCase humps.
+private string[] keyWords(string key) pure
+{
+    string[] r;
+    string cur;
+    foreach (i, ch; key)
+    {
+        if (ch == '_' || ch == '-' || ch == '.')
+        {
+            if (cur.length) r ~= cur;
+            cur = null;
+            continue;
+        }
+        if (isUpper(ch) && i > 0 && isLower(key[i - 1]) && cur.length)
+        {
+            r ~= cur;
+            cur = null;
+        }
+        cur ~= std.ascii.toLower(ch);
+    }
+    if (cur.length) r ~= cur;
+    return r;
+}
+
+private static import std.ascii;
+
+/// The kind a key's value is reported under: its name, lower-cased.
+private string slug(string key) pure
+{
+    auto s = key.toLower;
+    return s.length > 40 ? s[0 .. 40] : s;
+}
+
+/// `PWD=/home/me` in `env` output is the working directory, not a password.
+private bool isPwdPath(string key, string value) pure
+{
+    auto k = key.toLower;
+    if (k != "pwd" && k != "oldpwd") return false;
+    auto v = unquote(value);
+    return v.startsWith("/") || v.startsWith("~") || (v.length > 2 && v[1] == ':');
+}
+
+private string unquote(string v) pure
+{
+    v = v.strip;
+    if (v.length && (v[$ - 1] == ',' || v[$ - 1] == ';')) v = v[0 .. $ - 1].strip;
+    if (v.length >= 2 && (v[0] == '"' || v[0] == '\'') && v[$ - 1] == v[0]) v = v[1 .. $ - 1];
+    return v;
+}
+
+/// Words that are never a secret value.
+private static immutable ordinaryWords = ["null", "none", "nil", "true", "false", "yes", "no", "on", "off",
+    "undefined", "required", "optional", "enabled", "disabled", "inherit", "default", "public", "private",
+    "write", "read", "bearer", "basic", "oauth", "oauth2", "token", "secret", "password", "string", "boolean",
+    "integer", "number", "object", "hidden", "masked", "redacted", "unknown", "empty", "auto", "manual",
+    "always", "never", "sha256", "sha512", "hs256", "rs256", "es256"];
+
+/// Whether `v` (unquoted) is not worth masking: short, a boolean, a number,
+/// a version, a placeholder, a reference to another value, a structure or an
+/// expression in code (`os.getenv("X")`, `self.token`).
+bool ordinaryValue(string v) pure
+{
+    import std.utf : count;
+    v = unquote(v);
+    if (v.count < 6) return true;
+    if (v.canFind("[redacted")) return true;
+    auto lower = v.toLower;
+    if (ordinaryWords.canFind(lower)) return true;
+    if (isPlaceholder(v)) return true;
+    foreach (p; ["${", "$(", "{{", "%(", "<%", "#{", "@{", "{", "[", "|", ">", "!", "&", "*", "(", "<"])
+        if (v.startsWith(p)) return true;
+    if (v.startsWith("$") && v.length > 1 && (isAlpha(v[1]) || v[1] == '_')) return true;
+    // Numbers and versions (`^4.0.0`, `1.2.3-beta`).
+    {
+        auto s = v;
+        while (s.length && "^~>=<v ".canFind(s[0])) s = s[1 .. $];
+        if (s.length && isDigit(s[0]) && s.all!(c => isDigit(c) || c == '.' || c == '-' || c == '+' || c == 'x' || c == '*')
+                && (s.canFind('.') || s.all!isDigit))
+            return true;
+        if (s.length && isDigit(s[0]) && s.canFind('.') && s.split('.').length >= 3
+                && s.split('.')[0].all!isDigit && s.split('.')[1].all!isDigit)
+            return true;
+    }
+    // Code: a call or a dotted identifier (`config.get("x")`, `self._token`,
+    // `process.env.TOKEN`, `req.headers['authorization']`).
+    if (v.canFind("(") && v.endsWith(")")) return true;
+    if (isDottedIdentifier(v)) return true;
+    // Prose: several words is a sentence, not a credential.
+    if (v.split.length >= 3) return true;
+    return false;
+}
+
+private bool isDottedIdentifier(string v) pure
+{
+    import std.algorithm : until;
+    auto parts = v.split('.');
+    if (parts.length < 2) return false;
+    foreach (p; parts)
+    {
+        auto head = p;
+        foreach (i, ch; p)
+            if (ch == '[') { head = p[0 .. i]; break; }
+        if (!head.length || !(isAlpha(head[0]) || head[0] == '_')) return false;
+        if (!head.all!(c => c < 0x80 && (isAlphaNum(c) || c == '_'))) return false;
+    }
+    return true;
+}
+
+// ---- tests ----
+
+version (unittest)
+{
+    private Masked mk(string s, string[] allow = null, KnownSecret[] known = null, string[] extra = null)
+    {
+        MaskOptions o;
+        o.allow = allow;
+        o.known = known;
+        o.extraKeys = extra;
+        return maskSecrets(s, o);
+    }
+    private void unchanged(string s)
+    {
+        auto m = mk(s);
+        assert(m.text == s && !m.redactions.length, "over-masked:\n" ~ m.text);
+    }
+}
+
+unittest // the issue's example: a JSON config read over ssh, values masked by key name
+{
+    auto m = mk(`{"name":"Workforce","github":{"token":"q8Zr2LmNpXwV7tY1"},"db":{"password":"hunter2!x","port":5432},"apiKey":"abcd1234efgh"}`);
+    assert(m.text == `{"name":"Workforce","github":{"token":"[redacted:token]"},"db":{"password":"[redacted:password]","port":5432},"apiKey":"[redacted:apikey]"}`, m.text);
+    assert(m.redactions.length == 3);
+    assert(m.redactions[0] == Redaction("key_name", "token"));
+}
+
+unittest // pretty JSON, YAML, .env, INI, shell
+{
+    auto j = mk("{\n  \"client_secret\": \"s3cr3t-Value-99\",\n  \"auth\": true\n}");
+    assert(j.text == "{\n  \"client_secret\": \"[redacted:client_secret]\",\n  \"auth\": true\n}", j.text);
+    auto y = mk("server:\n  token: abcDEF123456\n  url: https://x\n");
+    assert(y.text == "server:\n  token: [redacted:token]\n  url: https://x\n", y.text);
+    auto e = mk("GITHUB_TOKEN=q8Zr2LmNpXwV\nexport AWS_SECRET_ACCESS_KEY='wJalrXUtnFEMI/K7MDENG'\nHOME=/home/me\n");
+    assert(e.text == "GITHUB_TOKEN=[redacted:github_token]\nexport AWS_SECRET_ACCESS_KEY='[redacted:aws_secret_access_key]'\nHOME=/home/me\n", e.text);
+    auto i = mk("[db]\npassword = \"pa55word-long\" # prod\n");
+    assert(i.text == "[db]\npassword = \"[redacted:password]\" # prod\n", i.text);
+    auto c = mk("$ DEPLOY_TOKEN=abc123xyz789 ./deploy --password=Sup3rS3cret now");
+    assert(c.text == "$ DEPLOY_TOKEN=[redacted:deploy_token] ./deploy --password=[redacted:password] now", c.text);
+    auto k = mk("SIGNING_KEY=0f9e8d7c6b5a", null, null);
+    assert(k.text == "SIGNING_KEY=[redacted:signing_key]", k.text);
+}
+
+unittest // HTTP headers and URL credentials
+{
+    auto h = mk("> Authorization: Bearer abc.def-123456\n< Set-Cookie: sid=9f8e7d6c5b4a; Path=/\n");
+    assert(h.text == "> Authorization: Bearer [redacted:authorization]\n< Set-Cookie: [redacted:cookie]\n", h.text);
+    auto u = mk("remote: https://bot:pa55w0rdXY@github.com/o/r.git");
+    assert(u.text == "remote: https://bot:[redacted:url_password]@github.com/o/r.git", u.text);
+    unchanged("see https://user:<password>@host and Authorization: Bearer $TOKEN");
+}
+
+unittest // token shapes, PEM blocks
+{
+    auto m = mk("token ghp_" ~ "abcdefghijklmnopqrstuvwxyz0123 and AKIA" ~ "ABCDEFGHIJKLMNOP done");
+    assert(m.text == "token [redacted:github_token] and [redacted:aws_key] done", m.text);
+    auto p = mk("before\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\nafter");
+    assert(p.text == "before\n[redacted:private_key]\nafter", p.text);
+    auto t = mk("-----BEGIN RSA PRIVATE KEY-----\nMIIE (truncated");
+    assert(t.text == "[redacted:private_key]");
+}
+
+unittest // known values, and their base64 and URL-encoded forms
+{
+    import std.base64 : Base64;
+    import std.string : representation;
+    auto secret = "Zy9/k+Q2pL0x";
+    auto b64 = Base64.encode(secret.representation).idup;
+    auto m = mk("a " ~ secret ~ " b " ~ b64 ~ " c Zy9%2Fk%2BQ2pL0x", null, [KnownSecret("MY_SECRET", secret)]);
+    assert(m.text == "a [redacted:MY_SECRET] b [redacted:MY_SECRET] c [redacted:MY_SECRET]", m.text);
+    assert(m.redactions.length == 3 && m.redactions[0].detector == "known_value");
+    // Too short to mask safely.
+    assert(mk("abc", null, [KnownSecret("X", "abc")]).text == "abc");
+}
+
+unittest // allow list, extra keys, disabled
+{
+    assert(mk(`{"token":"public-demo-token-1"}`, ["public-demo-token-1"]).text == `{"token":"public-demo-token-1"}`);
+    assert(mk("webhook_sig: a1b2c3d4e5f6", null, null, ["webhook_sig"]).text == "webhook_sig: [redacted:webhook_sig]");
+    MaskOptions off;
+    off.enabled = false;
+    assert(maskSecrets(`{"token":"q8Zr2LmNpXwV7tY1"}`, off).text == `{"token":"q8Zr2LmNpXwV7tY1"}`);
+}
+
+unittest // ordinary values are left alone
+{
+    unchanged(`{"token": null, "password": "", "auth": true, "tokens": 4096, "secret": "${VAR}", "x": "[redacted:x]"}`);
+    unchanged("max_tokens: 4096\ntoken_url: https://example.com/oauth/token\npassword_file: /run/secrets/db\n");
+    unchanged("PWD=/home/me/src\nOLDPWD=/home/me\nSSH_AUTH_SOCK=/tmp/ssh-XXXX/agent.1\n");
+    unchanged("api_key = os.getenv(\"API_KEY\")\ntoken = self._token\npassword = request.form['password']\n");
+    unchanged("const token = await getToken();\nlet password = user.password;");
+    unchanged("the token is stored in the keychain under a long name");
+}
+
+unittest // common configs are not over-masked
+{
+    // package.json
+    unchanged(`{
+  "name": "app",
+  "version": "1.2.3",
+  "dependencies": {
+    "@octokit/auth-token": "^4.0.0",
+    "jsonwebtoken": "9.0.2",
+    "passport": "~0.7.0"
+  },
+  "scripts": { "build": "tsc" }
+}`);
+    // Cargo.toml
+    unchanged("[package]\nname = \"tokenizer\"\nversion = \"0.1.0\"\n\n[dependencies]\nsecrecy = \"0.8\"\njsonwebtoken = \"9\"\n");
+    // docker-compose
+    unchanged("services:\n  db:\n    image: postgres:16\n    environment:\n      POSTGRES_PASSWORD: example\n      - POSTGRES_PASSWORD=${PG_PASSWORD}\n      POSTGRES_USER: app\n");
+    // GitHub Actions
+    unchanged("permissions:\n  id-token: write\n  contents: read\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          token: ${{ secrets.GITHUB_TOKEN }}\n      - env:\n          GH_TOKEN: ${{ github.token }}\n          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}\n");
+    // kubeconfig (no credentials in it)
+    unchanged("apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    certificate-authority-data: LS0tLS1CRUdJTiBDRVJU\n    server: https://k8s.example:6443\n  name: prod\nusers:\n- name: me\n  user:\n    exec:\n      command: aws\n      args: [eks, get-token]\n");
+}
+
+unittest // a kubeconfig's user credentials are masked
+{
+    auto m = mk("users:\n- name: me\n  user:\n    token: eyJhbGciOiJSUzI1NiJ9abc\n    client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJ\n");
+    assert(m.text == "users:\n- name: me\n  user:\n    token: [redacted:token]\n    client-key-data: [redacted:client-key-data]\n", m.text);
+}
+
+unittest // maskJson masks every string, keeps the rest
+{
+    import std.json : parseJSON;
+    MaskOptions o;
+    Redaction[] rs;
+    auto v = maskJson(parseJSON(`{"items":["deploy with GITHUB_TOKEN=q8Zr2LmNpXwV", 3],"goal":"ship"}`), o, rs);
+    assert(v["items"][0].str == "deploy with GITHUB_TOKEN=[redacted:github_token]" && v["items"][1].integer == 3
+        && v["goal"].str == "ship" && rs.length == 1);
+}
+
+unittest // the note and the env scan
+{
+    assert(redactionNote(null) is null);
+    auto n = redactionNote([Redaction("key_name", "token"), Redaction("token_shape", "jwt")]);
+    assert(n.canFind("2 values redacted") && n.canFind("jwt, token"), n);
+    auto s = envSecrets(["GITHUB_TOKEN": "q8Zr2LmNpXwV", "HOME": "/home/me", "API_KEY": "short", "SSH_AUTH_SOCK": "/tmp/x/agent.12345"]);
+    assert(s == [KnownSecret("GITHUB_TOKEN", "q8Zr2LmNpXwV")]);
+    assert(namesSecret("apiKey") && namesSecret("X-Auth-Token") && namesSecret("SIGNING_KEY") && !namesSecret("sort_key")
+        && !namesSecret("primaryKey") && namesSecret("spring.datasource.password") && !namesSecret("@octokit/auth-token"));
+}

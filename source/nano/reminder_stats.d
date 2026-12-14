@@ -107,6 +107,9 @@ struct SessionTally
     // so an id from an earlier turn must never claim a later result.
     private size_t[string] callIndex;
     private size_t tagged;
+    // Masked secrets (issue #463): by detector, by kind and by tool (a bash
+    // call by its program).
+    private size_t[string] secretDetectors, secretKinds, secretTools;
 
     /// Add the next message of the session (in log order).
     void add(const ref Message m) pure
@@ -139,6 +142,16 @@ struct SessionTally
         // The call that carried this result, in the step just taken.
         auto idx = m.toolCallId in callIndex;
         const Step* last = idx && steps.length ? &steps[$ - 1] : null;
+        foreach (r; m.redactions)
+        {
+            import std.string : indexOf;
+            auto slash = r.indexOf('/');
+            ++secretDetectors[slash < 0 ? r : r[0 .. slash]];
+            ++secretKinds[slash < 0 ? "" : r[slash + 1 .. $]];
+            auto tool = m.toolName.length ? m.toolName : "?";
+            if (last !is null && last.commands[*idx] !is null) tool = "bash: " ~ programOf(last.commands[*idx]);
+            ++secretTools[tool];
+        }
         foreach (k; EnumMembers!ReminderKind)
         {
             auto n = occurrences(m, k);
@@ -157,6 +170,22 @@ struct SessionTally
                 hits ~= h;
         }
     }
+}
+
+/// The program a bash command runs: its first word after any `VAR=value`
+/// assignments, without its directory (`/usr/bin/env` -> `env`).
+private string programOf(string command) pure
+{
+    import std.array : split;
+    import std.string : indexOf, lastIndexOf;
+    foreach (w; command.split)
+    {
+        if (w.indexOf('=') > 0 && w[0] != '-') continue;
+        auto s = w.lastIndexOf('/');
+        auto p = s < 0 ? w : w[s + 1 .. $];
+        return p.length > 40 ? p[0 .. 40] : p;
+    }
+    return "?";
 }
 
 /// Whether `s` repeats the warned call by the loop detector's rules: the
@@ -202,6 +231,9 @@ struct ReminderStats
     string lastError; /// why the last of them could not be
     size_t skipped; /// directory entries skipped because they could not be listed or inspected
     string lastSkipped; /// why the last of them was skipped
+    /// Secrets masked in tool results (issue #463): by detector
+    /// (`key_name`, `known_value`, `token_shape`), by kind and by tool.
+    size_t[string] secretDetectors, secretKinds, secretTools;
 
     /// Add one session's messages (in log order).
     void addSession(const Message[] messages) pure
@@ -216,6 +248,9 @@ struct ReminderStats
     {
         ++sessions;
         tagged += t.tagged;
+        foreach (k, n; t.secretDetectors) secretDetectors[k] = secretDetectors.get(k, 0) + n;
+        foreach (k, n; t.secretKinds) secretKinds[k] = secretKinds.get(k, 0) + n;
+        foreach (k, n; t.secretTools) secretTools[k] = secretTools.get(k, 0) + n;
         const steps = t.steps;
         foreach (k; EnumMembers!ReminderKind)
         {
@@ -267,6 +302,7 @@ struct ReminderStats
                 s.measurable && s.followable ? percent(s.followed, s.followable) : "-",
                 s.measurable && s.baseWindows ? percent(s.baseHits, s.baseWindows) : "-");
         }
+        o ~= secretsText;
         if (unreadable) o ~= format("\n%s log(s) could not be read and are left out (last: %s)\n", unreadable, lastError);
         if (skipped) o ~= format("\n%s path(s) could not be listed or inspected and were skipped (last: %s)\n", skipped, lastSkipped);
         o ~= format("\nfollowed: the asked-for action within %s calls (plan_* for the plan kinds, memory_save, "
@@ -275,7 +311,29 @@ struct ReminderStats
         return o;
     }
 
-    /// The same as JSON: `{sessions, tagged, kinds: {name: {...}}}`.
+    /// The `secrets` section of the plain table: masked values by detector
+    /// and by tool, most first.
+    private string secretsText() pure const
+    {
+        import std.algorithm : sort;
+        size_t total;
+        foreach (n; secretDetectors) total += n;
+        string o = format("\nsecrets: %s value%s masked in tool output\n", total, total == 1 ? "" : "s");
+        if (!total) return o;
+        static string rows(string title, const size_t[string] m)
+        {
+            static struct Row { string name; size_t n; }
+            Row[] rs;
+            foreach (k, n; m) rs ~= Row(k, n);
+            rs.sort!((a, b) => a.n != b.n ? a.n > b.n : a.name < b.name);
+            string s = format("  %s:\n", title);
+            foreach (r; rs) s ~= format("    %-30s %8s\n", r.name, r.n);
+            return s;
+        }
+        return o ~ rows("by detector", secretDetectors) ~ rows("by tool", secretTools);
+    }
+
+    /// The same as JSON: `{sessions, tagged, kinds: {name: {...}}, secrets: {...}}`.
     JSONValue toJson() pure const
     {
         JSONValue k = JSONValue(string[string].init);
@@ -294,6 +352,17 @@ struct ReminderStats
         }
         JSONValue j = ["sessions": sessions, "tagged": tagged, "unreadable": unreadable, "skipped": skipped];
         j["kinds"] = k;
+        JSONValue counts(const size_t[string] m)
+        {
+            JSONValue o = JSONValue(string[string].init);
+            foreach (name, n; m) o[name] = n;
+            return o;
+        }
+        JSONValue sec = JSONValue(string[string].init);
+        sec["by_detector"] = counts(secretDetectors);
+        sec["by_kind"] = counts(secretKinds);
+        sec["by_tool"] = counts(secretTools);
+        j["secrets"] = sec;
         return j;
     }
 }
@@ -496,6 +565,25 @@ version (unittest)
         m.reminders = tags;
         return m;
     }
+}
+
+unittest // masked secrets are counted by detector, kind and tool; a bash call by its program (issue #463)
+{
+    import nano.llm : ToolCall;
+    import std.json : parseJSON;
+    auto bash = Message.assistant("", [ToolCall.fromRaw("1", "bash", `{"command":"FOO=1 /usr/bin/ssh host cat cfg.json"}`)]);
+    auto r1 = Message.toolResult("1", "bash", "x");
+    r1.redactions = ["key_name/token", "token_shape/github_token"];
+    auto r2 = Message.toolResult("2", "read_file", "y");
+    r2.redactions = ["key_name/password"];
+    ReminderStats st;
+    st.addSession([bash, r1, call("2", "read_file"), r2]);
+    assert(st.secretDetectors == ["key_name": size_t(2), "token_shape": 1]);
+    assert(st.secretTools == ["bash: ssh": size_t(2), "read_file": 1]);
+    assert(st.secretKinds["token"] == 1);
+    auto text = st.toText;
+    assert(text.canFind("secrets: 3 values masked") && text.canFind("bash: ssh"), text);
+    assert(st.toJson["secrets"]["by_detector"]["key_name"].uinteger == 2);
 }
 
 unittest // counts tagged and untagged reminders, bytes and follow-ups against a baseline
