@@ -147,7 +147,7 @@ bool evidenceStatesLabelValue(string text, string evidence)
 bool isPlaceholder(string value) pure
 {
     // A value nano.secretmask already masked.
-    if (value.canFind("[redacted")) return true;
+    if (imported!"nano.secretmask".isRedactionMark(value)) return true;
     if (value.length >= 2 && value[0] == '<' && value[$ - 1] == '>')
     {
         auto inner = value[1 .. $ - 1];

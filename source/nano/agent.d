@@ -1621,6 +1621,15 @@ class Agent
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
+        // Text appended to the result after the tool ran (scoped
+        // instructions, recalled memories) is masked too (issue #463).
+        string maskExtra(string extra)
+        {
+            import nano.secretmask : maskSecrets;
+            auto m = maskSecrets(extra, secretMask);
+            foreach (r; m.redactions) redactions ~= r.tag;
+            return m.text;
+        }
         if (c.ran)
         {
             // Secrets the tool printed are masked before the model, the
@@ -1666,14 +1675,14 @@ class Agent
                     {
                         import std.file : getcwd;
                         instructions.ifSome((ProjectInstructions pi) {
-                            if (auto nested = pi.nestedFor(p.str, getcwd())) result ~= nested;
+                            if (auto nested = pi.nestedFor(p.str, getcwd())) result ~= maskExtra(nested);
                         });
                     }
             foreach (p; patched)
             {
                 import std.file : getcwd;
                 instructions.ifSome((ProjectInstructions pi) {
-                    if (auto nested = pi.nestedFor(p, getcwd())) result ~= nested;
+                    if (auto nested = pi.nestedFor(p, getcwd())) result ~= maskExtra(nested);
                 });
             }
             // Memory recall (Rust #167): a note for each memory whose
@@ -1684,7 +1693,7 @@ class Agent
             if (dispatched && (reminderOn(ReminderKind.memoryRecall) || mem.isMemoryTool(call.name)))
                 foreach (note; recallMemories(call.name, withPaths(effectiveArgs, patched), !isError, result))
                 {
-                    result ~= "\n\n" ~ wrap(note);
+                    result ~= "\n\n" ~ wrap(maskExtra(note));
                     tagReminder(tags, ReminderKind.memoryRecall);
                 }
             if (hist.isHistoryTool(call.name)) historyHintPending = false;

@@ -56,6 +56,14 @@ struct MaskOptions
     string[] allow; /// `[secrets] allow`: values never masked
     KnownSecret[] known; /// exact values to mask wherever they appear
 
+    /// Register `value` (a provider key resolved at run time, e.g. by
+    /// `api_key_command`) as a known secret named `name`, once.
+    void addKnown(string name, string value) pure
+    {
+        if (value.length < minKnownLength || known.canFind!(k => k.value == value)) return;
+        known ~= KnownSecret(name, value);
+    }
+
     /// An immutable copy, for a sub-agent's spec.
     immutable(MaskOptions) frozen() const pure
     {
@@ -113,7 +121,7 @@ KnownSecret[] envSecrets(const string[string] env, const string[] extraKeys = nu
 {
     KnownSecret[] r;
     foreach (k, v; env)
-        if (v.length >= minKnownLength && namesSecret(k, extraKeys) && !ordinaryValue(v))
+        if (v.length >= minKnownLength && namesSecret(k, extraKeys) && !ordinaryValue(v) && !isPwdPath(k, v))
             r ~= KnownSecret(k, v);
     r.sort!((a, b) => a.name < b.name);
     return r;
@@ -266,6 +274,7 @@ private string leadingKey(string line) pure nothrow @nogc
 {
     size_t i;
     void ws() { while (i < line.length && (line[i] == ' ' || line[i] == '\t')) ++i; }
+    i = toolPrefix(line);
     ws();
     if (line.length >= i + 7 && line[i .. i + 7] == "export ") { i += 7; ws(); }
     else if (i + 1 < line.length && (line[i] == '-' || line[i] == '<' || line[i] == '>') && line[i + 1] == ' ') { i += 2; ws(); }
@@ -273,6 +282,34 @@ private string leadingKey(string line) pure nothrow @nogc
     const start = i;
     while (i < line.length && (isAlphaNum(line[i]) || line[i] == '_' || line[i] == '.' || line[i] == '-')) ++i;
     return line[start .. i];
+}
+
+/// The length of a tool's line decoration on `line`: read_file's
+/// `   12\t` or grep's `path:12:` (`path:12-` for context), else 0.
+private size_t toolPrefix(string line) pure nothrow @nogc
+{
+    size_t i;
+    while (i < line.length && line[i] == ' ') ++i;
+    auto d = i;
+    while (i < line.length && isDigit(line[i])) ++i;
+    if (i > d && i < line.length && line[i] == '\t') return i + 1;
+    i = 0;
+    while (i < line.length && line[i] != ':' && line[i] != ' ' && line[i] != '\t') ++i;
+    if (i == 0 || i >= line.length || line[i] != ':') return 0;
+    d = ++i;
+    while (i < line.length && isDigit(line[i])) ++i;
+    return i > d && i < line.length && (line[i] == ':' || line[i] == '-') ? i + 1 : 0;
+}
+
+/// Whether `v` is exactly one redaction marker (`[redacted:kind]`): a value
+/// already masked, as opposed to one that merely contains a masked part.
+bool isRedactionMark(string v) pure nothrow @nogc
+{
+    enum open = "[redacted:";
+    if (v.length <= open.length + 1 || v[0 .. open.length] != open || v[$ - 1] != ']') return false;
+    foreach (ch; v[open.length .. $ - 1])
+        if (ch == ']' || ch == '[') return false;
+    return true;
 }
 
 /// Whether `hay` contains `needle`, ASCII case-insensitively, without
@@ -318,13 +355,14 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     text = substitute(text, re(`([A-Za-z][A-Za-z0-9+.-]*://[^\s/:@"']*:)([^\s/@"']+)(@)`),
         (Captures!string c) => keep(c, "url_password", c[2], c[1], c[3]));
     // JSON: "key": "value", nested or minified.
-    if (hasCI(text, `":`) || hasCI(text, `" :`))
+    // The regex judges the separator: any whitespace before the colon.
+    if (hasCI(text, `"`) && hasCI(text, ":"))
     text = substitute(text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
     if (namesSecret(leadingKey(text), o.extraKeys))
-    text = substitute(text, re(`(?m)^([ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
+    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
@@ -441,7 +479,24 @@ bool ordinaryValue(string v) pure
     import std.utf : count;
     v = unquote(v);
     if (v.count < 6) return true;
-    if (v.canFind("[redacted")) return true;
+    if (isRedactionMark(v)) return true;
+    // A masked credential after its scheme (`Bearer [redacted:x]`): only
+    // ordinary words besides the marks. Anything else is still checked.
+    if (v.canFind("[redacted:"))
+    {
+        import std.string : indexOf;
+        string rest;
+        for (auto t = v; t.length;)
+        {
+            auto at = t.indexOf("[redacted:");
+            if (at < 0) { rest ~= t; break; }
+            rest ~= t[0 .. at] ~ " ";
+            auto close = t[at .. $].indexOf(']');
+            if (close < 0) { rest ~= t[at .. $]; break; }
+            t = t[at + close + 1 .. $];
+        }
+        if (rest.split.all!(w => ordinaryWords.canFind(w.toLower))) return true;
+    }
     auto lower = v.toLower;
     if (ordinaryWords.canFind(lower)) return true;
     if (isPlaceholder(v)) return true;
@@ -463,8 +518,7 @@ bool ordinaryValue(string v) pure
     // `process.env.TOKEN`, `req.headers['authorization']`).
     if (v.canFind("(") && v.endsWith(")")) return true;
     if (isDottedIdentifier(v)) return true;
-    // Prose: several words is a sentence, not a credential.
-    if (v.split.length >= 3) return true;
+    // No prose exemption: a passphrase or a cookie header has spaces too.
     return false;
 }
 
@@ -626,4 +680,32 @@ unittest // the note and the env scan
     assert(s == [KnownSecret("GITHUB_TOKEN", "q8Zr2LmNpXwV")]);
     assert(namesSecret("apiKey") && namesSecret("X-Auth-Token") && namesSecret("SIGNING_KEY") && !namesSecret("sort_key")
         && !namesSecret("primaryKey") && namesSecret("spring.datasource.password") && !namesSecret("@octokit/auth-token"));
+}
+
+unittest // review fixes for #463: separators, tool prefixes, compound values, prose, PWD
+{
+    MaskOptions o;
+    import std.algorithm.searching : canFind;
+    enum s = "q8Zr2LmNpXwV7tY1";
+    // Any whitespace before a JSON colon.
+    assert(!maskSecrets(`{"token"  : "` ~ s ~ `"}`, o).text.canFind(s));
+    assert(!maskSecrets("{\"token\"\t: \"" ~ s ~ "\"}", o).text.canFind(s));
+    // read_file and grep decorations.
+    auto r = maskSecrets("    12\ttoken: " ~ s ~ "\n", o).text;
+    assert(r == "    12\ttoken: [redacted:token]\n", r);
+    auto g = maskSecrets("conf/.env:3:TOKEN=" ~ s ~ "\nconf/.env:4-password: " ~ s ~ "\n", o).text;
+    assert(!g.canFind(s) && g.canFind("conf/.env:3:"), g);
+    // A compound value with a masked part is still checked.
+    assert(!maskSecrets("Cookie: access=[redacted:jwt]; sid=" ~ s, o).text.canFind(s));
+    assert(isRedactionMark("[redacted:jwt]") && !isRedactionMark("a=[redacted:jwt]; b=c"));
+    // Multiword passphrases and real cookie headers.
+    assert(!maskSecrets("password: correct horse battery staple", o).text.canFind("horse"));
+    assert(!maskSecrets("Set-Cookie: sid=" ~ s ~ "; Path=/; HttpOnly", o).text.canFind(s));
+    // PWD in the environment is a path, not a secret.
+    assert(!envSecrets(["PWD": "/home/me/project", "GITHUB_TOKEN": s]).canFind!(k => k.name == "PWD"));
+    // A command-resolved key registers once.
+    o.addKnown("provider:x", s);
+    o.addKnown("provider:x", s);
+    o.addKnown("provider:y", "short");
+    assert(o.known.length == 1 && maskSecrets("key is " ~ s, o).text == "key is [redacted:provider:x]");
 }

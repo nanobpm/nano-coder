@@ -280,8 +280,36 @@ string truncateOutput(string text, size_t limit, string label)
         if ((text[tailByte] & 0xC0) != 0x80) tailCount++;
     }
     auto spill = spillFile(text, label);
+    auto head = lineHead(text[0 .. headByte]), tail = lineTail(text[tailByte .. $]);
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
-            text[0 .. headByte], count - limit, contentDigest(text), spill, text[tailByte .. $]);
+            head, count - limit, contentDigest(text), spill, tail);
+}
+
+/// `head` cut back to its last line break when one lies in its second half,
+/// so a cut never splits a line (and a secret on it) into a fragment the
+/// secret masker can't recognise (issue #463).
+const(char)[] lineHead(return scope const(char)[] head) pure nothrow @nogc
+{
+    foreach_reverse (i; head.length / 2 .. head.length)
+        if (head[i] == '\n') return head[0 .. i + 1];
+    return head;
+}
+
+/// `tail` starting after its first line break when one lies in its first
+/// half; the counterpart of `lineHead`.
+const(char)[] lineTail(return scope const(char)[] tail) pure nothrow @nogc
+{
+    foreach (i; 0 .. tail.length / 2)
+        if (tail[i] == '\n') return tail[i + 1 .. $];
+    return tail;
+}
+
+unittest // a cut lands on line boundaries, never inside a line
+{
+    assert(lineHead("aaaaaaaa\nTOK") == "aaaaaaaa\n");
+    assert(lineHead("ab\ncdefghijkl") == "ab\ncdefghijkl"); // no break late enough: unchanged
+    assert(lineTail("KEN123\nzzzzzzzzzz") == "zzzzzzzzzz");
+    assert(lineTail("abcdefghij\nz") == "abcdefghij\nz");
 }
 
 /// Stream-truncate a file on disk (raw bytes, lossy UTF-8 decoded on the fly)
@@ -578,12 +606,12 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
     if (tailTarget > 0)
     {
         auto joined = tailPrev.data.length ? (tailPrev.data ~ tailCur.data) : tailCur.data;
-        tailStr = lastNChars(joined, tailTarget).idup;
+        tailStr = lineTail(lastNChars(joined, tailTarget)).idup;
     }
 
     auto digest = toHexString!(LetterCase.lower)(sha.finish()[0 .. 8]).idup;
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
-            headBuf.data, totalChars - limit, digest, spillPath, tailStr);
+            lineHead(headBuf.data), totalChars - limit, digest, spillPath, tailStr);
 }
 
 private bool validUtf8Seq(const(ubyte)[] seq) pure nothrow @nogc

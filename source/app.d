@@ -4119,11 +4119,13 @@ int runMain(string[] args)
         ? startupResumeModel(o.model, startupSavedModel, startupSavedFromHeader, cfg, startupModelFallbackNote)
         : (o.model.length ? o.model : cfg.model);
     ConfiguredWindow configuredWindow;
+    ResolvedProvider startupResolved; // its key joins the secret mask (issue #463)
     LLMClient client = () {
         try
         {
             auto rp = resolve(cfg, spec);
             configuredWindow = windowFor(cfg, rp.config);
+            startupResolved = rp;
             return makeClient(rp);
         }
         catch (Exception e)
@@ -4139,6 +4141,7 @@ int runMain(string[] args)
                 {
                     auto rp = resolve(cfg, spec);
                     configuredWindow = windowFor(cfg, rp.config);
+                    startupResolved = rp;
                     return makeClient(rp);
                 }
                 catch (Exception e2) die(e2.msg);
@@ -4447,6 +4450,9 @@ int runMain(string[] args)
     {
         import std.process : environment;
         agent.secretMask = cfg.maskOptions(environment.toAA);
+        // A key from `api_key_command` is in neither the config nor the
+        // environment; nano-coder holds it, so it is masked too.
+        agent.secretMask.addKnown("provider:" ~ startupResolved.name, startupResolved.apiKey);
     }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
@@ -4879,6 +4885,7 @@ int runMain(string[] args)
             auto c = makeClient(rp);
             w = windowFor(cfg, rp.config);
             lastResolved = rp;
+            agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
             return c;
         }
         if (queued)
