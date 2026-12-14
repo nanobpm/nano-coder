@@ -61,6 +61,9 @@ memory_recall = "entity"                # entity | anchor — how tool calls rec
 [terminal]
 program_status = true                   # report the session's state to the terminal (OSC 7501, see Terminal Status)
 
+[update]
+relaunch = true                         # /update relaunches into a newly installed version (see /update in Commands)
+
 [skills]                                # see Skills
 enabled = true
 dirs = [".agents/skills", ".github/skills", ".claude/skills"]   # relative to the git root
@@ -169,6 +172,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `memory_dir` | string |  | Where memories are kept (default: &lt;platform data dir&gt;/nano-coder/memory) |
 | `memory_expiry_days` | integer | `90` | Expire memories unused this long (0 = never) |
 | `memory_recall` | string | `"entity"` | entity \| anchor: how tool calls recall memories |
+| `update.relaunch` | boolean | `true` | After /update installs a newer version, relaunch into it, resuming the session |
 | `terminal.program_status` | boolean | `true` | Report the session's state to the terminal (OSC 7501) |
 | `skills.enabled` | boolean | `true` | Load skills |
 | `skills.dirs` | array | `[".agents/skills", ".github/skills", ".claude/skills"]` | Skill directories, relative to the git root |

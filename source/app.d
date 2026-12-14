@@ -1052,14 +1052,15 @@ unittest
 }
 
 /// `/update`: a fresh check, then the channel's installer attached to the
-/// terminal (frame and key mode handed back while it runs).
-void updateCommand(bool frameUi)
+/// terminal (frame and key mode handed back while it runs). Returns the
+/// newly installed version when it is newer than this process, else null.
+string updateCommand(bool frameUi)
 {
     import nano.update;
     if (!updateAllowed(isTerminal(0), frameUi || isTerminal(1), isCi()))
     {
         writeln("/update only runs in an interactive terminal outside CI; install the update with your package manager");
-        return;
+        return null;
     }
     auto channel = channelFor(launchExe());
     if (channel != Channel.other)
@@ -1068,18 +1069,20 @@ void updateCommand(bool frameUi)
         if (latest.length && !isNewer(latest, packageVersion))
         {
             writefln("nano-coder is up to date (%s)", latest);
-            return;
+            return null;
         }
     }
     string[] lines;
+    string installed;
     {
         stdOut.flush();
         if (gFrame) gFrame.suspend();
         leaveKeyMode();
         scope (exit) { enterKeyMode(0); if (gFrame) gFrame.resume(); }
-        lines = runInstaller(channel, launchExe(), packageVersion, (string p, string[] a, const string[string] e) @safe => spawnInstaller(p, a, e));
+        lines = runInstaller(channel, launchExe(), packageVersion, (string p, string[] a, const string[string] e) @safe => spawnInstaller(p, a, e), installed);
     }
     foreach (l; lines) writeln(l);
+    return installed;
 }
 
 /// The interactive line editor. Built here, not in `runMain`, so its
@@ -6019,8 +6022,18 @@ int runMain(string[] args)
                     continue;
                 }
                 case "/update":
-                    updateCommand(editor.isSome);
-                    continue;
+                {
+                    // A successful install relaunches into the new version
+                    // (issue #465) through the /relaunch path below.
+                    import nano.update : afterUpdate;
+                    bool optOut = arg.strip == "--no-relaunch" || !cfg.updateRelaunch;
+                    auto installed = updateCommand(editor.isSome);
+                    auto after = afterUpdate(packageVersion, installed,
+                        agent.log.match!(l => l.id.length > 0, () => false), optOut);
+                    if (after.message.length) writeln(after.message);
+                    if (!after.relaunch) continue;
+                    goto case "/relaunch";
+                }
                 case "/relaunch":
                 {
                     // At the idle prompt the queue is empty (queued messages
