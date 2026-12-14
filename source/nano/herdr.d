@@ -870,10 +870,15 @@ private string paneIdIn(const(char)[] text)
     return j.type == JSONType.string ? j.str : null;
 }
 
-/// The arguments that run `argv` in `pane`.
+/// The arguments that run `argv` in `pane`. Herdr joins them into shell
+/// input, so each argument is shell-quoted to keep spaces and metacharacters
+/// literal.
 string[] runArgs(string pane, const string[] argv) pure
 {
-    return ["pane", "run", pane] ~ argv.dup;
+    import nano.update : shellQuoteArg;
+    string[] args = ["pane", "run", pane];
+    foreach (a; argv) args ~= shellQuoteArg(a);
+    return args;
 }
 
 /// Run `argv` (e.g. the resume command of a fork) in a new pane split off
@@ -956,6 +961,9 @@ unittest // a fork opens in a pane split to the right of this one, running its r
     assert(splitPaneId("warning: old config\n" ~ `{"result":{"pane":{"pane_id":"w1:p3"}}}` ~ "\n") == "w1:p3");
     assert(splitPaneId(`{"result":{}}`) is null && splitPaneId("not json") is null && splitPaneId(`[1]`) is null);
     assert(runArgs("w1:p2", ["nano-coder", "--resume", "f1"]) == ["pane", "run", "w1:p2", "nano-coder", "--resume", "f1"]);
+    assert(runArgs("w1", ["nano-coder", "--config", "/a b/c.toml"]) == ["pane", "run", "w1", "nano-coder", "--config", "'/a b/c.toml'"]);
+    assert(runArgs("w1", ["x", "$(rm -rf ~);ls"]) == ["pane", "run", "w1", "x", "'$(rm -rf ~);ls'"]);
+    assert(runArgs("w1", ["it's"]) == ["pane", "run", "w1", `'it'\''s'`]);
     import std.algorithm : canFind;
     string output;
     assert(capture(["/nonexistent/herdr-bin"], output).length, "a missing binary is an error, not an exception");
