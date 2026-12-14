@@ -5723,13 +5723,13 @@ int runMain(string[] args)
     bool hasParkedDraft;
     bool quietPrompt;             // redraw the prompt in place (no separating blank line)
     // Herdr (interactive only): flags a resumed session needs to behave the same.
+    // The config flag is needed by any fork resume command, editor or not.
     string[] herdrExtra;
-    if (editor.isSome)
     {
         import std.path : absolutePath;
-        nano.herdr.start();
         if (o.configPath.length) herdrExtra = ["--config", absolutePath(o.configPath)];
     }
+    if (editor.isSome) nano.herdr.start();
     scope (exit) nano.herdr.release();
     // Repeat the resume instruction on exit, so it is still on screen (and in
     // scrollback) after a long session pushed the banner away. Re-read the

@@ -977,3 +977,34 @@ unittest // a fork that ends on an input record still answers that input, not th
         }
     }
 }
+
+unittest // a fork's note after a recorded answer or a cut-off chunk doesn't hide it from recovery (issue #460)
+{
+    import std.algorithm : canFind, count;
+    auto dir = freshDir("fork-answer");
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    foreach (truncated; [false, true])
+    {
+        auto log = new SessionLog(dir, "mock/m", "/w");
+        auto sys = Message.system("sys");
+        log.append(sys);
+        log.input("msg-1", "go");
+        auto u = Message.user("go");
+        log.append(u);
+        auto a = Message.assistant(truncated ? "half " : "whole answer");
+        if (truncated) a.stopReason = "length";
+        log.append(a);
+        log.close();
+        auto path = buildPath(dir, forkSession(log.path, dir) ~ ".jsonl");
+        foreach (pass; 0 .. 2) // the first load writes the note; a second resume reads it back
+        {
+            auto mock = new MockClient(truncated ? [LLMResponse("rest")] : []);
+            auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+            auto r = restore(path);
+            agent.loadRestored(r, some(new SessionLog(path)));
+            auto got = agent.run("go", new NullEvents, true, "msg-1");
+            assert(got == (truncated ? "half rest" : "whole answer"), got);
+            assert(agent.messages.count!(m => m.content.canFind(forkNoteMarker)) == 1);
+        }
+    }
+}

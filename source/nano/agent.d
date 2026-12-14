@@ -970,6 +970,9 @@ class Agent
         auto typed = input;
         // Where a resume `SessionStart` context message lands (size_t.max: none).
         size_t hookContextStart = size_t.max;
+        // Where the resumed turn's own messages end: a fork note logged after
+        // them is context, not part of the turn, so recovery scans stop here.
+        size_t turnEnd = messages.length;
         foreach (h; hooks)
         {
             syncHookSession(h);
@@ -990,26 +993,30 @@ class Agent
                 && messages[pending.position].role == Role.user)
                 pending.position++;
             auto pos = pending.position;
+            turnEnd = messages.length;
+            while (turnEnd > pos + 1 && messages[checkedSub(turnEnd, 1)].hookContext && messages[checkedSub(turnEnd, 1)].role == Role.user)
+                turnEnd--;
             if (pos >= messages.length || messages[pos].role != Role.user)
             {
                 // The input was logged but its user message was not.
                 if (pos < messages.length) messages = messages[0 .. pos];
                 pending.position = messages.length;
                 push(Message.user(pending.text));
+                turnEnd = messages.length;
             }
-            else if (messages.length > pos + 1 && messages[$ - 1].role == Role.assistant && !messages[$ - 1].toolCalls.length
-                && !isLengthStop(messages[$ - 1].stopReason))
+            else if (turnEnd > pos + 1 && messages[checkedSub(turnEnd, 1)].role == Role.assistant && !messages[checkedSub(turnEnd, 1)].toolCalls.length
+                && !isLengthStop(messages[checkedSub(turnEnd, 1)].stopReason))
             {
                 // The final answer was recorded but the turn end was not:
                 // rebuild the whole answer, the chunks before it included.
-                auto end = checkedSub(messages.length, 1);
+                auto end = checkedSub(turnEnd, 1);
                 auto boundary = min(pending.hasBase ? pending.base : pos, end);
                 auto rc = replayContinuation(pending, messages[boundary .. end]);
-                outcomeFrom(messages[pos .. $]);
+                outcomeFrom(messages[pos .. turnEnd]);
                 lastStop = StopReason.endTurn;
-                return rc.answer ~ messages[$ - 1].content;
+                return rc.answer ~ messages[checkedSub(turnEnd, 1)].content;
             }
-            else if (outcomeTool && messages[$ - 1].role == Role.tool && outcomeFrom(messages[pos .. $]))
+            else if (outcomeTool && messages[checkedSub(turnEnd, 1)].role == Role.tool && outcomeFrom(messages[pos .. turnEnd]))
             {
                 // The outcome was reported but the answer it implies was not recorded.
                 auto response = lastOutcome.response;
@@ -1072,7 +1079,7 @@ class Agent
         if (resuming && pending.position <= messages.length)
         {
             auto start = pending.position;
-            auto scanEnd = max(hookContextStart != size_t.max ? hookContextStart : messages.length, start);
+            auto scanEnd = max(min(turnEnd, hookContextStart != size_t.max ? hookContextStart : messages.length), start);
             auto boundary = clamp(pending.hasBase ? pending.base : start, start, scanEnd);
             auto rc = replayContinuation(pending, messages[boundary .. scanEnd]);
             continued = rc.answer;

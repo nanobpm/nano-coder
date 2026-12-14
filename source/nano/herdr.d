@@ -17,6 +17,7 @@ import core.atomic : atomicLoad, atomicStore, cas;
 import core.time : Duration, MonoTime, msecs, seconds;
 import std.conv : to;
 import nano.safeio : Locked;
+import std.stdio : File;
 
 private enum source = "nano-coder";
 /// The agent name Herdr shows for the pane.
@@ -905,31 +906,37 @@ private string capture(const string[] cmd, out string output)
     return err;
 }
 
+/// The whole of `f` (an output file a child wrote), from its start.
+private string readAll(File f)
+{
+    import std.array : appender;
+    import std.typecons : Yes;
+    f.rewind();
+    auto buf = appender!string;
+    foreach (line; f.byLine(Yes.keepTerminator)) buf ~= line;
+    return buf[];
+}
+
 /// `capture`, throwing when the process can't be started or waited on.
-/// Output goes to a temp file rather than a pipe, so a child that writes
+/// Output goes to an anonymous temp file rather than a pipe, so a child that writes
 /// more than a pipe buffer can't block and be mistaken for a timeout.
 private string captureOrThrow(const string[] cmd, out string output)
 {
-    import std.process : spawnProcess, tryWait, wait, thisProcessID, Config;
+    import std.process : spawnProcess, tryWait, wait, Config;
     import std.stdio : File;
-    import std.file : tempDir, readText, remove, exists;
-    import std.path : buildPath;
     import std.format : format;
-    import core.atomic : atomicOp;
     import nano.safeio : killProcess;
-    static shared uint seq;
-    auto path = buildPath(tempDir, format("nano-herdr-%s-%s.out", thisProcessID, atomicOp!"+="(seq, 1)));
-    scope (exit) if (path.exists) remove(path);
-    auto outFile = File(path, "w");
-    auto pid = spawnProcess(cmd, File("/dev/null", "r"), outFile, outFile);
-    outFile.close();
+    // An anonymous temp file: no name another user could pre-plant as a symlink.
+    auto outFile = File.tmpfile();
+    // Retained: spawnProcess would otherwise close the parent's copy, which is read back below.
+    auto pid = spawnProcess(cmd, File("/dev/null", "r"), outFile, outFile, null, Config.retainStdout | Config.retainStderr);
     auto deadline = monoNow + timeout;
     for (;;)
     {
         auto w = tryWait(pid);
         if (w.terminated)
         {
-            output = readText(path);
+            output = readAll(outFile);
             return w.status == 0 ? null : format("exit %s: %s", w.status, output);
         }
         if (monoNow >= deadline)
