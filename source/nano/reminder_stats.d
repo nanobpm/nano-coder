@@ -180,12 +180,24 @@ private string programOf(string command) pure
     import std.string : indexOf, lastIndexOf;
     foreach (w; command.split)
     {
+        // A quoted or escaped word may span several whitespace-split
+        // words (`T='a b' cmd`): fail closed rather than print a fragment.
+        if (w.indexOf('\'') >= 0 || w.indexOf('"') >= 0 || w.indexOf('\\') >= 0
+                || w.indexOf('$') >= 0 || w.indexOf('`') >= 0)
+            return "?";
         if (w.indexOf('=') > 0 && w[0] != '-') continue;
         auto s = w.lastIndexOf('/');
         auto p = s < 0 ? w : w[s + 1 .. $];
         return p.length > 40 ? p[0 .. 40] : p;
     }
     return "?";
+}
+
+unittest
+{
+    assert(programOf("TOKEN='correct horse battery' /usr/bin/ssh host") == "?");
+    assert(programOf(`A="x y" ls`) == "?");
+    assert(programOf("A=1 /usr/bin/env ls") == "env");
 }
 
 /// Whether `s` repeats the warned call by the loop detector's rules: the
