@@ -945,7 +945,7 @@ class SessionLog
             // (temp file + rename) before retiring the archive, so a crash
             // never leaves a truncated `.jsonl` that would shadow it.
             auto archive = File(path, "r");
-            awaitLock(archive, path);
+            awaitLock(archive, path, true);
             if (!sameFile(archive, path)) throw new Exception("session log " ~ path ~ " was removed");
             auto plain = path[0 .. $ - ".gz".length];
             // Never replace an existing plain log: an interrupted earlier
@@ -984,7 +984,7 @@ class SessionLog
             // Open without creating (never recreate a log tidy-up removed),
             // lock, then verify the path still names the inode we locked.
             f = openExistingForAppend(path);
-            awaitLock(f, path);
+            awaitLock(f, path, false);
             if (!sameFile(f, path)) { f.close(); throw new Exception("session log " ~ path ~ " was removed"); }
             held = shareHandle(path, f);
         }
@@ -1204,7 +1204,7 @@ class SessionLog
                 // longer names our inode: close our fd and try the next name.
                 // Never unlink it: the path may now hold another writer's
                 // records (or a replacement), and removing it could orphan them.
-                bool locked = collectException(awaitLock(next, target)) is null;
+                bool locked = collectException(awaitLock(next, target, false)) is null;
                 if (!locked || !sameFile(next, target)) { next.close(); continue; }
                 // Test seam: let a test swap the destination now, so the
                 // post-sync re-check below is exercised against a real race.
@@ -2950,7 +2950,10 @@ const(ubyte)[] withHeaderId(const(ubyte)[] text, string newId)
 /// compression or expiry takes milliseconds). Still contended after the
 /// wait, throw: an unlocked writer could append to a log tidy-up is
 /// compressing or deleting. An unsupported filesystem proceeds best-effort.
-private void awaitLock(ref File f, string path)
+/// `archive` says `path` is a `.jsonl.gz` being decompressed, where the
+/// tidy-up is the likely holder; otherwise the holder is almost always
+/// another nano-coder with the session open (issue #459).
+private void awaitLock(ref File f, string path, bool archive)
 {
     import nano.clock : sleepFor;
     import core.time : msecs;
@@ -2959,7 +2962,64 @@ private void awaitLock(ref File f, string path)
         if (tryLock(f) != LockResult.contended) return;
         sleepFor(25.msecs);
     }
-    throw new Exception("session log " ~ path ~ " is locked by another process (tidy-up?); try again");
+    if (archive) throw new Exception(lockedMessage(path, true, 0, null));
+    throw new Exception(lockedMessage(path, false, lockHolderPid(path), holderHandle(path)));
+}
+
+/// The error for a session log still locked after `awaitLock`'s wait.
+/// An archive names the tidy-up; a plain log says the session is open in
+/// another nano-coder, with its pid and handle when known (0 / null when
+/// not), and what to do about it.
+string lockedMessage(string path, bool archive, int pid, string handle) pure
+{
+    if (archive)
+        return "session log " ~ path ~ " is locked by another process (tidy-up?); try again";
+    import std.path : baseName, stripExtension;
+    string who = "another nano-coder";
+    if (pid > 0 && handle.length) who ~= format(" (pid %s, handle %s)", pid, handle);
+    else if (pid > 0) who ~= format(" (pid %s)", pid);
+    else if (handle.length) who ~= format(" (handle %s)", handle);
+    return "session " ~ path.baseName.stripExtension ~ " is already open in " ~ who
+        ~ "; switch to that one, or close it before resuming here";
+}
+
+unittest
+{
+    import std.algorithm : canFind;
+    auto m = lockedMessage("/s/sess-1.jsonl", false, 4321, "perf");
+    assert(m == "session sess-1 is already open in another nano-coder (pid 4321, handle perf);"
+        ~ " switch to that one, or close it before resuming here", m);
+    auto unknown = lockedMessage("/s/sess-1.jsonl", false, 0, null);
+    assert(unknown.canFind("open in another nano-coder;") && !unknown.canFind("pid"), unknown);
+    assert(!unknown.canFind("tidy-up"), unknown);
+    assert(lockedMessage("/s/sess-1.jsonl", false, 7, null).canFind("(pid 7)"));
+    assert(lockedMessage("/s/sess-1.jsonl", false, 0, "h").canFind("(handle h)"));
+    assert(lockedMessage("/s/sess-1.jsonl.gz", true, 7, "h").canFind("(tidy-up?); try again"));
+}
+
+/// The pid holding the flock on `path`, from `/proc/locks` (Linux), or 0
+/// where unknown (no `/proc`, e.g. macOS, or the holder just exited).
+private int lockHolderPid(string path)
+{
+    import std.file : DirEntry, readText, FileException;
+    import std.conv : ConvException;
+    import nano.cross_session : lockHolder;
+    try
+    {
+        auto st = DirEntry(path).statBuf;
+        return lockHolder(readText("/proc/locks"), st.st_dev, st.st_ino);
+    }
+    catch (FileException) return 0; // no /proc or log gone: pid unknown
+    catch (ConvException) return 0; // malformed /proc/locks: pid unknown
+}
+
+/// The handle (issue #300) of the running session that owns `path`, or null.
+private string holderHandle(string path)
+{
+    import std.path : baseName, dirName, stripExtension;
+    import nano.handle : runningHandles;
+    import nano.peers : peersDir;
+    return runningHandles(peersDir(), path.dirName).get(path.baseName.stripExtension, null);
 }
 
 /// Copy every file of the attachments dir `from` into `to` (best-effort:
@@ -4088,7 +4148,13 @@ unittest
     {
         import nano.clock : FakeClock;
         auto clock = FakeClock.install(wallNow); // the bounded wait is instant
-        assertThrown(new SessionLog(b.path));
+        import std.exception : collectException;
+        import std.algorithm : canFind;
+        import std.process : thisProcessID;
+        auto e = collectException(new SessionLog(b.path));
+        assert(e !is null);
+        assert(e.msg.canFind("is already open in another nano-coder") && !e.msg.canFind("tidy-up"), e.msg);
+        version (linux) assert(e.msg.canFind(format("pid %s", thisProcessID)), e.msg);
     }
     probe2.close();
 

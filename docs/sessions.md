@@ -83,6 +83,14 @@ original `-m`, `--verbosity`/`-v` and `--plan` flags, so a switch made mid-sessi
 An ACP `session/load` restores the same settings and re-renders the system prompt for the
 restored mode.
 
+**One live owner per session.** Only one nano-coder writes a session's log at a time: it holds
+a lock on the log while the session is open. A second `--resume` of a session that is open
+elsewhere (another terminal or Herdr pane) waits about a second, then exits with an error saying
+the session is already open in another nano-coder, with that process's pid (Linux, read from
+`/proc/locks`) and its handle when it has one. Retrying won't help: switch to that nano-coder, or
+close it and resume again. Resuming an archived (`.jsonl.gz`) log that the daily tidy-up is
+compressing at that moment reports the tidy-up instead; that one clears up, so try again.
+
 The picker reads `.index.jsonl` in the session directory: one summary per session, updated at the
 end of each turn. It is only a cache. A session that is missing from it, or whose log changed
 since it was indexed, is summarized from its log again, and deleting the file rebuilds it.
