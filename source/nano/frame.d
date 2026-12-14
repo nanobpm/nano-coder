@@ -16,6 +16,8 @@ import nano.arith : saturatingSub;
 
 import std.array : Appender, appender, replace, replicate;
 import std.format : format;
+import std.datetime.date : TimeOfDay;
+import std.algorithm.searching : canFind;
 import std.string : indexOf;
 import std.utf : decode;
 import nano.lineedit : charWidth;
@@ -1912,6 +1914,51 @@ enum glyphMark = "\uE000";
 /// Placeholder the editor puts after the cursor of an empty editor; the frame
 /// thread swaps it for the dim hint saying whose turn it is.
 enum hintMark = "\uE001";
+/// Placeholder for the prompt's `HH:MM:SS ` stamp: the mark plus eight spaces,
+/// so the editor lays it out at the stamp's final width (9 cells). The frame
+/// swaps it for the current wall time at every draw, so the stamp follows the
+/// clock instead of freezing when the prompt was built. A caller with
+/// timestamps off leaves it out.
+enum stampMark = "\uE00A";
+/// ditto: the whole 9-cell slot `decorate` replaces.
+enum stampSlot = stampMark ~ "        ";
+
+/// The dim `HH:MM:SS ` stamp for `wall`, 9 cells wide.
+string promptStamp(TimeOfDay wall) pure
+{
+    return DIM ~ format("%02d:%02d:%02d", wall.hour, wall.minute, wall.second) ~ RESET ~ " ";
+}
+
+/// `row` with its (possibly clipped) stamp slot replaced by as many cells of
+/// the stamp as the slot kept, so a narrow editor that cut the slot short still
+/// shows the clipped time at the same width rather than the raw placeholder.
+string fillStamp(string row, TimeOfDay wall) pure
+{
+    import std.string : indexOf;
+    auto at = row.indexOf(stampMark);
+    if (at < 0) return row;
+    size_t end = at + stampMark.length, spaces = 0;
+    while (spaces < stampSlot.length - stampMark.length && end < row.length && row[end] == ' ') { ++end; ++spaces; }
+    if (spaces == stampSlot.length - stampMark.length) return row[0 .. at] ~ promptStamp(wall) ~ row[end .. $];
+    auto plain = format("%02d:%02d:%02d ", wall.hour, wall.minute, wall.second);
+    return row[0 .. at] ~ DIM ~ plain[0 .. spaces + 1] ~ RESET ~ row[end .. $];
+}
+
+unittest // a clipped stamp slot keeps its width and shows the clipped time (#479)
+{
+    auto t = TimeOfDay(3, 4, 5);
+    foreach (w; 2 .. 12)
+    {
+        foreach (r; decorate(editorLines(stampSlot ~ glyphMark ~ " ", "hello"d, 0, w), false, 0, w, t))
+        {
+            assert(!r.canFind(stampMark));
+            assert(visibleWidth(r) <= w);
+        }
+    }
+    auto clipped = stampMark ~ "   ";
+    auto r = fillStamp(clipped, t);
+    assert(visibleWidth(r) == 4 && r.canFind("03:0"));
+}
 
 /// Frames of the busy spinner drawn in place of the prompt glyph.
 immutable dchar[10] spinnerFrames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -1975,7 +2022,8 @@ string promptHint(bool busy, long elapsedMs) pure
 }
 
 /// The editor rows with the glyph and hint placeholders filled in.
-string[] decorate(const string[] rows, bool busy, long elapsedMs, size_t width) pure
+/// `wall` fills the stamp placeholder (`stampSlot`).
+string[] decorate(const string[] rows, bool busy, long elapsedMs, size_t width, TimeOfDay wall = TimeOfDay.init) pure
 {
     import std.algorithm : endsWith;
     import std.array : replace;
@@ -1983,11 +2031,25 @@ string[] decorate(const string[] rows, bool busy, long elapsedMs, size_t width) 
     foreach (i, r; rows)
     {
         string row = r.replace(glyphMark, promptGlyph(busy, elapsedMs));
+        if (row.canFind(stampMark)) row = fillStamp(row, wall);
         if (row.endsWith(hintMark))
             row = fit(row[0 .. $ - hintMark.length] ~ " " ~ DIM ~ promptHint(busy, elapsedMs) ~ RESET, width);
         out_ ~= row;
     }
     return out_;
+}
+
+unittest // the prompt stamp follows the clock (#479)
+{
+    import std.algorithm : canFind;
+    import core.time : seconds;
+    auto t0 = TimeOfDay(3, 4, 5);
+    auto rows = [stampSlot ~ glyphMark ~ " x"];
+    auto a = decorate(rows, true, 0, 80, t0)[0], b = decorate(rows, true, 0, 80, t0 + 2.seconds)[0];
+    assert(a.canFind("03:04:05") && b.canFind("03:04:07") && !a.canFind(stampMark));
+    assert(visibleWidth(a) == visibleWidth(b) && visibleWidth(a) == visibleWidth(rows[0]));
+    // Timestamps off: no slot, nothing drawn, same row as before.
+    assert(decorate([glyphMark ~ " x"], true, 0, 80, t0)[0] == decorate([glyphMark ~ " x"], true, 0, 80)[0]);
 }
 
 // rust: ui.rs::waiting_for_user_input_does_not_count_as_working_time

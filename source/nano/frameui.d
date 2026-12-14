@@ -7,7 +7,15 @@ module nano.frameui;
 @safe:
 
 import std.string : representation;
-import nano.clock : monoNow;
+import nano.clock : monoNow, wallNow;
+import std.datetime.date : TimeOfDay;
+
+/// The local wall time of day for the prompt stamp (`nano.clock`, so tests fake it).
+private TimeOfDay wallTime()
+{
+    auto t = wallNow;
+    return TimeOfDay(t.hour, t.minute, t.second);
+}
 
 import nano.option : NotNull;
 import nano.frame;
@@ -186,6 +194,18 @@ struct FrameUi
     }
 }
 
+/// Whether the editor rows carry the live prompt stamp placeholder.
+private bool hasStamp(const string[] rows) pure
+{
+    import std.algorithm : any, canFind;
+    return rows.any!(r => r.canFind(stampMark));
+}
+
+unittest
+{
+    assert(hasStamp([stampSlot ~ glyphMark]) && !hasStamp([glyphMark ~ " x"]));
+}
+
 /// The frame thread: owns `state`, serves `requests`, follows the pipe and
 /// the terminal size until `Close`.
 private void frameThread(Isolated!FrameState state, Chan!Request requests)
@@ -236,7 +256,8 @@ private bool serveRequests(FrameState f, Chan!Request requests)
                 f.editorRows = null;
                 import std.array : replace;
                 // A committed prompt keeps the ready glyph, not a spinner frame.
-                auto line = c.line.replace(glyphMark, promptGlyph(false, 0));
+                auto line = c.line.replace(glyphMark, promptGlyph(false, 0))
+                    .replace(stampSlot, promptStamp(wallTime));
                 f.transcript.feed((line ~ "\n").representation);
                 f.render();
                 c.done.put(true);
@@ -338,7 +359,7 @@ private final class FrameState
         auto now = nowMs();
         lastRenderMs = now;
         auto lines = transcript.render(w);
-        auto rows = decorate(editorRows, busy, clock.elapsed(now), w);
+        auto rows = decorate(editorRows, busy, clock.elapsed(now), w, wallTime);
         renderer.render(compose(lines, rows, status is null ? "" : status(w)), w, h, lines.length);
     }
 
@@ -377,6 +398,8 @@ private final class FrameState
         // Keep the spinner and the working time moving while a turn runs,
         // even when no output arrives.
         else if (busy && nowMs() - lastRenderMs >= spinnerIntervalMs) render();
+        // An idle prompt's live stamp (`stampSlot`) moves once a second.
+        else if (!busy && nowMs() - lastRenderMs >= 1000 && hasStamp(editorRows)) render();
     }
 }
 
