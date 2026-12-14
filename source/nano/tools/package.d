@@ -324,7 +324,7 @@ const(char)[] lineHead(return scope const(char)[] head, bool endsLine = false) p
     foreach_reverse (i; head.length / 2 .. head.length)
         if (head[i] == '\n') return head[0 .. i + 1];
     foreach_reverse (i; head.length / 2 .. head.length)
-        if (isCutSeparator(head[i])) return head[0 .. i + 1];
+        if (isCutSeparator(head[i]) && !inString(head[lineStart(head, i) .. i])) return head[0 .. i + 1];
     return head[0 .. 0];
 }
 
@@ -339,8 +339,37 @@ const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false)
     foreach (i; 0 .. tail.length / 2)
         if (tail[i] == '\n') return tail[i + 1 .. $];
     foreach (i; 0 .. tail.length / 2)
-        if (isCutSeparator(tail[i])) return tail[i + 1 .. $];
+        if (isCutSeparator(tail[i]) && !inString(tail[i + 1 .. lineEnd(tail, i + 1)])) return tail[i + 1 .. $];
     return tail[$ .. $];
+}
+
+/// Whether a separator next to `s` (the rest of its line on one side) lies
+/// inside a double-quoted string: `s` holds an odd number of unescaped
+/// quotes. A separator inside a value (`"pw":"ab,cd"`) is no safe cut: it
+/// would keep part of the value without its key (issue #463).
+private bool inString(const(char)[] s) pure nothrow @nogc
+{
+    bool odd;
+    for (size_t i = 0; i < s.length; ++i)
+    {
+        if (s[i] == '\\') { ++i; continue; }
+        if (s[i] == '"') odd = !odd;
+    }
+    return odd;
+}
+
+/// The start of the line holding `s[i]`.
+private size_t lineStart(const(char)[] s, size_t i) pure nothrow @nogc
+{
+    while (i > 0 && s[i - 1] != '\n') --i;
+    return i;
+}
+
+/// The end of the line holding `s[i]` (its line break or `s.length`).
+private size_t lineEnd(const(char)[] s, size_t i) pure nothrow @nogc
+{
+    while (i < s.length && s[i] != '\n') ++i;
+    return i;
 }
 
 private bool isCutSeparator(char c) pure nothrow @nogc
@@ -360,6 +389,9 @@ unittest // a cut lands on line boundaries, never inside a line
     assert(lineTail(`:"q8Zr2LmNpXwV7tY1"}`) == "");
     assert(lineTail(`3","token":"q8Zr2LmNpXwV7tY1"}`) == `"token":"q8Zr2LmNpXwV7tY1"}`);
     assert(lineHead(`{"a":"bcdefghijklmno","token":"q8Zr2L`) == `{"a":"bcdefghijklmno",`);
+    // A separator inside a quoted value is no cut point.
+    assert(lineTail(`ore,q8Zr2LmNpXwV7tY1"}`) == "");
+    assert(lineHead(`{"aaaaaaaaaaaaaaaaaaaaaaaa":"b","password":"randomBefore,q8Zr`) == `{"aaaaaaaaaaaaaaaaaaaaaaaa":"b",`);
 }
 
 /// Stream-truncate a file on disk (raw bytes, lossy UTF-8 decoded on the fly)

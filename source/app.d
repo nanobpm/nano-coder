@@ -4239,6 +4239,9 @@ int runMain(string[] args)
     // follows `[web] fetch_permission` (allow by default; ask or deny on
     // request, see fetchDefault); the policy's deny rules apply to every
     // redirect hop as well as to the call.
+    // Set once the agent's secret mask exists; web_fetch masks a page
+    // before paging it (issue #463).
+    string delegate(string) @safe webMask;
     {
         import nano.tools.web : webOffer, fetchDefault, FetchDefault, Approval, registerWeb = register;
         auto offer = webOffer(cfg.web, o.web, o.acp);
@@ -4269,7 +4272,7 @@ int runMain(string[] args)
         }, (JSONValue args) @safe {
             return built.match!(a => a.policy.checkIn("web_fetch", args, getcwd()),
                 () => policy.checkIn("web_fetch", args, getcwd()));
-        });
+        }, null, (string s) @safe => webMask is null ? s : webMask(s));
     }
 
     // Repository trust gates the repo's own skills, skill lock and hooks.
@@ -4459,6 +4462,18 @@ int runMain(string[] args)
         // A key from `api_key_command` is in neither the config nor the
         // environment; nano-coder holds it, so it is masked too.
         agent.secretMask.addKnown("provider:" ~ startupResolved.name, startupResolved.apiKey);
+        // A saved Copilot login is loaded by the client itself, so it is
+        // never a resolved key; nano-coder holds it all the same, and a
+        // switched or sub-agent client may use it (sub-agents copy this mask).
+        {
+            import nano.copilot : loadCredentials, StoredCredentials;
+            StoredCredentials sc;
+            if (loadCredentials(sc)) agent.secretMask.addKnown("provider:github-copilot", sc.oauthToken);
+        }
+        webMask = (string s) @safe {
+            import nano.secretmask : maskSecrets;
+            return maskSecrets(s, agent.secretMask).text;
+        };
     }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;

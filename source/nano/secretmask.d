@@ -121,7 +121,7 @@ KnownSecret[] envSecrets(const string[string] env, const string[] extraKeys = nu
 {
     KnownSecret[] r;
     foreach (k, v; env)
-        if (v.length >= minKnownLength && namesSecret(k, extraKeys) && !ordinaryValue(v) && !isPwdPath(k, v))
+        if (v.length >= minKnownLength && namesSecret(k, extraKeys) && !ordinaryValue(v, true) && !isPwdPath(k, v))
             r ~= KnownSecret(k, v);
     r.sort!((a, b) => a.name < b.name);
     return r;
@@ -275,7 +275,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
     // JSON whose value starts on a later line than its key: the per-line
     // pass sees the key and the value apart.
     if (mayHoldSplitJson(m.text, o.extraKeys))
-        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
+        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?)*\s*)("(?:[^"\\\n]|\\.)*")`),
             (Captures!string c) {
                 if (!namesSecret(c[2], o.extraKeys)) return null;
                 auto v = c[3][1 .. $ - 1];
@@ -305,6 +305,8 @@ private string leadingKey(string line, bool skipToolPrefix = false) pure nothrow
     size_t i;
     void ws() { while (i < line.length && (line[i] == ' ' || line[i] == '\t')) ++i; }
     if (skipToolPrefix) i = toolPrefix(line);
+    // A unified diff's `+`/`-` line marker (`+DB_PASSWORD=…`, `-password: …`).
+    if (i + 1 < line.length && (line[i] == '+' || line[i] == '-') && line[i + 1] != ' ' && line[i + 1] != '-') ++i;
     ws();
     if (line.length >= i + 7 && line[i .. i + 7] == "export ") { i += 7; ws(); }
     else if (i + 1 < line.length && (line[i] == '-' || line[i] == '<' || line[i] == '>') && line[i + 1] == ' ') { i += 2; ws(); }
@@ -364,11 +366,13 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
 {
     // Masks group `v` of a (prefix, value, suffix) match when the value is
     // not ordinary; `kind` names it.
-    string keep(Captures!string c, string kind, string value, string prefix, string suffix)
+    // `literal`: the value is a literal even unquoted (a URL password), so
+    // the code and YAML-syntax exemptions don't apply.
+    string keep(Captures!string c, string kind, string value, string prefix, string suffix, bool literal = false)
     {
         auto bare = unquote(value);
         auto sv = value.strip;
-        const quoted = sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
+        const quoted = literal || sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
         if (ordinaryValue(bare, quoted) || o.allow.canFind(bare)) return null;
         m.redactions ~= Redaction("key_name", kind);
         // Keep the quotes, so JSON and shell syntax stay valid.
@@ -385,22 +389,26 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // A URL's password: scheme://user:PASS@host.
     if (hasCI(text, "://"))
     text = substitute(text, re(`([A-Za-z][A-Za-z0-9+.-]*://[^\s/:@"']*:)([^\s/@"']+)(@)`),
-        (Captures!string c) => keep(c, "url_password", c[2], c[1], c[3]));
+        (Captures!string c) => keep(c, "url_password", c[2], c[1], c[3], true));
     // JSON: "key": "value", nested or minified.
     // The regex judges the separator: any whitespace before the colon.
     if (hasCI(text, `"`) && hasCI(text, ":"))
     text = substitute(text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
+    // A YAML flow mapping entry: `{password: x}`, `{a: 1, token: "y"}`.
+    if (hasCI(text, "{"))
+    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]+)("[^"\n]*"|'[^'\n]*'|[^,}\r\n]*[^,}\s])`),
+        (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
     // Check both readings: `password:2024-x` looks like a grep decoration.
     if (namesSecret(leadingKey(text), o.extraKeys) || namesSecret(leadingKey(text, true), o.extraKeys))
-    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
+    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*[+-]?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             && !shellPrefixAssignment(c[1], c[2], c[3]) ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
-    text = substitute(text, re(`((?:^|[\s;&|(])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
+    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     return text;
@@ -579,6 +587,8 @@ bool ordinaryValue(string v, bool quoted = false) pure
     if (isPlaceholder(v)) return true;
     foreach (p; ["${", "$(", "{{", "%(", "<%", "#{", "@{"])
         if (v.startsWith(p)) return true;
+    // A `<placeholder>`, quoted or not.
+    if (v.startsWith("<") && v.endsWith(">") && !v[1 .. $ - 1].canFind('<')) return true;
     if (!quoted)
         foreach (p; ["{", "[", "|", ">", "!", "&", "*", "(", "<"])
             if (v.startsWith(p)) return true;
@@ -838,4 +848,27 @@ unittest // round-3 review fixes for #463: overlaps, split JSON, quoted literals
     assert(!mk("password=correct horse battery").text.canFind("horse"));
     assert(!mk("db.password=my secret phrase").text.canFind("phrase"));
     assert(!mk("DB_PASSWORD=Correct Horse Battery").text.canFind("Horse"));
+}
+
+unittest // round-4 review fixes for #463: literals, diffs, YAML flow, numbered split JSON
+{
+    import std.algorithm : canFind;
+    // Environment and URL-password values are literals: no code/YAML exemptions.
+    assert(envSecrets(["DB_PASSWORD": "q8Zr2LmN.pXwV7tY1", "PWD": "/home/me/project"]).length == 1);
+    assert(!mk("https://bot:!Sup3rS3cret@host/repo").text.canFind("Sup3rS3cret"));
+    assert(!mk("https://bot:abcDEFgh.XyZ123@host/repo").text.canFind("XyZ123"));
+    // Unified-diff markers.
+    assert(!mk("+DB_PASSWORD=q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
+    auto dm = mk("-password: q8Zr2LmNpXwV7tY1\n");
+    assert(dm.text == "-password: [redacted:password]\n", dm.text);
+    assert(!mk("@@ -1 +1 @@\n+export API_TOKEN=q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
+    // YAML flow mappings.
+    auto fm = mk("database: {password: q8Zr2LmNpXwV7tY1}");
+    assert(fm.text == "database: {password: [redacted:password]}", fm.text);
+    assert(!mk("db: {host: x, token: 'q8Zr2LmNpXwV7tY1'}").text.canFind("q8Zr2"));
+    unchanged("db: {password: ${DB_PASS}, host: localhost}");
+    // JSON split across read_file's numbered lines.
+    auto nj = mk("     1\t{\"token\":\n     2\t\"q8Zr2LmNpXwV7tY1\"}");
+    assert(nj.text == "     1\t{\"token\":\n     2\t\"[redacted:token]\"}", nj.text);
+    assert(!mk("a.json:1:{\"token\":\na.json:2-\"q8Zr2LmNpXwV7tY1\"}").text.canFind("q8Zr2"));
 }

@@ -4861,13 +4861,16 @@ class Agent
     /// Mask the arguments of every store-writing call in `calls`, in place.
     private void maskStoreWrites(ToolCall[] calls)
     {
-        import nano.secretmask : maskJson, Redaction;
+        import nano.secretmask : maskJson, maskSecrets, Redaction;
         if (!secretMask.enabled) return;
         foreach (ref c; calls)
             if (writesStore(c.name))
             {
                 Redaction[] unused; // counted only in tool results
                 c.arguments = maskJson(c.arguments, secretMask, unused);
+                // A malformed call keeps its raw text, logged and replayed.
+                if (c.invalidArguments.length)
+                    c.invalidArguments = maskSecrets(c.invalidArguments, secretMask).text;
             }
     }
 

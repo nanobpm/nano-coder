@@ -428,7 +428,12 @@ size_t htmlTextCap(const WebConfig c) pure nothrow
 
 /// The web_fetch result text: where it came from, which bytes of how many,
 /// and the page wrapped as untrusted.
-string fetchResult(const WebConfig c, Fetched f, string requested, long offset, long maxBytes)
+///
+/// `mask` (secret masking, issue #463) runs on the whole converted text
+/// before paging, so a page boundary never splits a credential into
+/// fragments no detector recognises; offsets refer to the masked text.
+string fetchResult(const WebConfig c, Fetched f, string requested, long offset, long maxBytes,
+    scope string delegate(string) @safe mask = null)
 {
     auto kind = contentKind(f.contentType, f.body_.length).orThrow!(e => new ToolError(e));
     final switch (kind)
@@ -436,6 +441,7 @@ string fetchResult(const WebConfig c, Fetched f, string requested, long offset, 
     case ContentKind.html: f.body_ = htmlToText(f.body_, f.url, htmlTextCap(c)); break;
     case ContentKind.text: break;
     }
+    if (mask !is null) f.body_ = mask(f.body_);
     if (offset < 0) throw new ToolError("web_fetch: offset must not be negative");
     immutable cap = maxBytes <= 0 ? c.maxResultBytes : maxBytes > c.maxResultBytes ? c.maxResultBytes : maxBytes;
     // The cap is on the whole result: shrink the page until the metadata,
@@ -569,8 +575,10 @@ private string hostKey(string host) pure
 /// Register the tools `offer` names. `approve` decides a fetch no allow
 /// rule covers (it may ask the user); `hop` applies the permission policy
 /// to every redirect target.
+///
+/// `mask` masks secrets in a fetched page before it is paged (issue #463).
 void register(ToolRegistry tools, WebConfig c, WebOffer offer, Approve approve, PolicyCheck hop = null,
-    Resolver resolve = null)
+    Resolver resolve = null, string delegate(string) @safe mask = null)
 {
     if (resolve is null) resolve = (string h) => systemResolve(h, c.timeoutSecs.seconds);
     if (offer.search)
@@ -593,7 +601,7 @@ void register(ToolRegistry tools, WebConfig c, WebOffer offer, Approve approve, 
             if (first == Approval.no) throw new ToolError(format("web_fetch of %s was not approved. In a headless or ACP run, "
                 ~ "pass --web or --allow 'WebFetch(domain:%s)'; interactively, answer Yes", shown, u.host));
             auto f = fetchUrl(c, shown, resolve, redirectGate(u.host, first, a, approve, hop));
-            return fetchResult(c, f, shown, optInt(a, "offset", 0), optInt(a, "max_bytes", 0));
+            return fetchResult(c, f, shown, optInt(a, "offset", 0), optInt(a, "max_bytes", 0), mask);
         });
 }
 
@@ -877,4 +885,20 @@ unittest // withUrl keeps the other fields and leaves the caller's arguments alo
     auto a = JSONValue(["url": JSONValue("https://a.com/"), "offset": JSONValue(5)]);
     auto b = withUrl(a, "https://b.com/");
     assert(b["url"].str == "https://b.com/" && b["offset"].integer == 5 && a["url"].str == "https://a.com/");
+}
+
+unittest // secrets are masked on the whole page before paging (issue #463)
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : maskSecrets, MaskOptions;
+    WebConfig c;
+    MaskOptions o;
+    auto body_ = `{"pad":"xxxxxxxxxxxxxxxx","token":"q8Zr2LmNpXwV7tY1"}`;
+    // A page boundary through the value: neither page shows any of it.
+    foreach (off; [0L, 40L])
+    {
+        auto r = fetchResult(c, Fetched("https://a.com/", "application/json", body_, false), "https://a.com/", off, 300,
+            (string s) => maskSecrets(s, o).text);
+        assert(!r.canFind("q8Zr2") && !r.canFind("NpXwV7"), r);
+    }
 }
