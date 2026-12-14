@@ -393,10 +393,13 @@ struct BlockTracker
         if (pem_.length)
         {
             if (line.canFind("-----END ") && line.canFind("PRIVATE KEY-----")) { pem_ = null; return false; }
-            return true;
+            // Only base64, a PEM header (`Proc-Type:`) or a blank line keeps
+            // it open: code that merely mentions a BEGIN marker must not
+            // make every later line look like key material.
+            if (!matchFirst(line, re(`^\s*(?:[A-Za-z0-9+/=]*|[A-Za-z-]+: .*)\s*$`)).empty) return true;
+            pem_ = null;
         }
-        if (!header_.length && !matchFirst(line, re(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)).empty
-                && !line.canFind("-----END "))
+        else if (!header_.length && !matchFirst(line, re(`^\s*-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\s*$`)).empty)
         {
             pem_ = line.idup;
             pemNo_ = lineNo_;
@@ -1282,6 +1285,15 @@ unittest // round-11 review fixes for #463: next-line plain scalars, decorated s
     assert(!k.feed("-----BEGIN RSA PRIVATE KEY-----"));
     assert(k.feed("MIIEq8Zr2LmNpXwV7tY1") && k.header.canFind("BEGIN") && k.headerNo == 1);
     assert(!k.feed("-----END RSA PRIVATE KEY-----") && !k.header.length);
+    // A line that only mentions a BEGIN marker opens no block.
+    BlockTracker q;
+    assert(!q.feed(`    auto t = mk("-----BEGIN RSA PRIVATE KEY-----\\nMIIE (truncated");`));
+    assert(!q.feed("    foo(bar);") && !q.header.length);
+    // A non-base64 line closes an open block.
+    BlockTracker r;
+    r.feed("-----BEGIN RSA PRIVATE KEY-----");
+    assert(r.feed("Proc-Type: 4,ENCRYPTED") && r.feed("") && r.feed("MIIEq8Zr"));
+    assert(!r.feed("int main() { return 0; }") && !r.feed("x = 1;"));
     BlockTracker n;
     n.feed("tokens:");
     assert(!n.feed("  github: x") && !n.header.length);
