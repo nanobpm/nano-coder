@@ -28,7 +28,7 @@ trap 'rm -f "$idx"' EXIT
 GIT_INDEX_FILE=$idx git read-tree HEAD
 GIT_INDEX_FILE=$idx git update-index --add --cacheinfo "100644,$(git rev-parse HEAD:source/app.d),docs/moved-app.md"
 GIT_INDEX_FILE=$idx git update-index --force-remove source/app.d
-moved=$(echo rename-test | git commit-tree "$(GIT_INDEX_FILE=$idx git write-tree)" -p "$head")
+moved=$(echo rename-test | GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com git -c commit.gpgsign=false commit-tree "$(GIT_INDEX_FILE=$idx git write-tree)" -p "$head")
 out=$(EVENT=pull_request MACOS_LABEL=false BASE_SHA=$head HEAD_SHA=$moved $p 2>/dev/null)
 echo "$out" | grep -q '"ubuntu-22.04-arm":true' || fail "rename out of source/ must not be docs-only: $out"
 echo "test-ci-plan: ok"
