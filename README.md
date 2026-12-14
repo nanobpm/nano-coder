@@ -122,7 +122,7 @@ dub build -b release   # ./nano-coder
 
 The build passes `-lowmem` to LDC (GC during compilation), which roughly halves its peak memory so it fits on small machines and alongside other builds.
 
-CI runs `scripts/ci.sh`, and so can you: `scripts/ci.sh` runs everything CI does (lint,
+CI runs `scripts/ci.sh` (which legs run on a PR, and the `ci:macos` label: [docs/contributing-ci.md](docs/contributing-ci.md)), and so can you: `scripts/ci.sh` runs everything CI does (lint,
 unit tests, release build, typecheck of both the release and unittest builds, smoke checks);
 `scripts/ci.sh quick` is the fast subset. With `git config core.hooksPath .githooks`, the
 pre-push hook runs `quick` before every push. Test-only imports go inside the unittest or
