@@ -1650,6 +1650,9 @@ class Agent
             // through a secret would leave a fragment no detector recognises.
             {
                 import nano.secretmask : maskSecrets, redactionNote;
+                // Spill markers are read from the unmasked result: a PEM
+                // block spanning the head/tail cut swallows the marker.
+                const unmasked = result;
                 auto masked = maskSecrets(result, secretMask);
                 masked.redactions = pre ~ masked.redactions;
                 if (masked.redactions.length)
@@ -1662,7 +1665,7 @@ class Agent
                 // not left on disk for a later read (issue #463).
                 {
                     import nano.tools : maskSpillFiles;
-                    maskSpillFiles(result, secretMask);
+                    maskSpillFiles(unmasked, secretMask);
                 }
             }
             {

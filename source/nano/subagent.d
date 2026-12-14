@@ -892,6 +892,16 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     import nano.goal : OutcomeStatus;
     SubResult res;
     res.model = spec.model;
+    // The child's mask: the parent's plus a key resolved only for the child.
+    // Its report and error text go back to the parent, whose mask lacks that
+    // key, so they are masked here before they leave (issue #463).
+    auto childMask = spec.secretMask.mutableCopy;
+    scope (exit)
+    {
+        import nano.secretmask : maskSecrets;
+        res.report = maskSecrets(res.report, childMask).text;
+        res.truncatedReason = maskSecrets(res.truncatedReason, childMask).text;
+    }
     auto st = new ChildEvents(spec, up, down, abort);
     // Blocking work on this thread (the model's HTTP requests, its retry
     // waits) polls this child's abort before the process-wide cancel flag,
@@ -915,6 +925,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     try
     {
         string keyName, key;
+        scope (exit) childMask.addKnown(keyName, key);
         auto client = factory.make(spec.model, keyName, key);
         auto tools = new ToolRegistry;
         foreach (d; spec.toolDefs)

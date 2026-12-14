@@ -823,3 +823,27 @@ unittest
     agent.run("go", new NullEvents);
     assert(atomicLoad(childMaxTokensSent) == 1234);
 }
+
+// A key resolved only for the child is masked in the report and error text
+// the child returns to the parent, whose mask lacks it (issue #463).
+unittest
+{
+    final class FailFactory : SubClientFactory
+    {
+        ChildBudget budget(string spec) const { return ChildBudget.init; }
+        LLMClient make(string spec, out string keyName, out string key) const
+        {
+            keyName = "provider:child";
+            key = "Kq7vZ2mPx9LwRtChild";
+            throw new Exception("rejected key Kq7vZ2mPx9LwRtChild");
+        }
+        void configure(Agent a, string spec) const {}
+    }
+    auto parent = new MockClient([LLMResponse("", "", [ToolCall.fromRaw("c", "agent",
+        `{"task":"t","model":"mock/x"}`)]), LLMResponse("done")]);
+    auto agent = new Agent(parent, new ToolRegistry, Policy.init, "sys");
+    agent.subagentClients = new immutable FailFactory;
+    agent.run("go", new NullEvents);
+    auto r = toolResultText(agent, "c");
+    assert(r.canFind("failed") && !r.canFind("Kq7vZ2mPx9LwRtChild"), r);
+}

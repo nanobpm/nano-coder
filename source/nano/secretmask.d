@@ -305,6 +305,9 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
         }
         // `password:` with its value on the next lines: a plain scalar is
         // masked, a nested mapping or sequence goes through the key pass.
+        // A comment line between `password:` and its value keeps it pending.
+        if (blockKind.length && blockPlain && line[toolPrefix(line) .. $].strip.startsWith("#"))
+            continue;
         if (blockKind.length && blockPlain && line[toolPrefix(line) .. $].strip.length)
         {
             blockPlain = false;
@@ -486,6 +489,8 @@ struct BlockTracker
         if (header_.length)
         {
             if (!body_.length) return true;
+            // A comment before a pending plain value keeps it pending.
+            if (plainPending_ && body_.strip.startsWith("#")) return true;
             size_t i;
             while (i < body_.length && (body_[i] == ' ' || body_[i] == '	')) ++i;
             if (i > indent_ && !(plainPending_ && yamlStructural(body_)))
@@ -1416,4 +1421,16 @@ unittest // round-11 review fixes for #463: next-line plain scalars, decorated s
     assert(!tc.feed(`api_key = """`) && tc.feed("abc") && tc.feed(`q8Zr2LmNpXwV7tY1"""`) && tc.header == `api_key = """`);
     assert(!tc.feed("host = 1") && !tc.header.length);
     assert(!n.feed("  github: x") && !n.header.length);
+}
+
+unittest // a comment between a secret key and its plain value keeps it pending
+{
+    import std.string : indexOf;
+    MaskOptions o;
+    auto r = maskSecrets("password:\n  # login\n  q8Zr2LmNpXwV7tY1\n", o);
+    assert(r.text.indexOf("q8Zr2LmNpXwV7tY1") < 0, r.text);
+    BlockTracker t;
+    t.feed("password:");
+    t.feed("  # login");
+    assert(t.header.length);
 }

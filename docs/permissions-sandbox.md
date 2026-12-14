@@ -303,5 +303,7 @@ https://github.com/nanobpm/nano-coder/issues/476:
 - a JSON string value whose key was cut off by the output limit or a page boundary;
 - an unquoted value containing `(`, which is taken for a code expression and left alone;
 - blank `+`/`-` diff lines inside a block body at the start of a cut tail;
+- a YAML plain scalar that starts on the key's line and continues on indented lines
+  (`password: first` then `  second`): only the first line is masked;
 - unindented TOML multi-line string or PEM bodies whose opening line was cut off, or that a
   paged or filtered read starts inside.

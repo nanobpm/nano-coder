@@ -940,6 +940,10 @@ private void recordSpill(string path)
     spilled_[path] = true;
 }
 
+/// The largest spill file `maskSpillFiles` masks in memory; a bigger one is
+/// deleted so no unmasked copy stays on disk.
+enum size_t maxMaskedSpillBytes = 64 * 1024 * 1024;
+
 /// Mask secrets in every spill file named by a `full output saved to`
 /// marker in `result`. A tool that streams its output to a spill file
 /// (bash) writes it before the agent's mask runs, so without this the full
@@ -951,6 +955,7 @@ void maskSpillFiles(string result, const ref MaskOptions o)
     import std.stdio : File;
     import std.regex : matchAll, ctRegex;
     import nano.secretmask : maskSecrets;
+    if (!o.enabled) return;
     // `.+?` up to the marker's terminator: spill dirs may contain spaces
     // (macOS: ~/Library/Application Support/...).
     foreach (m; result.matchAll(ctRegex!`full output saved to (.+?) \.\.\.\]`))
@@ -962,7 +967,11 @@ void maskSpillFiles(string result, const ref MaskOptions o)
         import std.exception : collectException;
         import std.file : remove;
         if (collectException({
-                auto buf = new ubyte[getSize(path)];
+                // Bounded memory: a spill too big to mask in memory is
+                // deleted rather than left unmasked (fail closed).
+                const size = getSize(path);
+                if (size > maxMaskedSpillBytes) { remove(path); return; }
+                auto buf = new ubyte[size];
                 auto masked = maskSecrets(lossyUtf8(File(path, "rb").rawRead(buf)), o);
                 if (masked.redactions.length) write(path, masked.text);
             }()) !is null)
@@ -1006,6 +1015,27 @@ unittest // spill dirs with spaces (macOS Application Support) are masked too
     size_t n;
     foreach (e; dirEntries(dir, SpanMode.shallow)) { n++; assert(readText(e.name).indexOf("q8Zr2LmNpXwV7tY1") < 0); }
     assert(n == 1);
+}
+
+unittest // masking off leaves spill files alone; an oversized spill is deleted
+{
+    import std.file : readText, remove, exists, write;
+    import std.array : replicate;
+    import std.regex : matchFirst;
+    import std.string : indexOf;
+    auto text = "x\n".replicate(100) ~ "password: q8Zr2LmNpXwV7tY1\n" ~ "y\n".replicate(100);
+    auto t = truncateOutput(text, 50, "mask-spill-off");
+    auto path = t.matchFirst(`full output saved to (\S+) \.\.\.\]`)[1];
+    scope (exit) if (path.exists) remove(path);
+    MaskOptions off;
+    off.enabled = false;
+    maskSpillFiles(t, off);
+    assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") >= 0);
+    import std.stdio : File;
+    { auto f = File(path, "r+b"); f.seek(maxMaskedSpillBytes); f.rawWrite("z"); }
+    MaskOptions o;
+    maskSpillFiles(t, o);
+    assert(!path.exists);
 }
 
 unittest // a missing spill file does not throw
