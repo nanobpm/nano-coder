@@ -30,7 +30,9 @@ pull request.
 - **`ci:macos` label.** Add it to a PR that touches platform-specific code
   (process spawning, the sandbox, terminal handling, paths) to run the real
   macOS legs before merge. Adding the label reruns CI. Every push to `main`
-  runs the full matrix anyway, and the release only builds from a green `main`.
+  runs the full matrix anyway. The release workflow does not wait for `main`'s
+  CI to pass: it runs its own `dub test` and smoke test on every platform it
+  builds for, so a macOS break that slips past a PR fails the release build.
 - **Docs-only PRs.** A PR whose files are all under `docs/` or are Markdown
   files outside `source/`, `testdata/`, `eval/`, `parity/`, `tla/`, `npm/` and
   `dev/` runs no test leg. The generated reference pages (`docs/cli.md`,
