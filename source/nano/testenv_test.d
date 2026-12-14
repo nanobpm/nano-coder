@@ -89,6 +89,10 @@ struct ModuleRun
     /// msecs (Linux schedstat; 0 elsewhere): time a busy host took, not the
     /// tests. A sleep or a wait on a process is not in it (issue #468).
     long waitMs;
+    /// How long the module's thread ran on a CPU, in msecs (Linux
+    /// schedstat; 0 elsewhere). Only this part is scaled by the host's load
+    /// average: a sleep has no CPU time, so load never excuses it (issue #468).
+    long cpuMs;
 }
 
 /// A module's unittest function, as druntime lists it.
@@ -242,7 +246,7 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         if (trace) stdErr.writefln("test start %s", all[i].name);
         scope (exit) if (trace) stdErr.writefln("test end %s", all[i].name);
         const start = monoNow;
-        const waitStart = runDelayNs();
+        const statStart = schedStat();
         bool ok = true;
         string reason;
         {
@@ -265,12 +269,16 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
             reason = format("%s at %s(%s)", typeid(t).name.findLastDot, t.file, t.line);
         }
         }
+        // Sample the counters before the wall-time endpoint, so the wait
+        // and CPU time deducted stay inside the measured interval.
+        const statEnd = schedStat();
         const took = since(start).total!"msecs";
-        const waitMs = saturatingSub(runDelayNs(), waitStart) / 1_000_000;
+        const waitMs = saturatingSub(statEnd.waitNs, statStart.waitNs) / 1_000_000;
+        const cpuMs = saturatingSub(statEnd.cpuNs, statStart.cpuNs) / 1_000_000;
         // Over its plain budget: measure the load now, while whatever slowed
         // it is likely still running.
         const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
-        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, waitMs));
+        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, waitMs, cpuMs));
     }
 }
 
@@ -456,13 +464,13 @@ enum defaultBudgetMs = 1000;
 /// slows real processes and sleeps without the code changing. So a module
 /// over its limit is judged against the host's current speed: the limit is
 /// multiplied by `loadFactor`, from a calibration run in this process at the
-/// start (`startLoad`, msecs) and another one now, or by the host's
-/// 1-minute load average per core (`hostLoad`, a factor) when that is
-/// higher: one 40 ms calibration sample undercounts a sustained overload
-/// (issue #468). The time judged is the wall time minus the module thread's
-/// run-queue wait (`ModuleRun.waitMs`): a sleep is not run-queue wait, so a
-/// fixed sleep still fails on an idle host; the factor is capped at
-/// `maxLoadFactor`.
+/// start (`startLoad`, msecs) and another one now. The time judged is the
+/// wall time minus the module thread's run-queue wait (`ModuleRun.waitMs`),
+/// with its on-CPU time (`ModuleRun.cpuMs`) divided by the host's 1-minute
+/// load average per core (`hostLoad`, a factor): one 40 ms calibration
+/// sample undercounts a sustained overload (issue #468). A sleep is neither
+/// run-queue wait nor CPU time, so the load average never excuses it; the
+/// factors are capped at `maxLoadFactor`.
 void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long startLoad = 0,
     long delegate() @safe nowLoad = null, double delegate() @safe hostLoad = null)
 {
@@ -476,27 +484,29 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
     if (!file.exists) return; // not run from the repo root: no budgets
     foreach (name, rest; listedModules(file)) limits[name] = rest.split[0].to!long;
     double load = 0; // measured lazily: only a module over its plain limit pays for it
+    double host = 1;
     foreach (ref r; runs)
     {
         const base = limits.get(r.name, defaultBudgetMs) * scale;
-        const judged = saturatingSub(r.msecs, r.waitMs);
-        if (judged <= cast(long) base) continue;
+        const own = saturatingSub(r.msecs, r.waitMs);
+        if (own <= cast(long) base) continue;
         if (load == 0)
         {
             const now = nowLoad is null ? calibrate() : nowLoad();
-            const host = hostLoad is null ? hostLoadFactor() : hostLoad();
-            const sampled = loadFactor(startLoad > now ? startLoad : now);
-            load = host > sampled ? host : sampled;
-            if (report && load > 1)
+            host = hostLoad is null ? hostLoadFactor() : hostLoad();
+            load = loadFactor(startLoad > now ? startLoad : now);
+            if (report && (load > 1 || host > 1))
                 stdErr.writefln("host under load: test limits scaled by %.2f (calibration %s ms, %s ms idle; "
                     ~ "load average per core %.2f)", load, startLoad > now ? startLoad : now, calibrationIdleMs, host);
         }
+        const cpu = r.cpuMs < own ? r.cpuMs : own;
+        const judged = own - cpu + cast(long)(cpu / host);
         const limit = cast(long)(base * (r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load));
         if (judged <= limit) continue;
         r.passed = false;
         import std.format : format;
-        const why = r.waitMs > 0 ? format("time limit %s/%s ms (%s ms wall, %s ms waiting for a CPU)",
-            judged, limit, r.msecs, r.waitMs) : format("time limit %s/%s ms", r.msecs, limit);
+        const why = r.waitMs > 0 || judged != r.msecs ? format("time limit %s/%s ms (%s ms wall, %s ms waiting "
+            ~ "for a CPU, %s ms on a CPU)", judged, limit, r.msecs, r.waitMs, r.cpuMs) : format("time limit %s/%s ms", r.msecs, limit);
         r.reason = r.reason.length ? r.reason ~ "; " ~ why : why;
         if (report) stdErr.writefln("%s: unit tests took %s ms, over the %s ms limit (%s); shorten the waits "
             ~ "(timeout/grace parameters, nano.clock.FakeClock) or raise the limit with a reason",
@@ -580,32 +590,40 @@ double hostLoadFactor()
     return l.isNaN ? 1 : loadAvgFactor(l, totalCPUs);
 }
 
-/// The second field of a `/proc/.../schedstat` line: nanoseconds spent
-/// runnable, waiting for a CPU; 0 when unparsable.
-ulong parseRunDelayNs(string schedstat) pure
+/// A thread's scheduler counters, in nanoseconds: time on a CPU and time
+/// runnable, waiting for one.
+struct SchedStat
+{
+    ulong cpuNs;
+    ulong waitNs;
+}
+
+/// The first two fields of a `/proc/.../schedstat` line; zeros when
+/// unparsable.
+SchedStat parseSchedStat(string schedstat) pure
 {
     import std.array : split;
     import std.conv : to, ConvException;
     auto f = schedstat.split;
-    if (f.length < 2) return 0;
-    try return f[1].to!ulong;
-    catch (ConvException) return 0;
+    if (f.length < 2) return SchedStat.init;
+    try return SchedStat(f[0].to!ulong, f[1].to!ulong);
+    catch (ConvException) return SchedStat.init;
 }
 
 unittest
 {
-    assert(parseRunDelayNs("2880000000 670000000 1234\n") == 670_000_000);
-    assert(parseRunDelayNs("") == 0 && parseRunDelayNs("1 x 2") == 0);
+    assert(parseSchedStat("2880000000 670000000 1234\n") == SchedStat(2_880_000_000, 670_000_000));
+    assert(parseSchedStat("") == SchedStat.init && parseSchedStat("1 x 2") == SchedStat.init);
 }
 
-/// The calling thread's run-queue wait so far, in nanoseconds (Linux
-/// `/proc/thread-self/schedstat`); 0 where it isn't available, which makes
-/// the budgets plain wall-clock as before.
-ulong runDelayNs()
+/// The calling thread's scheduler counters so far (Linux
+/// `/proc/thread-self/schedstat`); zeros where they aren't available, which
+/// makes the budgets plain wall-clock as before.
+SchedStat schedStat()
 {
     import std.file : FileException, readText;
-    try return parseRunDelayNs(readText("/proc/thread-self/schedstat"));
-    catch (FileException) return 0; // no schedstat (macOS, old kernels): judge on wall time
+    try return parseSchedStat(readText("/proc/thread-self/schedstat"));
+    catch (FileException) return SchedStat.init; // no schedstat (macOS, old kernels): judge on wall time
 }
 
 unittest
@@ -710,11 +728,16 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     // ...and a module over by its own time reports both parts.
     runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 500)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
-    assert(runs[0].reason == "time limit 2500/1000 ms (3000 ms wall, 500 ms waiting for a CPU)", runs[0].reason);
-    // A load average 3.4x the cores lifts the limit though the sample was idle.
-    runs = [ModuleRun("nano.nonesuch", 3300, true), ModuleRun("nano.nonesuch2", 3500, true)];
+    assert(runs[0].reason == "time limit 2500/1000 ms (3000 ms wall, 500 ms waiting for a CPU, 0 ms on a CPU)", runs[0].reason);
+    // A load average 3.4x the cores excuses CPU time though the sample was idle...
+    runs = [ModuleRun("nano.nonesuch", 3300, true, null, 0, 0, 3300),
+        ModuleRun("nano.nonesuch2", 3500, true, null, 0, 0, 3500)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
     assert(runs[0].passed && !runs[1].passed);
+    // ...but never a sleep: no CPU time, so the loaded host doesn't lift it.
+    runs = [ModuleRun("nano.nonesuch", 3000, true), ModuleRun("nano.nonesuch2", 1100, true, null, 0, 0, 100)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
+    assert(!runs[0].passed && !runs[1].passed, runs[0].reason);
 }
 
 /// `module rest-of-line` entries of a scripts/ list (`#` comments, blank

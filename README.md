@@ -152,9 +152,9 @@ short one rather than waiting out the production value. The test runner
 `scripts/slow-tests` gives it a higher limit and a reason. The limits are wall-clock, so a busy
 host doesn't fail a correct change: before failing a module, the runner times a fixed calibration
 (CPU, short sleeps, process spawns) and scales the limits by how much slower it ran than on an idle
-machine, or by the 1-minute load average per core when that is higher, at most 8x. On Linux the
-time judged leaves out how long the module's thread sat waiting for a CPU (`schedstat`), so
-contention doesn't count against a module but a fixed sleep still does. `NANO_TEST_TIMES=N dub test` lists the
+machine, at most 8x. On Linux the time judged leaves out how long the module's thread sat waiting
+for a CPU (`schedstat`) and divides its on-CPU time by the 1-minute load average per core, so
+contention doesn't count against a module but a fixed sleep still does, however loaded the host. `NANO_TEST_TIMES=N dub test` lists the
 N slowest modules. `NANO_TEST_ONLY=nano.skills,nano.trust` runs only the named modules. The
 runner gives each run its own TMPDIR and makes it a git ceiling directory, so a host whose temp
 directory sits inside a git checkout (a Nano Workforce worker's does) cannot leak that checkout into
