@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `labeled`: adding the ci:macos label reruns CI with the macOS legs.
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -12,8 +14,11 @@ permissions:
 # Cancel a superseded run of the same PR (convergence loops push many rounds
 # and the macOS runners are shared with the org). Runs on main get a per-SHA
 # group and are never cancelled: they gate releases and are the ratchet base.
+# A `labeled` event for any label other than ci:macos (e.g. an automerge label
+# added by a bot) gets its own per-run group, so it never cancels the PR's
+# in-flight run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.ref, github.sha) }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci:macos') && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}-{2}', github.ref, github.sha, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Ratchet base for check-safe: on a push to main, HEAD and origin/main are the
@@ -25,33 +30,70 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
+  # Decides, per os, whether `test (<os>)` runs for real or as a stub (#477).
+  # macOS runners are scarce and shared with the org, so:
+  # - push to main: every leg runs for real (release.yml needs them all);
+  # - pull_request: the ubuntu legs run; macos-15 and macos-15-intel run only
+  #   with the `ci:macos` label, otherwise they are stubs;
+  # - a docs-only PR (docs/ or *.md outside source/, testdata/, eval/, parity/,
+  #   and not a generated reference page) stubs every test leg; lint still runs.
+  # A stub is a one-step ubuntu job that reports success, so the required
+  # checks `test (<os>)` are always reported and never touch a Mac runner.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    outputs:
+      runners: ${{ steps.plan.outputs.runners }}
+      real: ${{ steps.plan.outputs.real }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          MACOS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/ci-plan.sh >> "$GITHUB_OUTPUT"
+
   # The job names `test (<os>)` are required checks in the main branch ruleset.
   # The os list covers every runner release.yml tests on (ubuntu-24.04 and
   # macos-15 plus the release's macos-15-intel, ubuntu-22.04 and
   # ubuntu-22.04-arm); scripts/check-platforms.sh (in `ci.sh lint`) fails if
   # a Release platform is missing here.
+  # On pull requests the macOS legs run only with the `ci:macos` label, and
+  # docs-only PRs run no test leg: `plan` swaps those for ubuntu stubs that
+  # report success (see docs/contributing-ci.md). Every push to main runs all.
   test:
     name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    needs: plan
+    runs-on: ${{ fromJSON(needs.plan.outputs.runners)[matrix.os] }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, macos-15-intel, ubuntu-22.04, ubuntu-22.04-arm]
     steps:
+      - name: Skipped (stub)
+        if: ${{ !fromJSON(needs.plan.outputs.real)[matrix.os] }}
+        run: echo "test (${{ matrix.os }}) skipped on this PR - macOS runs on main or with the ci:macos label; docs-only PRs run no test legs."
       # Full history: check-safe compares the ratchets against the merge
       # base with origin/main (scripts/ratchets.sh).
       - uses: actions/checkout@v5
+        if: ${{ fromJSON(needs.plan.outputs.real)[matrix.os] }}
         with:
           fetch-depth: 0
       - uses: dlang-community/setup-dlang@v2
+        if: ${{ fromJSON(needs.plan.outputs.real)[matrix.os] }}
         with:
           compiler: ldc-1.43.0
       - name: Linux build dependencies
-        if: runner.os == 'Linux'
+        if: ${{ fromJSON(needs.plan.outputs.real)[matrix.os] && runner.os == 'Linux' }}
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libcurl4-openssl-dev zlib1g-dev
       # Every check lives in scripts/ci.sh, which also runs locally (pre-push
       # runs its `quick` subset). Add checks there, not here.
-      - run: ./scripts/ci.sh test
+      - if: ${{ fromJSON(needs.plan.outputs.real)[matrix.os] }}
+        run: ./scripts/ci.sh test
 
   lint:
     name: lint

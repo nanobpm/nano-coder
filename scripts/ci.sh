@@ -59,6 +59,8 @@ lint() {
     else
         echo "skipped: the current version's tag is missing (git fetch --tags)"
     fi
+    step "ci plan"
+    ./scripts/test-ci-plan.sh
     step "docs links"
     python3 scripts/check-docs.py
     step "ratchet tests"

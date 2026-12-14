@@ -91,3 +91,4 @@ nano-coder has two execution modes:
 | [Configuration](configuration.md) | every config key |
 | [Command-line flags](cli.md) | every flag |
 | [Troubleshooting](troubleshooting.md) | errors, logs and files |
+| [Contributing: CI](contributing-ci.md) | which CI legs run on a PR, the `ci:macos` label |
