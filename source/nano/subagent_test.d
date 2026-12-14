@@ -80,7 +80,7 @@ LLMResponse report(string summary)
 final class Scripts : SubClientFactory
 {
     ChildBudget budget(string spec) const { return ChildBudget.init; }
-    LLMClient make(string spec) const
+    LLMClient make(string spec, out string keyName, out string key) const
     {
         switch (spec)
         {
@@ -330,7 +330,7 @@ unittest
     final class ReadScript : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const
+        LLMClient make(string spec, out string keyName, out string key) const
         {
             return new MockClient([LLMResponse("", "", [ToolCall.fromRaw("r", "read_file",
                 JSONValue(["path": target]).toString)]), report("saw one")]);
@@ -361,7 +361,7 @@ unittest
     final class BigTokens : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const
+        LLMClient make(string spec, out string keyName, out string key) const
         {
             return new MockClient([used(report("done but over budget"), 500, 50)]);
         }
@@ -397,14 +397,19 @@ final class ReadEcho : MockClient
 
 /// Runs one parent turn whose single `agent` call has a ReadEcho child read
 /// `target` under `policy`; returns the child's report.
-string childReadReport(string target, Policy policy)
+string childReadReport(string target, Policy policy, string childKey = null)
 {
     final class EchoFactory : SubClientFactory
     {
-        string t;
-        this(string t) immutable { this.t = t; }
+        string t, k;
+        this(string t, string k) immutable { this.t = t; this.k = k; }
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const { return new ReadEcho(t); }
+        LLMClient make(string spec, out string keyName, out string key) const
+        {
+            keyName = "provider:child";
+            key = k;
+            return new ReadEcho(t);
+        }
         void configure(Agent a, string spec) const {}
     }
     import nano.tools.files : registerFiles = register, ReadState;
@@ -413,7 +418,7 @@ string childReadReport(string target, Policy policy)
     auto parent = new MockClient([LLMResponse("", "", [ToolCall.fromRaw("c", "agent",
         `{"task":"read it","model":"mock/read"}`)]), LLMResponse("done")]);
     auto agent = new Agent(parent, reg, policy, "sys");
-    agent.subagentClients = new immutable EchoFactory(target);
+    agent.subagentClients = new immutable EchoFactory(target, childKey);
     agent.run("go", new NullEvents);
     return toolResultText(agent, "c");
 }
@@ -435,6 +440,21 @@ unittest
     assert(r.canFind("READ: ") && !r.canFind("hunter2"), r);
     // Without the rule the same read succeeds.
     assert(childReadReport(secret, Policy.init).canFind("hunter2"));
+}
+
+// A key the child's client resolved (e.g. by `api_key_command`, unknown to
+// the parent) is masked in the child's tool output (issue #463).
+unittest
+{
+    import std.conv : to;
+    import std.file : mkdirRecurse, write;
+    auto dir = buildPath(tempDir, "nano-sub-childkey-" ~ monoNow.ticks.to!string);
+    mkdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto f = buildPath(dir, "out.txt");
+    write(f, "GREETING=Kq7vZ2mPx9LwRt\n");
+    auto r = childReadReport(f, Policy.init, "Kq7vZ2mPx9LwRt");
+    assert(r.canFind("READ: ") && !r.canFind("Kq7vZ2mPx9LwRt") && r.canFind("[redacted:provider:child]"), r);
 }
 
 // An ordinary I/O failure in a child's read still answers the child (it must
@@ -473,7 +493,7 @@ unittest
             this.ok = ok; this.secret = secret; this.missing = missing;
         }
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const
+        LLMClient make(string spec, out string keyName, out string key) const
         {
             return new MockClient([LLMResponse("", "", [
                 ToolCall.fromRaw("r1", "read_file", JSONValue(["path": ok]).toString),
@@ -509,7 +529,7 @@ unittest
     final class Immediate : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const { return new MockClient([report("first child")]); }
+        LLMClient make(string spec, out string keyName, out string key) const { return new MockClient([report("first child")]); }
     }
     import nano.session : gzipLog;
     auto parent = new MockClient([LLMResponse("", "", [ToolCall.fromRaw("c", "agent",
@@ -793,7 +813,7 @@ unittest
     final class Budgeted : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget(1234, 200_000, "model context_window"); }
-        LLMClient make(string spec) const { return new BudgetClient; }
+        LLMClient make(string spec, out string keyName, out string key) const { return new BudgetClient; }
     }
     atomicStore(childMaxTokensSent, 0L);
     auto parent = new MockClient([LLMResponse("", "", [ToolCall.fromRaw("c", "agent",

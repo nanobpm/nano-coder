@@ -1321,6 +1321,10 @@ class Agent
             calibTokens = saturatingAdd(toSize(max(0L, r.usage.inputTokens)), toSize(max(0L, r.usage.outputTokens)));
         }
         ev.usage(r.usage);
+        // A call that writes to a store outliving the turn is masked before
+        // the reply is saved, so the session log, later requests and the
+        // run itself all see the same masked arguments (issue #463).
+        maskStoreWrites(r.toolCalls);
         auto reply = Message.assistant(r.content, r.toolCalls);
         reply.thinking = r.reasoning;
         reply.thinkingBlocks = r.thinkingBlocks;
@@ -2926,7 +2930,7 @@ class Agent
         if (!admit(call, stopReason, refused, effectiveArgs, context)) return refused;
         // What the agent writes to stores that outlive the turn (plans, peer
         // messages, memories) is masked as tool output is (issue #463).
-        if (secretMask.enabled && (isPlanTool(call.name) || call.name == peers.sendTool || call.name == "memory_save"))
+        if (secretMask.enabled && writesStore(call.name))
         {
             import nano.secretmask : maskJson, Redaction;
             Redaction[] unused; // counted only in tool results
@@ -4847,6 +4851,26 @@ class Agent
     private bool editsSinceCheck, verifyReminderFired;
     /// System reminders and the loop detector (config `reminders`).
     bool remindersEnabled = true;
+    /// Whether tool `name` writes to a store that outlives the turn (a plan,
+    /// a peer message, a memory), so its arguments are masked (issue #463).
+    private bool writesStore(string name) const
+    {
+        return isPlanTool(name) || name == peers.sendTool || name == "memory_save";
+    }
+
+    /// Mask the arguments of every store-writing call in `calls`, in place.
+    private void maskStoreWrites(ToolCall[] calls)
+    {
+        import nano.secretmask : maskJson, Redaction;
+        if (!secretMask.enabled) return;
+        foreach (ref c; calls)
+            if (writesStore(c.name))
+            {
+                Redaction[] unused; // counted only in tool results
+                c.arguments = maskJson(c.arguments, secretMask, unused);
+            }
+    }
+
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
     /// Which reminder kinds may be injected (config `reminders` as a table,

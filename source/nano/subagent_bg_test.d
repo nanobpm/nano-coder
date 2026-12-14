@@ -133,7 +133,7 @@ LLMResponse costing(LLMResponse r, long input, double aic)
 final class Scripts : SubClientFactory
 {
     ChildBudget budget(string spec) const { return ChildBudget.init; }
-    LLMClient make(string spec) const
+    LLMClient make(string spec, out string keyName, out string key) const
     {
         switch (spec)
         {

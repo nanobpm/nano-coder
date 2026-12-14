@@ -1109,7 +1109,13 @@ final class ConfigClients : imported!"nano.subagent".SubClientFactory
 {
     private Config cfg;
     this(immutable Config cfg) immutable { this.cfg = cfg; }
-    LLMClient make(string spec) const { return makeClient(resolve(cfg, spec)); }
+    LLMClient make(string spec, out string keyName, out string key) const
+    {
+        auto rp = resolve(cfg, spec);
+        keyName = "provider:" ~ rp.name;
+        key = rp.apiKey;
+        return makeClient(rp);
+    }
     imported!"nano.subagent".ChildBudget budget(string spec) const
     {
         return childBudget(cfg, spec);
@@ -4531,7 +4537,14 @@ int runMain(string[] args)
             // Published to the ACP client as a `_nano/notice`, not the model.
             return "skills: " ~ change;
         };
-        host.makeClient = (string s) => makeClient(resolve(cfg, s));
+        host.makeClient = (string s) {
+            // A provider switched to over ACP (`/model`, a restored session)
+            // has its key masked in tool output too (issue #463).
+            auto rp = resolve(cfg, s);
+            auto c = makeClient(rp);
+            agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
+            return c;
+        };
         host.plan = plan;
         host.modeSystemPrompt = (string dir, bool p) => systemFor(dir, p);
         host.savedModelKnown = (string s) => savedProviderKnown(s, cfg.providers);

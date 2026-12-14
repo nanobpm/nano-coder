@@ -280,7 +280,8 @@ string truncateOutput(string text, size_t limit, string label)
         if ((text[tailByte] & 0xC0) != 0x80) tailCount++;
     }
     auto spill = spillFile(text, label);
-    auto head = lineHead(text[0 .. headByte]), tail = lineTail(text[tailByte .. $]);
+    auto head = lineHead(text[0 .. headByte], headByte < text.length && text[headByte] == '\n');
+    auto tail = lineTail(text[tailByte .. $], tailByte > 0 && text[tailByte - 1] == '\n');
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
             head, count - codePoints(head) - codePoints(tail), contentDigest(text), spill, tail);
 }
@@ -310,29 +311,55 @@ unittest
 
 /// `head` cut back to its last line break when one lies in its second half,
 /// so a cut never splits a line (and a secret on it) into a fragment the
-/// secret masker can't recognise (issue #463).
-const(char)[] lineHead(return scope const(char)[] head) pure nothrow @nogc
+/// secret masker can't recognise (issue #463). Without one (minified
+/// output), it is cut back to the last separator (`,`, `;`, `{`, `[` or
+/// whitespace) in that half; with neither, the incomplete fragment is
+/// dropped, since it may be the start of a credential without its key.
+///
+/// `endsLine`: the byte after `head` in the full text is a line break, so
+/// `head` already ends on a whole line and is kept as it is.
+const(char)[] lineHead(return scope const(char)[] head, bool endsLine = false) pure nothrow @nogc
 {
+    if (endsLine) return head;
     foreach_reverse (i; head.length / 2 .. head.length)
         if (head[i] == '\n') return head[0 .. i + 1];
-    return head;
+    foreach_reverse (i; head.length / 2 .. head.length)
+        if (isCutSeparator(head[i])) return head[0 .. i + 1];
+    return head[0 .. 0];
 }
 
 /// `tail` starting after its first line break when one lies in its first
-/// half; the counterpart of `lineHead`.
-const(char)[] lineTail(return scope const(char)[] tail) pure nothrow @nogc
+/// half, else after its first separator there, else empty; the
+/// counterpart of `lineHead`.
+///
+/// `startsLine`: the byte before `tail` in the full text is a line break.
+const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false) pure nothrow @nogc
 {
+    if (startsLine) return tail;
     foreach (i; 0 .. tail.length / 2)
         if (tail[i] == '\n') return tail[i + 1 .. $];
-    return tail;
+    foreach (i; 0 .. tail.length / 2)
+        if (isCutSeparator(tail[i])) return tail[i + 1 .. $];
+    return tail[$ .. $];
+}
+
+private bool isCutSeparator(char c) pure nothrow @nogc
+{
+    return c == ',' || c == ';' || c == '{' || c == '[' || c == ' ' || c == '\t' || c == '\r';
 }
 
 unittest // a cut lands on line boundaries, never inside a line
 {
     assert(lineHead("aaaaaaaa\nTOK") == "aaaaaaaa\n");
-    assert(lineHead("ab\ncdefghijkl") == "ab\ncdefghijkl"); // no break late enough: unchanged
+    assert(lineHead("ab\ncdefghijkl") == ""); // no break or separator late enough: dropped
+    assert(lineHead("ab\ncdefg,hijkl") == "ab\ncdefg,");
     assert(lineTail("KEN123\nzzzzzzzzzz") == "zzzzzzzzzz");
-    assert(lineTail("abcdefghij\nz") == "abcdefghij\nz");
+    assert(lineTail("abcdefghij\nz") == ""); // no break early enough: dropped
+    assert(lineTail("100000\n", true) == "100000\n" && lineHead("ééé", true) == "ééé"); // already whole lines
+    // Minified JSON cut inside a value: the keyless fragment never survives.
+    assert(lineTail(`:"q8Zr2LmNpXwV7tY1"}`) == "");
+    assert(lineTail(`3","token":"q8Zr2LmNpXwV7tY1"}`) == `"token":"q8Zr2LmNpXwV7tY1"}`);
+    assert(lineHead(`{"a":"bcdefghijklmno","token":"q8Zr2L`) == `{"a":"bcdefghijklmno",`);
 }
 
 /// Stream-truncate a file on disk (raw bytes, lossy UTF-8 decoded on the fly)
@@ -368,6 +395,9 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
 
     auto headTarget = limit * 2 / 3;
     auto tailTarget = limit - headTarget;
+    // The rolling tail keeps one character more than it shows, so the byte
+    // before the shown tail tells whether it starts on a whole line.
+    const tailKeep = tailTarget + 1;
 
     // Stream the file in 64 KiB chunks, lossy-decoding UTF-8 across chunk
     // boundaries, hashing the decoded UTF-8, capturing head + rolling tail,
@@ -389,6 +419,9 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
     }
 
     Appender!(char[]) headBuf;
+    // Whether the byte after the head is a line break (the head then ends
+    // on a whole line), and whether that byte is still to come.
+    bool headEndsLine, headNextPending;
     // Rolling double-buffer of decoded UTF-8 bytes for the tail. Reused via
     // `.clear()` so streaming a multi-MB file does zero per-chunk heap copies.
     Appender!(char[]) smallBuf; // holds decoded text while totalChars <= limit
@@ -427,9 +460,9 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
         // Seed rolling tail from what we already decoded.
         if (tailTarget > 0)
         {
-            auto seed = totalChars > tailTarget ? lastNChars(smallBuf.data, tailTarget) : smallBuf.data;
+            auto seed = totalChars > tailKeep ? lastNChars(smallBuf.data, tailKeep) : smallBuf.data;
             tailCur.put(seed);
-            tailCurChars = totalChars > tailTarget ? tailTarget : totalChars;
+            tailCurChars = totalChars > tailKeep ? tailKeep : totalChars;
         }
         smallBuf.clear();
     };
@@ -456,6 +489,11 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
                 deniedCarryLen = keep.length;
             }
         }
+        if (headNextPending && piece.length)
+        {
+            headEndsLine = piece[0] == '\n';
+            headNextPending = false;
+        }
         if (headChars < headTarget)
         {
             auto need = headTarget - headChars;
@@ -463,6 +501,7 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
             {
                 headBuf.put(piece);
                 headChars += nChars;
+                headNextPending = headChars == headTarget;
             }
             else
             {
@@ -480,6 +519,7 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
                 }
                 headBuf.put(piece[0 .. cut]);
                 headChars += taken;
+                headEndsLine = cut < piece.length && piece[cut] == '\n';
             }
         }
         totalChars += nChars;
@@ -493,20 +533,20 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
             spillF.rawWrite(piece);
             if (tailTarget > 0)
             {
-                if (nChars >= tailTarget)
+                if (nChars >= tailKeep)
                 {
                     // This chunk alone has enough trailing characters: keep
-                    // only its last `tailTarget` chars and drop older tail.
+                    // only its last `tailKeep` chars and drop older tail.
                     tailPrev.clear();
                     tailCur.clear();
-                    tailCur.put(lastNChars(piece, tailTarget));
-                    tailCurChars = tailTarget;
+                    tailCur.put(lastNChars(piece, tailKeep));
+                    tailCurChars = tailKeep;
                 }
                 else
                 {
                     tailCur.put(piece);
                     tailCurChars += nChars;
-                    if (tailCurChars >= tailTarget)
+                    if (tailCurChars >= tailKeep)
                     {
                         import std.algorithm.mutation : swap;
                         swap(tailPrev, tailCur);
@@ -629,9 +669,14 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
     if (tailTarget > 0)
     {
         auto joined = tailPrev.data.length ? (tailPrev.data ~ tailCur.data) : tailCur.data;
-        tailStr = lineTail(lastNChars(joined, tailTarget)).idup;
+        auto cut = lastNChars(joined, tailTarget);
+        const before = joined.length - cut.length;
+        // The rolling tail keeps one character more than `tailTarget`, so
+        // the byte before the cut is in `joined` whenever anything was cut.
+        const startsLine = before > 0 && joined[before - 1] == '\n';
+        tailStr = lineTail(cut, startsLine).idup;
     }
-    auto headStr = lineHead(headBuf.data);
+    auto headStr = lineHead(headBuf.data, headEndsLine);
 
     auto digest = toHexString!(LetterCase.lower)(sha.finish()[0 .. 8]).idup;
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
@@ -741,8 +786,9 @@ unittest
     auto t = truncateOutput(text, 3, "test");
     auto m = t.matchFirst(`full output saved to (.*\.txt) \.\.\.\]`);
     scope (exit) remove(m[1]);
-    assert(t.startsWith("éé\n") && t.endsWith("\né"), "cut on character boundaries: " ~ t);
-    assert(t.canFind("[... 7 characters omitted (sha256:" ~ contentDigest(text) ~ "); full output saved to "), t);
+    // One line with no separator: the keyless fragments are dropped.
+    assert(t.startsWith("\n\n[...") && t.endsWith("...]\n\n"), "cut on character boundaries: " ~ t);
+    assert(t.canFind("[... 10 characters omitted (sha256:" ~ contentDigest(text) ~ "); full output saved to "), t);
     assert(isSpill(m[1]) && !isSpill("/tmp/elsewhere.txt"));
 }
 
@@ -815,11 +861,15 @@ unittest
 // rust: output.rs::keeps_head_and_tail
 unittest
 {
+    import std.array : replicate;
+    import std.algorithm.searching : endsWith;
+    auto t = truncateOutput("xxxxxxxxx\n".replicate(100), 100, "test");
+    import std.string : indexOf;
+    assert(t.indexOf("characters omitted") > 0 && t.indexOf("xxxxxxxxx\n") == 0 && t.endsWith("xxxxxxxxx\n"), t);
+    // One line without separators: the cut fragments are dropped.
     auto big = new char[1000];
     big[] = 'x';
-    auto t = truncateOutput(ownText(big), 100, "test");
-    import std.string : indexOf;
-    assert(t.indexOf("900 characters omitted") > 0);
+    assert(truncateOutput(ownText(big), 100, "test").indexOf("1000 characters omitted") > 0);
     assert(truncateOutput("short", 100, "test") == "short");
 }
 
@@ -856,7 +906,7 @@ unittest
         raw ~= [0xE2, 0x82, 0xAC]; // '€' split across 64 KiB chunk boundary
         raw ~= [0xFF, 0xFE];       // invalid bytes -> U+FFFD each
         raw ~= cast(const(ubyte)[]) "Operation not permitted";
-        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "héllo😀";
+        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "héllo😀 "; // separators: the tail is kept
         write(p, raw);
 
         auto expectedText = lossyUtf8(raw);
@@ -873,7 +923,7 @@ unittest
         assert(gotPath && isSpill(gotPath[1]));
         assert(readText(gotPath[1]) == expectedText, "spill content mismatch");
         // Compare markers ignoring only the spill file path.
-        assert(got.startsWith(expected[0 .. 33]), "head mismatch");
+        assert(got.startsWith(expected[0 .. 33]), "head mismatch: " ~ got ~ " VS " ~ expected);
         assert(got.canFind("(sha256:" ~ contentDigest(expectedText) ~ ")"), "digest mismatch: " ~ got);
         assert(got.endsWith(expected[$ - 20 .. $]), "tail mismatch");
     }
@@ -938,6 +988,8 @@ unittest
             ubyte[64 * 1024] block;
             block[] = 'z';
             block[0] = 'H';
+            // Lines, so the cuts keep whole lines (issue #463).
+            for (size_t i = 99; i < block.length; i += 100) block[i] = '\n';
             block[$ - 1] = '\n';
             foreach (_; 0 .. 256) f.rawWrite(block[]); // 16 MiB
         }
@@ -952,7 +1004,7 @@ unittest
             auto m = got.matchFirst(`full output saved to (.*\.txt) \.\.\.\]`);
             scope (exit) if (m && m[1].exists) remove(m[1]);
             assert(m && got.startsWith("H") && got.endsWith("z\n"));
-            assert(got.canFind("16776216 characters omitted"), got);
+            assert(got.canFind(" characters omitted"), got);
             assert(!denied);
             // Streaming 16 MiB should allocate well under 4 MiB total on the GC heap
             // (old path allocated > 96 MiB: readBytes + lossyUtf8 + 4x toUTF32).

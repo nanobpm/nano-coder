@@ -257,15 +257,21 @@ Three detectors find secrets:
 | Detector | Masks | Example |
 |---|---|---|
 | `key_name` | the value of a key that names a secret, whatever the value looks like: `token`, `secret`, `password`/`passwd`/`pwd`, `api_key`/`apiKey`, `auth`/`authorization`, `credential(s)`, `private_key`, `client_secret`, `access_key`, `session_key`, and UPPER_CASE names ending in `_KEY`. In JSON (nested or minified), YAML, `.env`/INI/TOML/shell (`export X=…`, `X=… cmd`, `--password=…`), HTTP headers (`Authorization: Bearer …`, `Cookie:`) and URLs (`https://user:pass@host`) | `"token": "[redacted:token]"` |
-| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys in the config (`api_key`, `api_key_env`), and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
+| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys nano-coder uses (`api_key`, `api_key_env`, and keys from `api_key_command`, including those of a provider switched to later or used only by a sub-agent), and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
 | `token_shape` | credentials with a recognisable shape: GitHub (`ghp_…`, `github_pat_…`), GitLab, AWS key ids, Slack, Stripe, `sk-…` API keys, Google API keys, JWTs and PEM private-key blocks (the same patterns the memory guard refuses) | `[redacted:github_token]` |
 
 To keep false positives low, ordinary values are left alone: values shorter than 6 characters,
 `null`, booleans, numbers and versions (`^4.0.0`), placeholders (`<token>`, `changeme`,
-`xxxx`), references (`$VAR`, `${VAR}`, `${{ secrets.X }}`), structures, code expressions
-(`os.getenv("X")`, `self.token`), and keys that name something *about* a secret
+`xxxx`), references (`$VAR`, `${VAR}`, `${{ secrets.X }}`), and, when unquoted, structures and
+code expressions (`os.getenv("X")`, `self.token`); a quoted string such as `"!Secret.99"` is a
+literal and is masked. Keys that name something *about* a secret are left alone too
 (`token_url`, `password_file`, `max_tokens`, `SSH_AUTH_SOCK`). Typical `package.json`,
 `Cargo.toml`, docker-compose, GitHub Actions and kubeconfig files read unchanged.
+
+When long output is cut to fit the output limit, the cut lands on a line break, or in output
+without one (minified JSON) on a `,`, `;`, `{`, `[` or space; a fragment with neither is
+dropped (the full output is still in the spill file), so a cut never leaves part of a credential
+without the key that marks it.
 
 When a result was masked, the model is told so it doesn't keep trying to read the values:
 

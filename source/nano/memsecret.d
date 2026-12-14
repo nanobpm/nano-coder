@@ -67,7 +67,8 @@ string looksLikeSecret(string text)
     if (text.canFind("PRIVATE KEY-----") || text.canFind("BEGIN OPENSSH PRIVATE KEY")) return "private key block";
     foreach (p; secretShapes)
         if (!matchFirst(text, re(p.pattern)).empty) return p.label;
-    if (!matchFirst(text, re(`[A-Za-z][A-Za-z0-9+.-]*://[^\s/:]*:[^\s/@]+@`)).empty) return "credential in URL authority";
+    foreach (c; matchAll(text, re(`[A-Za-z][A-Za-z0-9+.-]*://[^\s/:]*:([^\s/@]+)@`)))
+        if (!isPlaceholder(c[1])) return "credential in URL authority";
     foreach (c; matchAll(text, re(`(?i)\bauthorization\s*:\s*(?:bearer|basic)\s+(\S+)`)))
         if (!isPlaceholder(c[1])) return "authorization header value";
     enum labels = `(?:secret|password|passwd|token|credential|api[_ -]?key|access[_ -]?key|private[_ -]?key|client[_ -]?secret)`;
@@ -324,4 +325,10 @@ string normalizeRemote(string url)
     }
     while (s.endsWith("/")) s = s[0 .. $ - 1];
     return scheme.length ? scheme ~ "://" ~ s : s;
+}
+
+unittest // a URL password nano.secretmask already masked is not refused (issue #463)
+{
+    assert(looksLikeSecret("clone https://bot:[redacted:url_password]@host/repo") is null);
+    assert(looksLikeSecret("clone https://bot:pa55w0rdXY@host/repo") !is null);
 }

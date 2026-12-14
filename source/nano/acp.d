@@ -1843,7 +1843,7 @@ unittest
     static final class NoClients : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const { assert(0, "no sub-agent runs here"); }
+        LLMClient make(string spec, out string keyName, out string key) const { assert(0, "no sub-agent runs here"); }
     }
     auto agent = new Agent(new MockClient([LLMResponse("ok")]), new ToolRegistry, Policy.init, null);
     agent.subagentClients = new immutable NoClients;
@@ -1879,7 +1879,7 @@ unittest
     static final class NoClients : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const { assert(0, "no sub-agent runs here"); }
+        LLMClient make(string spec, out string keyName, out string key) const { assert(0, "no sub-agent runs here"); }
     }
     foreach (fail; [false, true])
     {
@@ -1913,7 +1913,7 @@ unittest
     static final class NoClients : SubClientFactory
     {
         ChildBudget budget(string spec) const { return ChildBudget.init; }
-        LLMClient make(string spec) const { assert(0, "no sub-agent runs here"); }
+        LLMClient make(string spec, out string keyName, out string key) const { assert(0, "no sub-agent runs here"); }
     }
     static final class NamedMock : MockClient
     {

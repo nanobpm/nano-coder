@@ -78,3 +78,16 @@ unittest // a secret the output cut would split is masked before the cut
     auto res = mock.seen[$ - 1].filter!(m => m.toolName == "cat").array;
     assert(!res[0].content.canFind("Zk3p"), res[0].content);
 }
+
+unittest // a store-writing call is masked in the saved assistant message too, not only where it runs
+{
+    auto mock = new MockClient([call("p1", "plan_add", `{"items":["log in with GITHUB_TOKEN=q8Zr2LmNpXwV"]}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.run("go", new NullEvents);
+    // The request after the call replays the assistant message with its arguments.
+    auto replies = mock.seen[$ - 1].filter!(m => m.toolCalls.length).array;
+    assert(replies.length == 1);
+    auto args = replies[0].toolCalls[0].arguments.toString;
+    assert(!args.canFind("q8Zr2LmNpXwV") && args.canFind("[redacted:github_token]"), args);
+    assert(agent.plan.items[0].title == "log in with GITHUB_TOKEN=[redacted:github_token]");
+}

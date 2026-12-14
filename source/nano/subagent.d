@@ -39,8 +39,11 @@ bool forwardable(string name) pure nothrow
 /// immutable, so it can be shared with every child.
 interface SubClientFactory
 {
-    /// A new client for `spec` (`provider/model`).
-    LLMClient make(string spec) const;
+    /// A new client for `spec` (`provider/model`). `keyName` and `key`
+    /// return the provider key it resolved (possibly by `api_key_command`),
+    /// so the child masks it in tool output without running the helper
+    /// again (issue #463); empty when there is none.
+    LLMClient make(string spec, out string keyName, out string key) const;
     /// The configured output and context limits for `spec`, resolved as
     /// the parent resolves its own (model, then provider, then global), so
     /// a child honours a model's `max_tokens` and `context_window`.
@@ -911,7 +914,8 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     // the sub-agent's result, so the parent always gets one.
     try
     {
-        auto client = factory.make(spec.model);
+        string keyName, key;
+        auto client = factory.make(spec.model, keyName, key);
         auto tools = new ToolRegistry;
         foreach (d; spec.toolDefs)
         {
@@ -931,6 +935,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.remindersEnabled = spec.remindersEnabled;
         agent.reminderKinds = spec.reminderKinds;
         agent.secretMask = spec.secretMask.mutableCopy;
+        agent.secretMask.addKnown(keyName, key);
         agent.maxIterations = spec.limits.turns + 2;
         if (spec.logDir.length)
         {

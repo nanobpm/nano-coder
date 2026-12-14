@@ -181,10 +181,15 @@ private string substitute(string text, Regex!char r, scope string delegate(Captu
 
 private void maskKnown(ref Masked m, const ref MaskOptions o)
 {
-    import std.array : replace;
     import std.base64 : Base64;
-    import std.string : representation;
+    import std.string : indexOf, representation;
     import std.uri : encodeComponent;
+    // Every occurrence of every form is found in the original text and
+    // overlapping ranges are merged before any marker goes in: replacing
+    // one value first would hide a longer one that contains or overlaps it,
+    // leaving the rest of it exposed.
+    static struct Hit { size_t start, end; string name; }
+    Hit[] hits;
     foreach (ref k; o.known)
     {
         if (k.value.length < minKnownLength || o.allow.canFind(k.value)) continue;
@@ -193,27 +198,41 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
         auto url = encodeComponent(k.value);
         if (url != k.value) forms ~= url;
         foreach (f; forms)
-        {
-            if (!m.text.canFind(f)) continue;
-            auto n = countOf(m.text, f);
-            m.text = m.text.replace(f, mark(k.name));
-            foreach (_; 0 .. n) m.redactions ~= Redaction("known_value", k.name);
-        }
+            for (size_t from = 0;;)
+            {
+                auto at = m.text[from .. $].indexOf(f);
+                if (at < 0) break;
+                hits ~= Hit(from + at, from + at + f.length, k.name);
+                from += at + 1;
+            }
     }
-}
-
-private size_t countOf(string hay, string needle) pure
-{
-    import std.algorithm : count;
-    return hay.count(needle);
+    if (!hits.length) return;
+    hits.sort!((a, b) => a.start < b.start || (a.start == b.start && a.end > b.end));
+    Appender!string o2;
+    size_t pos;
+    for (size_t i = 0; i < hits.length;)
+    {
+        auto start = hits[i].start, end = hits[i].end;
+        auto name = hits[i].name;
+        for (++i; i < hits.length && hits[i].start < end; ++i)
+            if (hits[i].end > end) end = hits[i].end;
+        o2 ~= m.text[pos .. start];
+        o2 ~= mark(name);
+        pos = end;
+        m.redactions ~= Redaction("known_value", name);
+    }
+    o2 ~= m.text[pos .. $];
+    m.text = o2.data;
 }
 
 private void maskShapes(ref Masked m, const ref MaskOptions o)
 {
-    // A PEM private key block, whole; a truncated one to the end of the text.
-    foreach (p; [`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`,
-                 `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*`])
-        m.text = substitute(m.text, re(p), (Captures!string c) {
+    // A PEM private key block, whole, or a truncated one to the end of the
+    // text, in one pass so an allow-listed block is kept whole and never
+    // swallowed by the truncated form.
+    m.text = substitute(m.text, re(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*)`),
+        (Captures!string c) {
+            if (o.allow.canFind(c.hit) || o.allow.canFind(c.hit.strip)) return null;
             m.redactions ~= Redaction("token_shape", "private_key");
             return mark("private_key");
         });
@@ -253,6 +272,17 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
         all ~= m.text[done .. $];
         m.text = all.data;
     }
+    // JSON whose value starts on a later line than its key: the per-line
+    // pass sees the key and the value apart.
+    if (mayHoldSplitJson(m.text, o.extraKeys))
+        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
+            (Captures!string c) {
+                if (!namesSecret(c[2], o.extraKeys)) return null;
+                auto v = c[3][1 .. $ - 1];
+                if (ordinaryValue(v, true) || o.allow.canFind(v)) return null;
+                m.redactions ~= Redaction("key_name", slug(c[2]));
+                return c[1] ~ `"` ~ mark(slug(c[2])) ~ `"`;
+            });
 }
 
 /// Whether `line` mentions a word a secret's key or header contains (a cheap,
@@ -337,7 +367,9 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     string keep(Captures!string c, string kind, string value, string prefix, string suffix)
     {
         auto bare = unquote(value);
-        if (ordinaryValue(bare) || o.allow.canFind(bare)) return null;
+        auto sv = value.strip;
+        const quoted = sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
+        if (ordinaryValue(bare, quoted) || o.allow.canFind(bare)) return null;
         m.redactions ~= Redaction("key_name", kind);
         // Keep the quotes, so JSON and shell syntax stay valid.
         auto q = value.length >= 2 && (value[0] == '"' || value[0] == '\'') && value[$ - 1] == value[0];
@@ -365,13 +397,39 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     if (namesSecret(leadingKey(text), o.extraKeys) || namesSecret(leadingKey(text, true), o.extraKeys))
     text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
-            ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
+            && !shellPrefixAssignment(c[1], c[3]) ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
     text = substitute(text, re(`((?:^|[\s;&|(])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     return text;
+}
+
+/// Whether a line match is a shell `KEY=value cmd args`: an `=` with no
+/// space around it and an unquoted value followed by more words. In shell
+/// only the first word is the value; the rest is a command the
+/// assignment rule leaves intact.
+private bool shellPrefixAssignment(string prefix, string value) pure
+{
+    import std.string : stripRight;
+    auto p = prefix.stripRight(" \t");
+    if (!p.endsWith("=") || p.length != prefix.length) return false;
+    if (value.length && (value[0] == '"' || value[0] == '\'' || value[0] == ' ' || value[0] == '\t')) return false;
+    return value.strip.canFind(' ') || value.strip.canFind('\t');
+}
+
+/// Whether `text` may hold a JSON key whose value starts on a later line:
+/// some line that names a secret ends with a quote or a colon.
+private bool mayHoldSplitJson(string text, const string[] extra) pure
+{
+    import std.string : lineSplitter, stripRight;
+    foreach (line; text.lineSplitter)
+    {
+        auto t = line.stripRight;
+        if (t.length && (t[$ - 1] == ':' || t[$ - 1] == '"') && mightHoldKeyedSecret(t, extra)) return true;
+    }
+    return false;
 }
 
 // ---- key names ----
@@ -475,7 +533,11 @@ private static immutable ordinaryWords = ["null", "none", "nil", "true", "false"
 /// Whether `v` (unquoted) is not worth masking: short, a boolean, a number,
 /// a version, a placeholder, a reference to another value, a structure or an
 /// expression in code (`os.getenv("X")`, `self.token`).
-bool ordinaryValue(string v) pure
+///
+/// A `quoted` value is a string literal, not code or YAML syntax, so the
+/// expression and structure exemptions don't apply to it; template
+/// references (`"${VAR}"`) still do.
+bool ordinaryValue(string v, bool quoted = false) pure
 {
     import std.utf : count;
     v = unquote(v);
@@ -501,8 +563,11 @@ bool ordinaryValue(string v) pure
     auto lower = v.toLower;
     if (ordinaryWords.canFind(lower)) return true;
     if (isPlaceholder(v)) return true;
-    foreach (p; ["${", "$(", "{{", "%(", "<%", "#{", "@{", "{", "[", "|", ">", "!", "&", "*", "(", "<"])
+    foreach (p; ["${", "$(", "{{", "%(", "<%", "#{", "@{"])
         if (v.startsWith(p)) return true;
+    if (!quoted)
+        foreach (p; ["{", "[", "|", ">", "!", "&", "*", "(", "<"])
+            if (v.startsWith(p)) return true;
     if (v.startsWith("$") && v.length > 1 && (isAlpha(v[1]) || v[1] == '_')) return true;
     // Numbers and versions (`^4.0.0`, `1.2.3-beta`).
     {
@@ -517,8 +582,8 @@ bool ordinaryValue(string v) pure
     }
     // Code: a call or a dotted identifier (`config.get("x")`, `self._token`,
     // `process.env.TOKEN`, `req.headers['authorization']`).
-    if (v.canFind("(") && v.endsWith(")")) return true;
-    if (isDottedIdentifier(v)) return true;
+    if (!quoted && v.canFind("(") && v.endsWith(")")) return true;
+    if (!quoted && isDottedIdentifier(v)) return true;
     // No prose exemption: a passphrase or a cookie header has spaces too.
     return false;
 }
@@ -718,4 +783,41 @@ unittest // a value starting with digits is not mistaken for a grep `path:12:` d
     assert(!a.text.canFind("Summer!xyz"), a.text);
     auto b = mk("bot_token:123456789:AAHdk3qZx9LmNpWv");
     assert(!b.text.canFind("AAHdk3qZx9LmNpWv"), b.text);
+}
+
+unittest // round-3 review fixes for #463: overlaps, split JSON, quoted literals, PEM allow, shell commands
+{
+    import std.algorithm : canFind;
+    // Overlapping known values: the longer one is never left half-exposed,
+    // whatever the registration order.
+    auto ov = mk("x q8Zr2LmNpXwV7tY1SensitiveSuffix y", null,
+        [KnownSecret("A_TOKEN", "q8Zr2LmNpXwV"), KnownSecret("B_TOKEN", "q8Zr2LmNpXwV7tY1SensitiveSuffix")]);
+    assert(ov.text == "x [redacted:B_TOKEN] y" && ov.redactions.length == 1, ov.text);
+    auto po = mk("abcdefgh12345678wxyz", null, [KnownSecret("A", "abcdefgh1234"), KnownSecret("B", "12345678wxyz")]);
+    assert(po.text == "[redacted:A]", po.text);
+    // JSON whose value starts on the next line.
+    auto sj = mk("{\"token\":\n  \"q8Zr2LmNpXwV7tY1\"}");
+    assert(!sj.text.canFind("q8Zr2LmNpXwV7tY1") && sj.text == "{\"token\":\n  \"[redacted:token]\"}", sj.text);
+    auto sk = mk("{\"password\"\n  : \"q8Zr2LmNpXwV7tY1\"}");
+    assert(!sk.text.canFind("q8Zr2LmNpXwV7tY1"), sk.text);
+    unchanged("{\"token\":\n  null}");
+    // Quoted literals are not code or YAML syntax.
+    assert(!mk(`{"password":"q8Zr2LmN.pXwV7tY1"}`).text.canFind("pXwV7tY1"));
+    assert(!mk(`{"password":"!MySecret99"}`).text.canFind("MySecret99"));
+    assert(!mk(`{"password":"[q8Zr2LmNpXwV7tY1"}`).text.canFind("q8Zr2"));
+    assert(!mk(`password = "os.getenv(x)Zz9"`).text.canFind("Zz9"));
+    unchanged(`{"secret": "${VAR}", "token": "{{ vault_token }}"}`);
+    unchanged("token = self._token\npassword: !vault |\n");
+    // PEM: an allow-listed block is kept whole; text after it still checked.
+    enum pem = "-----BEGIN RSA PRIVATE KEY-----\nTESTKEY\n-----END RSA PRIVATE KEY-----";
+    auto pa = mk(pem ~ "\nafter", [pem]);
+    assert(pa.text == pem ~ "\nafter", pa.text);
+    assert(mk(pem ~ "\n").text == "[redacted:private_key]\n");
+    // A shell assignment keeps the command after it.
+    auto sh = mk("TOKEN=abcDEF123456 ./deploy --dry-run");
+    assert(sh.text == "TOKEN=[redacted:token] ./deploy --dry-run", sh.text);
+    auto sh2 = mk("  12\tGITHUB_TOKEN=q8Zr2LmNpXwV gh pr list");
+    assert(sh2.text == "  12\tGITHUB_TOKEN=[redacted:github_token] gh pr list", sh2.text);
+    // ... but a spaced `key = multi word` value is still masked whole.
+    assert(!mk("password = correct horse battery").text.canFind("horse"));
 }
