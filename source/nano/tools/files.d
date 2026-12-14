@@ -3011,3 +3011,16 @@ unittest // a page that starts inside a YAML block scalar shows its key line, so
     // A page starting at the header itself is unchanged.
     assert(readFile(j("path", p, "offset", 2, "limit", 1), st).indexOf("     2\t") == 0);
 }
+
+unittest // a page starting at a JSON value whose key ended the line before shows the key, so it is masked
+{
+    import nano.secretmask : maskSecrets, MaskOptions;
+    MaskOptions o;
+    auto st = new ReadState;
+    auto p = tmpFile("split.json", "{\n  \"token\":\n    \"q8Zr2LmNpXwV7tY1\",\n  \"host\": \"db\"\n}\n");
+    auto page = readFile(j("path", p, "offset", 3, "limit", 1), st);
+    assert(page.indexOf("     2\t  \"token\":\n     3\t") == 0, page);
+    assert(maskSecrets(page, o).text.indexOf("q8Zr2LmNpXwV7tY1") < 0, page);
+    // A page after the value gets no key line.
+    assert(readFile(j("path", p, "offset", 4), st).indexOf("token") < 0);
+}

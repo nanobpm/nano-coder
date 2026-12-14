@@ -155,6 +155,11 @@ JSONValue maskJson(JSONValue v, const ref MaskOptions o, ref Redaction[] rs)
 
 private string mark(string kind) pure nothrow { return "[redacted:" ~ kind ~ "]"; }
 
+/// grep's `path:12:` / `path:12-` line decoration as a regex. The path may
+/// hold spaces (`dir with spaces/a.yaml:3:`), not a tab or a colon, and
+/// doesn't start with whitespace, so an indented `key:2024-x` is not one.
+private enum grepPrefix = `[^\s:][^\t\r\n:]*:[0-9]+[:-]`;
+
 /// Replace each match of `r` in `text` with `fn(match)`; a null return keeps
 /// the match as it is. Positions come from `pre`, so no pointer arithmetic.
 private string substitute(string text, Regex!char r, scope string delegate(Captures!string) @safe fn)
@@ -260,11 +265,14 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
     string blockKind; // the key's slug while inside one, else null
     size_t blockIndent; // the key line's indent
     bool blockCounted; // the open block's redaction is recorded
+    string blockPath; // grep's path on the key line, else null
     foreach (line; m.text.lineSplitter!(KeepTerminator.yes))
     {
         const start = pos;
         pos += line.length;
         string masked = line;
+        // grep output moving on to another file ends the block.
+        if (blockKind.length && blockPath.length && grepPath(line) != blockPath) blockKind = null;
         if (blockKind.length)
         {
             masked = blockLine(line, blockIndent, blockKind, o);
@@ -280,6 +288,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
             if (!mightHoldKeyedSecret(line, o.extraKeys)) continue;
             masked = maskKeyNamesIn(line, m, o);
             blockKind = blockScalarKey(line, o.extraKeys, blockIndent);
+            blockPath = grepPath(line);
             blockCounted = false;
         }
         if (masked is line) continue;
@@ -296,7 +305,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
     // JSON whose value starts on a later line than its key: the per-line
     // pass sees the key and the value apart.
     if (mayHoldSplitJson(m.text, o.extraKeys))
-        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?)*\s*)("(?:[^"\\\n]|\\.)*")`),
+        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?)*\s*)("(?:[^"\\\n]|\\.)*")`),
             (Captures!string c) {
                 if (!namesSecret(c[2], o.extraKeys)) return null;
                 auto v = c[3][1 .. $ - 1];
@@ -324,7 +333,7 @@ private bool mightHoldKeyedSecret(string line, const string[] extra) pure
 private string blockScalarKey(string line, const string[] extra, out size_t indent)
 {
     import std.string : stripRight;
-    auto c = matchFirst(line.stripRight, re(`^(?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?(?:\+|-(?=[^\s-]))?([ \t]*(?:-[ \t]+)?)["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]*[|>][1-9]?[+-]?[1-9]?(?:[ \t]+#[^\r\n]*)?$`));
+    auto c = matchFirst(line.stripRight, re(`^(?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?(?:\+|-(?=[^\s-]))?([ \t]*(?:-[ \t]+)?)["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]*[|>][1-9]?[+-]?[1-9]?(?:[ \t]+#[^\r\n]*)?$`));
     if (c.empty || !namesSecret(c[2], extra)) return null;
     // The key's column after any diff marker: a sequence entry's `- `
     // counts, so its sibling fields (`  host:`) end the block.
@@ -340,19 +349,31 @@ private string blockScalarKey(string line, const string[] extra, out size_t inde
 /// would otherwise reach the model unmasked.
 struct BlockTracker
 {
-    private string header_; // the open block's key line (a copy), else null
+    private string header_; // the context line (a copy): an open block's key line or a pending JSON key, else null
     private size_t headerNo_; // its 1-based line number
-    private size_t indent_; // its logical indent
+    private size_t indent_; // an open block's logical indent
     private size_t lineNo_;
+    private bool jsonPending_; // header_ is a JSON key line whose value hasn't come yet
+    private bool jsonValue_; // the last line fed was that value
 
     /// Feed the next raw line (without its terminator). Returns whether it
-    /// is a content line of an open block (not the header itself).
+    /// needs `header` as context: a content line of an open block (not the
+    /// header itself), or the line holding a JSON key's value when the key
+    /// (`"token":`) ended the line before it (blank lines between count too).
     bool feed(const(char)[] line)
     {
         ++lineNo_;
+        auto body_ = stripTrailingWs(line);
+        if (jsonValue_) { jsonValue_ = false; header_ = null; }
+        if (jsonPending_)
+        {
+            if (!body_.length) return true;
+            jsonPending_ = false;
+            jsonValue_ = true;
+            return true;
+        }
         if (header_.length)
         {
-            auto body_ = stripTrailingWs(line);
             if (!body_.length) return true;
             size_t i;
             while (i < body_.length && (body_[i] == ' ' || body_[i] == '	')) ++i;
@@ -366,13 +387,31 @@ struct BlockTracker
             headerNo_ = lineNo_;
             indent_ = ind;
         }
+        else if (isJsonKeyLine(body_))
+        {
+            header_ = line.idup;
+            headerNo_ = lineNo_;
+            jsonPending_ = true;
+        }
         return false;
     }
 
-    /// The open block's key line, or null when no block is open.
+    /// The context line (an open block's key line, or a JSON key line whose
+    /// value is pending or was just fed), or null when there is none.
     string header() const pure nothrow @nogc { return header_; }
-    /// The open block's key line number (1-based); meaningful only when `header` is set.
+    /// The context line's number (1-based); meaningful only when `header` is set.
     size_t headerNo() const pure nothrow @nogc { return headerNo_; }
+    /// Whether the context is an open YAML block (it can span many lines and
+    /// ends at a line `feed` reports false for).
+    bool inBlock() const pure nothrow @nogc { return header_.length && !jsonPending_ && !jsonValue_; }
+}
+
+/// Whether a raw line ends with a JSON key and its colon (`  "token":`), the
+/// value following on a later line.
+private bool isJsonKeyLine(const(char)[] body_)
+{
+    if (!body_.length || body_[$ - 1] != ':') return false;
+    return !matchFirst(body_, re(`"(?:[^"\\]|\\.){1,80}"[ \t]*:$`)).empty;
 }
 
 private const(char)[] stripTrailingWs(const(char)[] s) pure nothrow @nogc
@@ -449,12 +488,26 @@ private size_t toolPrefix(string line) pure nothrow @nogc
     auto d = i;
     while (i < line.length && isDigit(line[i])) ++i;
     if (i > d && i < line.length && line[i] == '\t') return i + 1;
+    // grep's `path:12:`; the path may hold spaces but no tab or colon, and
+    // doesn't start with whitespace (as `grepPrefix`).
     i = 0;
-    while (i < line.length && line[i] != ':' && line[i] != ' ' && line[i] != '\t') ++i;
+    if (!line.length || line[0] == ' ' || line[0] == '\t') return 0;
+    while (i < line.length && line[i] != ':' && line[i] != '\t' && line[i] != '\r' && line[i] != '\n') ++i;
     if (i == 0 || i >= line.length || line[i] != ':') return 0;
     d = ++i;
     while (i < line.length && isDigit(line[i])) ++i;
     return i > d && i < line.length && (line[i] == ':' || line[i] == '-') ? i + 1 : 0;
+}
+
+/// The path of grep's `path:12:` decoration on `line`, or null when the line
+/// has none (read_file's `   12\t` has no path).
+private string grepPath(string line) pure nothrow @nogc
+{
+    auto p = toolPrefix(line);
+    if (!p || line[p - 1] == '\t') return null;
+    size_t i = p - 1; // the `:`/`-` after the number
+    while (i > 0 && line[i - 1] != ':') --i;
+    return i ? line[0 .. i - 1] : null;
 }
 
 /// Whether `v` is exactly one redaction marker (`[redacted:kind]`): a value
@@ -492,12 +545,16 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // not ordinary; `kind` names it.
     // `literal`: the value is a literal even unquoted (a URL password), so
     // the code and YAML-syntax exemptions don't apply.
-    string keep(Captures!string c, string kind, string value, string prefix, string suffix, bool literal = false)
+    // `shellLike`: a shell, .env or CLI assignment (`DB_PASSWORD=x`,
+    // `--password=x`), whose value is a literal too, except a call.
+    string keep(Captures!string c, string kind, string value, string prefix, string suffix, bool literal = false,
+        bool shellLike = false)
     {
         auto bare = unquote(value);
         auto sv = value.strip;
-        const quoted = literal || sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
+        const quoted = literal || shellLike || sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
         if (ordinaryValue(bare, quoted) || o.allow.canFind(bare)) return null;
+        if (shellLike && bare.canFind("(")) return null;
         m.redactions ~= Redaction("key_name", kind);
         // Keep the quotes, so JSON and shell syntax stay valid.
         auto q = value.length >= 2 && (value[0] == '"' || value[0] == '\'') && value[$ - 1] == value[0];
@@ -519,23 +576,45 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     if (hasCI(text, `"`) && hasCI(text, ":"))
     text = substitute(text, re(`("((?:[^"\\\n]|\\.){1,80})"\s*:\s*)("(?:[^"\\\n]|\\.)*")`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
-    // A YAML flow mapping entry: `{password: x}`, `{a: 1, token: "y"}`.
+    // A YAML flow mapping entry (`{password: x}`, `{a: 1, token: "y"}`) or
+    // a TOML inline table's (`db = { password = "x" }`).
     if (hasCI(text, "{"))
-    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]+)("[^"\n]*"|'[^'\n]*'|[^,}\r\n]*[^,}\s])`),
+    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("[^"\n]*"|'[^'\n]*'|[^,}\r\n]*[^,}\s])`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
     // Check both readings: `password:2024-x` looks like a grep decoration.
     if (namesSecret(leadingKey(text), o.extraKeys) || namesSecret(leadingKey(text, true), o.extraKeys))
-    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*[+-]?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
+    text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?[ \t]*[+-]?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
-            && !shellPrefixAssignment(c[1], c[2], c[3]) ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
+            && !shellPrefixAssignment(c[1], c[2], c[3])
+            ? keep(c, slug(c[2]), c[3], c[1], c[4], false, envAssignment(c[1], c[2])) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
     text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
-            ? keep(c, slug(c[2]), c[3], c[1], "") : null);
+            ? keep(c, slug(c[2]), c[3], c[1], "", false, cliFlag(c[1], c[2]) || envAssignment(c[1], c[2])) : null);
     return text;
+}
+
+/// Whether a match's `prefix` ends a shell or .env assignment: an env-var
+/// style key (`DB_PASSWORD`) and an `=` with no space before it, so its value
+/// is a literal, not a source-code expression.
+private bool envAssignment(string prefix, string key) pure
+{
+    import std.ascii : isUpper, isDigit;
+    import std.string : stripRight;
+    if (!key.length || key[0].isDigit || !key.all!(ch => ch.isUpper || ch.isDigit || ch == '_')) return false;
+    auto p = prefix.stripRight;
+    return p.endsWith(key ~ "=");
+}
+
+/// Whether a command-line match's `prefix` is a CLI flag (`--password=`,
+/// `-token=`): its value is a literal.
+private bool cliFlag(string prefix, string key) pure nothrow @nogc
+{
+    const at = prefix.length - key.length - 1; // the key's start
+    return prefix.length > key.length + 1 && prefix[at - 1] == '-';
 }
 
 /// Whether a line match is a shell `KEY=value cmd args`: an env-var
@@ -1035,4 +1114,30 @@ unittest // round-5 review fixes for #463: block scalars, quoted comments, print
     // printenv output: a multiword value is no shell prefix.
     assert(!mk("DB_PASSWORD=correct horse battery staple").text.canFind("horse"));
     assert(mk("GITHUB_TOKEN=q8Zr2LmNpXwV git push").text == "GITHUB_TOKEN=[redacted:github_token] git push");
+}
+
+unittest // round-8 review fixes for #463: grep paths with spaces, TOML inline tables, shell literals, grep file boundaries
+{
+    // grep's path may hold spaces.
+    assert(!mk("dir with spaces/config.yaml:3:  password: q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
+    auto gb = mk("dir with spaces/c.yaml:1:password: |\ndir with spaces/c.yaml:2:  q8Zr2LmNpXwV7tY1\n");
+    assert(!gb.text.canFind("q8Zr2"), gb.text);
+    auto gj = mk("dir with spaces/c.json:2-  \"token\":\ndir with spaces/c.json:3:    \"q8Zr2LmNpXwV7tY1\"\n");
+    assert(!gj.text.canFind("q8Zr2"), gj.text);
+    unchanged("  key:2024-x");
+    // TOML inline tables.
+    assert(!mk(`db = { password = "q8Zr2LmNpXwV7tY1" }`).text.canFind("q8Zr2"));
+    assert(!mk(`db = { host = "x", token = "q8Zr2LmNpXwV7tY1" }`).text.canFind("q8Zr2"));
+    // Shell, .env and CLI assignments are literals.
+    assert(!mk("DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
+    assert(!mk("export DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
+    assert(!mk("mysql --password=!Sup3rS3cret99 db").text.canFind("Sup3r"));
+    assert(!mk("--password=!Sup3rS3cret99").text.canFind("Sup3r"));
+    unchanged("DB_PASSWORD=${DB_PASSWORD}");
+    unchanged("API_TOKEN=$API_TOKEN");
+    unchanged("    password = self.settings.password");
+    unchanged("PASSWORD=os.getenv(\"X\")");
+    // A grep block ends at the next file.
+    auto gf = mk("a.yaml:1:password: |\na.yaml:2:  q8Zr2LmNpXwV7tY1\nb.yaml:7:    host: db.local\n");
+    assert(!gf.text.canFind("q8Zr2") && gf.text.canFind("host: db.local"), gf.text);
 }

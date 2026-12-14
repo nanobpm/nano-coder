@@ -300,10 +300,23 @@ string grep(JSONValue args, Denied denied = null)
         foreach (line; ownText(data).lineSplitter)
         {
             lineNo++;
+            // A shown block still open before this line: if this line ends it,
+            // show the line even when it is no hit, or the masker would take
+            // later hits for the block's value.
+            const shownOpen = mode == "content" && shownHeader && blocks.inBlock && blocks.headerNo == shownHeader;
             const inBlock = mode == "content" && blocks.feed(line);
             bool hit;
             try hit = !matchFirst(line, re).empty;
             catch (Exception) break; // invalid UTF-8
+            if (shownOpen && !inBlock)
+            {
+                shownHeader = 0;
+                if (!hit)
+                {
+                    out_.put(format("%s:%s-%s\n", shown, lineNo, line.length > 500 ? line[0 .. 500] ~ "…" : line));
+                    continue;
+                }
+            }
             if (!hit) continue;
             n++;
             if (mode == "content")
@@ -810,4 +823,36 @@ unittest // a grep hit on a YAML block scalar's continuation line is shown after
     assert(g.count("password") == 1, g); // shown once per block
     auto m = maskSecrets(g, o).text;
     assert(!m.canFind("zz-secret-tail") && m.canFind("host: zz-host"), m);
+}
+
+unittest // a block's closing line is shown when it is no hit, so later hits aren't masked as the block's value
+{
+    import nano.secretmask : maskSecrets, MaskOptions;
+    MaskOptions o;
+    auto root = buildPath(tempDir, "nano-coder-search-block-close-test");
+    if (root.exists) rmdirRecurse(root);
+    mkdirRecurse(root);
+    auto f = buildPath(root, "c.yaml");
+    write(f, "password: |\n  abcSECRET\nother:\n  host: db.local\n");
+    JSONValue a = ["pattern": "abcSECRET|host", "path": f];
+    auto g = grep(a);
+    assert(g.canFind(":3-other:\n"), g);
+    auto m = maskSecrets(g, o).text;
+    assert(!m.canFind("abcSECRET") && m.canFind("host: db.local"), m);
+}
+
+unittest // a grep hit on a JSON value whose key ended the line before is shown after the key
+{
+    import nano.secretmask : maskSecrets, MaskOptions;
+    MaskOptions o;
+    auto root = buildPath(tempDir, "nano-coder-search-json-test");
+    if (root.exists) rmdirRecurse(root);
+    mkdirRecurse(root);
+    auto f = buildPath(root, "c.json");
+    write(f, "{\n  \"token\":\n    \"q8Zr2LmNpXwV7tY1\"\n}\n");
+    JSONValue a = ["pattern": "q8Zr", "path": f];
+    auto g = grep(a);
+    assert(g.canFind(":2-  \"token\":\n"), g);
+    auto m = maskSecrets(g, o).text;
+    assert(!m.canFind("q8Zr2LmNpXwV7tY1"), m);
 }
