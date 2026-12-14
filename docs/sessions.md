@@ -95,6 +95,43 @@ The picker reads `.index.jsonl` in the session directory: one summary per sessio
 end of each turn. It is only a cache. A session that is missing from it, or whose log changed
 since it was indexed, is summarized from its log again, and deleting the file rebuilds it.
 
+## Forking a session
+
+To try an alternative without disturbing a session, or to explore something while a long-running
+session carries on, fork it into a new copy:
+
+```bash
+nano-coder --fork steward            # a copy of the session with that handle, up to now
+nano-coder --fork last --at 42       # a copy of this directory's latest session, up to message #42
+```
+
+`--fork` takes what `--resume` takes (a handle, an ID, a unique ID prefix, a title or `last`) and
+starts a **new** session whose log is a copy of the source's records, up to its latest committed
+record or, with `--at N` (or `--at '#N'`), up to log line `#N` (the IDs `/trajectory`,
+`history_read` and compaction summaries show). It then runs that copy as `--resume` would, so the
+other startup flags (`-m`, `-p`, `--name`, ...) work as usual. It can't be combined with `--acp`,
+`--no-session` or `persist_sessions = false`. The source may be live: it is only
+read, never locked, and its owner keeps running. Records are copied rather than referenced, so the
+tidy-up of the source can't break the fork, and every copied record keeps its `#N`. The copy is
+streamed through a fixed buffer however large the session is, written to a temporary file, read
+back and checked (length and checksum), synced, and only then put in place: an interrupted fork
+leaves no session behind for `--resume` or recovery to pick up.
+
+At the prompt, `/fork [#N]` forks the current session the same way. Under [Herdr](herdr.md) the
+copy opens in a new pane split off this one; elsewhere `/fork` prints the `nano-coder --resume`
+command that continues it.
+
+What the fork inherits and what it doesn't:
+
+- **Inherited:** the conversation, the plan, the compaction state and the session settings.
+- **Not inherited:** the **timers** (they stay with the original, so nothing fires twice), the
+  **handle** (peers keep messaging the original; name the fork with `--name` or `/name`), and any
+  **live background work** such as sub-agents.
+- Memory is shared as for any session in the same directory; nothing about memory changes.
+
+The fork's header records `forked_from: {id, at}`, and the first thing its model reads is a note
+saying it is a fork of that session at `#N` and that the original continues separately.
+
 ## Titles
 
 **Titles.** With `session_titles = true`, once a session has a prompt that says something (not

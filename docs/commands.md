@@ -72,6 +72,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 - `/name [HANDLE|--clear]` - Show, set or clear this session's handle: a stable name other sessions use to reach it (see [Session handles](messaging.md#session-handles))
 - `/trajectory` - Show this session's trajectory turn by turn: user input, thinking, answers, tool calls and results, sub-agent usage, tokens and timings, and the session's total usage. Each message row is labelled with its `#N` session-log ID, the same ID `history_read` and smart-compaction summaries use (compaction and crash-recovered input rows have no `#N`, as they aren't cited that way). It opens in your pager (`$PAGER`, default `less`), even when it would fit on the screen, so you dismiss it with `q` and it doesn't stay in the transcript or your scrollback — but only at an idle prompt on a terminal: invoked mid-turn (while a turn runs) or with piped output it prints inline instead. `/trajectory --json` or `/trajectory --markdown` prints an export instead; `nano-coder --trajectory SESSION_ID [--json|--markdown]` does the same for any saved session
 - `/resume [SESSION|last]` - Switch to a saved session without restarting: the same picker as `--resume` (leaving out the session in use), or the session with that handle, ID, unique ID prefix or title, or `last` (the most recent other session in this directory). Run it at the prompt, not during a turn
+- `/fork [#N]` - Copy this session (up to message `#N`) into a new session that continues separately; under Herdr it opens in a new pane, otherwise the command to continue it is printed. Timers and the handle stay with this session (see [Forking a session](sessions.md#forking-a-session))
 - `/restart` - Start a fresh session (clean context) without exiting
 - `/exit` - Exit the agent (prints the session's `--resume` command first, when session persistence is enabled)
 
@@ -107,6 +108,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 | `/changes` | `[version]` | Show what changed since the previous release (or since version) |
 | `/trajectory` | `[--json\|--markdown]` | Show this session's turn-by-turn trajectory in your pager (or export it) |
 | `/resume` | `[SESSION\|last]` | Switch to a saved session: pick one, or give its handle, ID or title |
+| `/fork` | `[#N]` | Copy this session (up to message #N) into a new one; opens it in a new Herdr pane under Herdr |
 | `/restart` |  | Start a fresh session (clean context) without exiting |
 | `/update` | `[--no-relaunch]` | Install the latest release through the channel nano-coder was installed from, then relaunch into it |
 | `/relaunch` |  | Restart the binary, resuming this session (picks up a just-installed update) |
@@ -140,3 +142,7 @@ launcher itself, and relaunches with the first one found. A note names the new p
 and its version. If nothing is found, nothing is run: the message says the original
 binary is gone and gives the exact command to resume, for example
 `cd /path/to/project && nano-coder --resume=<session id>`.
+
+`/relaunch` always resumes the session that is running: the startup flags that
+create a session (`--fork`, `--at`, `--name`) are not replayed, so after
+`nano-coder --fork …` it resumes the fork rather than forking again.

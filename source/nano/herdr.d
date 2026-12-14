@@ -17,6 +17,7 @@ import core.atomic : atomicLoad, atomicStore, cas;
 import core.time : Duration, MonoTime, msecs, seconds;
 import std.conv : to;
 import nano.safeio : Locked;
+import std.stdio : File;
 
 private enum source = "nano-coder";
 /// The agent name Herdr shows for the pane.
@@ -828,4 +829,146 @@ unittest // a metadata clear from outside is repaired: refreshing re-sends name 
     assert(takeModel(r, m) && m == metaKey("probe", "gpt-5"));
     queueTimer(r, false);
     assert(r.hasPendingTimer);
+}
+
+// Opening a forked session beside this one (issue #460).
+
+/// The arguments that split `pane` to the right for a new pane in `cwd`,
+/// leaving the focus where it is.
+string[] splitArgs(string pane, string cwd) pure
+{
+    return ["pane", "split", pane, "--direction", "right", "--cwd", cwd, "--no-focus"];
+}
+
+/// The new pane's ID from `pane split`'s JSON reply (`.result.pane.pane_id`),
+/// or null when the reply has none.
+string splitPaneId(string reply)
+{
+    import std.string : lineSplitter, strip, startsWith;
+    // The reply may share the stream with stderr warnings: try each line
+    // that looks like a JSON object, then the whole text.
+    foreach (line; reply.lineSplitter)
+        if (line.strip.startsWith("{"))
+            if (auto id = paneIdIn(line)) return id;
+    return paneIdIn(reply);
+}
+
+private string paneIdIn(const(char)[] text)
+{
+    import std.json : parseJSON, JSONType, JSONValue;
+    import std.exception : collectException;
+    JSONValue j;
+    // Not JSON (an older or failing herdr): there is no pane to run in.
+    if (collectException(j = parseJSON(text)) !is null) return null;
+    foreach (key; ["result", "pane", "pane_id"])
+    {
+        if (j.type != JSONType.object) return null;
+        auto next = key in j;
+        if (next is null) return null;
+        j = *next;
+    }
+    return j.type == JSONType.string ? j.str : null;
+}
+
+/// The arguments that run `argv` in `pane`. Herdr joins them into shell
+/// input, so each argument is shell-quoted to keep spaces and metacharacters
+/// literal.
+string[] runArgs(string pane, const string[] argv) pure
+{
+    import nano.update : shellQuoteArg;
+    string[] args = ["pane", "run", pane];
+    foreach (a; argv) args ~= shellQuoteArg(a);
+    return args;
+}
+
+/// Run `argv` (e.g. the resume command of a fork) in a new pane split off
+/// this process's Herdr pane. Returns null on success, else why it could not
+/// (not in Herdr, or the herdr CLI failed), so the caller can print the
+/// command for the user to run instead.
+string openBeside(const string[] argv, string cwd)
+{
+    if (!active) return "not running in a Herdr pane";
+    Pane pane;
+    atomicLoad(gReporter).update((ref Reporter r) { pane = r.pane; });
+    string output;
+    if (auto e = capture([pane.bin] ~ splitArgs(pane.id, cwd), output)) return "herdr pane split failed: " ~ e;
+    auto id = splitPaneId(output);
+    if (!id.length) return "herdr pane split did not name the new pane";
+    if (auto e = capture([pane.bin] ~ runArgs(id, argv), output)) return "herdr pane run failed: " ~ e;
+    return null;
+}
+
+/// Run `cmd`, putting its output (stderr included) in `output`, killing it
+/// after `timeout`. Returns null on a zero exit, else why it failed (it could
+/// not start, timed out or exited nonzero): never throws, so a caller can
+/// fall back.
+private string capture(const string[] cmd, out string output)
+{
+    import std.exception : collectException;
+    string err;
+    // A launch failure (a stale HERDR_BIN_PATH) is reported, so the caller can fall back.
+    if (auto e = collectException(err = captureOrThrow(cmd, output))) return e.msg;
+    return err;
+}
+
+/// The whole of `f` (an output file a child wrote), from its start.
+private string readAll(File f)
+{
+    import std.array : appender;
+    import std.typecons : Yes;
+    f.rewind();
+    auto buf = appender!string;
+    foreach (line; f.byLine(Yes.keepTerminator)) buf ~= line;
+    return buf[];
+}
+
+/// `capture`, throwing when the process can't be started or waited on.
+/// Output goes to an anonymous temp file rather than a pipe, so a child that writes
+/// more than a pipe buffer can't block and be mistaken for a timeout.
+private string captureOrThrow(const string[] cmd, out string output)
+{
+    import std.process : spawnProcess, tryWait, wait, Config;
+    import std.stdio : File;
+    import std.format : format;
+    import nano.safeio : killProcess;
+    // An anonymous temp file: no name another user could pre-plant as a symlink.
+    auto outFile = File.tmpfile();
+    // Retained: spawnProcess would otherwise close the parent's copy, which is read back below.
+    auto pid = spawnProcess(cmd, File("/dev/null", "r"), outFile, outFile, null, Config.retainStdout | Config.retainStderr);
+    auto deadline = monoNow + timeout;
+    for (;;)
+    {
+        auto w = tryWait(pid);
+        if (w.terminated)
+        {
+            output = readAll(outFile);
+            return w.status == 0 ? null : format("exit %s: %s", w.status, output);
+        }
+        if (monoNow >= deadline)
+        {
+            killProcess(pid);
+            wait(pid);
+            return format("no answer in %s", timeout);
+        }
+        sleepFor(10.msecs);
+    }
+}
+
+unittest // a fork opens in a pane split to the right of this one, running its resume command
+{
+    assert(splitArgs("w1:p1", "/w") == ["pane", "split", "w1:p1", "--direction", "right", "--cwd", "/w", "--no-focus"]);
+    assert(splitPaneId(`{"id":"1","result":{"pane":{"pane_id":"w1:p2","tab":"t"}}}`) == "w1:p2");
+    assert(splitPaneId("warning: old config\n" ~ `{"result":{"pane":{"pane_id":"w1:p3"}}}` ~ "\n") == "w1:p3");
+    assert(splitPaneId(`{"result":{}}`) is null && splitPaneId("not json") is null && splitPaneId(`[1]`) is null);
+    assert(runArgs("w1:p2", ["nano-coder", "--resume", "f1"]) == ["pane", "run", "w1:p2", "nano-coder", "--resume", "f1"]);
+    assert(runArgs("w1", ["nano-coder", "--config", "/a b/c.toml"]) == ["pane", "run", "w1", "nano-coder", "--config", "'/a b/c.toml'"]);
+    assert(runArgs("w1", ["x", "$(rm -rf ~);ls"]) == ["pane", "run", "w1", "x", "'$(rm -rf ~);ls'"]);
+    assert(runArgs("w1", ["it's"]) == ["pane", "run", "w1", `'it'\''s'`]);
+    import std.algorithm : canFind;
+    string output;
+    assert(capture(["/nonexistent/herdr-bin"], output).length, "a missing binary is an error, not an exception");
+    assert(capture(["sh", "-c", "echo hi; exit 3"], output).canFind("exit 3") && output == "hi\n");
+    assert(capture(["sh", "-c", "echo ok"], output) is null && output == "ok\n");
+    // More than a pipe buffer of output doesn't block the child into a timeout.
+    assert(capture(["sh", "-c", "head -c 200000 /dev/zero"], output) is null && output.length == 200_000);
 }

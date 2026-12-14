@@ -48,6 +48,7 @@ immutable Command[] commands = [
     Command("/changes", "[version]", "Show what changed since the previous release (or since version)"),
     Command("/trajectory", "[--json|--markdown]", "Show this session's turn-by-turn trajectory in your pager (or export it)"),
     Command("/resume", "[SESSION|last]", "Switch to a saved session: pick one, or give its handle, ID or title"),
+    Command("/fork", "[#N]", "Copy this session (up to message #N) into a new one; opens it in a new Herdr pane under Herdr"),
     Command("/restart", "", "Start a fresh session (clean context) without exiting"),
     Command("/update", "[--no-relaunch]", "Install the latest release through the channel nano-coder was installed from, then relaunch into it"),
     Command("/relaunch", "", "Restart the binary, resuming this session (picks up a just-installed update)"),

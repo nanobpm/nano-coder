@@ -10,3 +10,7 @@ tla/*_TTrace_*
 tla/*.bin
 states/
 /node_modules
+
+# runtime peer locks
+peers/*.lock
+peers/.*.lock

@@ -970,6 +970,9 @@ class Agent
         auto typed = input;
         // Where a resume `SessionStart` context message lands (size_t.max: none).
         size_t hookContextStart = size_t.max;
+        // Where the resumed turn's own messages end: a fork note logged after
+        // them is context, not part of the turn, so recovery scans stop here.
+        size_t turnEnd = messages.length;
         foreach (h; hooks)
         {
             syncHookSession(h);
@@ -984,27 +987,36 @@ class Agent
         if (resuming)
         {
             // UserPromptSubmit isn't re-run: the prompt was accepted already.
+            // A fork note (issue #460) logged after the input record sits
+            // where the request belongs: it precedes the request, it is not it.
+            while (pending.position < messages.length && messages[pending.position].hookContext
+                && messages[pending.position].role == Role.user)
+                pending.position++;
             auto pos = pending.position;
+            turnEnd = messages.length;
+            while (turnEnd > pos + 1 && messages[checkedSub(turnEnd, 1)].hookContext && messages[checkedSub(turnEnd, 1)].role == Role.user)
+                turnEnd--;
             if (pos >= messages.length || messages[pos].role != Role.user)
             {
                 // The input was logged but its user message was not.
                 if (pos < messages.length) messages = messages[0 .. pos];
                 pending.position = messages.length;
                 push(Message.user(pending.text));
+                turnEnd = messages.length;
             }
-            else if (messages.length > pos + 1 && messages[$ - 1].role == Role.assistant && !messages[$ - 1].toolCalls.length
-                && !isLengthStop(messages[$ - 1].stopReason))
+            else if (turnEnd > pos + 1 && messages[checkedSub(turnEnd, 1)].role == Role.assistant && !messages[checkedSub(turnEnd, 1)].toolCalls.length
+                && !isLengthStop(messages[checkedSub(turnEnd, 1)].stopReason))
             {
                 // The final answer was recorded but the turn end was not:
                 // rebuild the whole answer, the chunks before it included.
-                auto end = checkedSub(messages.length, 1);
+                auto end = checkedSub(turnEnd, 1);
                 auto boundary = min(pending.hasBase ? pending.base : pos, end);
                 auto rc = replayContinuation(pending, messages[boundary .. end]);
-                outcomeFrom(messages[pos .. $]);
+                outcomeFrom(messages[pos .. turnEnd]);
                 lastStop = StopReason.endTurn;
-                return rc.answer ~ messages[$ - 1].content;
+                return rc.answer ~ messages[checkedSub(turnEnd, 1)].content;
             }
-            else if (outcomeTool && messages[$ - 1].role == Role.tool && outcomeFrom(messages[pos .. $]))
+            else if (outcomeTool && messages[checkedSub(turnEnd, 1)].role == Role.tool && outcomeFrom(messages[pos .. turnEnd]))
             {
                 // The outcome was reported but the answer it implies was not recorded.
                 auto response = lastOutcome.response;
@@ -1067,7 +1079,7 @@ class Agent
         if (resuming && pending.position <= messages.length)
         {
             auto start = pending.position;
-            auto scanEnd = max(hookContextStart != size_t.max ? hookContextStart : messages.length, start);
+            auto scanEnd = max(min(turnEnd, hookContextStart != size_t.max ? hookContextStart : messages.length), start);
             auto boundary = clamp(pending.hasBase ? pending.base : start, start, scanEnd);
             auto rc = replayContinuation(pending, messages[boundary .. scanEnd]);
             continued = rc.answer;
@@ -4549,6 +4561,17 @@ class Agent
         resetIdleCompaction();
         resetSessionCounters();
         messages ~= repairs;
+        // A fork's model is told, once, that it is a copy (issue #460):
+        // logged, so a later resume of the fork does not repeat it.
+        if (!r.forkNoted)
+            r.forkedFrom.ifSome((ForkOrigin o) {
+                import nano.session : forkNote, nowStamp;
+                auto note = Message.user(wrapReminder(forkNote(o)));
+                note.hookContext = true;
+                note.timestamp = nowStamp();
+                newLog.ifSome((SessionLog l) { note.logLine = l.append(note); });
+                messages ~= note;
+            });
         return dropped;
     }
 
@@ -6137,7 +6160,9 @@ auto replayContinuation(const ref PendingInput snapshot, const Message[] tail) p
         {
             case Role.user:
                 if (m.continuation) r.count++;
-                else if (!m.timer) r.answer = null;
+                // A timer or a hook note (the fork note, issue #460) is not
+                // a new request: it keeps the prefix.
+                else if (!m.timer && !m.hookContext) r.answer = null;
                 break;
             case Role.assistant:
                 if (!m.toolCalls.length && isLengthStop(m.stopReason)) r.answer ~= m.content;
@@ -6147,6 +6172,18 @@ auto replayContinuation(const ref PendingInput snapshot, const Message[] tail) p
             case Role.system: break;
         }
     return r;
+}
+
+unittest // a fork note mid-turn keeps the recovered answer prefix (issue #460)
+{
+    auto note = Message.user("fork note");
+    note.hookContext = true;
+    auto cut = Message.assistant("half");
+    cut.stopReason = "length";
+    PendingInput p;
+    auto r = replayContinuation(p, [cut, note, continuationReminder(0), cut]);
+    assert(r.answer == "halfhalf" && r.count == 1);
+    assert(replayContinuation(p, [cut, Message.user("new"), cut]).answer == "half");
 }
 
 string truncatedContinuationNote(long completionTokens) pure

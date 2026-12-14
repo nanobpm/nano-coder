@@ -1072,13 +1072,22 @@ string which(string program)
 }
 
 /// The relaunch argv (without argv[0]): the original arguments with any
-/// `--resume`/`--continue` replaced by `--resume <session>`.
+/// `--resume`/`--continue` replaced by `--resume <session>`, and the one-shot
+/// session-creating flags (`--fork`, `--at`, `--name`) dropped: after a fork
+/// the process already runs the forked session, so replaying `--fork` would
+/// make the relaunch fail (`--fork` excludes `--resume`) or fork again.
 string[] relaunchArgv(const string[] argv, string session) pure
 {
     string[] out_;
     for (size_t i = 0; i < argv.length; ++i)
     {
         auto a = argv[i];
+        if (a == "--fork" || a == "--at" || a == "--name")
+        {
+            if (i + 1 < argv.length) ++i; // the flag's required value
+            continue;
+        }
+        if (a.startsWith("--fork=") || a.startsWith("--at=") || a.startsWith("--name=")) continue;
         if (a == "--resume" || a == "--continue")
         {
             if (i + 1 < argv.length && !argv[i + 1].startsWith("-")) ++i;
@@ -1242,6 +1251,9 @@ unittest
     assert(relaunchArgv(["--continue", "--yolo"], "s") == ["--yolo", "--resume", "s"]);
     assert(relaunchArgv(["--resume=old", "--continue=x"], "s") == ["--resume", "s"]);
     assert(relaunchArgv([], "-dash") == ["--resume=-dash"]);
+    // One-shot create flags are dropped, so a relaunch resumes the fork.
+    assert(relaunchArgv(["--fork", "src", "--at", "#3", "--name", "alt", "--yolo"], "new") == ["--yolo", "--resume", "new"]);
+    assert(relaunchArgv(["--fork=src", "--at=3", "--name=alt"], "new") == ["--resume", "new"]);
     assert(updateAllowed(true, true, false) && !updateAllowed(false, true, false));
     assert(!updateAllowed(true, false, false) && !updateAllowed(true, true, true));
 }

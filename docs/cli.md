@@ -24,6 +24,8 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--config` |  | `PATH` | Read this config file instead of `~/.config/nano-coder/config.toml` |
 | `--prompt` | `-p` | `PROMPT` | Run one prompt and exit |
 | `--resume` |  | `[SESSION\|last]` | Resume a saved session: a handle, an id, a unique id prefix or a title (no value: pick one) |
+| `--fork` |  | `SESSION\|last` | Start a new session that copies a saved or live one (a handle, an id, a unique id prefix or a title); its timers and handle stay with the original |
+| `--at` |  | `N` | With `--fork`: copy the source session only up to its message `#N` |
 | `--name` |  | `HANDLE` | Name the session with a handle other sessions reach it by (as `/name` does) |
 | `--plan` |  |  | Start in plan mode (read-only tools) |
 | `--sandbox` |  | `off\|workspace\|read-only` | Sandbox mode for bash (overrides `[sandbox] mode`) |

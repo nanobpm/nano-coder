@@ -21,6 +21,12 @@ script) does not report to the parent's pane: the parent marks its pane with
 usable from the bash tool.
 Reports run in the background and failures are ignored; outside Herdr nothing is sent.
 
+`/fork` opens the forked copy of the session in a new pane: it runs
+`herdr pane split <pane> --direction right --cwd <dir> --no-focus`, then
+`herdr pane run <new pane> nano-coder --resume <fork id>`, keeping the focus in the
+original pane. If either step fails, `/fork` prints the resume command instead
+(see [Forking a session](sessions.md#forking-a-session)).
+
 While the agent has a timer set, nano-coder also reports a `timer` token showing ⏰.
 Herdr's state icon is fixed per state, so put `$timer` next to it in your Herdr
 `config.toml`. Herdr only takes per-agent layouts for its built-in agents, so this is the
