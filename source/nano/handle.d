@@ -202,6 +202,32 @@ string[string] runningHandles(string dir, string sessionDir)
     return byId;
 }
 
+/// The handle a running session `id` whose log lives in `sessionDir` holds,
+/// or null. Unlike `runningHandles`, an entry recorded for another session
+/// directory never matches: copies of one log in two directories are
+/// different sessions, and naming the wrong one would misdirect the user.
+string runningHandleIn(string dir, string sessionDir, string id)
+{
+    import std.file : dirEntries, SpanMode, exists, FileException;
+    import std.path : absolutePath, baseName, buildNormalizedPath, stripExtension;
+    if (!id.length || !dir.exists) return null;
+    auto want = buildNormalizedPath(absolutePath(sessionDir));
+    string[] files;
+    try
+        foreach (e; dirEntries(dir, "*.name", SpanMode.shallow)) files ~= e.name;
+    catch (FileException) return null; // unreadable registry: no handle known
+    foreach (f; files)
+    {
+        auto handle = f.baseName.stripExtension;
+        if (invalidHandle(handle) !is null) continue;
+        auto e = recordedEntry(dir, handle);
+        if (e.id != id) continue;
+        if (e.sessionDir.length && buildNormalizedPath(absolutePath(e.sessionDir)) != want) continue;
+        if (entryRunning(e, sessionDir)) return handle;
+    }
+    return null;
+}
+
 /// What `--resume` should be given to come back to session `id` named
 /// `handle`: the handle when no other saved session in `sessionDir` had it
 /// (so it can't resolve elsewhere), else the id.
@@ -260,6 +286,17 @@ unittest
     assert(claim(peers, sessions, "perf", "s-live") is null);
     assert(runningHolder(peers, sessions, "perf") == "s-live");
     assert(runningHandles(peers, sessions) == ["s-live": "perf"]);
+    assert(runningHandleIn(peers, sessions, "s-live") == "perf");
+    assert(runningHandleIn(peers, sessions ~ "/.", "s-live") == "perf", "paths are normalized");
+    {
+        // A live copy of the same id in another directory is not this one.
+        auto other = buildPath(root, "other");
+        mkdirRecurse(other);
+        auto copy = new SessionLog(other, "mock/m", "/w", "s-live");
+        scope (exit) copy.close();
+        assert(runningHandleIn(peers, other, "s-live") is null, "the handle belongs to the other directory");
+        assert(runningHandleIn(peers, sessions, "s-none") is null);
+    }
     // A running holder's handle is refused, naming the holder.
     auto refused = claim(peers, sessions, "perf", "s-other");
     import std.algorithm : canFind;

@@ -3017,9 +3017,9 @@ private int lockHolderPid(string path)
 private string holderHandle(string path)
 {
     import std.path : baseName, dirName, stripExtension;
-    import nano.handle : runningHandles;
+    import nano.handle : runningHandleIn;
     import nano.peers : peersDir;
-    return runningHandles(peersDir(), path.dirName).get(path.baseName.stripExtension, null);
+    return runningHandleIn(peersDir(), path.dirName, path.baseName.stripExtension);
 }
 
 /// Copy every file of the attachments dir `from` into `to` (best-effort:
