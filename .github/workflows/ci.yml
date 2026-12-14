@@ -9,6 +9,13 @@ permissions:
   contents: read
   pull-requests: read
 
+# Cancel a superseded run of the same PR (convergence loops push many rounds
+# and the macOS runners are shared with the org). Runs on main get a per-SHA
+# group and are never cancelled: they gate releases and are the ratchet base.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Ratchet base for check-safe: on a push to main, HEAD and origin/main are the
 # pushed commit, so compare against the commit before the push instead.
 env:
