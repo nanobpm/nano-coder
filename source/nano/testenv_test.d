@@ -468,9 +468,12 @@ enum defaultBudgetMs = 1000;
 /// wall time minus the module thread's run-queue wait (`ModuleRun.waitMs`),
 /// with its on-CPU time (`ModuleRun.cpuMs`) divided by the host's 1-minute
 /// load average per core (`hostLoad`, a factor): one 40 ms calibration
-/// sample undercounts a sustained overload (issue #468). A sleep is neither
-/// run-queue wait nor CPU time, so the load average never excuses it; the
-/// factors are capped at `maxLoadFactor`.
+/// sample undercounts a sustained overload (issue #468). When those
+/// scheduler counters exist, only the on-CPU time is scaled, by the larger
+/// of the calibration and load-average factors (so by at most
+/// `maxLoadFactor`), and blocking time such as a sleep is never excused;
+/// without them (macOS) the whole time is judged against the limit times
+/// the calibration factor.
 void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long startLoad = 0,
     long delegate() @safe nowLoad = null, double delegate() @safe hostLoad = null)
 {
@@ -499,9 +502,18 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
                 stdErr.writefln("host under load: test limits scaled by %.2f (calibration %s ms, %s ms idle; "
                     ~ "load average per core %.2f)", load, startLoad > now ? startLoad : now, calibrationIdleMs, host);
         }
-        const cpu = r.cpuMs < own ? r.cpuMs : own;
-        const judged = own - cpu + cast(long)(cpu / host);
-        const limit = cast(long)(base * (r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load));
+        const calib = r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load;
+        long judged = own, limit = cast(long)(base * calib);
+        if (r.waitMs > 0 || r.cpuMs > 0)
+        {
+            // Scheduler counters split the time: only on-CPU time is scaled,
+            // by the larger factor (never their product, so at most
+            // maxLoadFactor); blocking time is judged unscaled.
+            const cpu = r.cpuMs < own ? r.cpuMs : own;
+            const f = calib > host ? calib : host;
+            judged = own - cpu + cast(long)(cpu / f);
+            limit = cast(long) base;
+        }
         if (judged <= limit) continue;
         r.passed = false;
         import std.format : format;
@@ -738,6 +750,15 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     runs = [ModuleRun("nano.nonesuch", 3000, true), ModuleRun("nano.nonesuch2", 1100, true, null, 0, 0, 100)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
     assert(!runs[0].passed && !runs[1].passed, runs[0].reason);
+    // Calibration and load average don't multiply: the larger one, capped, scales CPU time.
+    runs = [ModuleRun("nano.nonesuch", 9000, true, null, 0, 0, 9000),
+        ModuleRun("nano.nonesuch2", 8000, true, null, 0, 0, 8000)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 2L, () => maxLoadFactor);
+    assert(!runs[0].passed && runs[1].passed, runs[0].reason);
+    // A slow calibration doesn't excuse a sleep either when the counters exist.
+    runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 0, 1)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    assert(!runs[0].passed, runs[0].reason);
 }
 
 /// `module rest-of-line` entries of a scripts/ list (`#` comments, blank
