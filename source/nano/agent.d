@@ -4004,7 +4004,13 @@ class Agent
             if (s.background && !s.delivered)
             {
                 s.delivered = true;
-                foreach (l; log) l.subagent(s.id, "stopped", s.result.toolText);
+                // Mask like the live delivery path: this report reaches the
+                // parent log unseen otherwise (issue #463).
+                import nano.secretmask : maskSecrets, redactionNote;
+                auto masked = maskSecrets(s.result.toolText, secretMask);
+                const text = masked.redactions.length
+                    ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
+                foreach (l; log) l.subagent(s.id, "stopped", text);
             }
         foreach (ref s; subSlots) archiveSlot(s);
         subSlots = null;
