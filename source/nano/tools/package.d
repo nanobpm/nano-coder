@@ -385,7 +385,11 @@ const(char)[] dropOrphanIndent(return scope const(char)[] tail) pure nothrow @no
     {
         size_t j = i;
         if (j < tail.length && (tail[j] == '+' || tail[j] == '-')) ++j;
-        if (j >= tail.length || (tail[j] != ' ' && tail[j] != '\t')) break;
+        // A blank line may sit between orphaned block lines: skip it too.
+        size_t k = i;
+        while (k < tail.length && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r')) ++k;
+        const blank = k >= tail.length || tail[k] == '\n';
+        if (!blank && (j >= tail.length || (tail[j] != ' ' && tail[j] != '\t'))) break;
         while (i < tail.length && tail[i] != '\n') ++i;
         if (i < tail.length) ++i;
     }
@@ -398,6 +402,8 @@ unittest // a tail never starts inside an indented block
     assert(dropOrphanIndent("host: x\n  y\n") == "host: x\n  y\n");
     assert(dropOrphanIndent("  a\n  b") == "");
     assert(dropOrphanIndent("-- x\n") == "-- x\n");
+    assert(dropOrphanIndent("\n  q8Zr2LmNpXwV7tY1\n\n  more\nhost: x\n") == "host: x\n");
+    assert(dropOrphanIndent("\r\nhost: x\n") == "host: x\n");
 }
 
 /// Whether a separator next to `s` (the rest of its line on one side) lies
