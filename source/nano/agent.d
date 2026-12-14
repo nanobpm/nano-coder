@@ -4054,7 +4054,11 @@ class Agent
         if (!ids.length) return null;
         import std.array : join;
         notice = format("[background sub-agent%s %s finished]", ids.length > 1 ? "s" : "", ids.join(", "));
-        return text;
+        // Both delivery paths (the reminder and the idle prompt) take the
+        // report from here: mask it once, before either sees it (issue #463).
+        import nano.secretmask : maskSecrets, redactionNote;
+        auto masked = maskSecrets(text, secretMask);
+        return masked.redactions.length ? masked.text ~ redactionNote(masked.redactions) : text;
     }
 
     private static string resultText(const ref SubSlot s)

@@ -281,7 +281,7 @@ string truncateOutput(string text, size_t limit, string label)
     }
     auto spill = spillFile(text, label);
     auto head = lineHead(text[0 .. headByte], headByte < text.length && text[headByte] == '\n');
-    auto tail = lineTail(text[tailByte .. $], tailByte > 0 && text[tailByte - 1] == '\n');
+    auto tail = dropOrphanIndent(lineTail(text[tailByte .. $], tailByte > 0 && text[tailByte - 1] == '\n'));
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
             head, count - codePoints(head) - codePoints(tail), contentDigest(text), spill, tail);
 }
@@ -364,6 +364,33 @@ const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false)
         if (isCutSeparator(tail[i]) && total == odd) return tail[i + 1 .. $];
     }
     return tail[$ .. $];
+}
+
+/// `tail` without its leading indented lines (optionally behind a diff
+/// `+`/`-`): their parent line was cut off, so they may be the body of a
+/// YAML block scalar (`password: |`) whose key the masker never sees, and
+/// would reach the model unmasked (issue #463). The full output is in the
+/// spill file.
+const(char)[] dropOrphanIndent(return scope const(char)[] tail) pure nothrow @nogc
+{
+    size_t i;
+    while (i < tail.length)
+    {
+        size_t j = i;
+        if (j < tail.length && (tail[j] == '+' || tail[j] == '-')) ++j;
+        if (j >= tail.length || (tail[j] != ' ' && tail[j] != '\t')) break;
+        while (i < tail.length && tail[i] != '\n') ++i;
+        if (i < tail.length) ++i;
+    }
+    return tail[i .. $];
+}
+
+unittest // a tail never starts inside an indented block
+{
+    assert(dropOrphanIndent("  q8Zr2LmNpXwV7tY1\n+  more\nhost: x\n") == "host: x\n");
+    assert(dropOrphanIndent("host: x\n  y\n") == "host: x\n  y\n");
+    assert(dropOrphanIndent("  a\n  b") == "");
+    assert(dropOrphanIndent("-- x\n") == "-- x\n");
 }
 
 /// Whether a separator next to `s` (the rest of its line on one side) lies
@@ -729,7 +756,7 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
         // The rolling tail keeps one character more than `tailTarget`, so
         // the byte before the cut is in `joined` whenever anything was cut.
         const startsLine = before > 0 && joined[before - 1] == '\n';
-        tailStr = lineTail(cut, startsLine).idup;
+        tailStr = dropOrphanIndent(lineTail(cut, startsLine)).idup;
     }
     auto headStr = lineHead(headBuf.data, headEndsLine);
 

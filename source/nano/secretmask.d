@@ -324,8 +324,10 @@ private bool mightHoldKeyedSecret(string line, const string[] extra) pure
 private string blockScalarKey(string line, const string[] extra, out size_t indent)
 {
     import std.string : stripRight;
-    auto c = matchFirst(line.stripRight, re(`^(?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?([ \t]*)[+-]?[ \t]*(?:-[ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]*[|>][1-9]?[+-]?[1-9]?(?:[ \t]+#[^\r\n]*)?$`));
+    auto c = matchFirst(line.stripRight, re(`^(?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?(?:\+|-(?=[^\s-]))?([ \t]*(?:-[ \t]+)?)["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*:[ \t]*[|>][1-9]?[+-]?[1-9]?(?:[ \t]+#[^\r\n]*)?$`));
     if (c.empty || !namesSecret(c[2], extra)) return null;
+    // The key's column after any diff marker: a sequence entry's `- `
+    // counts, so its sibling fields (`  host:`) end the block.
     indent = c[1].length;
     return slug(c[2]);
 }
@@ -343,10 +345,15 @@ private string blockLine(string line, size_t indent, string kind, const ref Mask
     if (!body_.strip.length) return line;
     size_t i;
     while (i < body_.length && (body_[i] == ' ' || body_[i] == '\t')) ++i;
-    // A unified diff's marker before the indent (`+  q8Zr…`).
+    // A unified diff's marker before the indent (`+  q8Zr…`): not part of
+    // the logical indent, as in `blockScalarKey`.
+    size_t marker;
     if (i == 0 && body_.length > 1 && (body_[0] == '+' || body_[0] == '-'))
+    {
+        marker = 1;
         for (i = 1; i < body_.length && (body_[i] == ' ' || body_[i] == '\t');) ++i;
-    if (i <= indent) return null;
+    }
+    if (i - marker <= indent) return null;
     if (o.allow.canFind(body_[i .. $])) return line;
     return line[0 .. p + i] ~ mark(kind) ~ content[body_.length .. $];
 }
@@ -360,7 +367,8 @@ private string leadingKey(string line, bool skipToolPrefix = false) pure nothrow
     void ws() { while (i < line.length && (line[i] == ' ' || line[i] == '\t')) ++i; }
     if (skipToolPrefix) i = toolPrefix(line);
     // A unified diff's `+`/`-` line marker (`+DB_PASSWORD=…`, `-password: …`).
-    if (i + 1 < line.length && (line[i] == '+' || line[i] == '-') && line[i + 1] != ' ' && line[i + 1] != '-') ++i;
+    // `+` always is one; `- ` is a YAML sequence entry, handled below.
+    if (i + 1 < line.length && (line[i] == '+' || (line[i] == '-' && line[i + 1] != ' ' && line[i + 1] != '-'))) ++i;
     ws();
     if (line.length >= i + 7 && line[i .. i + 7] == "export ") { i += 7; ws(); }
     else if (i + 1 < line.length && (line[i] == '-' || line[i] == '<' || line[i] == '>') && line[i + 1] == ' ') { i += 2; ws(); }
@@ -948,6 +956,15 @@ unittest // round-5 review fixes for #463: block scalars, quoted comments, print
     assert(!mk("cfg.yml:3:token: |\ncfg.yml:4:  q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
     unchanged("description: |\n  some text\n");
     unchanged("password: !vault |\n");
+    // Round 6: indented diff lines, sequence-entry headers, diff-marked blocks.
+    assert(!mk("+  password: q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
+    assert(!mk("+- token: q8Zr2LmNpXwV7tY1").text.canFind("q8Zr2"));
+    auto sq = mk("- password: |\n    q8Zr2LmNpXwV7tY1\n  host: database.internal\n");
+    assert(!sq.text.canFind("q8Zr2") && sq.text.canFind("host: database.internal"), sq.text);
+    auto dp = mk("+  password: |\n+    q8Zr2LmNpXwV7tY1\n+  host: database.internal\n");
+    assert(!dp.text.canFind("q8Zr2") && dp.text.canFind("host: database.internal"), dp.text);
+    auto dm = mk("-  password: |\n-    q8Zr2LmNpXwV7tY1\n-  host: database.internal\n");
+    assert(!dm.text.canFind("q8Zr2") && dm.text.canFind("host: database.internal"), dm.text);
     // A `#` inside a quoted value is no comment.
     assert(!mk(`password: "abc # q8Zr2LmNpXwV7tY1"`).text.canFind("q8Zr2"));
     assert(!mk(`password: 'abc # q8Zr2LmNpXwV7tY1' # note`).text.canFind("q8Zr2"));
