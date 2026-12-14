@@ -111,3 +111,42 @@ unittest // secrets a tool masked before paging still reach the note, record and
     // Outside a call, a note is dropped rather than kept for a later one.
     agent.notePreRedactions([Redaction("token_shape", "x")]);
 }
+
+unittest // issue #467: a value seen once as `"password": …` is masked later when printed bare
+{
+    auto reg = new ToolRegistry;
+    int n;
+    reg.register(ToolDefinition("cat", "cat", parseJSON(`{"type":"object"}`)),
+        (JSONValue a) => n++ == 0 ? `{"password": "Qz7vLm2pXw9tR4"}` : "nwf:Qz7vLm2pXw9tR4");
+    auto mock = new MockClient([call("c1", "cat", `{}`), call("c2", "cat", `{}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.run("go", new NullEvents);
+    auto res = mock.seen[$ - 1].filter!(m => m.toolName == "cat").array;
+    assert(res.length == 2);
+    assert(!res[1].content.canFind("Qz7vLm2pXw9tR4"), res[1].content);
+    assert(res[1].redactions == ["known_value/seen:secret"], imported!"std.conv".to!string(res[1].redactions));
+    // Sub-agents get the learned value with the rest of the mask.
+    assert(agent.secretMask.frozen.known.canFind!(k => k.value == "Qz7vLm2pXw9tR4"));
+}
+
+unittest // issue #467: values seeded from a credential file are masked, and never reach the record
+{
+    import std.file : remove, tempDir, write;
+    import std.path : buildPath;
+    import nano.secretseed : SeedWatch;
+    auto p = buildPath(tempDir, "nano-coder-agent-seed-test.json");
+    write(p, `{"env": {"CAMUNDA_BASIC_AUTH_USERNAME": "nwf", "CAMUNDA_BASIC_AUTH_PASSWORD": "Hq3Lm9pXw2Zt"}}`);
+    scope (exit) remove(p);
+    auto reg = new ToolRegistry;
+    reg.register(ToolDefinition("jq", "jq", parseJSON(`{"type":"object"}`)), (JSONValue a) => "nwf:Hq3Lm9pXw2Zt");
+    auto mock = new MockClient([call("c1", "jq", `{}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.secretSeeds = SeedWatch([p]);
+    agent.run("go", new NullEvents);
+    auto res = mock.seen[$ - 1].filter!(m => m.toolName == "jq").array;
+    assert(!res[0].content.canFind("Hq3Lm9pXw2Zt"), res[0].content);
+    // The record holds only the kind, named after the file, never the value.
+    foreach (r; res[0].redactions) assert(!r.canFind("Hq3Lm9pXw2Zt"));
+    assert(res[0].redactions == ["known_value/file:" ~ imported!"std.path".baseName(p)],
+        imported!"std.conv".to!string(res[0].redactions));
+}

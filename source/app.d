@@ -4608,6 +4608,16 @@ int runMain(string[] args)
             StoredCredentials sc;
             if (loadCredentials(sc)) agent.secretMask.addKnown("provider:github-copilot", sc.oauthToken);
         }
+        // Secret values in the credential files, read here (outside the
+        // sandbox) and re-read when one changes (issue #467).
+        {
+            import nano.paths : homeDir;
+            import nano.sandbox : listDir;
+            import nano.secretseed : SeedWatch, seedPaths;
+            agent.secretSeeds = SeedWatch(seedPaths(homeDir(), getcwd(), cfg.sandbox.denyRead, cfg.secretsFiles,
+                (string d) => listDir(d)), cfg.secretsMaskKeys.dup);
+            agent.refreshSecretSeeds();
+        }
         webMask = (string s) @safe {
             import nano.secretmask : maskSecrets;
             auto m = maskSecrets(s, agent.secretMask);

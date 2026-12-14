@@ -1651,6 +1651,7 @@ class Agent
         {
             import nano.secretmask : maskSecrets;
             auto m = maskSecrets(extra, secretMask);
+            secretMask.learn(m.learned);
             foreach (r; m.redactions) redactions ~= r.tag;
             return m.text;
         }
@@ -1665,7 +1666,11 @@ class Agent
                 // Spill markers are read from the unmasked result: a PEM
                 // block spanning the head/tail cut swallows the marker.
                 const unmasked = result;
+                refreshSecretSeeds();
                 auto masked = maskSecrets(result, secretMask);
+                // A value masked by its key name or shape is masked later
+                // when printed bare (issue #467).
+                secretMask.learn(masked.learned);
                 masked.redactions = pre ~ masked.redactions;
                 if (masked.redactions.length)
                 {
@@ -4947,6 +4952,19 @@ class Agent
 
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
+
+    /// The credential files whose secret values are masked (issue #467);
+    /// re-read by `refreshSecretSeeds` when one changes.
+    imported!"nano.secretseed".SeedWatch secretSeeds;
+
+    /// Re-read the changed credential files in `secretSeeds` and replace
+    /// their values in `secretMask` (only stats them when none changed).
+    void refreshSecretSeeds()
+    {
+        import nano.secretseed : seedPrefix;
+        if (!secretMask.enabled || !secretSeeds.paths.length) return;
+        if (secretSeeds.refresh()) secretMask.replaceKnown(seedPrefix, secretSeeds.values);
+    }
 
     /// Record secrets a tool masked itself before cutting its output
     /// (web_fetch masks the whole page before paging it, issue #463), so the

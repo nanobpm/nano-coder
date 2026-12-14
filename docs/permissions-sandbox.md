@@ -262,7 +262,7 @@ Three detectors find secrets:
 | Detector | Masks | Example |
 |---|---|---|
 | `key_name` | the value of a key that names a secret, whatever the value looks like: `token`, `secret`, `password`/`passwd`/`pwd`, `api_key`/`apiKey`, `auth`/`authorization`, `credential(s)`, `private_key`, `client_secret`, `access_key`, `session_key`, and UPPER_CASE names ending in `_KEY`. In JSON (nested or minified), YAML (including `key: |` block scalars, whose indented lines are masked; a `read_file` page or a `grep` hit that starts inside such a block shows the block's key line first, so its lines are masked too; likewise a JSON value on the line after its `"token":` key, and `grep` shows the line that closes such a block), `.env`/INI/TOML (including inline tables, `db = { password = "…" }`)/shell (`export X=…`, `X=… cmd` for a common program such as `gh` or `git`, `--password=…`; a shell, `.env` or flag value is masked whatever it looks like, unless it is a `$VAR`/`${…}` reference or a call), HTTP headers (`Authorization: Bearer …`, `Cookie:`) and URLs (`https://user:pass@host`) | `"token": "[redacted:token]"` |
-| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys nano-coder uses (`api_key`, `api_key_env`, and keys from `api_key_command`, including those of a provider switched to later or used only by a sub-agent), and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
+| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys nano-coder uses (`api_key`, `api_key_env`, and keys from `api_key_command`, including those of a provider switched to later or used only by a sub-agent), the secret values in credential files (see below), and every value `key_name` or `token_shape` masked earlier in the session; and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
 | `token_shape` | credentials with a recognisable shape: GitHub (`ghp_…`, `github_pat_…`), GitLab, AWS key ids, Slack, Stripe, `sk-…` API keys, Google API keys, JWTs and PEM private-key blocks (the same patterns the memory guard refuses) | `[redacted:github_token]` |
 
 To keep false positives low, ordinary values are left alone: values shorter than 6 characters,
@@ -272,6 +272,40 @@ code expressions (`os.getenv("X")`, `self.token`); a quoted string such as `"!Se
 literal and is masked. Keys that name something *about* a secret are left alone too
 (`token_url`, `password_file`, `max_tokens`, `SSH_AUTH_SOCK`). Typical `package.json`,
 `Cargo.toml`, docker-compose, GitHub Actions and kubeconfig files read unchanged.
+
+### Known values from credential files
+
+A command that reshapes a secret, such as
+`jq -r '.env.USER + ":" + .env.PASSWORD' config.json`, strips its key name and its shape. To
+catch it anyway, nano-coder itself (outside the sandbox, without putting anything in context)
+reads these files at startup and adds the secret values in them to the known values:
+
+- the credential stores hidden by `read_confine = "secrets"` that it can parse:
+  `~/.config/gh/hosts.yml`, `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`,
+  `~/.aws/credentials`, `~/.docker/config.json` (including the user and password in each
+  `auths` entry), `~/.pypirc` and `~/.cargo/credentials(.toml)`;
+- the files listed in `[sandbox] deny_read`;
+- c8ctl and d8ctl profiles (`profiles.json`) and the `c8ctl-nano` `config.json`, under
+  `~/.config` or `~/Library/Application Support`;
+- the `.env*` files in the workspace root;
+- the files listed in `[secrets] files`.
+
+JSON is parsed as JSON; other files line by line as YAML, TOML, INI, `.env` or `netrc`. The
+values under secret-named keys (the `key_name` rules, plus `mask_keys`) and URL passwords are
+taken; where a scope holds a username and a password (`user`/`password`,
+`X_USERNAME`/`X_PASSWORD`, `clientId`/`clientSecret`), `user:pass` is added too, so its Basic
+auth (base64) form is masked as well. They are reported as `[redacted:file:<file name>]`.
+Unreadable or unparseable files are skipped silently; a file larger than 1 MiB is skipped,
+and at most 512 values are taken. nano-coder checks the files' size and modification time
+before masking each tool result and re-reads one that changed.
+
+A value that `key_name` or `token_shape` masks is remembered for the rest of the session (in
+memory only, up to 64 KiB, never written to the log, and passed to sub-agents), so a later bare
+copy of it (after `cut`, `jq` or string concatenation) is masked as `[redacted:seen:secret]`.
+
+With `[secrets] fragments = true`, each half of a known value of 24 or more characters is
+masked too, to catch a value split by a cut. It is off by default because the halves are
+shorter and so more likely to match ordinary text.
 
 When long output is cut to fit the output limit, the cut lands on a line break, or in output
 without one (minified JSON) on a `,`, `;`, `{`, `[` or space; a fragment with neither is
@@ -296,6 +330,8 @@ Configure it under `[secrets]`:
 mask = true                       # default; false turns masking off
 mask_keys = ["webhook_sig"]       # more key names whose values are secrets
 allow = ["public-demo-token-1"]   # known-safe values never masked
+files = ["~/.config/myapp/creds.json"]  # more credential files whose values are masked
+fragments = false                 # default; true also masks halves of long known values
 ```
 
 When bash output is too long and spilled to a file, the spill file is masked too, so the full
