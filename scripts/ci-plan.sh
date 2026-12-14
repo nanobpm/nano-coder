@@ -42,7 +42,7 @@ docs=false
 if [ "${EVENT:-push}" = pull_request ]; then
     base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
     # shellcheck disable=SC2046 # one path per line, no spaces in repo paths
-    if docs_only $(git diff --name-only "$base" "$HEAD_SHA"); then docs=true; fi
+    if docs_only $(git diff --no-renames --name-only "$base" "$HEAD_SHA"); then docs=true; fi
 fi
 
 runners="{"; real="{"; sep=""
