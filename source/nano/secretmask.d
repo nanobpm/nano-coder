@@ -132,6 +132,88 @@ enum string learnedPrefix = "seen:";
 /// The shortest known value whose halves `[secrets] fragments` masks.
 enum size_t minFragmentSource = 24;
 
+/// The text of a double-quoted literal (JSON, `.env`, TOML basic strings,
+/// YAML) with its backslash escapes decoded: what `jq -r` or the shell
+/// prints, so a value learned from its source spelling is caught decoded
+/// too. An unknown or malformed escape is kept as written.
+string unescapeQuoted(string s) pure
+{
+    import std.string : indexOf;
+    if (s.indexOf('\\') < 0) return s;
+    Appender!string a;
+    for (size_t i = 0; i < s.length; ++i)
+    {
+        if (s[i] != '\\' || i + 1 >= s.length) { a ~= s[i]; continue; }
+        const c = s[++i];
+        switch (c)
+        {
+            case 'n': a ~= '\n'; break;
+            case 't': a ~= '\t'; break;
+            case 'r': a ~= '\r'; break;
+            case 'b': a ~= '\b'; break;
+            case 'f': a ~= '\f'; break;
+            case '"', '\\', '/', '\'', '$', '`': a ~= c; break;
+            case 'u':
+                import std.conv : to;
+                import std.utf : encode, isValidDchar;
+                if (i + 4 < s.length)
+                {
+                    uint cp;
+                    bool ok = true;
+                    foreach (ch; s[i + 1 .. i + 5])
+                    {
+                        const d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+                            : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+                        if (d < 0) { ok = false; break; }
+                        cp = cp * 16 + d;
+                    }
+                    if (ok && isValidDchar(cp))
+                    {
+                        char[4] buf;
+                        a ~= buf[0 .. encode(buf, cp.to!dchar)];
+                        i += 4;
+                        break;
+                    }
+                }
+                a ~= '\\';
+                a ~= c;
+                break;
+            default: a ~= '\\'; a ~= c; break;
+        }
+    }
+    return a.data;
+}
+
+/// Record `v` (a value a detection replaced) in `m.learned`, with its
+/// decoded spelling too when it was a double-quoted literal.
+private void noteLearned(ref Masked m, string v, bool doubleQuoted) pure
+{
+    m.learned ~= v;
+    if (!doubleQuoted) return;
+    auto d = unescapeQuoted(v);
+    if (d != v) m.learned ~= d;
+}
+
+/// Record the base64 body lines of a PEM block, each a known value after.
+private void learnPem(ref Masked m, string block) pure
+{
+    import std.string : lineSplitter;
+    foreach (l; block.lineSplitter)
+    {
+        auto t = l.strip;
+        // A line-numbered read (`12\t...`): drop the number.
+        import std.string : indexOf;
+        const tab = t.indexOf('\t');
+        if (tab >= 0) t = t[tab + 1 .. $].strip;
+        if (t.length < minKnownLength || t.startsWith("-----")) continue;
+        bool b64 = true;
+        foreach (ch; t)
+            if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
+                    && ch != '+' && ch != '/' && ch != '=') { b64 = false; break; }
+        if (b64) m.learned ~= t;
+    }
+}
+
 /// Replace the secrets in `text`. Returns `text` itself (no copy) when there
 /// is nothing to mask.
 Masked maskSecrets(string text, const ref MaskOptions o)
@@ -289,6 +371,7 @@ private void maskShapes(ref Masked m, const ref MaskOptions o)
         (Captures!string c) {
             if (o.allow.canFind(c.hit) || o.allow.canFind(c.hit.strip)) return null;
             m.redactions ~= Redaction("token_shape", "private_key");
+            learnPem(m, c.hit);
             return mark("private_key");
         });
     // A headless PEM tail: a paged read or a truncated tail that starts
@@ -299,6 +382,7 @@ private void maskShapes(ref Masked m, const ref MaskOptions o)
         (Captures!string c) {
             if (o.allow.canFind(c.hit) || o.allow.canFind(c.hit.strip)) return null;
             m.redactions ~= Redaction("token_shape", "private_key");
+            learnPem(m, c.hit);
             return mark("private_key");
         });
     foreach (ref s; secretShapes)
@@ -344,7 +428,11 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
             auto content = line[p .. $];
             const d = content.indexOf(tomlDelim);
             const size_t end = d >= 0 ? d : content.stripRight.length;
-            if (end) masked = line[0 .. p] ~ mark(blockKind) ~ content[end .. $];
+            if (end)
+            {
+                masked = line[0 .. p] ~ mark(blockKind) ~ content[end .. $];
+                if (content[0 .. end].strip.length) m.learned ~= content[0 .. end].strip;
+            }
             if (masked !is line && !blockCounted) { m.redactions ~= Redaction("key_name", blockKind); blockCounted = true; }
             if (d >= 0) { blockKind = null; tomlDelim = null; }
             if (masked is line) continue;
@@ -367,6 +455,9 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
         if (blockKind.length)
         {
             masked = blockLine(line, blockIndent, blockKind, o);
+            // The block's lines are the value: remember each.
+            if (masked !is null && masked !is line && line[toolPrefix(line) .. $].strip.length)
+                m.learned ~= line[toolPrefix(line) .. $].strip;
             if (masked is null) blockKind = null;
             else if (masked !is line && !blockCounted)
             {
@@ -397,6 +488,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
                     if (at >= 0 && masked[at + 3 .. $].strip.length)
                     {
                         auto rest = masked[at + 3 .. $];
+                        m.learned ~= rest.strip;
                         masked = masked[0 .. at + 3] ~ mark(blockKind) ~ rest[rest.stripRight.length .. $];
                         m.redactions ~= Redaction("key_name", blockKind);
                         blockCounted = true;
@@ -425,6 +517,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
                 auto v = c[3][1 .. $ - 1];
                 if (ordinaryValue(v, true) || o.allow.canFind(v)) return null;
                 m.redactions ~= Redaction("key_name", slug(c[2]));
+                noteLearned(m, v, true);
                 return c[1] ~ `"` ~ mark(slug(c[2])) ~ `"`;
             });
 }
@@ -791,8 +884,8 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             // The credential itself, without its scheme (`Bearer x` → `x`).
             import std.string : lastIndexOf;
             const sp = bare.lastIndexOf(' ');
-            m.learned ~= sp >= 0 && ["bearer", "basic", "token", "digest", "bot"].canFind(bare[0 .. sp].strip.toLower)
-                ? bare[sp + 1 .. $] : bare;
+            noteLearned(m, sp >= 0 && ["bearer", "basic", "token", "digest", "bot"].canFind(bare[0 .. sp].strip.toLower)
+                ? bare[sp + 1 .. $] : bare, sv.length && sv[0] == '"');
         }
         // Keep the quotes, so JSON and shell syntax stay valid.
         auto q = value.length >= 2 && (value[0] == '"' || value[0] == '\'') && value[$ - 1] == value[0];
@@ -1578,4 +1671,24 @@ unittest // issue #467: replaceKnown swaps one source's values, keeping the othe
     o.known = [KnownSecret("ENV_TOKEN", "envvalue123"), KnownSecret("file:a", "oldvalue123")];
     o.replaceKnown("file:", [KnownSecret("file:a", "newvalue123")]);
     assert(o.known == [KnownSecret("ENV_TOKEN", "envvalue123"), KnownSecret("file:a", "newvalue123")]);
+}
+
+unittest // review round 2 (#467): escaped literals are learned decoded; split JSON, blocks and PEM are learned
+{
+    MaskOptions o;
+    auto m = maskSecrets(`{"password": "Qz7v\"Lm2\\pXw9t"}`, o);
+    assert(m.learned.canFind(`Qz7v"Lm2\pXw9t`), imported!"std.conv".to!string(m.learned));
+    o.learn(m.learned);
+    assert(!maskSecrets(`Qz7v"Lm2\pXw9t`, o).text.canFind("Lm2"));
+    MaskOptions e;
+    // JSON with the value on the line after its key.
+    auto s = maskSecrets("{\"password\":\n  \"Tk9pLm2qXw8zR3\"}", e);
+    assert(s.learned.canFind("Tk9pLm2qXw8zR3"), imported!"std.conv".to!string(s.learned));
+    // A YAML block scalar.
+    auto y = maskSecrets("password: |-\n  Hm4kLp9qZx2wR7\nother: 1\n", e);
+    assert(y.learned.canFind("Hm4kLp9qZx2wR7"), imported!"std.conv".to!string(y.learned));
+    // A PEM block's body lines.
+    auto p = maskSecrets("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n", e);
+    assert(p.learned.canFind("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"));
+    assert(unescapeQuoted(`a\u0041\n\q`) == "aA\n\\q");
 }

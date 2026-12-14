@@ -28,17 +28,25 @@ enum size_t maxSeedFileBytes = 1024 * 1024;
 /// The most values taken from all the files together.
 enum size_t maxSeedValues = 512;
 
+/// The most bytes of values taken from all the files together.
+enum size_t maxSeedBytes = 256 * 1024;
+
 /// The secret values in the credential file `text`, named `name` (its base
 /// name): the values under secret-named keys (the `key_name` detector's
 /// rules, plus `extraKeys`), URL passwords, `netrc` passwords and Docker
 /// `auth` entries; and for a username and password pair, `user:pass` (base64
 /// forms are matched by the mask itself). JSON is parsed as JSON; anything
 /// else line by line as YAML, TOML, INI, `.env` or `netrc`.
-KnownSecret[] secretsInFile(string name, string text, const string[] extraKeys = null)
+/// At most `maxValues` values of at most `maxBytes` bytes together are
+/// taken; each is a copy, so a small value never pins the whole `text`.
+KnownSecret[] secretsInFile(string name, string text, const string[] extraKeys = null,
+    size_t maxValues = maxSeedValues, size_t maxBytes = maxSeedBytes)
 {
     Collector c;
     c.name = seedPrefix ~ name;
     c.extraKeys = extraKeys;
+    c.maxValues = maxValues;
+    c.maxBytes = maxBytes;
     auto t = text.strip;
     if (t.startsWith("{") || t.startsWith("["))
     {
@@ -57,12 +65,21 @@ private struct Collector
     string name;
     const(string)[] extraKeys;
     KnownSecret[] values;
+    size_t maxValues = maxSeedValues, maxBytes = maxSeedBytes, bytes;
+    bool[string] seen;
+
+    /// Whether no more values are taken.
+    bool full() const pure nothrow @nogc { return values.length >= maxValues || bytes >= maxBytes; }
 
     void add(string v) pure
     {
-        if (values.length >= maxSeedValues || v.length < minKnownLength) return;
-        if (values.canFind!(k => k.value == v)) return;
-        values ~= KnownSecret(name, v);
+        if (full || v.length < minKnownLength || bytes + v.length > maxBytes) return;
+        if (v in seen) return;
+        // A copy: a slice of a line would keep the whole file alive.
+        auto copy = v.idup;
+        seen[copy] = true;
+        bytes += copy.length;
+        values ~= KnownSecret(name, copy);
     }
 
     /// A secret-named key's value.
@@ -85,28 +102,35 @@ private struct Collector
     }
 
     /// Pair the user and password values of one scope (an object, a section).
+    /// Users are indexed by key prefix first, so a scope of n entries
+    /// costs O(n), not O(n²), and pairing stops once the values are full.
     void pairs(const Entry[] es) pure
     {
+        if (full) return;
+        string[][string] users;
+        foreach (u; es)
+        {
+            const uw = splitLastWord(u.key);
+            const isUser = ["user", "username", "login", "usr"].canFind(uw.last)
+                || (uw.last == "id" && uw.prefix.endsWith("client"));
+            if (isUser && u.value.length) users[uw.prefix] ~= u.value;
+        }
+        if (!users.length) return;
         foreach (p; es)
         {
+            if (full) return;
             const pw = splitLastWord(p.key);
             if (!["password", "pass", "passwd", "secret", "pwd"].canFind(pw.last)) continue;
-            foreach (u; es)
-            {
-                const uw = splitLastWord(u.key);
-                if (uw.prefix != pw.prefix) continue;
-                const isUser = ["user", "username", "login", "usr"].canFind(uw.last)
-                    || (uw.last == "id" && uw.prefix.endsWith("client"));
-                if (!isUser || !u.value.length || ordinaryValue(p.value, true)) continue;
-                add(u.value ~ ":" ~ p.value);
-            }
+            if (ordinaryValue(p.value, true)) continue;
+            if (auto us = pw.prefix in users)
+                foreach (u; *us) add(u ~ ":" ~ p.value);
         }
     }
 
     void walk(const imported!"std.json".JSONValue j, size_t depth)
     {
         import std.json : JSONType;
-        if (depth > 32 || values.length >= maxSeedValues) return;
+        if (depth > 32 || full) return;
         if (j.type == JSONType.array)
         {
             foreach (e; j.arrayNoRef) walk(e, depth + 1);
@@ -138,8 +162,12 @@ private struct Collector
             if (ordinaryValue(m[2], true)) continue;
             add(m[2]);
             add(m[1] ~ ":" ~ m[2]);
-            string dec;
-            if (tryDecode(m[2], dec) && dec != m[2]) add(dec);
+            // The decoded pair is what a Basic auth header carries.
+            string user, dec;
+            if (!tryDecode(m[1], user)) user = m[1];
+            if (!tryDecode(m[2], dec)) dec = m[2];
+            add(dec);
+            add(user ~ ":" ~ dec);
         }
     }
 
@@ -152,6 +180,7 @@ private struct Collector
         size_t scopeIndent;
         foreach (line; text.lineSplitter)
         {
+            if (full) break;
             url(line);
             auto body_ = line.strip;
             if (!body_.length || body_.startsWith("#") || body_.startsWith(";")) continue;
@@ -216,14 +245,23 @@ private Split splitLastWord(string key) pure
     return Split(key[0 .. cut].toLower, key[from .. $].toLower);
 }
 
-/// A line's value without quotes or a trailing comment.
+/// A line's value without quotes or a trailing comment. A double-quoted
+/// value ends at the first unescaped `"` and has its backslash escapes
+/// decoded (`.env`, TOML, YAML); a single-quoted one is literal.
 private string value(string raw) pure
 {
     auto v = raw.strip;
-    if (v.length >= 2 && (v[0] == '"' || v[0] == '\''))
+    if (v.length >= 2 && v[0] == '\'')
     {
-        const close = v[1 .. $].indexOf(v[0]);
+        const close = v[1 .. $].indexOf('\'');
         return close >= 0 ? v[1 .. 1 + close] : v[1 .. $];
+    }
+    if (v.length >= 2 && v[0] == '"')
+    {
+        import nano.secretmask : unescapeQuoted;
+        size_t i = 1;
+        while (i < v.length && v[i] != '"') i += v[i] == '\\' ? 2 : 1;
+        return unescapeQuoted(v[1 .. i < v.length ? i : $]);
     }
     const hash = v.indexOf(" #");
     if (hash >= 0) v = v[0 .. hash].strip;
@@ -325,7 +363,9 @@ struct SeedWatch
     private KnownSecret[][] found; // per path: the values in it
 
     /// Re-read the changed files; true when the values may have changed
-    /// (`values` then has the new set).
+    /// (`values` then has the new set). The values kept from all the files
+    /// together stay within `maxSeedValues` and `maxSeedBytes`: a changed
+    /// file gets only what the others leave.
     bool refresh()
     {
         if (stamps.length != paths.length) { stamps.length = paths.length; found.length = paths.length; }
@@ -338,7 +378,15 @@ struct SeedWatch
             changed = true;
             stamps[i] = stamp;
             import nano.paths : fileName;
-            found[i] = text.length ? secretsInFile(fileName(p), text, extraKeys) : null;
+            import nano.arith : saturatingSub;
+            size_t n, bytes;
+            foreach (j, vs; found)
+                if (j != i)
+                    foreach (v; vs) { ++n; bytes += v.value.length; }
+            found[i] = text.length && n < maxSeedValues && bytes < maxSeedBytes
+                ? secretsInFile(fileName(p), text, extraKeys, saturatingSub(maxSeedValues, n),
+                    saturatingSub(maxSeedBytes, bytes))
+                : null;
         }
         return changed;
     }
@@ -470,4 +518,56 @@ unittest // startup cost is bounded: a large hosts.yml parses quickly
     foreach (i; 0 .. 5000) a ~= format("host%s.example.com:\n    user: u%s\n    oauth_token: gho_%020d\n", i, i, i);
     auto ks = secretsInFile("hosts.yml", a.data);
     assert(ks.length == maxSeedValues);
+}
+
+unittest // review round 2: .env escapes, decoded URL pairs, linear pairing, global cap and copies
+{
+    bool has(const KnownSecret[] ks, string v) { return ks.canFind!(k => k.value == v); }
+    // An escaped quote does not end a double-quoted value; escapes are decoded.
+    auto env = secretsInFile(".env", "DB_PASSWORD=\"prefix123\\\"suffix456\"\n");
+    assert(has(env, "prefix123\"suffix456") && !has(env, "prefix123\\"));
+    // Single quotes are literal.
+    assert(has(secretsInFile(".env", "DB_PASSWORD='a\\b-c0nst4nt'\n"), "a\\b-c0nst4nt"));
+    // The decoded user:password pair (the Basic auth form) is registered.
+    auto gc = secretsInFile(".git-credentials", "https://b%40b:Qz7v%40Lm2pXw9t@host\n");
+    assert(has(gc, "Qz7v@Lm2pXw9t") && has(gc, "b@b:Qz7v@Lm2pXw9t"));
+    // Many password entries in one scope pair in linear time and stop at the cap.
+    import std.format : format;
+    import nano.clock : monoNow, since;
+    Appender!string a;
+    a ~= "APP_USER=someone\n";
+    foreach (i; 0 .. 10_000) a ~= format("K%s_PASSWORD=Zq8%09dXyZ\n", i, i);
+    const t0 = monoNow;
+    assert(secretsInFile(".env", a.data).length == maxSeedValues);
+    assert(since(t0).total!"msecs" < 2000);
+    // Values are copies, not slices of the file text.
+    import std.array : overlap;
+    const src = "API_TOKEN=Zk3pQ9vLm2XwA\n".idup;
+    auto ks = secretsInFile(".env", src);
+    assert(ks.length == 1 && !overlap(ks[0].value, src).length);
+    // The byte budget.
+    assert(secretsInFile(".env", a.data, null, maxSeedValues, 40).length <= 3);
+}
+
+unittest // review round 2: SeedWatch keeps maxSeedValues across all the files
+{
+    import std.file : remove, tempDir, write;
+    import std.format : format;
+    import std.path : buildPath;
+    string[] ps;
+    foreach (f; 0 .. 3)
+    {
+        Appender!string a;
+        foreach (i; 0 .. maxSeedValues) a ~= format("TOKEN_%s=Zq8%04d%05dXyZ\n", i, f, i);
+        auto p = buildPath(tempDir, format("nano-coder-secretseed-cap-%s.env", f));
+        write(p, a.data);
+        ps ~= p;
+    }
+    scope (exit) foreach (p; ps) remove(p);
+    SeedWatch w;
+    w.paths = ps;
+    w.refresh();
+    size_t n;
+    foreach (vs; w.found) n += vs.length;
+    assert(n <= maxSeedValues, format("%s", n));
 }

@@ -296,11 +296,16 @@ taken; where a scope holds a username and a password (`user`/`password`,
 `X_USERNAME`/`X_PASSWORD`, `clientId`/`clientSecret`), `user:pass` is added too, so its Basic
 auth (base64) form is masked as well. They are reported as `[redacted:file:<file name>]`.
 Unreadable or unparseable files are skipped silently; a file larger than 1 MiB is skipped,
-and at most 512 values are taken. nano-coder checks the files' size and modification time
-before masking each tool result and re-reads one that changed.
+and at most 512 values (256 KiB) are taken from all the files together. Double-quoted values
+have their escapes decoded (`"a\"b"` is `a"b`), and a URL's user and password are taken
+decoded too. nano-coder checks the files' size and modification time before masking each tool
+result (in sub-agents and before `web_fetch` pages a document as well) and re-reads one that
+changed.
 
 A value that `key_name` or `token_shape` masks is remembered for the rest of the session (in
-memory only, up to 64 KiB, never written to the log, and passed to sub-agents), so a later bare
+memory only, up to 64 KiB, never written to the log, passed to sub-agents and back from them),
+including values masked across lines (YAML block scalars, TOML multi-line strings, split JSON,
+PEM key lines) and the decoded form of an escaped literal, so a later bare
 copy of it (after `cut`, `jq` or string concatenation) is masked as `[redacted:seen:secret]`.
 
 With `[secrets] fragments = true`, each half of a known value of 24 or more characters is

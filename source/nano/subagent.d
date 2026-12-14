@@ -490,6 +490,10 @@ struct SubSpec
     /// The parent's secret masking (`[secrets]`, issue #463), so a child's
     /// log and results are masked too.
     immutable(imported!"nano.secretmask".MaskOptions) secretMask;
+    /// The parent's watched credential files and `[secrets] mask_keys`, so
+    /// a child re-reads a changed one before masking its results too
+    /// (issue #467).
+    immutable(string)[] seedPaths, seedKeys;
 }
 
 /// Thrown out of the child's loop when it must stop now (limit or abort).
@@ -905,15 +909,27 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     // Its report and error text go back to the parent, whose mask lacks that
     // key, so they are masked here before they leave (issue #463).
     auto childMask = spec.secretMask.mutableCopy;
+    // The child's live agent, once made: its mask has the values the child
+    // learned and re-read since launch (issue #467).
+    imported!"nano.option".Option!Agent liveChild;
     scope (exit)
     {
-        import nano.secretmask : maskSecrets;
+        import nano.secretmask : maskSecrets, learnedPrefix;
+        import std.algorithm : startsWith;
+        import nano.secretseed : seedPrefix;
+        string[] learnedHere;
+        foreach (a; liveChild)
+        {
+            childMask = a.secretMask;
+            foreach (k; a.secretMask.known)
+                if (k.name.startsWith(learnedPrefix) || k.name.startsWith(seedPrefix)) learnedHere ~= k.value;
+        }
         auto r = maskSecrets(res.report, childMask);
         auto t = maskSecrets(res.truncatedReason, childMask);
         res.report = r.text;
         res.truncatedReason = t.text;
         res.redactions = (r.redactions ~ t.redactions).idup;
-        res.learned = (r.learned ~ t.learned).idup;
+        res.learned = (learnedHere ~ r.learned ~ t.learned).idup;
     }
     auto st = new ChildEvents(spec, up, down, abort);
     // Blocking work on this thread (the model's HTTP requests, its retry
@@ -960,6 +976,12 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.reminderKinds = spec.reminderKinds;
         agent.secretMask = spec.secretMask.mutableCopy;
         agent.secretMask.addKnown(keyName, key);
+        {
+            import nano.secretseed : SeedWatch;
+            agent.secretSeeds = SeedWatch(spec.seedPaths.dup, spec.seedKeys.dup);
+            agent.refreshSecretSeeds();
+        }
+        liveChild = some(agent);
         agent.maxIterations = spec.limits.turns + 2;
         if (spec.logDir.length)
         {

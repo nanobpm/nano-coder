@@ -3763,7 +3763,8 @@ class Agent
                     immutable spec = SubSpec(seq, call.id, a.task, model,
                         systemPrompt(cwd, wallNow.toISOExtString[0 .. 10]), defs, limits,
                         log.match!(l => l.path.stripExtension, () => string.init), format("sub-%s", seq), cwd,
-                        remindersEnabled, reminderKinds, secretMask.frozen);
+                        remindersEnabled, reminderKinds, secretMask.frozen,
+                        secretSeeds.paths.idup, secretSeeds.extraKeys.idup);
                     if (a.background && !backgroundSubagents)
                         throw new ToolError("agent: background sub-agents are not available here (nothing serves "
                             ~ "them between prompts); run it without background");
@@ -3906,6 +3907,9 @@ class Agent
                     {
                         bool dispatched;
                         JSONValue effectiveArgs;
+                        // The child masks the reply with its own mask;
+                        // refresh the parent's too, for its log (issue #467).
+                        refreshSecretSeeds();
                         rep.text = runTool(call, "tool_use", rep.isError, dispatched, effectiveArgs);
                         // Tell the child which path it actually read (after
                         // any hook rewrite); only a dispatched, successful

@@ -4620,6 +4620,9 @@ int runMain(string[] args)
         }
         webMask = (string s) @safe {
             import nano.secretmask : maskSecrets;
+            // web_fetch pages the masked text: a credential changed since
+            // the last refresh must be known before the cut (issue #467).
+            agent.refreshSecretSeeds();
             auto m = maskSecrets(s, agent.secretMask);
             agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
