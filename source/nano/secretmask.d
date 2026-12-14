@@ -270,11 +270,11 @@ private bool mightHoldKeyedSecret(string line, const string[] extra) pure
 /// The key a `key: value` / `key = value` line starts with (after indent,
 /// `export `, a YAML `- ` or a `curl -v` `< `/`> `), or null: a cheap check
 /// before the line regex.
-private string leadingKey(string line) pure nothrow @nogc
+private string leadingKey(string line, bool skipToolPrefix = false) pure nothrow @nogc
 {
     size_t i;
     void ws() { while (i < line.length && (line[i] == ' ' || line[i] == '\t')) ++i; }
-    i = toolPrefix(line);
+    if (skipToolPrefix) i = toolPrefix(line);
     ws();
     if (line.length >= i + 7 && line[i .. i + 7] == "export ") { i += 7; ws(); }
     else if (i + 1 < line.length && (line[i] == '-' || line[i] == '<' || line[i] == '>') && line[i + 1] == ' ') { i += 2; ws(); }
@@ -361,7 +361,8 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
-    if (namesSecret(leadingKey(text), o.extraKeys))
+    // Check both readings: `password:2024-x` looks like a grep decoration.
+    if (namesSecret(leadingKey(text), o.extraKeys) || namesSecret(leadingKey(text, true), o.extraKeys))
     text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
@@ -708,4 +709,13 @@ unittest // review fixes for #463: separators, tool prefixes, compound values, p
     o.addKnown("provider:x", s);
     o.addKnown("provider:y", "short");
     assert(o.known.length == 1 && maskSecrets("key is " ~ s, o).text == "key is [redacted:provider:x]");
+}
+
+unittest // a value starting with digits is not mistaken for a grep `path:12:` decoration
+{
+    import std.algorithm : canFind;
+    auto a = mk("password:2024-Summer!xyz");
+    assert(!a.text.canFind("Summer!xyz"), a.text);
+    auto b = mk("bot_token:123456789:AAHdk3qZx9LmNpWv");
+    assert(!b.text.canFind("AAHdk3qZx9LmNpWv"), b.text);
 }

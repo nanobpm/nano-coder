@@ -282,7 +282,30 @@ string truncateOutput(string text, size_t limit, string label)
     auto spill = spillFile(text, label);
     auto head = lineHead(text[0 .. headByte]), tail = lineTail(text[tailByte .. $]);
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
-            head, count - limit, contentDigest(text), spill, tail);
+            head, count - codePoints(head) - codePoints(tail), contentDigest(text), spill, tail);
+}
+
+/// The number of UTF-8 code points in `s` (lead bytes), so an omitted count
+/// matches what the head/tail cuts really dropped.
+size_t codePoints(scope const(char)[] s) pure nothrow @nogc
+{
+    size_t n;
+    foreach (ch; s) if ((ch & 0xC0) != 0x80) ++n;
+    return n;
+}
+
+unittest
+{
+    assert(codePoints("aé") == 2);
+    import std.array : replicate;
+    auto t = truncateOutput("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbb\n" ~ "c".replicate(40) ~ "\nd\n" ~ "e".replicate(30), 64, "omit-test");
+    import std.regex : matchFirst;
+    auto m = t.matchFirst(`\[\.\.\. (\d+) characters omitted`);
+    assert(!m.empty, t);
+    import std.conv : to;
+    import std.string : indexOf;
+    auto kept = codePoints(t[0 .. t.indexOf("\n\n[...")]) + codePoints(t[t.indexOf("...]\n\n") + 6 .. $]);
+    assert(kept + m[1].to!size_t == 30 + 1 + 3 + 40 + 1 + 2 + 30, t);
 }
 
 /// `head` cut back to its last line break when one lies in its second half,
@@ -608,10 +631,11 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
         auto joined = tailPrev.data.length ? (tailPrev.data ~ tailCur.data) : tailCur.data;
         tailStr = lineTail(lastNChars(joined, tailTarget)).idup;
     }
+    auto headStr = lineHead(headBuf.data);
 
     auto digest = toHexString!(LetterCase.lower)(sha.finish()[0 .. 8]).idup;
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
-            lineHead(headBuf.data), totalChars - limit, digest, spillPath, tailStr);
+            headStr, totalChars - codePoints(headStr) - codePoints(tailStr), digest, spillPath, tailStr);
 }
 
 private bool validUtf8Seq(const(ubyte)[] seq) pure nothrow @nogc
