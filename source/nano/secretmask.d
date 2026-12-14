@@ -89,6 +89,16 @@ struct MaskOptions
         }
     }
 
+    /// Forget every value remembered by `learn` and reset its byte budget,
+    /// keeping the provider, environment and file values: a new session
+    /// starts with its own budget (issue #467).
+    void forgetLearned() pure
+    {
+        import std.algorithm : filter;
+        known = known.filter!(k => !k.name.startsWith(learnedPrefix)).array;
+        learnedBytes = 0;
+    }
+
     /// Replace the known values whose name starts with `prefix` by `values`
     /// (a re-read of the credential files, issue #467).
     void replaceKnown(string prefix, const KnownSecret[] values) pure
@@ -222,8 +232,20 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     m.text = text;
     if (!o.enabled || !text.length) return m;
     maskKnown(m, o);
+    const knownHit = m.text !is text;
     maskShapes(m, o);
     maskKeyNames(m, o);
+    // A known value inside a longer secret was already replaced, so what
+    // the detectors captured holds a marker, not the credential. Learn
+    // from the original text instead (issue #467); the masking stays.
+    if (knownHit && m.learned.length)
+    {
+        Masked raw;
+        raw.text = text;
+        maskShapes(raw, o);
+        maskKeyNames(raw, o);
+        m.learned = raw.learned;
+    }
     return m;
 }
 
@@ -1691,4 +1713,22 @@ unittest // review round 2 (#467): escaped literals are learned decoded; split J
     auto p = maskSecrets("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n", e);
     assert(p.learned.canFind("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"));
     assert(unescapeQuoted(`a\u0041\n\q`) == "aA\n\\q");
+}
+
+unittest // review round 3 (#467): learning reads the original text; forgetLearned resets the budget
+{
+    MaskOptions o;
+    o.known = [KnownSecret("ENV_TOKEN", "Qz7vLm2p")];
+    auto m = maskSecrets(`{"password": "Qz7vLm2pXw9tR4"}`, o);
+    assert(!m.text.canFind("Xw9tR4"), m.text);
+    assert(m.learned.canFind("Qz7vLm2pXw9tR4"), imported!"std.conv".to!string(m.learned));
+    assert(!m.learned.any!(v => v.canFind("[redacted")));
+    // No known hit: the text is not scanned twice and learning is unchanged.
+    MaskOptions n;
+    assert(maskSecrets(`{"password": "Tk9pLm2qXw8zR3"}`, n).learned == ["Tk9pLm2qXw8zR3"]);
+    // forgetLearned drops learned values only and frees the budget.
+    o.learn(["Tk9pLm2qXw8zR3"]);
+    assert(o.learnedBytes > 0 && o.known.length == 2);
+    o.forgetLearned();
+    assert(o.learnedBytes == 0 && o.known == [KnownSecret("ENV_TOKEN", "Qz7vLm2p")]);
 }

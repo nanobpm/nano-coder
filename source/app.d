@@ -4614,7 +4614,9 @@ int runMain(string[] args)
             import nano.paths : homeDir;
             import nano.sandbox : listDir;
             import nano.secretseed : SeedWatch, seedPaths;
-            agent.secretSeeds = SeedWatch(seedPaths(homeDir(), getcwd(), cfg.sandbox.denyRead, cfg.secretsFiles,
+            // The paths follow the working directory: ACP `session/new` and
+            // `session/load` adopt the session's workspace with `chdir`.
+            agent.secretSeeds = SeedWatch.following((string ws) => seedPaths(homeDir(), ws, cfg.sandbox.denyRead, cfg.secretsFiles,
                 (string d) => listDir(d)), cfg.secretsMaskKeys.dup);
             agent.refreshSecretSeeds();
         }

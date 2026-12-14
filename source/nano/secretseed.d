@@ -186,9 +186,18 @@ private struct Collector
             if (!body_.length || body_.startsWith("#") || body_.startsWith(";")) continue;
             size_t indent;
             while (indent < line.length && (line[indent] == ' ' || line[indent] == '\t')) ++indent;
-            // A new INI/TOML section, or a YAML mapping at another depth,
-            // starts a new scope for username/password pairs.
-            if (body_.startsWith("[") || indent != scopeIndent)
+            // A YAML sequence item (`- user: bob`) starts a mapping indented
+            // past its marker, so its sibling keys line up with it.
+            const seqItem = body_.startsWith("- ") || body_ == "-";
+            if (seqItem)
+            {
+                size_t k = 1;
+                while (k < body_.length && (body_[k] == ' ' || body_[k] == '\t')) ++k;
+                indent += k;
+            }
+            // A new INI/TOML section, a YAML mapping at another depth or a
+            // new sequence item starts a new scope for username/password pairs.
+            if (body_.startsWith("[") || indent != scopeIndent || seqItem)
             {
                 pairs(scope_);
                 scope_ = null;
@@ -205,26 +214,68 @@ private struct Collector
         pairs(scope_);
     }
 
-    /// `machine h login L password P` (tokens may span lines).
+    /// `machine h login L password P` (tokens may span lines). Tokens may
+    /// be double-quoted with backslash escapes; the fields of one
+    /// `machine`/`default` record pair whatever their order.
     void netrc(string text) pure
     {
-        import std.array : split;
-        auto toks = text.split;
+        auto toks = netrcTokens(text);
         string login;
-        foreach (i, t; toks)
+        string[] passwords;
+        void flush()
         {
-            if (t == "machine" || t == "default") login = null;
-            if (i + 1 >= toks.length) break;
-            if (t == "login") login = toks[i + 1];
-            else if (t == "password" || t == "account")
+            foreach (p; passwords)
             {
-                auto p = toks[i + 1];
-                if (ordinaryValue(p, true)) continue;
                 add(p);
                 if (login.length) add(login ~ ":" ~ p);
             }
+            login = null;
+            passwords = null;
         }
+        for (size_t i = 0; i < toks.length; ++i)
+        {
+            const t = toks[i];
+            if (t == "machine" || t == "default") { flush(); continue; }
+            if (i + 1 >= toks.length) break;
+            if (t == "login") login = toks[++i];
+            else if (t == "password" || t == "account")
+            {
+                auto p = toks[++i];
+                if (!ordinaryValue(p, true)) passwords ~= p;
+            }
+        }
+        flush();
     }
+}
+
+/// The whitespace-separated tokens of a netrc file; a double-quoted token
+/// has its quotes removed and its backslash escapes decoded.
+private string[] netrcTokens(string text) pure
+{
+    string[] r;
+    size_t i;
+    while (i < text.length)
+    {
+        while (i < text.length && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) ++i;
+        if (i >= text.length) break;
+        if (text[i] == '"')
+        {
+            Appender!string a;
+            ++i;
+            while (i < text.length && text[i] != '"')
+            {
+                if (text[i] == '\\' && i + 1 < text.length) ++i;
+                a ~= text[i++];
+            }
+            ++i;
+            r ~= a.data;
+            continue;
+        }
+        const st = i;
+        while (i < text.length && text[i] != ' ' && text[i] != '\t' && text[i] != '\n' && text[i] != '\r') ++i;
+        r ~= text[st .. i];
+    }
+    return r;
 }
 
 private struct Entry { string key, value; }
@@ -282,14 +333,23 @@ private bool decodeBase64(string v, out string dec) pure
     auto bytes = new ubyte[v.length / 4 * 3 - pad];
     // Base64.decode only throws on invalid input, checked above.
     auto got = Base64.decode(v, bytes[]);
+    // Valid UTF-8 without control characters: a non-ASCII password is a
+    // credential too; malformed or binary bytes are not one.
     Appender!string a;
     foreach (ubyte b; got)
     {
-        if (b < 0x20 || b >= 0x7f) return false;
+        if (b < 0x20 || b == 0x7f) return false;
         char ch = b;
         a ~= ch;
     }
-    dec = a.data;
+    import std.utf : decode, UseReplacementDchar;
+    auto str = a.data;
+    for (size_t i = 0; i < str.length;)
+    {
+        const cp = decode!(UseReplacementDchar.yes)(str, i);
+        if (cp == '\uFFFD' || (cp >= 0x80 && cp < 0xA0)) return false;
+    }
+    dec = str;
     return true;
 }
 
@@ -361,20 +421,67 @@ struct SeedWatch
     string[] extraKeys; /// `[secrets] mask_keys`
     private string[] stamps; // per path: "size/mtime", or null when absent
     private KnownSecret[][] found; // per path: the values in it
+    private bool[] limited; // per path: skipped or cut short by the global budget
+    /// When set, `paths` follow the process's working directory: ACP
+    /// adopts a session's workspace with `chdir`, after startup.
+    private string[] delegate(string workspace) @safe pathsFor;
+    private string workspace;
+
+    /// A watch whose paths are `pathsFor(cwd)`, rebuilt by `refresh`
+    /// whenever the working directory changes (issue #467).
+    static SeedWatch following(string[] delegate(string workspace) @safe pathsFor, string[] extraKeys)
+    {
+        SeedWatch w;
+        w.pathsFor = pathsFor;
+        w.extraKeys = extraKeys;
+        return w;
+    }
 
     /// Re-read the changed files; true when the values may have changed
     /// (`values` then has the new set). The values kept from all the files
     /// together stay within `maxSeedValues` and `maxSeedBytes`: a changed
-    /// file gets only what the others leave.
+    /// file gets only what the others leave, and a file the budget skipped
+    /// or cut is read again when another file changes, so freed capacity
+    /// is used.
     bool refresh()
     {
-        if (stamps.length != paths.length) { stamps.length = paths.length; found.length = paths.length; }
+        if (pathsFor !is null)
+        {
+            import std.file : getcwd;
+            import std.exception : collectException;
+            string cwd;
+            // An unreadable working directory keeps the paths already watched.
+            if (collectException(cwd = getcwd()) is null && cwd != workspace)
+            {
+                workspace = cwd;
+                paths = pathsFor(cwd);
+                stamps = null;
+                found = null;
+                limited = null;
+            }
+        }
+        if (stamps.length != paths.length)
+        {
+            stamps.length = paths.length;
+            found.length = paths.length;
+            limited.length = paths.length;
+        }
+        const changed = pass(false);
+        if (changed && limited.canFind(true)) pass(true);
+        return changed;
+    }
+
+    /// Read the files whose stamp changed, and with `retry` the ones the
+    /// budget limited too.
+    private bool pass(bool retry)
+    {
         bool changed;
         foreach (i, p; paths)
         {
+            const again = retry && limited[i];
             string stamp, text;
-            readIfChanged(p, stamps[i], stamp, text);
-            if (stamp == stamps[i]) continue;
+            readIfChanged(p, again ? null : stamps[i], stamp, text);
+            if (stamp == stamps[i] && !again) continue;
             changed = true;
             stamps[i] = stamp;
             import nano.paths : fileName;
@@ -383,10 +490,14 @@ struct SeedWatch
             foreach (j, vs; found)
                 if (j != i)
                     foreach (v; vs) { ++n; bytes += v.value.length; }
-            found[i] = text.length && n < maxSeedValues && bytes < maxSeedBytes
-                ? secretsInFile(fileName(p), text, extraKeys, saturatingSub(maxSeedValues, n),
-                    saturatingSub(maxSeedBytes, bytes))
-                : null;
+            const maxN = saturatingSub(maxSeedValues, n), maxB = saturatingSub(maxSeedBytes, bytes);
+            if (!text.length) { found[i] = null; limited[i] = false; continue; }
+            if (!maxN || !maxB) { found[i] = null; limited[i] = true; continue; }
+            found[i] = secretsInFile(fileName(p), text, extraKeys, maxN, maxB);
+            size_t got;
+            foreach (v; found[i]) got += v.value.length;
+            // Conservatively: a result at either limit may have been cut.
+            limited[i] = found[i].length >= maxN || got + maxKnownLengthSlack > maxB;
         }
         return changed;
     }
@@ -404,6 +515,10 @@ struct SeedWatch
         return r;
     }
 }
+
+/// How close to the byte budget a file's values may come before the file
+/// counts as possibly cut short.
+private enum size_t maxKnownLengthSlack = 256;
 
 /// Stamp `path` (size and modification time) and, when the stamp differs
 /// from `old`, read it. An absent, unreadable, oversized or non-regular file
@@ -570,4 +685,52 @@ unittest // review round 2: SeedWatch keeps maxSeedValues across all the files
     size_t n;
     foreach (vs; w.found) n += vs.length;
     assert(n <= maxSeedValues, format("%s", n));
+}
+
+unittest // review round 3 (#467): YAML sequences, quoted/reordered netrc, UTF-8 docker auth
+{
+    bool has(const KnownSecret[] ks, string v) { return ks.canFind!(k => k.value == v); }
+    auto y = secretsInFile("creds.yml", "registries:\n  - username: bob\n    password: Qz7vLm2pXw9tR4\n  - username: eve\n    password: Hm4kLp9qZx2wR7\n");
+    assert(has(y, "bob:Qz7vLm2pXw9tR4") && has(y, "eve:Hm4kLp9qZx2wR7"));
+    assert(!has(y, "bob:Hm4kLp9qZx2wR7") && !has(y, "eve:Qz7vLm2pXw9tR4"));
+    auto q = secretsInFile(".netrc", "machine h login \"bob\" password \"sample-\\\"password-42\"\n");
+    assert(has(q, "sample-\"password-42") && has(q, "bob:sample-\"password-42"));
+    auto r = secretsInFile(".netrc", "machine h password hunter2hunter2 login bob\nmachine i login eve\n");
+    assert(has(r, "bob:hunter2hunter2") && !has(r, "eve:hunter2hunter2"));
+    import std.base64 : Base64;
+    import std.string : representation;
+    auto enc = Base64.encode("bob:s3crét-Pa55".representation).idup;
+    auto d = secretsInFile("config.json", `{"auths": {"r.io": {"auth": "` ~ enc ~ `"}}}`);
+    assert(has(d, "s3crét-Pa55") && has(d, "bob:s3crét-Pa55"));
+    // Malformed UTF-8 and control characters are still rejected.
+    string dec;
+    assert(!decodeBase64(Base64.encode(cast(const(ubyte)[]) [ubyte(0x62), ubyte(0x3a), ubyte(0xff), ubyte(0xfe), ubyte(0x41), ubyte(0x42)]).idup, dec));
+    assert(!decodeBase64(Base64.encode("bob:\x01passw0rd".representation).idup, dec));
+}
+
+unittest // review round 3 (#467): freed budget re-reads a skipped file; paths follow the cwd
+{
+    import std.file : getcwd, remove, tempDir, write;
+    import std.format : format;
+    import std.path : buildPath;
+    Appender!string a;
+    foreach (i; 0 .. maxSeedValues) a ~= format("TOKEN_%s=Zq8%09dXyZ\n", i, i);
+    auto pa = buildPath(tempDir, "nano-coder-secretseed-free-a.env");
+    auto pb = buildPath(tempDir, "nano-coder-secretseed-free-b.env");
+    write(pa, a.data);
+    write(pb, "API_TOKEN=Zk3pQ9vLm2XwB\n");
+    scope (exit) { remove(pb); import std.file : exists; if (pa.exists) remove(pa); }
+    SeedWatch w;
+    w.paths = [pa, pb];
+    w.refresh();
+    assert(!w.values.canFind!(k => k.value == "Zk3pQ9vLm2XwB"));
+    remove(pa);
+    assert(w.refresh());
+    assert(w.values.canFind!(k => k.value == "Zk3pQ9vLm2XwB"));
+    string[] seen;
+    auto f = SeedWatch.following((string ws) { seen ~= ws; return [pb]; }, null);
+    f.refresh();
+    f.refresh();
+    assert(seen == [getcwd()], format("%s", seen));
+    assert(f.values.length == 1);
 }

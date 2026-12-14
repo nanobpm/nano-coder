@@ -1682,7 +1682,8 @@ class Agent
                 // not left on disk for a later read (issue #463).
                 {
                     import nano.tools : maskSpillFiles;
-                    maskSpillFiles(unmasked, secretMask);
+                    // Secrets found only in the cut middle are learned too.
+                    secretMask.learn(maskSpillFiles(unmasked, secretMask));
                 }
             }
             {
@@ -4561,6 +4562,9 @@ class Agent
         // before the conversation and log are replaced, for every loader
         // (`/resume`, ACP `session/load`).
         leaveSessionSubagents();
+        // Values learned in the session being left don't spend the loaded
+        // one's budget (issue #467); seeded values stay.
+        secretMask.forgetLearned();
         // Setting requests queued for the session being left (model, thinking,
         // sub-agents) must not apply to the loaded one on its next turn.
         control.takeModelRequest();
@@ -4740,6 +4744,8 @@ class Agent
     {
         // Sub-agents belong to the session being left (issue #266).
         leaveSessionSubagents();
+        // A new session gets its own learned-value budget (issue #467).
+        secretMask.forgetLearned();
         // Setting requests queued for the session being left must not apply
         // to the new one on its first turn (issue #297).
         control.takeModelRequest();

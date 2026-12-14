@@ -948,14 +948,17 @@ enum size_t maxMaskedSpillBytes = 64 * 1024 * 1024;
 /// marker in `result`. A tool that streams its output to a spill file
 /// (bash) writes it before the agent's mask runs, so without this the full
 /// unmasked output would stay on disk (issue #463). Only files this process
-/// spilled are touched.
-void maskSpillFiles(string result, const ref MaskOptions o)
+/// spilled are touched. Returns the values the masking learned
+/// (`Masked.learned`), so a secret only in the omitted middle is masked
+/// later when printed bare (issue #467).
+string[] maskSpillFiles(string result, const ref MaskOptions o)
 {
+    string[] learned;
     import std.file : getSize, write;
     import std.stdio : File;
     import std.regex : matchAll, ctRegex;
     import nano.secretmask : maskSecrets;
-    if (!o.enabled) return;
+    if (!o.enabled) return null;
     // `.+?` up to the marker's terminator: spill dirs may contain spaces
     // (macOS: ~/Library/Application Support/...).
     foreach (m; result.matchAll(ctRegex!`full output saved to (.+?) \.\.\.\]`))
@@ -973,10 +976,12 @@ void maskSpillFiles(string result, const ref MaskOptions o)
                 if (size > maxMaskedSpillBytes) { remove(path); return; }
                 auto buf = new ubyte[size];
                 auto masked = maskSecrets(lossyUtf8(File(path, "rb").rawRead(buf)), o);
+                learned ~= masked.learned;
                 if (masked.redactions.length) write(path, masked.text);
             }()) !is null)
             collectException(remove(path));
     }
+    return learned;
 }
 
 unittest // a spill file written before masking is masked afterwards
@@ -991,7 +996,8 @@ unittest // a spill file written before masking is masked afterwards
     auto path = t.matchFirst(`full output saved to (\S+) \.\.\.\]`)[1];
     scope (exit) remove(path);
     assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") >= 0);
-    maskSpillFiles(t, o);
+    import std.algorithm : canFind;
+    assert(maskSpillFiles(t, o).canFind("q8Zr2LmNpXwV7tY1"), "the spill's values are returned to learn");
     assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") < 0);
     assert(readText(path).indexOf("[redacted") >= 0);
 }
