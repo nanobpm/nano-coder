@@ -455,7 +455,9 @@ struct BlockTracker
         if (tomlDelim_.length)
         {
             import std.string : indexOf;
-            if (body_.indexOf(tomlDelim_) >= 0) { tomlDelim_ = null; header_ = null; }
+            // The closing line still needs the header as context (a grep hit
+            // on it alone): drop it on the next feed, like a JSON value.
+            if (body_.indexOf(tomlDelim_) >= 0) { tomlDelim_ = null; jsonValue_ = true; }
             return true;
         }
         if (jsonValue_) { jsonValue_ = false; header_ = null; }
@@ -1410,5 +1412,8 @@ unittest // round-11 review fixes for #463: next-line plain scalars, decorated s
     unchanged("description = \"\"\"\nplain words here\n\"\"\"\n");
     BlockTracker tt;
     assert(!tt.feed(`api_key = """`) && tt.feed("q8Zr2LmNpXwV7tY1") && tt.feed(`x"""`) && !tt.feed("host = 1"));
+    BlockTracker tc; // a grep hit on the closing line alone keeps its header
+    assert(!tc.feed(`api_key = """`) && tc.feed("abc") && tc.feed(`q8Zr2LmNpXwV7tY1"""`) && tc.header == `api_key = """`);
+    assert(!tc.feed("host = 1") && !tc.header.length);
     assert(!n.feed("  github: x") && !n.header.length);
 }
