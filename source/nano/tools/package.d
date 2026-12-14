@@ -14,6 +14,7 @@ import std.json;
 import std.format : format;
 import std.algorithm : sort;
 import nano.llm : ToolDefinition;
+import nano.secretmask : MaskOptions;
 
 /// A tool failure the model should see as an error result.
 class ToolError : Exception
@@ -937,6 +938,44 @@ private void recordSpill(string path)
 {
     if (spilled_.length > 10_000) spilled_ = null; // bounded: the oldest calls are long out of the repeat window
     spilled_[path] = true;
+}
+
+/// Mask secrets in every spill file named by a `full output saved to`
+/// marker in `result`. A tool that streams its output to a spill file
+/// (bash) writes it before the agent's mask runs, so without this the full
+/// unmasked output would stay on disk (issue #463). Only files this process
+/// spilled are touched.
+void maskSpillFiles(string result, const ref MaskOptions o)
+{
+    import std.file : getSize, write;
+    import std.stdio : File;
+    import std.regex : matchAll, ctRegex;
+    import nano.secretmask : maskSecrets;
+    foreach (m; result.matchAll(ctRegex!`full output saved to (\S+) \.\.\.\]`))
+    {
+        auto path = m[1];
+        if (!isSpill(path)) continue;
+        auto buf = new ubyte[getSize(path)];
+        auto masked = maskSecrets(lossyUtf8(File(path, "rb").rawRead(buf)), o);
+        if (masked.redactions.length) write(path, masked.text);
+    }
+}
+
+unittest // a spill file written before masking is masked afterwards
+{
+    import std.file : readText, remove;
+    import std.array : replicate;
+    import std.regex : matchFirst;
+    import std.string : indexOf;
+    MaskOptions o;
+    auto text = "x\n".replicate(100) ~ "password: q8Zr2LmNpXwV7tY1\n" ~ "y\n".replicate(100);
+    auto t = truncateOutput(text, 50, "mask-spill-test");
+    auto path = t.matchFirst(`full output saved to (\S+) \.\.\.\]`)[1];
+    scope (exit) remove(path);
+    assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") >= 0);
+    maskSpillFiles(t, o);
+    assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") < 0);
+    assert(readText(path).indexOf("[redacted") >= 0);
 }
 
 private string spillFile(string text, string label)

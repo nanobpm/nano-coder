@@ -1657,6 +1657,13 @@ class Agent
                     result = masked.text ~ redactionNote(masked.redactions);
                     foreach (r; masked.redactions) redactions ~= r.tag;
                 }
+                // A tool that spilled its full output (bash) wrote it before
+                // this mask ran: mask the spill file too, so the secret is
+                // not left on disk for a later read (issue #463).
+                {
+                    import nano.tools : maskSpillFiles;
+                    maskSpillFiles(result, secretMask);
+                }
             }
             {
                 import nano.tools : truncateOutput;

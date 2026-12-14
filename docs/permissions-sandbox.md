@@ -293,5 +293,15 @@ mask_keys = ["webhook_sig"]       # more key names whose values are secrets
 allow = ["public-demo-token-1"]   # known-safe values never masked
 ```
 
+When bash output is too long and spilled to a file, the spill file is masked too, so the full
+output is not left on disk with the secrets in it.
+
 Masking is a safety net, not a guarantee: a secret with no telling key name, shape or known
-value still gets through. Avoid printing secrets in the first place.
+value still gets through. Avoid printing secrets in the first place. Known limits, tracked in
+https://github.com/nanobpm/nano-coder/issues/476:
+
+- a JSON string value whose key was cut off by the output limit or a page boundary;
+- an unquoted value containing `(`, which is taken for a code expression and left alone;
+- blank `+`/`-` diff lines inside a block body at the start of a cut tail;
+- unindented TOML multi-line string or PEM bodies whose opening line was cut off, or that a
+  paged or filtered read starts inside.
