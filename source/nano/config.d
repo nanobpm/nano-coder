@@ -598,6 +598,13 @@ struct Config
     JSONValue hooks;
     /// `[sandbox]`: OS sandbox for shell commands and project hooks.
     SandboxConfig sandbox;
+    /// `[secrets]`: mask likely secrets in tool output before the model and
+    /// the session log see them (issue #463).
+    bool secretsMask = true;
+    /// `[secrets] mask_keys`: more key names whose values are secrets.
+    string[] secretsMaskKeys;
+    /// `[secrets] allow`: values never masked.
+    string[] secretsAllow;
     /// `[web]`: the web_search backend and web_fetch's limits (issue #386).
     imported!"nano.tools.web".WebConfig web;
     string memoryDir;
@@ -619,6 +626,27 @@ struct Config
         if (retiredRenderer is null || retiredRenderer.strip == "frame") return null;
         return format("Note: renderer = %s is no longer available; using the frame renderer (remove the setting)",
             imported!"std.json".JSONValue(retiredRenderer).jsonText);
+    }
+
+    /// The masking options for this config (issue #463): the `[secrets]`
+    /// settings, and as known values the provider keys set in the config or
+    /// named by `api_key_env`, and every secret-named variable in `env`.
+    imported!"nano.secretmask".MaskOptions maskOptions(const string[string] env) const pure
+    {
+        import nano.secretmask : MaskOptions, KnownSecret, envSecrets, minKnownLength;
+        MaskOptions o;
+        o.enabled = secretsMask;
+        o.extraKeys = secretsMaskKeys.dup;
+        o.allow = secretsAllow.dup;
+        o.known = envSecrets(env, secretsMaskKeys);
+        foreach (name, p; providers)
+        {
+            if (p.apiKey.length >= minKnownLength) o.known ~= KnownSecret("provider:" ~ name, p.apiKey);
+            if (p.apiKeyEnv.length)
+                if (auto v = p.apiKeyEnv in env)
+                    if (v.length >= minKnownLength) o.known ~= KnownSecret(p.apiKeyEnv, *v);
+        }
+        return o;
     }
 
     /// `reminders`: a boolean (all kinds and the loop detector on or off) or a
@@ -714,6 +742,12 @@ struct Config
         {
             try c.sandbox = SandboxConfig.fromJSON(*v);
             catch (Exception e) throw new Exception("[sandbox]: " ~ e.msg);
+        }
+        if (auto v = "secrets" in doc)
+        {
+            if (auto x = "mask" in *v) c.secretsMask = x.boolean;
+            if (auto x = "mask_keys" in *v) c.secretsMaskKeys = strs(*x);
+            if (auto x = "allow" in *v) c.secretsAllow = strs(*x);
         }
         if (auto v = "web" in doc) c.web = imported!"nano.tools.web".WebConfig.fromJSON(*v);
         if (auto v = "memory" in doc) c.memory = parseMemoryMode(v.str);
@@ -1057,6 +1091,19 @@ unittest
     assert(Config.init.compactionMode == "smart");
     auto a = resolve(c, "anthropic");
     assert(a.model == "c9" && a.config.baseUrl == "https://api.anthropic.com/v1");
+}
+
+unittest // [secrets]: mask on by default; mask_keys and allow (issue #463)
+{
+    import std.file : write, tempDir, remove;
+    assert(Config.init.secretsMask);
+    auto path = buildPath(tempDir, "nano-coder-config-secrets-test.toml");
+    write(path, "[secrets]\nmask = false\nmask_keys = [\"webhook_sig\"]\nallow = [\"demo-token-123\"]\n");
+    scope (exit) remove(path);
+    auto c = Config.load(path);
+    assert(!c.secretsMask && c.secretsMaskKeys == ["webhook_sig"] && c.secretsAllow == ["demo-token-123"]);
+    auto o = c.maskOptions(["WEBHOOK_SIG": "a1b2c3d4e5f6", "HOME": "/home/me"]);
+    assert(!o.enabled && o.known.length == 1 && o.known[0].name == "WEBHOOK_SIG");
 }
 
 // The session, verification and idle-compaction keys: defaults and parsing.

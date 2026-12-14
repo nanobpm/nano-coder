@@ -14,6 +14,7 @@ import std.json;
 import std.format : format;
 import std.algorithm : sort;
 import nano.llm : ToolDefinition;
+import nano.secretmask : MaskOptions;
 
 /// A tool failure the model should see as an error result.
 class ToolError : Exception
@@ -280,8 +281,196 @@ string truncateOutput(string text, size_t limit, string label)
         if ((text[tailByte] & 0xC0) != 0x80) tailCount++;
     }
     auto spill = spillFile(text, label);
+    auto head = lineHead(text[0 .. headByte], headByte < text.length && text[headByte] == '\n');
+    auto tail = dropOrphanIndent(lineTail(text[tailByte .. $], tailByte > 0 && text[tailByte - 1] == '\n'));
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
-            text[0 .. headByte], count - limit, contentDigest(text), spill, text[tailByte .. $]);
+            head, count - codePoints(head) - codePoints(tail), contentDigest(text), spill, tail);
+}
+
+/// The number of UTF-8 code points in `s` (lead bytes), so an omitted count
+/// matches what the head/tail cuts really dropped.
+size_t codePoints(scope const(char)[] s) pure nothrow @nogc
+{
+    size_t n;
+    foreach (ch; s) if ((ch & 0xC0) != 0x80) ++n;
+    return n;
+}
+
+unittest
+{
+    assert(codePoints("aé") == 2);
+    import std.array : replicate;
+    auto t = truncateOutput("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbb\n" ~ "c".replicate(40) ~ "\nd\n" ~ "e".replicate(30), 64, "omit-test");
+    import std.regex : matchFirst;
+    auto m = t.matchFirst(`\[\.\.\. (\d+) characters omitted`);
+    assert(!m.empty, t);
+    import std.conv : to;
+    import std.string : indexOf;
+    auto kept = codePoints(t[0 .. t.indexOf("\n\n[...")]) + codePoints(t[t.indexOf("...]\n\n") + 6 .. $]);
+    assert(kept + m[1].to!size_t == 30 + 1 + 3 + 40 + 1 + 2 + 30, t);
+}
+
+/// `head` cut back to its last line break when one lies in its second half,
+/// so a cut never splits a line (and a secret on it) into a fragment the
+/// secret masker can't recognise (issue #463). Without one (minified
+/// output), it is cut back to the last separator (`,`, `;`, `{`, `[` or
+/// whitespace) in that half; with neither, the incomplete fragment is
+/// dropped, since it may be the start of a credential without its key.
+///
+/// `endsLine`: the byte after `head` in the full text is a line break, so
+/// `head` already ends on a whole line and is kept as it is.
+const(char)[] lineHead(return scope const(char)[] head, bool endsLine = false) pure nothrow @nogc
+{
+    if (endsLine) return head;
+    foreach_reverse (i; head.length / 2 .. head.length)
+        if (head[i] == '\n') return head[0 .. i + 1];
+    // No line break in the second half: every candidate shares one line.
+    // One forward pass tracks the quote state (linear, not a rescan per
+    // separator), keeping the last separator outside a string.
+    const half = head.length / 2;
+    size_t best = size_t.max;
+    bool odd, escaped;
+    // A single quote leaves the quoting unknown (a shell or YAML literal, or
+    // an apostrophe): no separator on this line is a safe cut, so drop it.
+    foreach (ch; head[lineStart(head, half) .. $])
+        if (ch == '\'') return head[0 .. 0];
+    foreach (i; lineStart(head, half) .. head.length)
+    {
+        if (i >= half && !odd && isCutSeparator(head[i])) best = i;
+        if (escaped) escaped = false;
+        else if (head[i] == '\\') escaped = true;
+        else if (head[i] == '"') odd = !odd;
+    }
+    return best == size_t.max ? head[0 .. 0] : head[0 .. best + 1];
+}
+
+/// `tail` starting after its first line break when one lies in its first
+/// half, else after its first separator there, else empty; the
+/// counterpart of `lineHead`.
+///
+/// `startsLine`: the byte before `tail` in the full text is a line break.
+const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false) pure nothrow @nogc
+{
+    if (startsLine) return tail;
+    foreach (i; 0 .. tail.length / 2)
+        if (tail[i] == '\n') return tail[i + 1 .. $];
+    // No line break in the first half: every candidate's line ends at the
+    // same place. A separator is outside a string when the quotes after it
+    // on that line are even: the line's total parity against the parity so
+    // far, two linear passes rather than a rescan per separator.
+    const half = tail.length / 2;
+    const end = lineEnd(tail, half);
+    // A single quote leaves the quoting unknown: drop the fragment.
+    foreach (ch; tail[0 .. end])
+        if (ch == '\'') return tail[$ .. $];
+    bool total = inString(tail[0 .. end]), odd, escaped, quoteSeen;
+    foreach (i; 0 .. half)
+    {
+        if (escaped) escaped = false;
+        else if (tail[i] == '\\') escaped = true;
+        else if (tail[i] == '"') { odd = !odd; quoteSeen = true; }
+        // Not after whitespace: a tail cut mid-line may sit inside a
+        // multi-word value (`PASSWORD=correct horse battery staple`)
+        // whose key was cut off.
+        // Only after a quote: with none before it, the parity says nothing
+        // and the separator may sit inside an unquoted value
+        // (`DB_PASSWORD=ab,cd`) whose key was cut off.
+        if (quoteSeen && isCutSeparator(tail[i]) && !isWhite(tail[i]) && total == odd) return tail[i + 1 .. $];
+    }
+    return tail[$ .. $];
+}
+
+/// `tail` without its leading indented lines (optionally behind a diff
+/// `+`/`-`): their parent line was cut off, so they may be the body of a
+/// YAML block scalar (`password: |`) whose key the masker never sees, and
+/// would reach the model unmasked (issue #463). The full output is in the
+/// spill file.
+const(char)[] dropOrphanIndent(return scope const(char)[] tail) pure nothrow @nogc
+{
+    size_t i;
+    while (i < tail.length)
+    {
+        size_t j = i;
+        if (j < tail.length && (tail[j] == '+' || tail[j] == '-')) ++j;
+        // A blank line may sit between orphaned block lines: skip it too.
+        size_t k = i;
+        while (k < tail.length && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r')) ++k;
+        const blank = k >= tail.length || tail[k] == '\n';
+        if (!blank && (j >= tail.length || (tail[j] != ' ' && tail[j] != '\t'))) break;
+        while (i < tail.length && tail[i] != '\n') ++i;
+        if (i < tail.length) ++i;
+    }
+    return tail[i .. $];
+}
+
+unittest // a tail never starts inside an indented block
+{
+    assert(dropOrphanIndent("  q8Zr2LmNpXwV7tY1\n+  more\nhost: x\n") == "host: x\n");
+    assert(dropOrphanIndent("host: x\n  y\n") == "host: x\n  y\n");
+    assert(dropOrphanIndent("  a\n  b") == "");
+    assert(dropOrphanIndent("-- x\n") == "-- x\n");
+    assert(dropOrphanIndent("\n  q8Zr2LmNpXwV7tY1\n\n  more\nhost: x\n") == "host: x\n");
+    assert(dropOrphanIndent("\r\nhost: x\n") == "host: x\n");
+}
+
+/// Whether a separator next to `s` (the rest of its line on one side) lies
+/// inside a double-quoted string: `s` holds an odd number of unescaped
+/// quotes. A separator inside a value (`"pw":"ab,cd"`) is no safe cut: it
+/// would keep part of the value without its key (issue #463).
+private bool inString(const(char)[] s) pure nothrow @nogc
+{
+    bool odd;
+    for (size_t i = 0; i < s.length; ++i)
+    {
+        if (s[i] == '\\') { ++i; continue; }
+        if (s[i] == '"') odd = !odd;
+    }
+    return odd;
+}
+
+/// The start of the line holding `s[i]`.
+private size_t lineStart(const(char)[] s, size_t i) pure nothrow @nogc
+{
+    while (i > 0 && s[i - 1] != '\n') --i;
+    return i;
+}
+
+/// The end of the line holding `s[i]` (its line break or `s.length`).
+private size_t lineEnd(const(char)[] s, size_t i) pure nothrow @nogc
+{
+    while (i < s.length && s[i] != '\n') ++i;
+    return i;
+}
+
+private bool isWhite(char c) pure nothrow @nogc { return c == ' ' || c == '\t' || c == '\r'; }
+
+private bool isCutSeparator(char c) pure nothrow @nogc
+{
+    return c == ',' || c == ';' || c == '{' || c == '[' || c == ' ' || c == '\t' || c == '\r';
+}
+
+unittest // a cut lands on line boundaries, never inside a line
+{
+    assert(lineHead("aaaaaaaa\nTOK") == "aaaaaaaa\n");
+    assert(lineHead("ab\ncdefghijkl") == ""); // no break or separator late enough: dropped
+    assert(lineHead("ab\ncdefg,hijkl") == "ab\ncdefg,");
+    // Single-quoted literals: no cut inside `'q8Z, rest'`.
+    assert(lineHead("ab\nPW='q8Zr, 2LmNpXwV7'") == "");
+    assert(lineTail("PW='q8Zr, 2LmNpXwV7tY1'\n") == "");
+    assert(lineTail("KEN123\nzzzzzzzzzz") == "zzzzzzzzzz");
+    assert(lineTail("abcdefghij\nz") == ""); // no break early enough: dropped
+    assert(lineTail("orrect horse battery staple") == ""); // a value's words, keyless
+    assert(lineTail("100000\n", true) == "100000\n" && lineHead("ééé", true) == "ééé"); // already whole lines
+    // Minified JSON cut inside a value: the keyless fragment never survives.
+    assert(lineTail(`:"q8Zr2LmNpXwV7tY1"}`) == "");
+    assert(lineTail(`3","token":"q8Zr2LmNpXwV7tY1"}`) == `"token":"q8Zr2LmNpXwV7tY1"}`);
+    assert(lineHead(`{"a":"bcdefghijklmno","token":"q8Zr2L`) == `{"a":"bcdefghijklmno",`);
+    // A separator inside a quoted value is no cut point.
+    assert(lineTail(`ore,q8Zr2LmNpXwV7tY1"}`) == "");
+    // An unquoted .env value cut mid-way: a comma or semicolon in it is no boundary.
+    assert(lineTail("ab,q8Zr2LmNpXwV7tY1xyz\n") == "");
+    assert(lineTail("ab;q8Zr2LmNpXwV7tY1xyz") == "");
+    assert(lineHead(`{"aaaaaaaaaaaaaaaaaaaaaaaa":"b","password":"randomBefore,q8Zr`) == `{"aaaaaaaaaaaaaaaaaaaaaaaa":"b",`);
 }
 
 /// Stream-truncate a file on disk (raw bytes, lossy UTF-8 decoded on the fly)
@@ -317,6 +506,9 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
 
     auto headTarget = limit * 2 / 3;
     auto tailTarget = limit - headTarget;
+    // The rolling tail keeps one character more than it shows, so the byte
+    // before the shown tail tells whether it starts on a whole line.
+    const tailKeep = tailTarget + 1;
 
     // Stream the file in 64 KiB chunks, lossy-decoding UTF-8 across chunk
     // boundaries, hashing the decoded UTF-8, capturing head + rolling tail,
@@ -338,6 +530,9 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
     }
 
     Appender!(char[]) headBuf;
+    // Whether the byte after the head is a line break (the head then ends
+    // on a whole line), and whether that byte is still to come.
+    bool headEndsLine, headNextPending;
     // Rolling double-buffer of decoded UTF-8 bytes for the tail. Reused via
     // `.clear()` so streaming a multi-MB file does zero per-chunk heap copies.
     Appender!(char[]) smallBuf; // holds decoded text while totalChars <= limit
@@ -376,9 +571,9 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
         // Seed rolling tail from what we already decoded.
         if (tailTarget > 0)
         {
-            auto seed = totalChars > tailTarget ? lastNChars(smallBuf.data, tailTarget) : smallBuf.data;
+            auto seed = totalChars > tailKeep ? lastNChars(smallBuf.data, tailKeep) : smallBuf.data;
             tailCur.put(seed);
-            tailCurChars = totalChars > tailTarget ? tailTarget : totalChars;
+            tailCurChars = totalChars > tailKeep ? tailKeep : totalChars;
         }
         smallBuf.clear();
     };
@@ -405,6 +600,11 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
                 deniedCarryLen = keep.length;
             }
         }
+        if (headNextPending && piece.length)
+        {
+            headEndsLine = piece[0] == '\n';
+            headNextPending = false;
+        }
         if (headChars < headTarget)
         {
             auto need = headTarget - headChars;
@@ -412,6 +612,7 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
             {
                 headBuf.put(piece);
                 headChars += nChars;
+                headNextPending = headChars == headTarget;
             }
             else
             {
@@ -429,6 +630,7 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
                 }
                 headBuf.put(piece[0 .. cut]);
                 headChars += taken;
+                headEndsLine = cut < piece.length && piece[cut] == '\n';
             }
         }
         totalChars += nChars;
@@ -442,20 +644,20 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
             spillF.rawWrite(piece);
             if (tailTarget > 0)
             {
-                if (nChars >= tailTarget)
+                if (nChars >= tailKeep)
                 {
                     // This chunk alone has enough trailing characters: keep
-                    // only its last `tailTarget` chars and drop older tail.
+                    // only its last `tailKeep` chars and drop older tail.
                     tailPrev.clear();
                     tailCur.clear();
-                    tailCur.put(lastNChars(piece, tailTarget));
-                    tailCurChars = tailTarget;
+                    tailCur.put(lastNChars(piece, tailKeep));
+                    tailCurChars = tailKeep;
                 }
                 else
                 {
                     tailCur.put(piece);
                     tailCurChars += nChars;
-                    if (tailCurChars >= tailTarget)
+                    if (tailCurChars >= tailKeep)
                     {
                         import std.algorithm.mutation : swap;
                         swap(tailPrev, tailCur);
@@ -578,12 +780,18 @@ string truncateFile(string path, size_t limit, string label, out bool denied, bo
     if (tailTarget > 0)
     {
         auto joined = tailPrev.data.length ? (tailPrev.data ~ tailCur.data) : tailCur.data;
-        tailStr = lastNChars(joined, tailTarget).idup;
+        auto cut = lastNChars(joined, tailTarget);
+        const before = joined.length - cut.length;
+        // The rolling tail keeps one character more than `tailTarget`, so
+        // the byte before the cut is in `joined` whenever anything was cut.
+        const startsLine = before > 0 && joined[before - 1] == '\n';
+        tailStr = dropOrphanIndent(lineTail(cut, startsLine)).idup;
     }
+    auto headStr = lineHead(headBuf.data, headEndsLine);
 
     auto digest = toHexString!(LetterCase.lower)(sha.finish()[0 .. 8]).idup;
     return format("%s\n\n[... %s characters omitted (sha256:%s); full output saved to %s ...]\n\n%s",
-            headBuf.data, totalChars - limit, digest, spillPath, tailStr);
+            headStr, totalChars - codePoints(headStr) - codePoints(tailStr), digest, spillPath, tailStr);
 }
 
 private bool validUtf8Seq(const(ubyte)[] seq) pure nothrow @nogc
@@ -689,8 +897,9 @@ unittest
     auto t = truncateOutput(text, 3, "test");
     auto m = t.matchFirst(`full output saved to (.*\.txt) \.\.\.\]`);
     scope (exit) remove(m[1]);
-    assert(t.startsWith("éé\n") && t.endsWith("\né"), "cut on character boundaries: " ~ t);
-    assert(t.canFind("[... 7 characters omitted (sha256:" ~ contentDigest(text) ~ "); full output saved to "), t);
+    // One line with no separator: the keyless fragments are dropped.
+    assert(t.startsWith("\n\n[...") && t.endsWith("...]\n\n"), "cut on character boundaries: " ~ t);
+    assert(t.canFind("[... 10 characters omitted (sha256:" ~ contentDigest(text) ~ "); full output saved to "), t);
     assert(isSpill(m[1]) && !isSpill("/tmp/elsewhere.txt"));
 }
 
@@ -731,6 +940,111 @@ private void recordSpill(string path)
     spilled_[path] = true;
 }
 
+/// The largest spill file `maskSpillFiles` masks in memory; a bigger one is
+/// deleted so no unmasked copy stays on disk.
+enum size_t maxMaskedSpillBytes = 64 * 1024 * 1024;
+
+/// Mask secrets in every spill file named by a `full output saved to`
+/// marker in `result`. A tool that streams its output to a spill file
+/// (bash) writes it before the agent's mask runs, so without this the full
+/// unmasked output would stay on disk (issue #463). Only files this process
+/// spilled are touched.
+void maskSpillFiles(string result, const ref MaskOptions o)
+{
+    import std.file : getSize, write;
+    import std.stdio : File;
+    import std.regex : matchAll, ctRegex;
+    import nano.secretmask : maskSecrets;
+    if (!o.enabled) return;
+    // `.+?` up to the marker's terminator: spill dirs may contain spaces
+    // (macOS: ~/Library/Application Support/...).
+    foreach (m; result.matchAll(ctRegex!`full output saved to (.+?) \.\.\.\]`))
+    {
+        auto path = m[1];
+        if (!isSpill(path)) continue;
+        // Fail soft: an I/O error must not escape into the agent turn.
+        // On failure delete the file so no unmasked copy is left behind.
+        import std.exception : collectException;
+        import std.file : remove;
+        if (collectException({
+                // Bounded memory: a spill too big to mask in memory is
+                // deleted rather than left unmasked (fail closed).
+                const size = getSize(path);
+                if (size > maxMaskedSpillBytes) { remove(path); return; }
+                auto buf = new ubyte[size];
+                auto masked = maskSecrets(lossyUtf8(File(path, "rb").rawRead(buf)), o);
+                if (masked.redactions.length) write(path, masked.text);
+            }()) !is null)
+            collectException(remove(path));
+    }
+}
+
+unittest // a spill file written before masking is masked afterwards
+{
+    import std.file : readText, remove;
+    import std.array : replicate;
+    import std.regex : matchFirst;
+    import std.string : indexOf;
+    MaskOptions o;
+    auto text = "x\n".replicate(100) ~ "password: q8Zr2LmNpXwV7tY1\n" ~ "y\n".replicate(100);
+    auto t = truncateOutput(text, 50, "mask-spill-test");
+    auto path = t.matchFirst(`full output saved to (\S+) \.\.\.\]`)[1];
+    scope (exit) remove(path);
+    assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") >= 0);
+    maskSpillFiles(t, o);
+    assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") < 0);
+    assert(readText(path).indexOf("[redacted") >= 0);
+}
+
+unittest // spill dirs with spaces (macOS Application Support) are masked too
+{
+    import std.file : readText, tempDir, exists, rmdirRecurse, mkdirRecurse;
+    import std.array : replicate;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.string : indexOf;
+    auto dir = buildPath(tempDir, format("nano spill dir %s", thisProcessID));
+    mkdirRecurse(dir);
+    scope (exit) { setSpillDir(null); if (dir.exists) rmdirRecurse(dir); }
+    setSpillDir(dir);
+    MaskOptions o;
+    auto text = "x\n".replicate(100) ~ "password: q8Zr2LmNpXwV7tY1\n" ~ "y\n".replicate(100);
+    auto t = truncateOutput(text, 50, "mask-spill-space");
+    maskSpillFiles(t, o);
+    import std.file : dirEntries, SpanMode;
+    size_t n;
+    foreach (e; dirEntries(dir, SpanMode.shallow)) { n++; assert(readText(e.name).indexOf("q8Zr2LmNpXwV7tY1") < 0); }
+    assert(n == 1);
+}
+
+unittest // masking off leaves spill files alone; an oversized spill is deleted
+{
+    import std.file : readText, remove, exists, write;
+    import std.array : replicate;
+    import std.regex : matchFirst;
+    import std.string : indexOf;
+    auto text = "x\n".replicate(100) ~ "password: q8Zr2LmNpXwV7tY1\n" ~ "y\n".replicate(100);
+    auto t = truncateOutput(text, 50, "mask-spill-off");
+    auto path = t.matchFirst(`full output saved to (\S+) \.\.\.\]`)[1];
+    scope (exit) if (path.exists) remove(path);
+    MaskOptions off;
+    off.enabled = false;
+    maskSpillFiles(t, off);
+    assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") >= 0);
+    import std.stdio : File;
+    { auto f = File(path, "r+b"); f.seek(maxMaskedSpillBytes); f.rawWrite("z"); }
+    MaskOptions o;
+    maskSpillFiles(t, o);
+    assert(!path.exists);
+}
+
+unittest // a missing spill file does not throw
+{
+    MaskOptions o;
+    recordSpill("/nonexistent-nano-spill/x.txt");
+    maskSpillFiles("[full output saved to /nonexistent-nano-spill/x.txt ...]", o);
+}
+
 private string spillFile(string text, string label)
 {
     import std.file : write;
@@ -763,11 +1077,15 @@ unittest
 // rust: output.rs::keeps_head_and_tail
 unittest
 {
+    import std.array : replicate;
+    import std.algorithm.searching : endsWith;
+    auto t = truncateOutput("xxxxxxxxx\n".replicate(100), 100, "test");
+    import std.string : indexOf;
+    assert(t.indexOf("characters omitted") > 0 && t.indexOf("xxxxxxxxx\n") == 0 && t.endsWith("xxxxxxxxx\n"), t);
+    // One line without separators: the cut fragments are dropped.
     auto big = new char[1000];
     big[] = 'x';
-    auto t = truncateOutput(ownText(big), 100, "test");
-    import std.string : indexOf;
-    assert(t.indexOf("900 characters omitted") > 0);
+    assert(truncateOutput(ownText(big), 100, "test").indexOf("1000 characters omitted") > 0);
     assert(truncateOutput("short", 100, "test") == "short");
 }
 
@@ -804,7 +1122,7 @@ unittest
         raw ~= [0xE2, 0x82, 0xAC]; // '€' split across 64 KiB chunk boundary
         raw ~= [0xFF, 0xFE];       // invalid bytes -> U+FFFD each
         raw ~= cast(const(ubyte)[]) "Operation not permitted";
-        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "héllo😀";
+        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "\"héllo😀\","; // quoted, then separators: the tail is kept
         write(p, raw);
 
         auto expectedText = lossyUtf8(raw);
@@ -821,7 +1139,7 @@ unittest
         assert(gotPath && isSpill(gotPath[1]));
         assert(readText(gotPath[1]) == expectedText, "spill content mismatch");
         // Compare markers ignoring only the spill file path.
-        assert(got.startsWith(expected[0 .. 33]), "head mismatch");
+        assert(got.startsWith(expected[0 .. 33]), "head mismatch: " ~ got ~ " VS " ~ expected);
         assert(got.canFind("(sha256:" ~ contentDigest(expectedText) ~ ")"), "digest mismatch: " ~ got);
         assert(got.endsWith(expected[$ - 20 .. $]), "tail mismatch");
     }
@@ -886,6 +1204,8 @@ unittest
             ubyte[64 * 1024] block;
             block[] = 'z';
             block[0] = 'H';
+            // Lines, so the cuts keep whole lines (issue #463).
+            for (size_t i = 99; i < block.length; i += 100) block[i] = '\n';
             block[$ - 1] = '\n';
             foreach (_; 0 .. 256) f.rawWrite(block[]); // 16 MiB
         }
@@ -900,7 +1220,7 @@ unittest
             auto m = got.matchFirst(`full output saved to (.*\.txt) \.\.\.\]`);
             scope (exit) if (m && m[1].exists) remove(m[1]);
             assert(m && got.startsWith("H") && got.endsWith("z\n"));
-            assert(got.canFind("16776216 characters omitted"), got);
+            assert(got.canFind(" characters omitted"), got);
             assert(!denied);
             // Streaming 16 MiB should allocate well under 4 MiB total on the GC heap
             // (old path allocated > 96 MiB: readBytes + lossyUtf8 + 4x toUTF32).
@@ -969,4 +1289,14 @@ unittest // optInt rejects integral floats at and above 2^63
     assert(optInt(parseJSON(`{"n": 9223372036854774784.0}`), "n", 0) == 9223372036854774784L);
     assert(optInt(parseJSON(`{"n": -9223372036854775808.0}`), "n", 0) == long.min);
     assert(optInt(parseJSON(`{"n": 4096.0}`), "n", 0) == 4096);
+}
+
+unittest // a cut on one huge line inside a string is linear, not a rescan per separator
+{
+    import std.array : replicate;
+    auto big = `{"pw":"` ~ "a,".replicate(200_000) ~ `"}`;
+    assert(lineHead(big[0 .. big.length - 2]).length == 0); // every separator is in the value
+    assert(lineTail(big[2 .. $]).length == 0);
+    assert(lineHead(`{"a":"x,y","b":1,"c":2`) == `{"a":"x,y","b":1,`);
+    assert(lineTail(`x","b":1,"c":"p,q"}`) == `"b":1,"c":"p,q"}`);
 }

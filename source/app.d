@@ -142,7 +142,7 @@ immutable Flag[] flags = [
     Flag("--json", [], "", "With `--list-sessions`, `--trajectory` or `--stats`: print JSON"),
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
-    Flag("--stats", [], "reminders", "Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it (`nano-coder stats reminders` does the same)"),
+    Flag("--stats", [], "reminders", "Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output (`nano-coder stats reminders` does the same)"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
     Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON"),
     Flag("--memory-migrate", [], "", "Tag, merge and supersede saved memories with the model's help, asking before each change"),
@@ -1160,7 +1160,13 @@ final class ConfigClients : imported!"nano.subagent".SubClientFactory
 {
     private Config cfg;
     this(immutable Config cfg) immutable { this.cfg = cfg; }
-    LLMClient make(string spec) const { return makeClient(resolve(cfg, spec)); }
+    LLMClient make(string spec, out string keyName, out string key) const
+    {
+        auto rp = resolve(cfg, spec);
+        keyName = "provider:" ~ rp.name;
+        key = rp.apiKey;
+        return makeClient(rp);
+    }
     imported!"nano.subagent".ChildBudget budget(string spec) const
     {
         return childBudget(cfg, spec);
@@ -4233,11 +4239,13 @@ int runMain(string[] args)
         ? startupResumeModel(o.model, startupSavedModel, startupSavedFromHeader, cfg, startupModelFallbackNote)
         : (o.model.length ? o.model : cfg.model);
     ConfiguredWindow configuredWindow;
+    ResolvedProvider startupResolved; // its key joins the secret mask (issue #463)
     LLMClient client = () {
         try
         {
             auto rp = resolve(cfg, spec);
             configuredWindow = windowFor(cfg, rp.config);
+            startupResolved = rp;
             return makeClient(rp);
         }
         catch (Exception e)
@@ -4253,6 +4261,7 @@ int runMain(string[] args)
                 {
                     auto rp = resolve(cfg, spec);
                     configuredWindow = windowFor(cfg, rp.config);
+                    startupResolved = rp;
                     return makeClient(rp);
                 }
                 catch (Exception e2) die(e2.msg);
@@ -4344,6 +4353,9 @@ int runMain(string[] args)
     // follows `[web] fetch_permission` (allow by default; ask or deny on
     // request, see fetchDefault); the policy's deny rules apply to every
     // redirect hop as well as to the call.
+    // Set once the agent's secret mask exists; web_fetch masks a page
+    // before paging it (issue #463).
+    string delegate(string) @safe webMask;
     {
         import nano.tools.web : webOffer, fetchDefault, FetchDefault, Approval, registerWeb = register;
         auto offer = webOffer(cfg.web, o.web, o.acp);
@@ -4374,7 +4386,7 @@ int runMain(string[] args)
         }, (JSONValue args) @safe {
             return built.match!(a => a.policy.checkIn("web_fetch", args, getcwd()),
                 () => policy.checkIn("web_fetch", args, getcwd()));
-        });
+        }, null, (string s) @safe => webMask is null ? s : webMask(s));
     }
 
     // Repository trust gates the repo's own skills, skill lock and hooks.
@@ -4536,7 +4548,12 @@ int runMain(string[] args)
     agent.maxHops = cfg.sessionMessagesMaxHops;
     agent.maxSendsPerHour = cfg.sessionMessagesMaxPerHour;
     agent.titleModel = cfg.titleModel;
-    agent.titleClient = (string spec) => makeClient(resolve(cfg, spec));
+    agent.titleClient = (string spec) {
+        auto rp = resolve(cfg, spec);
+        // A title provider's `api_key_command` key is held here too: mask it.
+        agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
+        return makeClient(rp);
+    };
     // The provider the last switch resolved: a background probe builds its
     // client from a deep copy, so `api_key_command` doesn't run again on the
     // agent thread before the probe starts.
@@ -4558,6 +4575,27 @@ int runMain(string[] args)
     agent.outcomeTool = cfg.outcomeTool;
     agent.remindersEnabled = cfg.reminders;
     agent.reminderKinds = cfg.reminderKinds;
+    {
+        import std.process : environment;
+        agent.secretMask = cfg.maskOptions(environment.toAA);
+        // A key from `api_key_command` is in neither the config nor the
+        // environment; nano-coder holds it, so it is masked too.
+        agent.secretMask.addKnown("provider:" ~ startupResolved.name, startupResolved.apiKey);
+        // A saved Copilot login is loaded by the client itself, so it is
+        // never a resolved key; nano-coder holds it all the same, and a
+        // switched or sub-agent client may use it (sub-agents copy this mask).
+        {
+            import nano.copilot : loadCredentials, StoredCredentials;
+            StoredCredentials sc;
+            if (loadCredentials(sc)) agent.secretMask.addKnown("provider:github-copilot", sc.oauthToken);
+        }
+        webMask = (string s) @safe {
+            import nano.secretmask : maskSecrets;
+            auto m = maskSecrets(s, agent.secretMask);
+            agent.notePreRedactions(m.redactions);
+            return m.text;
+        };
+    }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
     HookManager loadHooks(string dir)
@@ -4635,7 +4673,14 @@ int runMain(string[] args)
             // Published to the ACP client as a `_nano/notice`, not the model.
             return "skills: " ~ change;
         };
-        host.makeClient = (string s) => makeClient(resolve(cfg, s));
+        host.makeClient = (string s) {
+            // A provider switched to over ACP (`/model`, a restored session)
+            // has its key masked in tool output too (issue #463).
+            auto rp = resolve(cfg, s);
+            auto c = makeClient(rp);
+            agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
+            return c;
+        };
         host.plan = plan;
         host.modeSystemPrompt = (string dir, bool p) => systemFor(dir, p);
         host.savedModelKnown = (string s) => savedProviderKnown(s, cfg.providers);
@@ -4989,6 +5034,7 @@ int runMain(string[] args)
             auto c = makeClient(rp);
             w = windowFor(cfg, rp.config);
             lastResolved = rp;
+            agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
             return c;
         }
         if (queued)

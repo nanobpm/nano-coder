@@ -1333,6 +1333,10 @@ class Agent
             calibTokens = saturatingAdd(toSize(max(0L, r.usage.inputTokens)), toSize(max(0L, r.usage.outputTokens)));
         }
         ev.usage(r.usage);
+        // A call that writes to a store outliving the turn is masked before
+        // the reply is saved, so the session log, later requests and the
+        // run itself all see the same masked arguments (issue #463).
+        maskStoreWrites(r.toolCalls);
         auto reply = Message.assistant(r.content, r.toolCalls);
         reply.thinking = r.reasoning;
         reply.thinkingBlocks = r.thinkingBlocks;
@@ -1632,8 +1636,50 @@ class Agent
         auto effectiveArgs = c.effectiveArgs;
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
+        string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
+        // Secrets the tool masked itself before cutting its output.
+        imported!"nano.secretmask".Redaction[] pre;
+        if (auto p = call.id in preRedactions)
+        {
+            pre = *p;
+            string id = call.id;
+            preRedactions.remove(id);
+        }
+        // Text appended to the result after the tool ran (scoped
+        // instructions, recalled memories) is masked too (issue #463).
+        string maskExtra(string extra)
+        {
+            import nano.secretmask : maskSecrets;
+            auto m = maskSecrets(extra, secretMask);
+            foreach (r; m.redactions) redactions ~= r.tag;
+            return m.text;
+        }
         if (c.ran)
         {
+            // Secrets the tool printed are masked before the model, the
+            // session log and every later copy see them (issue #463).
+            // Masking runs on the full result, before the generic cut: a cut
+            // through a secret would leave a fragment no detector recognises.
+            {
+                import nano.secretmask : maskSecrets, redactionNote;
+                // Spill markers are read from the unmasked result: a PEM
+                // block spanning the head/tail cut swallows the marker.
+                const unmasked = result;
+                auto masked = maskSecrets(result, secretMask);
+                masked.redactions = pre ~ masked.redactions;
+                if (masked.redactions.length)
+                {
+                    result = masked.text ~ redactionNote(masked.redactions);
+                    foreach (r; masked.redactions) redactions ~= r.tag;
+                }
+                // A tool that spilled its full output (bash) wrote it before
+                // this mask ran: mask the spill file too, so the secret is
+                // not left on disk for a later read (issue #463).
+                {
+                    import nano.tools : maskSpillFiles;
+                    maskSpillFiles(unmasked, secretMask);
+                }
+            }
             {
                 import nano.tools : truncateOutput;
                 // bash, read_file, history_read and the web tools bound their
@@ -1664,14 +1710,14 @@ class Agent
                     {
                         import std.file : getcwd;
                         instructions.ifSome((ProjectInstructions pi) {
-                            if (auto nested = pi.nestedFor(p.str, getcwd())) result ~= nested;
+                            if (auto nested = pi.nestedFor(p.str, getcwd())) result ~= maskExtra(nested);
                         });
                     }
             foreach (p; patched)
             {
                 import std.file : getcwd;
                 instructions.ifSome((ProjectInstructions pi) {
-                    if (auto nested = pi.nestedFor(p, getcwd())) result ~= nested;
+                    if (auto nested = pi.nestedFor(p, getcwd())) result ~= maskExtra(nested);
                 });
             }
             // Memory recall (Rust #167): a note for each memory whose
@@ -1682,7 +1728,7 @@ class Agent
             if (dispatched && (reminderOn(ReminderKind.memoryRecall) || mem.isMemoryTool(call.name)))
                 foreach (note; recallMemories(call.name, withPaths(effectiveArgs, patched), !isError, result))
                 {
-                    result ~= "\n\n" ~ wrap(note);
+                    result ~= "\n\n" ~ wrap(maskExtra(note));
                     tagReminder(tags, ReminderKind.memoryRecall);
                 }
             if (hist.isHistoryTool(call.name)) historyHintPending = false;
@@ -1701,6 +1747,7 @@ class Agent
         auto msg = Message.toolResult(call.id, call.name, result, isError);
         msg.reminders = tags;
         msg.remindersTagged = true;
+        msg.redactions = redactions;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result
@@ -2912,6 +2959,14 @@ class Agent
         string[] context;
         string refused;
         if (!admit(call, stopReason, refused, effectiveArgs, context)) return refused;
+        // What the agent writes to stores that outlive the turn (plans, peer
+        // messages, memories) is masked as tool output is (issue #463).
+        if (secretMask.enabled && writesStore(call.name))
+        {
+            import nano.secretmask : maskJson, Redaction;
+            Redaction[] unused; // counted only in tool results
+            effectiveArgs = maskJson(effectiveArgs, secretMask, unused);
+        }
         auto args = effectiveArgs;
         // apply_patch: each touched path also passes the hooks as a direct
         // edit of it would (the policy already checked every path).
@@ -3017,6 +3072,13 @@ class Agent
         bool isAgent = subagentsOffered && call.name == subToolName;
         bool isSend = messagesOn && call.name == peers.sendTool;
         string out_;
+        // A tool that masks before cutting (web_fetch) or a sub-agent that
+        // masked with its own mask reports what it masked through
+        // `notePreRedactions` while this call runs.
+        // A forwarded child tool re-enters here: restore the outer call's id.
+        const outerPreRedactCall = preRedactCall;
+        preRedactCall = call.id;
+        scope (exit) preRedactCall = outerPreRedactCall;
         try
         {
             if (isSend) out_ = runSessionSend(args);
@@ -3064,7 +3126,10 @@ class Agent
                 out_ = readFile(args, childReadState.unwrap("checked isSome"));
             }
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
-            else out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
+            else
+            {
+                out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
+            }
             isError = false;
         }
         catch (ToolError e) out_ = e.msg;
@@ -3693,7 +3758,7 @@ class Agent
                     immutable spec = SubSpec(seq, call.id, a.task, model,
                         systemPrompt(cwd, wallNow.toISOExtString[0 .. 10]), defs, limits,
                         log.match!(l => l.path.stripExtension, () => string.init), format("sub-%s", seq), cwd,
-                        remindersEnabled, reminderKinds);
+                        remindersEnabled, reminderKinds, secretMask.frozen);
                     if (a.background && !backgroundSubagents)
                         throw new ToolError("agent: background sub-agents are not available here (nothing serves "
                             ~ "them between prompts); run it without background");
@@ -3920,6 +3985,8 @@ class Agent
         }
         auto res = subSlots[i].result;
         if (res.logPath.length) subLogs[call.id] = res.logPath;
+        // Secrets the child masked with its own mask (issue #463).
+        notePreRedactions(res.redactions);
         return res.toolText;
     }
 
@@ -3964,7 +4031,14 @@ class Agent
             if (s.background && !s.delivered)
             {
                 s.delivered = true;
-                foreach (l; log) l.subagent(s.id, "stopped", s.result.toolText);
+                // Mask like the live delivery path: this report reaches the
+                // parent log unseen otherwise (issue #463).
+                import nano.secretmask : maskSecrets, redactionNote;
+                auto masked = maskSecrets(s.result.toolText, secretMask);
+                masked.redactions = s.result.redactions.dup ~ masked.redactions;
+                const text = masked.redactions.length
+                    ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
+                foreach (l; log) l.subagent(s.id, "stopped", text);
             }
         foreach (ref s; subSlots) archiveSlot(s);
         subSlots = null;
@@ -4003,18 +4077,26 @@ class Agent
     {
         string text;
         string[] ids;
+        imported!"nano.secretmask".Redaction[] childRedactions;
         foreach (ref s; subSlots)
             if (s.background && s.finished && !s.delivered)
             {
                 s.delivered = true;
                 ids ~= s.id;
                 text ~= (text.length ? "\n\n" : "") ~ resultText(s);
+                childRedactions ~= s.result.redactions;
             }
         pruneSubagents();
         if (!ids.length) return null;
         import std.array : join;
         notice = format("[background sub-agent%s %s finished]", ids.length > 1 ? "s" : "", ids.join(", "));
-        return text;
+        // Both delivery paths (the reminder and the idle prompt) take the
+        // report from here: mask it once, before either sees it (issue #463).
+        import nano.secretmask : maskSecrets, redactionNote;
+        auto masked = maskSecrets(text, secretMask);
+        // Secrets each child masked with its own mask count too.
+        masked.redactions = childRedactions ~ masked.redactions;
+        return masked.redactions.length ? masked.text ~ redactionNote(masked.redactions) : text;
     }
 
     private static string resultText(const ref SubSlot s)
@@ -4159,6 +4241,7 @@ class Agent
         }
         subSlots[i].delivered = true;
         foreach (l; log) l.subagent(id, "cancelled", reason);
+        notePreRedactions(subSlots[i].result.redactions);
         auto text = resultText(subSlots[i]);
         pruneSubagents(); // cancelled slots count against the kept few too
         return text;
@@ -4200,6 +4283,7 @@ class Agent
             else
             {
                 subSlots[i].delivered = true;
+                notePreRedactions(subSlots[i].result.redactions);
                 part = resultText(subSlots[i]);
             }
             o ~= (o.length ? "\n\n" : "") ~ part;
@@ -4838,6 +4922,47 @@ class Agent
     private bool editsSinceCheck, verifyReminderFired;
     /// System reminders and the loop detector (config `reminders`).
     bool remindersEnabled = true;
+    /// Whether tool `name` writes to a store that outlives the turn (a plan,
+    /// a peer message, a memory), so its arguments are masked (issue #463).
+    private bool writesStore(string name) const
+    {
+        return isPlanTool(name) || name == peers.sendTool || name == "memory_save";
+    }
+
+    /// Mask the arguments of every store-writing call in `calls`, in place.
+    private void maskStoreWrites(ToolCall[] calls)
+    {
+        import nano.secretmask : maskJson, maskSecrets, Redaction;
+        if (!secretMask.enabled) return;
+        foreach (ref c; calls)
+            if (writesStore(c.name))
+            {
+                Redaction[] unused; // counted only in tool results
+                c.arguments = maskJson(c.arguments, secretMask, unused);
+                // A malformed call keeps its raw text, logged and replayed.
+                if (c.invalidArguments.length)
+                    c.invalidArguments = maskSecrets(c.invalidArguments, secretMask).text;
+            }
+    }
+
+    /// What to mask in tool output (`[secrets]`, issue #463).
+    imported!"nano.secretmask".MaskOptions secretMask;
+
+    /// Record secrets a tool masked itself before cutting its output
+    /// (web_fetch masks the whole page before paging it, issue #463), so the
+    /// result's redaction note, record and stats still count them: the
+    /// later scan of the cut result finds only markers. Attributed to the
+    /// call running on this thread; ignored outside a call.
+    void notePreRedactions(const imported!"nano.secretmask".Redaction[] rs)
+    {
+        if (!preRedactCall.length || !rs.length) return;
+        preRedactions[preRedactCall] ~= rs;
+    }
+    /// The call `notePreRedactions` attributes to, set while it runs.
+    private string preRedactCall;
+    /// Per call id, secrets its tool masked itself; taken by `finishCall`,
+    /// so it holds only calls of the current batch.
+    private imported!"nano.secretmask".Redaction[][string] preRedactions;
     /// Which reminder kinds may be injected (config `reminders` as a table,
     /// issue #449): all by default.
     ReminderSwitches reminderKinds;

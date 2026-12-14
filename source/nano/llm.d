@@ -160,6 +160,9 @@ struct Message
     /// even with no reminder), so stats fall back to text matching only for
     /// older, untagged records.
     bool remindersTagged;
+    /// Tool role: the secrets masked in this result, as `detector/kind`
+    /// (`redactions`, e.g. `["key_name/token"]`; issue #463). Never a value.
+    string[] redactions;
     /// Tool role (`agent`): the sub-agent's own session log (`sub_log`).
     string subLog;
     /// Assistant: provider reasoning items replayed on later requests.

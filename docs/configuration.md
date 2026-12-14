@@ -184,6 +184,9 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `permissions.allow` | array | `[]` | Allow rules, e.g. `["Bash(sqlite3 test.db *)"]` |
 | `permissions.deny` | array | `[]` | Deny rules, e.g. `["Bash(git push:*)", "Edit(**/.env)"]` |
 | `permissions.protected_branches` | array | `["main", "master", "trunk", "develop"]` | Branches the git guard blocks force-pushes to and remote deletion of (ordinary commits and pushes are allowed) |
+| `secrets.mask` | boolean | `true` | Mask likely secrets (by key name, known value and token shape) in tool output before the model and the session log see it |
+| `secrets.mask_keys` | array | `[]` | More key names whose values are masked (case-insensitive) |
+| `secrets.allow` | array | `[]` | Values never masked (known-safe values that look like secrets) |
 | `sandbox.mode` | string |  | off \| workspace \| read-only (or `--sandbox`); unset: workspace headless, off interactive |
 | `sandbox.writable` | array | `[]` | Extra writable paths |
 | `sandbox.network` | boolean | `true` | false blocks outbound connections |

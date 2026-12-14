@@ -133,7 +133,7 @@ LLMResponse costing(LLMResponse r, long input, double aic)
 final class Scripts : SubClientFactory
 {
     ChildBudget budget(string spec) const { return ChildBudget.init; }
-    LLMClient make(string spec) const
+    LLMClient make(string spec, out string keyName, out string key) const
     {
         switch (spec)
         {
@@ -576,9 +576,13 @@ unittest
     size_t forgotten;
     foreach (ref i; f.agent.subagentList(forgotten)) assert(i.state == "cancelled", i.id ~ " " ~ i.state);
     assert(f.agent.stopSubagentsByUser("all") == "No sub-agent is running.");
+    // The handoff masks secrets for both delivery paths (issue #463).
+    import nano.secretmask : KnownSecret;
+    f.agent.secretMask.known = [KnownSecret("SUB_KEY", "investigate")];
     string notice;
     auto text = f.agent.takeBackgroundResults(notice);
     assert(text.canFind("cut off") && text.canFind("cancelled before the sub-agent started"), text);
+    assert(!text.canFind("investigate") && text.canFind("[redacted:"), text);
 }
 
 // The combined `/subagents` snapshot stays oldest first even when a

@@ -240,3 +240,77 @@ alone is not enough: ssh also reads `~/.ssh/known_hosts` and `~/.ssh/config`, wh
 denied, so host-key verification fails unless you also point ssh at a known_hosts file
 outside `~/.ssh` (e.g. `GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/path/known_hosts'`). The harness
 process itself can still read those files.
+
+## Secrets
+
+Anything a tool prints is sent to the model provider and written to the session log, which
+lives for months, can be read by other sessions and is copied by a fork. So nano-coder masks
+likely secrets in every tool result (bash, read_file, grep, web_fetch, sub-agent reports and
+every other tool), interactive and over ACP, before the model, the screen and the session log
+see it. Each masked value becomes `[redacted:<kind>]`. The same masking applies to what the
+agent writes to stores that outlive the turn: plan items, memories and `session_send`
+messages. It does not depend on the sandbox, and it works on remote output (`ssh host cat
+config.json`) too.
+
+Masking is best-effort, not a guarantee: it recognises common formats and token shapes, so
+a secret in an unusual layout (for example split across lines or encoded) can get through.
+Don't rely on it to keep a secret out of a session; known gaps are tracked in
+[issue #473](https://github.com/nanobpm/nano-coder/issues/473).
+
+Three detectors find secrets:
+
+| Detector | Masks | Example |
+|---|---|---|
+| `key_name` | the value of a key that names a secret, whatever the value looks like: `token`, `secret`, `password`/`passwd`/`pwd`, `api_key`/`apiKey`, `auth`/`authorization`, `credential(s)`, `private_key`, `client_secret`, `access_key`, `session_key`, and UPPER_CASE names ending in `_KEY`. In JSON (nested or minified), YAML (including `key: |` block scalars, whose indented lines are masked; a `read_file` page or a `grep` hit that starts inside such a block shows the block's key line first, so its lines are masked too; likewise a JSON value on the line after its `"token":` key, and `grep` shows the line that closes such a block), `.env`/INI/TOML (including inline tables, `db = { password = "…" }`)/shell (`export X=…`, `X=… cmd` for a common program such as `gh` or `git`, `--password=…`; a shell, `.env` or flag value is masked whatever it looks like, unless it is a `$VAR`/`${…}` reference or a call), HTTP headers (`Authorization: Bearer …`, `Cookie:`) and URLs (`https://user:pass@host`) | `"token": "[redacted:token]"` |
+| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys nano-coder uses (`api_key`, `api_key_env`, and keys from `api_key_command`, including those of a provider switched to later or used only by a sub-agent), and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
+| `token_shape` | credentials with a recognisable shape: GitHub (`ghp_…`, `github_pat_…`), GitLab, AWS key ids, Slack, Stripe, `sk-…` API keys, Google API keys, JWTs and PEM private-key blocks (the same patterns the memory guard refuses) | `[redacted:github_token]` |
+
+To keep false positives low, ordinary values are left alone: values shorter than 6 characters,
+`null`, booleans, numbers and versions (`^4.0.0`), placeholders (`<token>`, `changeme`,
+`xxxx`), references (`$VAR`, `${VAR}`, `${{ secrets.X }}`), and, when unquoted, structures and
+code expressions (`os.getenv("X")`, `self.token`); a quoted string such as `"!Secret.99"` is a
+literal and is masked. Keys that name something *about* a secret are left alone too
+(`token_url`, `password_file`, `max_tokens`, `SSH_AUTH_SOCK`). Typical `package.json`,
+`Cargo.toml`, docker-compose, GitHub Actions and kubeconfig files read unchanged.
+
+When long output is cut to fit the output limit, the cut lands on a line break, or in output
+without one (minified JSON) on a `,`, `;`, `{`, `[` or space; a fragment with neither is
+dropped (the full output is still in the spill file), so a cut never leaves part of a credential
+without the key that marks it.
+
+When a result was masked, the model is told so it doesn't keep trying to read the values:
+
+```
+[nano-coder: 2 values redacted from this output as likely secrets (password, token). This is deliberate: don't try to read them another way. If one is not a secret, the user can list it in [secrets] allow.]
+```
+
+The session log records each masked value's detector and kind on the tool result
+(`"redactions": ["key_name/token"]`), never the value. `nano-coder stats reminders` ends
+with a `secrets` section counting masked values by detector and by tool (a bash call by the
+program it ran, e.g. `bash: ssh`); `--json` has them under `secrets`.
+
+Configure it under `[secrets]`:
+
+```toml
+[secrets]
+mask = true                       # default; false turns masking off
+mask_keys = ["webhook_sig"]       # more key names whose values are secrets
+allow = ["public-demo-token-1"]   # known-safe values never masked
+```
+
+When bash output is too long and spilled to a file, the spill file is masked too, so the full
+output is not left on disk with the secrets in it.
+
+Masking is a safety net, not a guarantee: a secret with no telling key name, shape or known
+value still gets through. Avoid printing secrets in the first place. Known limits, tracked in
+https://github.com/nanobpm/nano-coder/issues/476:
+
+- a JSON string value whose key was cut off by the output limit or a page boundary;
+- an unquoted value containing `(`, which is taken for a code expression and left alone;
+- blank `+`/`-` diff lines inside a block body at the start of a cut tail;
+- a YAML plain scalar that starts on the key's line and continues on indented lines
+  (`password: first` then `  second`): only the first line is masked;
+- unindented TOML multi-line string or PEM bodies whose opening line was cut off, or that a
+  paged or filtered read starts inside;
+- a known secret value that itself spans lines, split by bash's head/tail cut of long output
+  (the spill file is still masked in full).

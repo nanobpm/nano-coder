@@ -39,8 +39,11 @@ bool forwardable(string name) pure nothrow
 /// immutable, so it can be shared with every child.
 interface SubClientFactory
 {
-    /// A new client for `spec` (`provider/model`).
-    LLMClient make(string spec) const;
+    /// A new client for `spec` (`provider/model`). `keyName` and `key`
+    /// return the provider key it resolved (possibly by `api_key_command`),
+    /// so the child masks it in tool output without running the helper
+    /// again (issue #463); empty when there is none.
+    LLMClient make(string spec, out string keyName, out string key) const;
     /// The configured output and context limits for `spec`, resolved as
     /// the parent resolves its own (model, then provider, then global), so
     /// a child honours a model's `max_tokens` and `context_window`.
@@ -427,6 +430,11 @@ struct SubResult
     string logPath;
     immutable(string)[] filesRead;
     string model;
+    /// Secrets masked in `report`/`truncatedReason` with the child's own
+    /// mask before they left the child: the parent's scan finds only the
+    /// markers, so it merges these into its redaction note, log tags and
+    /// stats (issue #463).
+    immutable(imported!"nano.secretmask".Redaction)[] redactions;
 
     /// The tool result the parent's model reads.
     string toolText() pure const
@@ -475,6 +483,9 @@ struct SubSpec
     bool remindersEnabled = true;
     /// ditto
     imported!"nano.reminders".ReminderSwitches reminderKinds;
+    /// The parent's secret masking (`[secrets]`, issue #463), so a child's
+    /// log and results are masked too.
+    immutable(imported!"nano.secretmask".MaskOptions) secretMask;
 }
 
 /// Thrown out of the child's loop when it must stop now (limit or abort).
@@ -886,6 +897,19 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     import nano.goal : OutcomeStatus;
     SubResult res;
     res.model = spec.model;
+    // The child's mask: the parent's plus a key resolved only for the child.
+    // Its report and error text go back to the parent, whose mask lacks that
+    // key, so they are masked here before they leave (issue #463).
+    auto childMask = spec.secretMask.mutableCopy;
+    scope (exit)
+    {
+        import nano.secretmask : maskSecrets;
+        auto r = maskSecrets(res.report, childMask);
+        auto t = maskSecrets(res.truncatedReason, childMask);
+        res.report = r.text;
+        res.truncatedReason = t.text;
+        res.redactions = (r.redactions ~ t.redactions).idup;
+    }
     auto st = new ChildEvents(spec, up, down, abort);
     // Blocking work on this thread (the model's HTTP requests, its retry
     // waits) polls this child's abort before the process-wide cancel flag,
@@ -908,7 +932,9 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
     // the sub-agent's result, so the parent always gets one.
     try
     {
-        auto client = factory.make(spec.model);
+        string keyName, key;
+        scope (exit) childMask.addKnown(keyName, key);
+        auto client = factory.make(spec.model, keyName, key);
         auto tools = new ToolRegistry;
         foreach (d; spec.toolDefs)
         {
@@ -927,6 +953,8 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.verifyBeforeComplete = false;
         agent.remindersEnabled = spec.remindersEnabled;
         agent.reminderKinds = spec.reminderKinds;
+        agent.secretMask = spec.secretMask.mutableCopy;
+        agent.secretMask.addKnown(keyName, key);
         agent.maxIterations = spec.limits.turns + 2;
         if (spec.logDir.length)
         {
