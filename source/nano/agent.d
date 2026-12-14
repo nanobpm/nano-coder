@@ -1623,6 +1623,19 @@ class Agent
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
         if (c.ran)
         {
+            // Secrets the tool printed are masked before the model, the
+            // session log and every later copy see them (issue #463).
+            // Masking runs on the full result, before the generic cut: a cut
+            // through a secret would leave a fragment no detector recognises.
+            {
+                import nano.secretmask : maskSecrets, redactionNote;
+                auto masked = maskSecrets(result, secretMask);
+                if (masked.redactions.length)
+                {
+                    result = masked.text ~ redactionNote(masked.redactions);
+                    foreach (r; masked.redactions) redactions ~= r.tag;
+                }
+            }
             {
                 import nano.tools : truncateOutput;
                 // bash, read_file, history_read and the web tools bound their
@@ -1638,17 +1651,6 @@ class Agent
                     && result.length > toolOutputLimit)
                     result = format("%s failed; its error message (%s bytes) was too long to show.",
                         call.name, result.length);
-            }
-            // Secrets the tool printed are masked before the model, the
-            // session log and every later copy see them (issue #463).
-            {
-                import nano.secretmask : maskSecrets, redactionNote;
-                auto masked = maskSecrets(result, secretMask);
-                if (masked.redactions.length)
-                {
-                    result = masked.text ~ redactionNote(masked.redactions);
-                    foreach (r; masked.redactions) redactions ~= r.tag;
-                }
             }
             // A successful edit marks the tree unchecked; a bash call
             // that started (even one exiting non-zero) is the check.

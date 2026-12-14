@@ -61,3 +61,20 @@ unittest // a plan item the agent writes is masked before it is stored
     assert(agent.plan.items.length == 1 && agent.plan.items[0].title == "log in with GITHUB_TOKEN=[redacted:github_token]",
         agent.plan.items[0].title);
 }
+
+unittest // a secret the output cut would split is masked before the cut
+{
+    import std.array : replicate;
+    auto reg = new ToolRegistry;
+    // The 80-byte limit's head ends mid-token: masked after the cut, the
+    // token's start would reach the model.
+    reg.register(ToolDefinition("cat", "cat", parseJSON(`{"type":"object"}`)),
+        (JSONValue a) => "x".replicate(30) ~ " key=Zk3pQ9vLm2XwAbCdEf " ~ "y".replicate(400));
+    auto mock = new MockClient([call("c1", "cat", `{}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2XwAbCdEf")];
+    agent.toolOutputLimit = 60; // head = 40 bytes: 30 x, " key=", "Zk3pQ"
+    agent.run("go", new NullEvents);
+    auto res = mock.seen[$ - 1].filter!(m => m.toolName == "cat").array;
+    assert(!res[0].content.canFind("Zk3p"), res[0].content);
+}
