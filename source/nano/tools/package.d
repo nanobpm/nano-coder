@@ -951,13 +951,22 @@ void maskSpillFiles(string result, const ref MaskOptions o)
     import std.stdio : File;
     import std.regex : matchAll, ctRegex;
     import nano.secretmask : maskSecrets;
-    foreach (m; result.matchAll(ctRegex!`full output saved to (\S+) \.\.\.\]`))
+    // `.+?` up to the marker's terminator: spill dirs may contain spaces
+    // (macOS: ~/Library/Application Support/...).
+    foreach (m; result.matchAll(ctRegex!`full output saved to (.+?) \.\.\.\]`))
     {
         auto path = m[1];
         if (!isSpill(path)) continue;
-        auto buf = new ubyte[getSize(path)];
-        auto masked = maskSecrets(lossyUtf8(File(path, "rb").rawRead(buf)), o);
-        if (masked.redactions.length) write(path, masked.text);
+        // Fail soft: an I/O error must not escape into the agent turn.
+        // On failure delete the file so no unmasked copy is left behind.
+        import std.exception : collectException;
+        import std.file : remove;
+        if (collectException({
+                auto buf = new ubyte[getSize(path)];
+                auto masked = maskSecrets(lossyUtf8(File(path, "rb").rawRead(buf)), o);
+                if (masked.redactions.length) write(path, masked.text);
+            }()) !is null)
+            collectException(remove(path));
     }
 }
 
@@ -976,6 +985,34 @@ unittest // a spill file written before masking is masked afterwards
     maskSpillFiles(t, o);
     assert(readText(path).indexOf("q8Zr2LmNpXwV7tY1") < 0);
     assert(readText(path).indexOf("[redacted") >= 0);
+}
+
+unittest // spill dirs with spaces (macOS Application Support) are masked too
+{
+    import std.file : readText, tempDir, exists, rmdirRecurse, mkdirRecurse;
+    import std.array : replicate;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.string : indexOf;
+    auto dir = buildPath(tempDir, format("nano spill dir %s", thisProcessID));
+    mkdirRecurse(dir);
+    scope (exit) { setSpillDir(null); if (dir.exists) rmdirRecurse(dir); }
+    setSpillDir(dir);
+    MaskOptions o;
+    auto text = "x\n".replicate(100) ~ "password: q8Zr2LmNpXwV7tY1\n" ~ "y\n".replicate(100);
+    auto t = truncateOutput(text, 50, "mask-spill-space");
+    maskSpillFiles(t, o);
+    import std.file : dirEntries, SpanMode;
+    size_t n;
+    foreach (e; dirEntries(dir, SpanMode.shallow)) { n++; assert(readText(e.name).indexOf("q8Zr2LmNpXwV7tY1") < 0); }
+    assert(n == 1);
+}
+
+unittest // a missing spill file does not throw
+{
+    MaskOptions o;
+    recordSpill("/nonexistent-nano-spill/x.txt");
+    maskSpillFiles("[full output saved to /nonexistent-nano-spill/x.txt ...]", o);
 }
 
 private string spillFile(string text, string label)
