@@ -60,7 +60,8 @@ the new conversation, so `--resume` continues from it.
 A summary is lossy: whatever it leaves out is gone for the agent, even though the session
 log still has every original message. Smart compaction keeps the whole history reachable.
 It is the default (`compaction_mode = "smart"`); set `compaction_mode = "standard"` for plain
-summaries, or override one compaction with `/compact --standard` or `--smart`. It needs a
+summaries, or override one compaction with `/compact --standard`, `--smart` or `--extract`
+(extract mode is described below). It needs a
 session log, and falls back to a standard summary when `persist_sessions` is off.
 
 - **Message IDs.** A message's ID is the line of the session log where it was first
@@ -143,8 +144,8 @@ take an optional `session` argument:
   first, then newest first: id, title or first request, working directory, last activity,
   and `[live pid N]` when a process currently has the session open (probed with the session
   log's own lock; the pid, and `[now in DIR]` when that process has since changed
-  directory, come from `/proc` on Linux). `filter` keeps sessions whose id, title or
-  directory contains it (case-insensitive); `live: true` keeps open sessions and
+  directory, come from `/proc` on Linux). `filter` keeps sessions whose id, handle,
+  title or directory contains it (case-insensitive); `live: true` keeps open sessions and
   `messages: true` those `session_send` can reach. `limit` (default 50, max 500) caps the
   lines and the result says how many more matched. Titles are capped at 120 bytes, and a
   worker (ACP job) session whose first input is a job payload is titled
