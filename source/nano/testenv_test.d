@@ -93,6 +93,11 @@ struct ModuleRun
     /// schedstat; 0 elsewhere). Only this part is scaled by the host's load
     /// average: a sleep has no CPU time, so load never excuses it (issue #468).
     long cpuMs;
+    /// Whether the scheduler counters were read at both ends; when false
+    /// (macOS, old kernels) `waitMs` and `cpuMs` are meaningless and the
+    /// whole wall time is judged. Explicit, because a short module can
+    /// truncate both deltas to 0 ms while the counters exist.
+    bool sampled;
 }
 
 /// A module's unittest function, as druntime lists it.
@@ -278,7 +283,8 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         // Over its plain budget: measure the load now, while whatever slowed
         // it is likely still running.
         const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
-        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, waitMs, cpuMs));
+        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, waitMs, cpuMs,
+            statStart.sampled && statEnd.sampled));
     }
 }
 
@@ -504,7 +510,7 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
         }
         const calib = r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load;
         long judged = own, limit = cast(long)(base * calib);
-        if (r.waitMs > 0 || r.cpuMs > 0)
+        if (r.sampled)
         {
             // Scheduler counters split the time: only on-CPU time is scaled,
             // by the larger factor (never their product, so at most
@@ -608,6 +614,8 @@ struct SchedStat
 {
     ulong cpuNs;
     ulong waitNs;
+    /// Whether the counters were read; false where schedstat is unavailable.
+    bool sampled;
 }
 
 /// The first two fields of a `/proc/.../schedstat` line; zeros when
@@ -618,13 +626,13 @@ SchedStat parseSchedStat(string schedstat) pure
     import std.conv : to, ConvException;
     auto f = schedstat.split;
     if (f.length < 2) return SchedStat.init;
-    try return SchedStat(f[0].to!ulong, f[1].to!ulong);
+    try return SchedStat(f[0].to!ulong, f[1].to!ulong, true);
     catch (ConvException) return SchedStat.init;
 }
 
 unittest
 {
-    assert(parseSchedStat("2880000000 670000000 1234\n") == SchedStat(2_880_000_000, 670_000_000));
+    assert(parseSchedStat("2880000000 670000000 1234\n") == SchedStat(2_880_000_000, 670_000_000, true));
     assert(parseSchedStat("") == SchedStat.init && parseSchedStat("1 x 2") == SchedStat.init);
 }
 
@@ -730,7 +738,7 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     import std.file : exists;
     if (!"scripts/slow-tests".exists) return;
     // 3 s of wall time, 2.2 s of it waiting for a CPU: the tests took 800 ms.
-    auto runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 2200)];
+    auto runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 2200, 0, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
     assert(runs[0].passed, runs[0].reason);
     // The same wall time without run-queue wait is a sleep: it fails idle...
@@ -738,27 +746,35 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
     assert(!runs[0].passed && runs[0].reason == "time limit 3000/1000 ms", runs[0].reason);
     // ...and a module over by its own time reports both parts.
-    runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 500)];
+    runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 500, 0, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
     assert(runs[0].reason == "time limit 2500/1000 ms (3000 ms wall, 500 ms waiting for a CPU, 0 ms on a CPU)", runs[0].reason);
     // A load average 3.4x the cores excuses CPU time though the sample was idle...
-    runs = [ModuleRun("nano.nonesuch", 3300, true, null, 0, 0, 3300),
-        ModuleRun("nano.nonesuch2", 3500, true, null, 0, 0, 3500)];
+    runs = [ModuleRun("nano.nonesuch", 3300, true, null, 0, 0, 3300, true),
+        ModuleRun("nano.nonesuch2", 3500, true, null, 0, 0, 3500, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
     assert(runs[0].passed && !runs[1].passed);
     // ...but never a sleep: no CPU time, so the loaded host doesn't lift it.
-    runs = [ModuleRun("nano.nonesuch", 3000, true), ModuleRun("nano.nonesuch2", 1100, true, null, 0, 0, 100)];
+    runs = [ModuleRun("nano.nonesuch", 3000, true), ModuleRun("nano.nonesuch2", 1100, true, null, 0, 0, 100, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
     assert(!runs[0].passed && !runs[1].passed, runs[0].reason);
     // Calibration and load average don't multiply: the larger one, capped, scales CPU time.
-    runs = [ModuleRun("nano.nonesuch", 9000, true, null, 0, 0, 9000),
-        ModuleRun("nano.nonesuch2", 8000, true, null, 0, 0, 8000)];
+    runs = [ModuleRun("nano.nonesuch", 9000, true, null, 0, 0, 9000, true),
+        ModuleRun("nano.nonesuch2", 8000, true, null, 0, 0, 8000, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 2L, () => maxLoadFactor);
     assert(!runs[0].passed && runs[1].passed, runs[0].reason);
     // A slow calibration doesn't excuse a sleep either when the counters exist.
-    runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 0, 1)];
+    runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 0, 1, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
     assert(!runs[0].passed, runs[0].reason);
+    // Even when both deltas truncate to 0 ms: sampled counters, not nonzero deltas, decide.
+    runs = [ModuleRun("nano.nonesuch", 1100, true, null, 0, 0, 0, true)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    assert(!runs[0].passed, runs[0].reason);
+    // Without counters (macOS) the calibration still scales the whole time.
+    runs = [ModuleRun("nano.nonesuch", 1100, true)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    assert(runs[0].passed, runs[0].reason);
 }
 
 /// `module rest-of-line` entries of a scripts/ list (`#` comments, blank
