@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.53.0", "date": "2026-12-15", "items": [
+      {"type":"feat","scope":"secrets","title":"mask secrets in tool output before they enter the context","pr":464}
+    ]},
     {"version": "1.52.0", "date": "2026-12-14", "items": [
       {"type":"feat","scope":"session","title":"--fork / /fork copy a session into a new one","pr":462}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.6.1", "date": "2026-11-22", "items": [
       {"type":"fix","scope":"session","title":"bound session log growth — pinned/plan deltas, compression, retention","pr":210}
-    ]},
-    {"version": "1.6.0", "date": "2026-11-22", "items": [
-      {"type":"feat","scope":"update","title":"keep brew /update to nano-coder alone","pr":193}
     ]}
   ]
 }
