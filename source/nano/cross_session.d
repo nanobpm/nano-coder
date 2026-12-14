@@ -825,3 +825,28 @@ unittest
     auto named = mk("sess-9", "t", "nano-engine", true);
     assert(lineOf(named).canFind("[name: nano-engine]"), lineOf(named));
 }
+
+/// Issue #457: a stored mixed-case handle resolves from a query in any case,
+/// for both a running holder and a stopped one. Titles share nothing with the
+/// handle, so only the handle match can resolve these.
+unittest
+{
+    SessionInfo mk(string id, string title, string name, bool live)
+    {
+        SessionInfo i;
+        i.id = id;
+        i.title = title;
+        i.name = name;
+        i.live = live;
+        return i;
+    }
+    auto sessions = [
+        mk("sess-b", "older run", "PerfRun", false),
+        mk("sess-a", "matrix", "PerfRun", true),
+    ];
+    foreach (q; ["perfrun", "PERFRUN", "PerfRun"])
+        assert(resolve(q, sessions).id == "sess-a", "live holder resolves for " ~ q);
+    sessions[1].live = false;
+    foreach (q; ["perfrun", "PERFRUN", "PerfRun"])
+        assert(resolve(q, sessions).id == "sess-b", "stopped holder resolves for " ~ q);
+}
