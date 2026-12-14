@@ -397,7 +397,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     if (namesSecret(leadingKey(text), o.extraKeys) || namesSecret(leadingKey(text, true), o.extraKeys))
     text = substitute(text, re(`(?m)^((?:[ \t]*[0-9]+\t|[^\s:]+:[0-9]+[:-])?[ \t]*(?:export[ \t]+|-[ \t]+|[<>][ \t]+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[:=][ \t]*)([^\r\n]*?)([ \t]*(?:[ \t]#[^\r\n]*)?)$`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
-            && !shellPrefixAssignment(c[1], c[3]) ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
+            && !shellPrefixAssignment(c[1], c[2], c[3]) ? keep(c, slug(c[2]), c[3], c[1], c[4]) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
     text = substitute(text, re(`((?:^|[\s;&|(])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)("[^"\n]*"|'[^'\n]*'|[^\s;&|)'"]+)`),
@@ -406,17 +406,31 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     return text;
 }
 
-/// Whether a line match is a shell `KEY=value cmd args`: an `=` with no
-/// space around it and an unquoted value followed by more words. In shell
-/// only the first word is the value; the rest is a command the
-/// assignment rule leaves intact.
-private bool shellPrefixAssignment(string prefix, string value) pure
+/// Whether a line match is a shell `KEY=value cmd args`: an env-var
+/// style key (`[A-Z_][A-Z0-9_]*`), an `=` with no space around it, an
+/// unquoted value and a next word that looks like a command (a path or a
+/// lowercase program name). In shell only the first word is the value;
+/// the rest is a command the assignment rule leaves intact. A properties
+/// or .env line such as `password=correct horse battery` is not exempt.
+private bool shellPrefixAssignment(string prefix, string key, string value) pure
 {
     import std.string : stripRight;
+    import std.ascii : isUpper, isDigit, isLower;
+    import std.algorithm : all;
     auto p = prefix.stripRight(" \t");
     if (!p.endsWith("=") || p.length != prefix.length) return false;
+    if (!key.length || key[0].isDigit || !key.all!(ch => ch.isUpper || ch.isDigit || ch == '_')) return false;
     if (value.length && (value[0] == '"' || value[0] == '\'' || value[0] == ' ' || value[0] == '\t')) return false;
-    return value.strip.canFind(' ') || value.strip.canFind('\t');
+    auto v = value.strip;
+    size_t sp = 0;
+    while (sp < v.length && v[sp] != ' ' && v[sp] != '\t') ++sp;
+    if (sp == v.length) return false;
+    auto rest = v[sp .. $].strip;
+    size_t e = 0;
+    while (e < rest.length && rest[e] != ' ' && rest[e] != '\t') ++e;
+    auto cmd = rest[0 .. e];
+    if (cmd.startsWith("/") || cmd.startsWith("./") || cmd.startsWith("../") || cmd.startsWith("~/")) return true;
+    return cmd.length && cmd[0].isLower && cmd.all!(ch => ch.isLower || ch.isDigit || ch == '-' || ch == '_' || ch == '.');
 }
 
 /// Whether `text` may hold a JSON key whose value starts on a later line:
@@ -820,4 +834,8 @@ unittest // round-3 review fixes for #463: overlaps, split JSON, quoted literals
     assert(sh2.text == "  12\tGITHUB_TOKEN=[redacted:github_token] gh pr list", sh2.text);
     // ... but a spaced `key = multi word` value is still masked whole.
     assert(!mk("password = correct horse battery").text.canFind("horse"));
+    // An unspaced properties/.env line is not a shell prefix either.
+    assert(!mk("password=correct horse battery").text.canFind("horse"));
+    assert(!mk("db.password=my secret phrase").text.canFind("phrase"));
+    assert(!mk("DB_PASSWORD=Correct Horse Battery").text.canFind("Horse"));
 }
