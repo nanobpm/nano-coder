@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.53.1", "date": "2026-12-15", "items": [
+      {"type":"fix","scope":"ui","title":"keep the prompt line's timestamp live while the agent works","pr":480}
+    ]},
     {"version": "1.53.0", "date": "2026-12-15", "items": [
       {"type":"feat","scope":"secrets","title":"mask secrets in tool output before they enter the context","pr":464}
     ]},
@@ -303,9 +306,6 @@
     ]},
     {"version": "1.6.2", "date": "2026-11-22", "items": [
       {"type":"perf","scope":"session","title":"return the heap to the OS after a resume","pr":220}
-    ]},
-    {"version": "1.6.1", "date": "2026-11-22", "items": [
-      {"type":"fix","scope":"session","title":"bound session log growth — pinned/plan deltas, compression, retention","pr":210}
     ]}
   ]
 }
