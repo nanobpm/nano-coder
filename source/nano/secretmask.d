@@ -242,9 +242,10 @@ private void maskShapes(ref Masked m, const ref MaskOptions o)
             return mark("private_key");
         });
     // A headless PEM tail: a paged read or a truncated tail that starts
-    // inside a key block. Everything before its END line is key material.
+    // inside a key block. Only a prefix made solely of base64 lines counts
+    // as key material, so code or prose that names an END marker is kept.
     if (m.text.canFind("PRIVATE KEY-----"))
-    m.text = substitute(m.text, re(`^(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+    m.text = substitute(m.text, re(`^(?:[ \t]*[A-Za-z0-9+/=]*[ \t]*\r?\n)*-----END [A-Z0-9 ]*PRIVATE KEY-----`),
         (Captures!string c) {
             if (o.allow.canFind(c.hit) || o.allow.canFind(c.hit.strip)) return null;
             m.redactions ~= Redaction("token_shape", "private_key");
@@ -957,6 +958,11 @@ unittest // token shapes, PEM blocks
     assert(t.text == "[redacted:private_key]");
     auto h = mk("MIIEpAIBAAKCAQEA\nq8Zr2LmNpXwV7tY1\n-----END RSA PRIVATE KEY-----\nafter");
     assert(h.text == "[redacted:private_key]\nafter", h.text);
+    // code or prose before a bare END marker is not key material
+    enum code = "func f(s string) bool {\n\treturn strings.HasSuffix(s, \"-----END RSA PRIVATE KEY-----\")\n}";
+    assert(mk(code).text == code, mk(code).text);
+    enum prose = "The file ends with\n-----END RSA PRIVATE KEY-----\nas usual.";
+    assert(mk(prose).text == prose, mk(prose).text);
 }
 
 unittest // known values, and their base64 and URL-encoded forms
