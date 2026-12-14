@@ -898,3 +898,36 @@ unittest
     fresh.loadRestored(r2, some(new SessionLog(log.path)));
     assert(fresh.plan.rolled == 0 && fresh.historyEnabled, "a resume restores archive availability from the log");
 }
+
+unittest // loading a fork tells its model once that it is a copy, without the original's handle or timers (issue #460)
+{
+    import std.algorithm : canFind, count;
+    import std.format : format;
+    auto dir = freshDir("fork");
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    auto sys = Message.system("sys");
+    log.append(sys);
+    log.input("msg-1", "hi");
+    auto u = Message.user("hi");
+    log.append(u);
+    auto a = Message.assistant("hello");
+    log.append(a);
+    log.turnEnd("msg-1", "hello", "end_turn");
+    log.name("steward");
+    log.close();
+    auto id = forkSession(log.path, dir);
+    auto path = buildPath(dir, id ~ ".jsonl");
+    auto agent = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    auto r = restore(path);
+    assert(agent.loadRestored(r, some(new SessionLog(path))).length == 0);
+    assert(agent.name.length == 0, "the handle stays with the original");
+    auto last = agent.messages[$ - 1];
+    assert(last.hookContext && last.content.canFind(format("forked from %s at #%s", log.id, readText(log.path).count('\n'))), last.content);
+    // Resumed again: the logged note is recognised, not repeated.
+    auto again = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    auto r2 = restore(path);
+    assert(r2.forkNoted);
+    again.loadRestored(r2, some(new SessionLog(path)));
+    assert(again.messages.count!(m => m.content.canFind(forkNoteMarker)) == 1);
+}

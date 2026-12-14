@@ -4549,6 +4549,17 @@ class Agent
         resetIdleCompaction();
         resetSessionCounters();
         messages ~= repairs;
+        // A fork's model is told, once, that it is a copy (issue #460):
+        // logged, so a later resume of the fork does not repeat it.
+        if (!r.forkNoted)
+            r.forkedFrom.ifSome((ForkOrigin o) {
+                import nano.session : forkNote, nowStamp;
+                auto note = Message.user(wrapReminder(forkNote(o)));
+                note.hookContext = true;
+                note.timestamp = nowStamp();
+                newLog.ifSome((SessionLog l) { note.logLine = l.append(note); });
+                messages ~= note;
+            });
         return dropped;
     }
 

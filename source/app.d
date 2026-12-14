@@ -63,7 +63,7 @@ enum string packageVersion = "1.50.1";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
-                    [--resume [SESSION|last]] [--name HANDLE] [--plan] [--sandbox off|workspace|read-only]
+                    [--resume [SESSION|last] | --fork SESSION|last [--at N]] [--name HANDLE] [--plan] [--sandbox off|workspace|read-only]
                     [--allow RULE]... [--deny RULE]...
                     [--no-session] [--no-hooks] [--yolo] [--web|--no-web] [--wait-timers] [--verbosity quiet|normal|verbose|debug] [--acp [--session-messages]]
        nano-coder --list-sessions [--all] [--json]
@@ -90,7 +90,8 @@ A repository's own skills and .claude/settings*.json hooks load only once you tr
 interactive start asks "Trust this repo?" and remembers a yes; -p and piped runs skip them.
 --yolo trusts the repository without asking (as --acp does).
 --name names the session with a handle other sessions reach it by (as /name does); --resume
-takes a handle, an id, a unique id prefix or a title.
+takes a handle, an id, a unique id prefix or a title. --fork starts a new copy of a session (live or
+closed) from its log up to now, or up to message #N with --at; timers and the handle stay with it.
 --memory-migrate tags, merges and supersedes the saved memories with the model's help, asking
 before each change (as /memory migrate does); --dry-run writes the proposals to a file instead.
 --decide reads {"state", "questions"} (or {"question", "options"}) as JSON (- for stdin), asks the
@@ -119,6 +120,8 @@ immutable Flag[] flags = [
     Flag("--config", [], "PATH", "Read this config file instead of `~/.config/nano-coder/config.toml`"),
     Flag("--prompt", ["-p"], "PROMPT", "Run one prompt and exit"),
     Flag("--resume", [], "[SESSION|last]", "Resume a saved session: a handle, an id, a unique id prefix or a title (no value: pick one)"),
+    Flag("--fork", [], "SESSION|last", "Start a new session that copies a saved or live one (a handle, an id, a unique id prefix or a title); its timers and handle stay with the original"),
+    Flag("--at", [], "N", "With `--fork`: copy the source session only up to its message `#N`"),
     Flag("--name", [], "HANDLE", "Name the session with a handle other sessions reach it by (as `/name` does)"),
     Flag("--plan", [], "", "Start in plan mode (read-only tools)"),
     Flag("--sandbox", [], "off|workspace|read-only", "Sandbox mode for bash (overrides `[sandbox] mode`)"),
@@ -183,6 +186,10 @@ struct Options
     string model, configPath, prompt, resume, listModels, sandbox, login, trajectory, verbosity;
     /// `--name`: the session's handle (issue #300).
     string name;
+    /// `--fork`: the session to copy into a new one (issue #460); null when not given.
+    string fork;
+    /// `--at`: the last log line (`#N`) `--fork` copies; 0 copies everything.
+    ulong at;
     bool waitTimers, yolo, markdown, plan, noSession, noHooks, verbose, hasResume, acp, listSessions, all, json;
     /// `--session-messages`: an `--acp` session takes inter-session messages (issue #347).
     bool sessionMessages;
@@ -272,6 +279,20 @@ Options parseArgs(string[] args)
             case "--yolo": o.yolo = true; break;
             case "--verbose": o.verbosity = "verbose"; break;
             case "--verbosity": o.verbosity = value(); break;
+            case "--fork":
+                o.fork = value();
+                if (!o.fork.length) fail("--fork needs a session");
+                break;
+            case "--at":
+            {
+                import std.conv : to, ConvException;
+                auto v = value();
+                auto digits = v.startsWith("#") ? v[1 .. $] : v;
+                try o.at = digits.to!ulong;
+                catch (ConvException) fail("--at takes a message number (#N), got " ~ v);
+                if (!o.at) fail("--at takes a message number from 1, got " ~ v);
+                break;
+            }
             case "--resume":
                 o.hasResume = true;
                 if (eq > 0) o.resume = value();
@@ -283,6 +304,15 @@ Options parseArgs(string[] args)
             case "--dump-reference": o.dumpReference = true; break;
             default: assert(0, "a flag in the table with no case: " ~ name);
         }
+    }
+    if (o.at && o.fork is null) fail("--at requires --fork");
+    if (o.fork !is null)
+    {
+        if (o.hasResume) fail("--fork and --resume are mutually exclusive");
+        if (o.trajectory !is null || o.listSessions || o.login.length || o.listModels.length || o.memoryMigrate
+                || o.decide !is null || o.stats !is null)
+            fail("--fork starts a session: it can't be combined with --list-sessions, --trajectory, --login, "
+                ~ "--list-models, --memory-migrate, --decide or --stats");
     }
     if (o.json && o.markdown) fail("--json and --markdown are mutually exclusive");
     if (o.markdown && o.trajectory is null) fail("--markdown requires --trajectory <id>");
@@ -354,6 +384,12 @@ unittest
     // `--name` (issue #300): a valid handle, for a session-running mode.
     assert(parseArgs(["nano-coder", "--name", "perf-matrix"]).name == "perf-matrix");
     assert(ok("--resume", "sess-1", "--name", "perf") && ok("--acp", "--name=perf"));
+    // --fork (issue #460): a session to copy, optionally up to #N.
+    assert(parseArgs(["nano-coder", "--fork", "s1", "--at", "#12"]).fork == "s1");
+    assert(parseArgs(["nano-coder", "--fork=s1", "--at=12"]).at == 12);
+    assert(ok("--fork", "s1", "--name", "alt") && ok("--fork", "last", "-p", "go"));
+    assert(!ok("--at", "3") && !ok("--fork", "s1", "--at", "x") && !ok("--fork", "s1", "--at", "0"));
+    assert(!ok("--fork", "s1", "--resume", "s2") && !ok("--fork", "s1", "--list-sessions"));
     assert(!ok("--name", "Perf") && !ok("--name", "sess-1") && !ok("--name"));
     assert(!ok("--list-sessions", "--name", "perf"));
     // `--decide`: only `--model` and `--config` combine with it.
@@ -3285,6 +3321,40 @@ string sessionText(Agent agent) pure
         () => "not recording (--no-session)" ~ handle);
 }
 
+/// `/fork`'s argument: nothing (fork everything, 0) or a message ID `N` or
+/// `#N`; none when it is neither.
+Option!ulong parseForkAt(string arg) pure
+{
+    import std.conv : to;
+    import std.ascii : isDigit;
+    import std.algorithm : all;
+    if (!arg.length) return some(0UL);
+    auto digits = arg.startsWith("#") ? arg[1 .. $] : arg;
+    if (!digits.length || digits.length > 18 || !digits.all!isDigit) return Option!ulong.init;
+    auto n = digits.to!ulong;
+    return n ? some(n) : Option!ulong.init;
+}
+
+/// What `/fork` reports: the new session and how to reach it. `paneError`
+/// is null when the fork opened in a new Herdr pane.
+string forkedText(string id, string paneError, bool inHerdr) pure
+{
+    if (inHerdr && paneError is null)
+        return format("Forked this session into %s, opened in a new Herdr pane. This session continues here.", id);
+    auto how = format("Forked this session into %s; continue the copy with: nano-coder --resume %s", id, id);
+    return inHerdr ? how ~ "\n(could not open a Herdr pane: " ~ paneError ~ ")" : how;
+}
+
+unittest // /fork takes nothing, N or #N, and says where the copy went
+{
+    import std.algorithm : canFind;
+    assert(parseForkAt("").unwrap("") == 0 && parseForkAt("12").unwrap("") == 12 && parseForkAt("#7").unwrap("") == 7);
+    assert(parseForkAt("#").isNone && parseForkAt("x").isNone && parseForkAt("0").isNone && parseForkAt("-3").isNone);
+    assert(forkedText("f1", null, true).canFind("new Herdr pane"));
+    assert(forkedText("f1", null, false).canFind("nano-coder --resume f1"));
+    assert(forkedText("f1", "split failed", true).canFind("split failed"));
+}
+
 /// `/timers`: the agent's active timers.
 string timersText(Agent agent)
 {
@@ -4045,7 +4115,23 @@ int runMain(string[] args)
     if (o.trajectory !is null) return printTrajectory(sessionDir, o.trajectory, o.json, o.markdown);
     if (o.listSessions) return printSessions(sessionDir, o.all, o.json);
     if (o.stats !is null) return printReminderStats(sessionDir, o.json);
-    if (o.hasResume)
+    if (o.fork !is null)
+    {
+        // A fork is a new session resumed from its copied log (issue #460).
+        import nano.resume : resumeLast = last;
+        import nano.cross_session : resolveResumeId;
+        import std.exception : collectException;
+        string source, forked;
+        if (auto e = collectException({
+                source = o.fork == "last" ? resumeLast(sessionDir, getcwd()) : resolveResumeId(sessionDir, o.fork);
+                forked = forkSession(findSession(sessionDir, source), sessionDir, o.at);
+            }()))
+            die("--fork: " ~ e.msg);
+        stdErr.writefln("nano-coder: forked session %s%s into %s", source, o.at ? format(" at #%s", o.at) : "", forked);
+        o.hasResume = true;
+        o.resume = forked;
+    }
+    else if (o.hasResume)
     {
         import nano.resume : pickOutcome, Pick, printList, resumeLast = last;
         import nano.cross_session : resolveResumeId;
@@ -6305,6 +6391,25 @@ int runMain(string[] args)
                 case "/session":
                     writeln(sessionText(agent));
                     continue;
+                case "/fork":
+                {
+                    // A copy of this session to try something else in (issue #460).
+                    import std.exception : collectException;
+                    auto from = agent.log.match!(l => l.path, () => string.init);
+                    if (!from.length) { writeln("Sessions aren't saved (--no-session), so there is nothing to fork"); continue; }
+                    auto at = parseForkAt(arg);
+                    if (at.isNone) { writeln("Usage: /fork [#N]"); continue; }
+                    string forked;
+                    if (auto e = collectException(forked = forkSession(from, sessionDir, at.unwrap("checked above"))))
+                    {
+                        writeln("Can't fork: ", e.msg);
+                        continue;
+                    }
+                    writeln(forkedText(forked, nano.herdr.active
+                        ? nano.herdr.openBeside(nano.herdr.resumeArgv(forked, null, null), cwd) : null,
+                        nano.herdr.active));
+                    continue;
+                }
                 case "/hooks":
                     write(agent.hooks.match!(h => h.listing, () => "No hooks loaded.\n"));
                     continue;

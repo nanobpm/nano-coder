@@ -1791,6 +1791,11 @@ struct Restored
     /// The log holds a `plan_archive` record (rolled or finished plan
     /// items): the history tools stay offered so the model can reach them.
     bool planArchived;
+    /// The session this one was forked from (issue #460), from the header.
+    Option!ForkOrigin forkedFrom;
+    /// The conversation already holds the fork note, so loading the fork
+    /// does not add it again.
+    bool forkNoted;
 }
 
 /// The end of the JSON value starting at `s[i]` (a raw scan: strings are
@@ -2427,6 +2432,14 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             if (auto c = "cwd" in data) r.cwd = c.str;
             if (auto m = "model" in data) r.model = m.str;
             if (auto c = "created_at" in data) r.createdAt = c.str;
+            if (auto ff = "forked_from" in data)
+                if (ff.type == JSONType.object)
+                {
+                    auto fid = "id" in *ff, fat = "at" in *ff;
+                    ulong n;
+                    if (fid !is null && fid.type == JSONType.string && fat !is null && jsonUnsigned(*fat, n))
+                        r.forkedFrom = some(ForkOrigin(fid.str, n));
+                }
         }
         else if (!index) throw new Exception("session log " ~ path ~ " does not start with a session header");
         else switch (type)
@@ -2465,6 +2478,11 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             }
             r.conversation ~= messageFromRecord(data);
             r.conversation[$ - 1].logLine = lineNo;
+            {
+                import std.algorithm : canFind;
+                if (r.conversation[$ - 1].hookContext && r.conversation[$ - 1].content.canFind(forkNoteMarker))
+                    r.forkNoted = true;
+            }
             backfillPinText(r.conversation[$ - 1], inputs);
             originals ~= Original(lineNo, contentDigest(r.conversation[$ - 1]));
             noteTool(lineNo, r.conversation[$ - 1]);
@@ -2493,6 +2511,10 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             cutMessages.match!((size_t n) { r.conversation = new Message[n]; }, () {
                 foreach (m; data["messages"].arrayNoRef) r.conversation ~= messageFromRecord(m);
             });
+            {
+                import std.algorithm : any, canFind;
+                r.forkNoted = r.conversation.any!(m => m.hookContext && m.content.canFind(forkNoteMarker));
+            }
             {
                 ulong floor;
                 if (auto sum = "summarized" in data)
@@ -5210,4 +5232,162 @@ unittest
                     assert(row.compactModel == "mock/b" && row.text == "log: /logs/child.jsonl" && row.aic == "0.5");
             }
     assert(rows == 2);
+}
+
+// Forking (issue #460): a new session that starts as a copy of another.
+
+/// Where a forked session came from: the source session's id and the last
+/// log line (`#N`) copied from it.
+struct ForkOrigin
+{
+    string id;
+    ulong at;
+}
+
+/// The note a fork's model sees first, so its reasoning knows it is a copy.
+/// `restore` recognises it by `forkNoteMarker` and does not add it twice.
+string forkNote(const ForkOrigin o) pure
+{
+    return format("%s %s at #%s; the original continues separately. Timers, the session handle and any "
+        ~ "background work stayed with the original; this copy has none of them.", forkNoteMarker, o.id, o.at);
+}
+
+/// The text a fork note starts with.
+enum string forkNoteMarker = "This session is a fork: forked from";
+
+/// The neutral records that stand in for the ones a fork does not inherit
+/// (timers stay with the original, the handle too). Replacing rather than
+/// dropping them keeps every copied record on its original line, so `#N`
+/// message IDs mean the same in the fork.
+private enum string forkNoTimers = `{"type":"timers","data":{"timers":null}}`,
+    forkNoName = `{"type":"name","data":{"name":null}}`;
+
+/// The fork's version of one copied line: the header renamed to `newId` with
+/// `forked_from` and a fresh `created_at`, timers and name records
+/// neutralised, every other line verbatim. `index` is 0 for the first line.
+string forkLine(const(char)[] line, size_t index, string newId, const ForkOrigin origin, string createdAt)
+{
+    if (index == 0)
+    {
+        auto j = parseJSON(line);
+        if (j.type != JSONType.object || "type" !in j || j["type"].type != JSONType.string
+            || j["type"].str != "session" || "data" !in j || j["data"].type != JSONType.object)
+            throw new Exception("the source log does not start with a session header");
+        auto d = j["data"];
+        d["id"] = newId;
+        d["created_at"] = createdAt;
+        JSONValue from = ["id": JSONValue(origin.id)];
+        from["at"] = origin.at;
+        d["forked_from"] = from;
+        return record("session", d);
+    }
+    auto t = skimType(line);
+    if (t == "timers") return forkNoTimers ~ "\n";
+    if (t == "name") return forkNoName ~ "\n";
+    return line.idup ~ "\n";
+}
+
+/// Copy the session log at `sourcePath` into a new session in `dir`, up to
+/// and including log line `at` (0: every committed line), and return the new
+/// id. The source is only read, never locked, so a live session can be
+/// forked; its torn last line, if any, is not copied. Records are copied
+/// (not referenced) so a tidy-up of the source cannot break the fork, and
+/// the fork is published whole or not at all. Its attachments are copied
+/// too. Throws when the source is unreadable or `at` is past its end.
+string forkSession(string sourcePath, string dir, ulong at = 0, string newId = null)
+{
+    import std.array : appender;
+    auto id = newId.length ? newId : newSessionId();
+    validateId(id);
+    mkdirRecurse(dir);
+    auto dest = buildPath(dir, id ~ ".jsonl");
+    if (dest.exists) throw new Exception("session log " ~ dest ~ " already exists");
+    auto sourceId = logIdOf(sourcePath);
+    // Count first: the header records the line the copy ends at.
+    ulong total;
+    {
+        StreamOptions o;
+        o.maxLine = 0;
+        streamLogLinesWith(sourcePath, (const(char)[] _) { ++total; return true; }, o);
+    }
+    if (!total) throw new Exception("session " ~ sourceId ~ " has no committed records");
+    if (at > total) throw new Exception(format("session %s has only %s log lines; can't fork at #%s", sourceId, total, at));
+    immutable last = at ? at : total;
+    auto origin = ForkOrigin(sourceId, last);
+    auto tmp = format("%s.tmp-%s", dest, thisProcessID);
+    scope (exit) if (tmp.exists) remove(tmp);
+    {
+        auto f = createPrivate(tmp);
+        scope (exit) f.close();
+        immutable created = nowStamp();
+        size_t index;
+        StreamOptions o;
+        o.maxLine = 0; // copy every record whole, however large
+        streamLogLinesWith(sourcePath, (const(char)[] line) {
+            if (index >= last) return false;
+            f.write(forkLine(line, index, id, origin, created));
+            ++index;
+            return true;
+        }, o);
+        f.flush();
+        if (index < last) throw new Exception("session " ~ sourceId ~ " changed while it was being forked");
+    }
+    publishOver(tmp, dest);
+    copyAttachments(buildPath(sourcePath.dirName, sourceId ~ ".attachments"), buildPath(dir, id ~ ".attachments"));
+    return id;
+}
+
+unittest // a fork copies records up to #N, neutralises timers and the handle, and records forked_from
+{
+    import std.algorithm : canFind;
+    import std.string : splitLines;
+    import std.array : join, replace;
+    auto dir = buildPath(tempDir, format("nano-fork-%s", thisProcessID));
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    auto src = buildPath(dir, "src.jsonl");
+    std.file.write(src, `{"type":"session","data":{"version":1,"id":"src","created_at":"x","cwd":"/w","model":"p/m"}}` ~ "\n"
+        ~ `{"type":"name","data":{"name":"steward"}}` ~ "\n"
+        ~ `{"type":"input","data":{"id":"in-1","text":"hi"}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"user","content":"hi"}}` ~ "\n"
+        ~ `{"type":"timers","data":{"timers":{"last_id":1,"items":[{"id":1,"note":"x"}]}}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"assistant","content":"hello"}}` ~ "\n"
+        ~ `{"type":"turn_end","data":{"input_id":"in-1","response":"hello"}}` ~ "\n"
+        ~ `{"type":"input","data":{"id":"in-2","text":"more"}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"user","content":"more"}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"assist`); // torn: never copied
+    // Whole log (committed lines only).
+    auto all = forkSession(src, dir, 0, "f-all");
+    auto lines = readText(buildPath(dir, "f-all.jsonl")).splitLines;
+    assert(lines.length == 9, lines.length.to!string);
+    auto h = parseJSON(lines[0])["data"];
+    assert(h["id"].str == "f-all" && h["cwd"].str == "/w" && h["model"].str == "p/m" && h["created_at"].str != "x");
+    assert(h["forked_from"]["id"].str == "src" && h["forked_from"]["at"].integer == 9);
+    assert(lines[1] == forkNoName && lines[4] == forkNoTimers);
+    assert(lines[3] == `{"type":"message","data":{"role":"user","content":"hi"}}`);
+    auto r = restore(buildPath(dir, all ~ ".jsonl"));
+    assert(r.id == "f-all" && !r.name.length && r.timers.type == JSONType.null_);
+    assert(r.forkedFrom.match!((ForkOrigin o) => o.id == "src" && o.at == 9, () => false));
+    assert(r.conversation.length == 3 && r.hasPending);
+    // Up to #7: the first turn only, so nothing is pending.
+    forkSession(src, dir, 7, "f-7");
+    auto r7 = restore(buildPath(dir, "f-7.jsonl"));
+    assert(r7.conversation.length == 2 && !r7.hasPending && "in-1" in r7.completed);
+    assert(r7.forkedFrom.match!((ForkOrigin o) => o.at == 7, () => false));
+    // The source is untouched, and a non-fork has no origin.
+    assert(readText(src).canFind(`"name":"steward"`));
+    std.file.write(buildPath(dir, "plain.jsonl"), readText(src).splitLines[0 .. 1].join("\n").replace(`"src"`, `"plain"`) ~ "\n");
+    assert(restore(buildPath(dir, "plain.jsonl")).forkedFrom.match!((ForkOrigin _) => false, () => true));
+    // Past the end, or onto an existing id: refused, nothing written.
+    import std.exception : assertThrown;
+    assertThrown(forkSession(src, dir, 10, "f-x"));
+    assert(!buildPath(dir, "f-x.jsonl").exists);
+    assertThrown(forkSession(src, dir, 0, "f-7"));
+}
+
+unittest // the fork note names the source and the line, and starts with its marker
+{
+    import std.algorithm : startsWith, canFind;
+    auto n = forkNote(ForkOrigin("sess-a", 42));
+    assert(n.startsWith(forkNoteMarker) && n.canFind("sess-a at #42") && n.canFind("original continues separately"));
 }

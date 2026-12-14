@@ -829,3 +829,76 @@ unittest // a metadata clear from outside is repaired: refreshing re-sends name 
     queueTimer(r, false);
     assert(r.hasPendingTimer);
 }
+
+// Opening a forked session beside this one (issue #460).
+
+/// The arguments that split `pane` to the right for a new pane in `cwd`,
+/// leaving the focus where it is.
+string[] splitArgs(string pane, string cwd) pure
+{
+    return ["pane", "split", pane, "--direction", "right", "--cwd", cwd, "--no-focus"];
+}
+
+/// The new pane's ID from `pane split`'s JSON reply (`.result.pane.pane_id`),
+/// or null when the reply has none.
+string splitPaneId(string reply)
+{
+    import std.string : lineSplitter, strip, startsWith;
+    // The reply may share the stream with stderr warnings: try each line
+    // that looks like a JSON object, then the whole text.
+    foreach (line; reply.lineSplitter)
+        if (line.strip.startsWith("{"))
+            if (auto id = paneIdIn(line)) return id;
+    return paneIdIn(reply);
+}
+
+private string paneIdIn(const(char)[] text)
+{
+    import std.json : parseJSON, JSONType, JSONValue;
+    import std.exception : collectException;
+    JSONValue j;
+    // Not JSON (an older or failing herdr): there is no pane to run in.
+    if (collectException(j = parseJSON(text)) !is null) return null;
+    foreach (key; ["result", "pane", "pane_id"])
+    {
+        if (j.type != JSONType.object) return null;
+        auto next = key in j;
+        if (next is null) return null;
+        j = *next;
+    }
+    return j.type == JSONType.string ? j.str : null;
+}
+
+/// The arguments that run `argv` in `pane`.
+string[] runArgs(string pane, const string[] argv) pure
+{
+    return ["pane", "run", pane] ~ argv.dup;
+}
+
+/// Run `argv` (e.g. the resume command of a fork) in a new pane split off
+/// this process's Herdr pane. Returns null on success, else why it could not
+/// (not in Herdr, or the herdr CLI failed), so the caller can print the
+/// command for the user to run instead.
+string openBeside(const string[] argv, string cwd)
+{
+    import std.process : execute;
+    if (!active) return "not running in a Herdr pane";
+    Pane pane;
+    atomicLoad(gReporter).update((ref Reporter r) { pane = r.pane; });
+    auto split = execute([pane.bin] ~ splitArgs(pane.id, cwd));
+    if (split.status != 0) return "herdr pane split failed: " ~ split.output;
+    auto id = splitPaneId(split.output);
+    if (!id.length) return "herdr pane split did not name the new pane";
+    auto run_ = execute([pane.bin] ~ runArgs(id, argv));
+    if (run_.status != 0) return "herdr pane run failed: " ~ run_.output;
+    return null;
+}
+
+unittest // a fork opens in a pane split to the right of this one, running its resume command
+{
+    assert(splitArgs("w1:p1", "/w") == ["pane", "split", "w1:p1", "--direction", "right", "--cwd", "/w", "--no-focus"]);
+    assert(splitPaneId(`{"id":"1","result":{"pane":{"pane_id":"w1:p2","tab":"t"}}}`) == "w1:p2");
+    assert(splitPaneId("warning: old config\n" ~ `{"result":{"pane":{"pane_id":"w1:p3"}}}` ~ "\n") == "w1:p3");
+    assert(splitPaneId(`{"result":{}}`) is null && splitPaneId("not json") is null && splitPaneId(`[1]`) is null);
+    assert(runArgs("w1:p2", ["nano-coder", "--resume", "f1"]) == ["pane", "run", "w1:p2", "nano-coder", "--resume", "f1"]);
+}
