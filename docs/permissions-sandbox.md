@@ -252,6 +252,11 @@ agent writes to stores that outlive the turn: plan items, memories and `session_
 messages. It does not depend on the sandbox, and it works on remote output (`ssh host cat
 config.json`) too.
 
+Masking is best-effort, not a guarantee: it recognises common formats and token shapes, so
+a secret in an unusual layout (for example split across lines or encoded) can get through.
+Don't rely on it to keep a secret out of a session; known gaps are tracked in
+[issue #473](https://github.com/nanobpm/nano-coder/issues/473).
+
 Three detectors find secrets:
 
 | Detector | Masks | Example |
