@@ -6036,7 +6036,14 @@ int runMain(string[] args)
                     auto installed = updateCommand(editor.isSome);
                     auto after = afterUpdate(packageVersion, installed,
                         agent.log.match!(l => l.id.length > 0, () => false), optOut);
-                    if (after.message.length) writeln(after.message);
+                    if (after.message.length)
+                    {
+                        // Commit synchronously when relaunching: /relaunch
+                        // suspends the frame, which drains the capture pipe
+                        // unrendered, so a writeln could vanish before exec.
+                        if (after.relaunch && gFrame) gFrame.commit(after.message);
+                        else writeln(after.message);
+                    }
                     if (!after.relaunch) continue;
                     goto case "/relaunch";
                 }

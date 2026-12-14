@@ -123,7 +123,8 @@ does, resuming this session (with the same fallback when the binary moved). It
 does not relaunch after a failed install, when nano-coder is already up to date,
 or when it can't update itself (install channel `other`); those keep their usual
 messages. In a session that isn't saved (`--no-session`) the update is installed
-and `/restart` starts a fresh session on it.
+but not loaded: exit and start nano-coder again to use it (`/restart` only
+clears the conversation and keeps the running version).
 
 To finish something first, run `/update --no-relaunch`, or set
 `[update] relaunch = false` in the config; either way the message says to run

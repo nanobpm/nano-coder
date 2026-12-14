@@ -978,7 +978,7 @@ AfterUpdate afterUpdate(string running, string installed, bool saved, bool optOu
     if (!installed.length) return AfterUpdate(false, "");
     if (!saved)
         return AfterUpdate(false, format("Updated %s → %s. This session isn't saved (--no-session), so it can't be resumed; "
-            ~ "/restart starts a fresh session on the new version.", running, installed));
+            ~ "exit and start nano-coder again to use the new version.", running, installed));
     if (optOut)
         return AfterUpdate(false, format("Updated %s → %s; run /relaunch to switch.", running, installed));
     return AfterUpdate(true, format("Updated %s → %s; relaunching…", running, installed));
@@ -992,7 +992,7 @@ unittest // afterUpdate: relaunch only after a successful install of a newer ver
     // failure, up to date and Channel.other leave `installed` empty: today's messages only
     assert(afterUpdate("1.50.1", null, true, false) == AfterUpdate(false, ""));
     auto ns = afterUpdate("1.50.1", "1.50.2", false, false);
-    assert(!ns.relaunch && ns.message.canFind("/restart"), ns.message);
+    assert(!ns.relaunch && ns.message.canFind("exit and start nano-coder again"), ns.message);
     auto o = afterUpdate("1.50.1", "1.50.2", true, true);
     assert(!o.relaunch && o.message.canFind("run /relaunch to switch"), o.message);
 }
