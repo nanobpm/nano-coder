@@ -930,4 +930,13 @@ unittest // loading a fork tells its model once that it is a copy, without the o
     assert(r2.forkNoted);
     again.loadRestored(r2, some(new SessionLog(path)));
     assert(again.messages.count!(m => m.content.canFind(forkNoteMarker)) == 1);
+    // A fork of the fork is told about its real parent, not the grandparent.
+    auto id2 = forkSession(path, dir);
+    auto path2 = buildPath(dir, id2 ~ ".jsonl");
+    auto r3 = restore(path2);
+    assert(!r3.forkNoted, "the copied note names the grandparent");
+    auto third = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    third.loadRestored(r3, some(new SessionLog(path2)));
+    assert(third.messages[$ - 1].content.canFind(format("forked from %s at", id)), third.messages[$ - 1].content);
+    assert(third.messages.count!(m => m.content.canFind(forkNoteMarker)) == 2);
 }

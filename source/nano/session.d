@@ -2478,11 +2478,6 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             }
             r.conversation ~= messageFromRecord(data);
             r.conversation[$ - 1].logLine = lineNo;
-            {
-                import std.algorithm : canFind;
-                if (r.conversation[$ - 1].hookContext && r.conversation[$ - 1].content.canFind(forkNoteMarker))
-                    r.forkNoted = true;
-            }
             backfillPinText(r.conversation[$ - 1], inputs);
             originals ~= Original(lineNo, contentDigest(r.conversation[$ - 1]));
             noteTool(lineNo, r.conversation[$ - 1]);
@@ -2511,10 +2506,6 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             cutMessages.match!((size_t n) { r.conversation = new Message[n]; }, () {
                 foreach (m; data["messages"].arrayNoRef) r.conversation ~= messageFromRecord(m);
             });
-            {
-                import std.algorithm : any, canFind;
-                r.forkNoted = r.conversation.any!(m => m.hookContext && m.content.canFind(forkNoteMarker));
-            }
             {
                 ulong floor;
                 if (auto sum = "summarized" in data)
@@ -2758,6 +2749,13 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
     if (planDeltas.length > planFrom) r.plan = planAt(planFrom);
     flushTyped();
     r.recentInputs = recentInputs.lines;
+    // Only a note naming this session's own origin counts: a fork of a fork
+    // carries its parent's note, which names the grandparent (issue #460).
+    r.forkNoted = r.forkedFrom.match!((ForkOrigin o) {
+        import std.algorithm : any, canFind;
+        immutable note = forkNote(o);
+        return r.conversation.any!(m => m.hookContext && m.content.canFind(note));
+    }, () => false);
     return r;
 }
 
