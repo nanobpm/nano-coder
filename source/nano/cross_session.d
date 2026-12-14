@@ -111,16 +111,6 @@ private bool isLive(string path) @safe
     return tryLockFile(path) == LockResult.contended;
 }
 
-/// Every session in `dir` with at least one prompt, newest first, with the
-/// live flag probed. `filter` keeps sessions whose id, title, handle or
-/// working directory contains it (case-insensitive). The current session is included
-/// (marked live) so an id prefix can be checked against it too.
-///
-/// Discovery is permission-aware (issue #271): a session another workspace's
-/// policy denies is omitted before its log is opened for summarizing and
-/// before any cached metadata (title, first request) is returned, so
-/// `sessions_list` can't leak a denied session's existence or contents. The
-/// check reads only each log's header line for its recorded cwd.
 /// Whether session `i` matches the already-lowercased filter `f`: its id,
 /// title (whole or shortened), handle or working directory contains `f`,
 /// ignoring case (issue #457: the handle was compared case-sensitively).
@@ -142,6 +132,16 @@ unittest
     assert(!sessionMatches(i, "nope"));
 }
 
+/// Every session in `dir` with at least one prompt, newest first, with the
+/// live flag probed. `filter` keeps sessions whose id, title, handle or
+/// working directory contains it (case-insensitive). The current session is included
+/// (marked live) so an id prefix can be checked against it too.
+///
+/// Discovery is permission-aware (issue #271): a session another workspace's
+/// policy denies is omitted before its log is opened for summarizing and
+/// before any cached metadata (title, first request) is returned, so
+/// `sessions_list` can't leak a denied session's existence or contents. The
+/// check reads only each log's header line for its recorded cwd.
 SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string filter = null) @safe
 {
     import nano.session : logHeaderCwd;
