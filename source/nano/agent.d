@@ -3063,8 +3063,10 @@ class Agent
         // A tool that masks before cutting (web_fetch) or a sub-agent that
         // masked with its own mask reports what it masked through
         // `notePreRedactions` while this call runs.
+        // A forwarded child tool re-enters here: restore the outer call's id.
+        const outerPreRedactCall = preRedactCall;
         preRedactCall = call.id;
-        scope (exit) preRedactCall = null;
+        scope (exit) preRedactCall = outerPreRedactCall;
         try
         {
             if (isSend) out_ = runSessionSend(args);

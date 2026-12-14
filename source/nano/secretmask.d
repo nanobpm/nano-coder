@@ -761,8 +761,16 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
     // A YAML flow mapping entry (`{password: x}`, `{a: 1, token: "y"}`) or
     // a TOML inline table's (`db = { password = "x" }`).
     if (hasCI(text, "{"))
-    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*'|[^,{}\r\n]*[^,{}\s])`),
-        (Captures!string c) => namesSecret(c[2], o.extraKeys) ? keep(c, slug(c[2]), c[3], c[1], "") : null);
+    text = substitute(text, re(`([{,][ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]+|=[ \t]*))("""(?:[^"\\]|\\[\s\S]|"(?!""))*"""|'''(?:[^']|'(?!''))*'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*'|[^,{}\r\n]*[^,{}\s])`),
+        (Captures!string c) {
+            if (!namesSecret(c[2], o.extraKeys)) return null;
+            // A TOML multi-line string (`"""…"""`, `'''…'''`): judge and
+            // mask its body, keeping all three quotes on each side.
+            const v = c[3];
+            if (v.length >= 6 && (v[0 .. 3] == `"""` || v[0 .. 3] == "'''"))
+                return keep(c, slug(c[2]), v[2 .. $ - 2], c[1] ~ v[0 .. 2], v[$ - 2 .. $]);
+            return keep(c, slug(c[2]), v, c[1], "");
+        });
     // A line `key: value` / `key = value` / `export KEY=value` (YAML, INI,
     // TOML, .env, headers, `curl -v` lines).
     // Check both readings: `password:2024-x` looks like a grep decoration.
@@ -786,9 +794,12 @@ private bool envAssignment(string prefix, string key) pure
 {
     import std.ascii : isUpper, isDigit;
     import std.string : stripRight;
-    if (!key.length || key[0].isDigit || !key.all!(ch => ch.isUpper || ch.isDigit || ch == '_')) return false;
+    import std.regex : ctRegex, matchFirst;
     auto p = prefix.stripRight;
-    return p.endsWith(key ~ "=");
+    if (!key.length || !p.endsWith(key ~ "=")) return false;
+    // `export key=x` is a shell assignment whatever the key's case.
+    if (!matchFirst(p, ctRegex!(`(?:^|[\s;&|(])export[ \t]+[A-Za-z_][A-Za-z0-9_.-]*=$`)).empty) return true;
+    return !key[0].isDigit && key.all!(ch => ch.isUpper || ch.isDigit || ch == '_');
 }
 
 /// Whether a command-line match's `prefix` is a CLI flag (`--password=`,
@@ -1465,4 +1476,16 @@ unittest // a comment between a secret key and its plain value keeps it pending
     t.feed("password:");
     t.feed("  # login");
     assert(t.header.length);
+}
+
+unittest // round-19 review fixes for #463: TOML multi-line strings in inline tables, lowercase `export`
+{
+    MaskOptions o;
+    auto a = maskSecrets(`db = { password = """hunter2-secret""" }`, o).text;
+    assert(!a.canFind("hunter2"), a);
+    assert(a.canFind(`"""`), a);
+    auto b = maskSecrets("db = { token = '''abc-Secret-99''' }", o).text;
+    assert(!b.canFind("abc-Secret"), b);
+    auto e = maskSecrets("export db_password=getpass.value", o).text;
+    assert(!e.canFind("getpass.value"), e);
 }
