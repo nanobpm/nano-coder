@@ -277,6 +277,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
     bool blockCounted; // the open block's redaction is recorded
     string blockPath; // grep's path on the key line, else null
     bool blockPlain; // the key line has no value: a plain scalar may follow
+    string tomlDelim; // inside a secret TOML multi-line string: its closing delimiter
     foreach (line; m.text.lineSplitter!(KeepTerminator.yes))
     {
         const start = pos;
@@ -284,6 +285,24 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
         string masked = line;
         // grep output moving on to another file ends the block.
         if (blockKind.length && blockPath.length && grepPath(line) != blockPath) blockKind = null;
+        if (blockKind.length && tomlDelim.length)
+        {
+            // A TOML multi-line string: each line is masked up to the delimiter.
+            import std.string : indexOf, stripRight;
+            const p = toolPrefix(line);
+            auto content = line[p .. $];
+            const d = content.indexOf(tomlDelim);
+            const size_t end = d >= 0 ? d : content.stripRight.length;
+            if (end) masked = line[0 .. p] ~ mark(blockKind) ~ content[end .. $];
+            if (masked !is line && !blockCounted) { m.redactions ~= Redaction("key_name", blockKind); blockCounted = true; }
+            if (d >= 0) { blockKind = null; tomlDelim = null; }
+            if (masked is line) continue;
+            all ~= m.text[done .. start];
+            all ~= masked;
+            done = pos;
+            changed = true;
+            continue;
+        }
         // `password:` with its value on the next lines: a plain scalar is
         // masked, a nested mapping or sequence goes through the key pass.
         if (blockKind.length && blockPlain && line[toolPrefix(line) .. $].strip.length)
@@ -306,8 +325,31 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
             if (!mightHoldKeyedSecret(line, o.extraKeys)) continue;
             masked = maskKeyNamesIn(line, m, o);
             blockKind = blockScalarKey(line, o.extraKeys, blockIndent, blockPlain);
-            blockPath = grepPath(line);
             blockCounted = false;
+            tomlDelim = null;
+            if (!blockKind.length)
+            {
+                import std.string : stripRight;
+                auto d = tomlMultilineOpen(stripTrailingWs(line[toolPrefix(line) .. $].stripRight("\n")));
+                const k = leadingKey(line, true);
+                if (d.length && namesSecret(k, o.extraKeys))
+                {
+                    blockKind = slug(k);
+                    tomlDelim = d;
+                    blockCounted = false;
+                    // Text after the opening delimiter is already value.
+                    import std.string : indexOf, stripRight;
+                    const at = masked.indexOf(d);
+                    if (at >= 0 && masked[at + 3 .. $].strip.length)
+                    {
+                        auto rest = masked[at + 3 .. $];
+                        masked = masked[0 .. at + 3] ~ mark(blockKind) ~ rest[rest.stripRight.length .. $];
+                        m.redactions ~= Redaction("key_name", blockKind);
+                        blockCounted = true;
+                    }
+                }
+            }
+            blockPath = grepPath(line);
         }
         if (masked is line) continue;
         all ~= m.text[done .. start];
@@ -323,7 +365,7 @@ private void maskKeyNames(ref Masked m, const ref MaskOptions o)
     // JSON whose value starts on a later line than its key: the per-line
     // pass sees the key and the value apart.
     if (mayHoldSplitJson(m.text, o.extraKeys))
-        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?)*[ \t]*:(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?)*\s*)("(?:[^"\\\n]|\\.)*")`),
+        m.text = substitute(m.text, re(`("((?:[^"\\\n]|\\.){1,80})"(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?)*[ \t]*:?(?:[ \t\r]*\n(?:[ \t]*[0-9]+\t|` ~ grepPrefix ~ `)?)*\s*)("(?:[^"\\\n]|\\.)*")`),
             (Captures!string c) {
                 if (!namesSecret(c[2], o.extraKeys)) return null;
                 auto v = c[3][1 .. $ - 1];
@@ -378,6 +420,8 @@ struct BlockTracker
     private bool jsonValue_; // the last line fed was that value
     private bool plainPending_; // header_ is a `key:` line with no value whose first content line is unseen
     private string pem_; // an open PEM private key's BEGIN line (a copy), else null
+    private bool jsonKeyOnly_; // header_ is a bare JSON key line (`"token"`) whose colon hasn't come yet
+    private string tomlDelim_; // header_ opens a TOML multi-line string closed by this delimiter, else null
     private size_t pemNo_; // its 1-based line number
 
     /// Feed the next raw line (without its terminator). Returns whether it
@@ -406,13 +450,36 @@ struct BlockTracker
             return false;
         }
         auto body_ = stripTrailingWs(line);
+        // A TOML multi-line string (`api_key = """`): every line up to and
+        // including the closing delimiter is the value.
+        if (tomlDelim_.length)
+        {
+            import std.string : indexOf;
+            if (body_.indexOf(tomlDelim_) >= 0) { tomlDelim_ = null; header_ = null; }
+            return true;
+        }
         if (jsonValue_) { jsonValue_ = false; header_ = null; }
         if (jsonPending_)
         {
             if (!body_.length) return true;
-            jsonPending_ = false;
-            jsonValue_ = true;
-            return true;
+            import std.string : stripLeft;
+            auto t = body_.stripLeft;
+            if (jsonKeyOnly_ && (!t.length || t[0] != ':'))
+            {
+                // No colon next: the quoted word was an array item, not a key.
+                jsonPending_ = jsonKeyOnly_ = false;
+                header_ = null;
+            }
+            else
+            {
+                const colonOnly = jsonKeyOnly_ && !t[1 .. $].strip.length;
+                jsonKeyOnly_ = false;
+                // The colon alone: the value is still to come.
+                if (colonOnly) return true;
+                jsonPending_ = false;
+                jsonValue_ = true;
+                return true;
+            }
         }
         if (header_.length)
         {
@@ -436,11 +503,22 @@ struct BlockTracker
             indent_ = ind;
             plainPending_ = plain;
         }
-        else if (isJsonKeyLine(body_))
+        else if (isJsonKeyLine(body_) || isBareJsonKey(body_))
         {
             header_ = line.idup;
             headerNo_ = lineNo_;
             jsonPending_ = true;
+            jsonKeyOnly_ = body_[$ - 1] != ':';
+        }
+        else
+        {
+            auto d = tomlMultilineOpen(body_);
+            if (d.length)
+            {
+                header_ = line.idup;
+                headerNo_ = lineNo_;
+                tomlDelim_ = d;
+            }
         }
         return false;
     }
@@ -453,6 +531,26 @@ struct BlockTracker
     /// Whether the context is an open YAML block (it can span many lines and
     /// ends at a line `feed` reports false for).
     bool inBlock() const pure nothrow @nogc { return pem_.length || (header_.length && !jsonPending_ && !jsonValue_); }
+}
+
+/// Whether a raw line is only a JSON key (`  "token"`), its colon and value
+/// on later lines.
+private bool isBareJsonKey(const(char)[] body_)
+{
+    if (!body_.length || body_[$ - 1] != '"') return false;
+    return !matchFirst(body_, re(`^[ \t]*"(?:[^"\\]|\\.){1,80}"$`)).empty;
+}
+
+/// The closing delimiter (three double or single quotes) when `body_`
+/// opens a TOML multi-line string under a key (`api_key = """` with no
+/// closing delimiter later on the line), else null.
+private string tomlMultilineOpen(const(char)[] body_)
+{
+    import std.string : indexOf;
+    auto c = matchFirst(body_, re(`^[ \t]*[+-]?[ \t]*["']?[A-Za-z_][A-Za-z0-9_.-]*["']?[ \t]*=[ \t]*("""|''')(.*)$`));
+    if (c.empty) return null;
+    string d = c[1][0] == '"' ? `"""` : "'''";
+    return c[2].indexOf(d) >= 0 ? null : d;
 }
 
 /// Whether a raw line ends with a JSON key and its colon (`  "token":`), the
@@ -1296,5 +1394,21 @@ unittest // round-11 review fixes for #463: next-line plain scalars, decorated s
     assert(!r.feed("int main() { return 0; }") && !r.feed("x = 1;"));
     BlockTracker n;
     n.feed("tokens:");
+    // A JSON key, its colon and its value on three lines.
+    BlockTracker js;
+    assert(!js.feed(`  "password"`) && js.feed("  :") && js.feed(`  "q8Zr2LmNpXwV7tY1"`) && js.header.canFind("password"));
+    BlockTracker js2;
+    assert(!js2.feed(`  "password"`) && js2.feed(`  : "q8Zr2LmNpXwV7tY1"`));
+    BlockTracker js3; // an array item is no key
+    assert(!js3.feed(`  "password"`) && !js3.feed(`  "other",`) && !js3.header.length);
+    // TOML multi-line strings under a secret key.
+    auto tm = mk("api_key = \"\"\"\nq8Zr2LmNpXwV7tY1\nabc9Zr2LmNpXwV\"\"\"\nhost = \"x\"\n");
+    assert(!tm.text.canFind("q8Zr2") && !tm.text.canFind("abc9Z") && tm.text.canFind(`host = "x"`), tm.text);
+    assert(!mk("     1\tpassword = '''q8Zr2LmNpXwV7tY1\n     2\tmore'''").text.canFind("q8Zr2"));
+    // A page holding the key-only line and the value, the colon line skipped.
+    assert(!mk("     1\t  \"password\"\n     3\t  \"q8Zr2LmNpXwV7tY1\"").text.canFind("q8Zr2"));
+    unchanged("description = \"\"\"\nplain words here\n\"\"\"\n");
+    BlockTracker tt;
+    assert(!tt.feed(`api_key = """`) && tt.feed("q8Zr2LmNpXwV7tY1") && tt.feed(`x"""`) && !tt.feed("host = 1"));
     assert(!n.feed("  github: x") && !n.header.length);
 }

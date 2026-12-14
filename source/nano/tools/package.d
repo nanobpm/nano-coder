@@ -362,16 +362,19 @@ const(char)[] lineTail(return scope const(char)[] tail, bool startsLine = false)
     // A single quote leaves the quoting unknown: drop the fragment.
     foreach (ch; tail[0 .. end])
         if (ch == '\'') return tail[$ .. $];
-    bool total = inString(tail[0 .. end]), odd, escaped;
+    bool total = inString(tail[0 .. end]), odd, escaped, quoteSeen;
     foreach (i; 0 .. half)
     {
         if (escaped) escaped = false;
         else if (tail[i] == '\\') escaped = true;
-        else if (tail[i] == '"') odd = !odd;
+        else if (tail[i] == '"') { odd = !odd; quoteSeen = true; }
         // Not after whitespace: a tail cut mid-line may sit inside a
         // multi-word value (`PASSWORD=correct horse battery staple`)
         // whose key was cut off.
-        if (isCutSeparator(tail[i]) && !isWhite(tail[i]) && total == odd) return tail[i + 1 .. $];
+        // Only after a quote: with none before it, the parity says nothing
+        // and the separator may sit inside an unquoted value
+        // (`DB_PASSWORD=ab,cd`) whose key was cut off.
+        if (quoteSeen && isCutSeparator(tail[i]) && !isWhite(tail[i]) && total == odd) return tail[i + 1 .. $];
     }
     return tail[$ .. $];
 }
@@ -463,6 +466,9 @@ unittest // a cut lands on line boundaries, never inside a line
     assert(lineHead(`{"a":"bcdefghijklmno","token":"q8Zr2L`) == `{"a":"bcdefghijklmno",`);
     // A separator inside a quoted value is no cut point.
     assert(lineTail(`ore,q8Zr2LmNpXwV7tY1"}`) == "");
+    // An unquoted .env value cut mid-way: a comma or semicolon in it is no boundary.
+    assert(lineTail("ab,q8Zr2LmNpXwV7tY1xyz\n") == "");
+    assert(lineTail("ab;q8Zr2LmNpXwV7tY1xyz") == "");
     assert(lineHead(`{"aaaaaaaaaaaaaaaaaaaaaaaa":"b","password":"randomBefore,q8Zr`) == `{"aaaaaaaaaaaaaaaaaaaaaaaa":"b",`);
 }
 
@@ -1010,7 +1016,7 @@ unittest
         raw ~= [0xE2, 0x82, 0xAC]; // '€' split across 64 KiB chunk boundary
         raw ~= [0xFF, 0xFE];       // invalid bytes -> U+FFFD each
         raw ~= cast(const(ubyte)[]) "Operation not permitted";
-        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "héllo😀,"; // separators: the tail is kept
+        foreach (_; 0 .. 100) raw ~= cast(const(ubyte)[]) "\"héllo😀\","; // quoted, then separators: the tail is kept
         write(p, raw);
 
         auto expectedText = lossyUtf8(raw);
