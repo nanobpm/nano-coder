@@ -479,6 +479,9 @@ struct SessionTally
         {
             case Role.system: return;
             case Role.user:
+                // Anything between the report and the echo (a Stop hook's
+                // rejection) means the turn went on: no echo follows.
+                synthetic = false;
                 flushPending();
                 if (m.timer && !m.continuation)
                 {
@@ -1127,6 +1130,16 @@ unittest // collect streams logs from several dirs, honours --since, reads origi
     assert(st.outcomes["history"]["reads_after_compaction"] == 1 && st.outcomes["history"]["reads_before_compaction"] == 2);
     auto since = collect([buildPath(dir, "a"), buildPath(dir, "b")], "2026-12-01");
     assert(since.all.sessions == 2 && since.filtered == 1);
+}
+
+unittest // a Stop hook that blocks the finish: the next text reply is a real turn
+{
+    auto rej = Message.auto_("<system-reminder>not done</system-reminder>");
+    rej.stopBlocked = true;
+    ToolStats st;
+    st.addSession([calls(tc("1", "report_outcome", `{"status":"completed","summary":"done"}`)),
+        res("1", "report_outcome", "ok"), rej, Message.assistant("still working", null)]);
+    assert(st.all.turns == 2);
 }
 
 unittest // review round 3: outcome status, the outcome echo, batched reports, several recalls
