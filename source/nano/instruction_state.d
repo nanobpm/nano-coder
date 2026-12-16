@@ -346,13 +346,11 @@ struct Change
     ChangeKind kind;
     /// Display path (or the new working directory).
     string name;
-    /// From a nested directory searched for a tool call.
-    bool nested;
 }
 
 private bool present(const Read r) { return r.text !is null && r.refused is null; }
 
-private Change[] graphChanges(const Graph a, const Graph b, string root, string home, bool nested)
+private Change[] graphChanges(const Graph a, const Graph b, string root, string home)
 {
     import std.algorithm : sort;
     Change[] out_;
@@ -369,10 +367,10 @@ private Change[] graphChanges(const Graph a, const Graph b, string root, string 
         const name = display(path, root, home);
         if (was && now)
         {
-            if (x.text != y.text || x.imports != y.imports) out_ ~= Change(ChangeKind.edited, name, nested);
+            if (x.text != y.text || x.imports != y.imports) out_ ~= Change(ChangeKind.edited, name);
         }
-        else if (now) out_ ~= Change(ChangeKind.added, name, nested);
-        else if (was) out_ ~= Change(ChangeKind.removed, name, nested);
+        else if (now) out_ ~= Change(ChangeKind.added, name);
+        else if (was) out_ ~= Change(ChangeKind.removed, name);
     }
     return out_;
 }
@@ -384,7 +382,7 @@ Change[] changes(const Startup old, const Startup fresh)
 {
     const root = fresh.root.length ? fresh.root : old.root;
     const home = fresh.home.length ? fresh.home : old.home;
-    auto out_ = graphChanges(old.graph, fresh.graph, root, home, false);
+    auto out_ = graphChanges(old.graph, fresh.graph, root, home);
     foreach (r; fresh.rules)
     {
         const name = display(r.path, root, home);
@@ -407,16 +405,6 @@ Change[] changes(const Startup old, const Startup fresh)
     return out_;
 }
 
-/// What differs in nested directories searched for tool calls: `old` as
-/// read when they attached, `fresh` read again (matched by directory).
-Change[] nestedChanges(const DirRead[] old, const DirRead[] fresh, string root, string home)
-{
-    Change[] out_;
-    foreach (o; old)
-        foreach (f; fresh) if (f.dir == o.dir) out_ ~= graphChanges(o.graph, f.graph, root, home, true);
-    return out_;
-}
-
 /// The one-line notice for a reload, at most `cap` names then "+N more".
 string describe(const Change[] list, size_t cap = 3)
 {
@@ -424,12 +412,11 @@ string describe(const Change[] list, size_t cap = 3)
     string[] parts;
     foreach (c; list[0 .. list.length < cap ? list.length : cap])
     {
-        const prefix = c.nested ? "nested " : "";
         final switch (c.kind)
         {
-            case ChangeKind.edited: parts ~= prefix ~ c.name ~ " edited"; break;
-            case ChangeKind.added: parts ~= prefix ~ c.name ~ " added"; break;
-            case ChangeKind.removed: parts ~= prefix ~ c.name ~ " removed"; break;
+            case ChangeKind.edited: parts ~= c.name ~ " edited"; break;
+            case ChangeKind.added: parts ~= c.name ~ " added"; break;
+            case ChangeKind.removed: parts ~= c.name ~ " removed"; break;
             case ChangeKind.workingDirectory: parts ~= "working directory changed to " ~ c.name; break;
             case ChangeKind.other: parts ~= c.name ~ " changed"; break;
         }
@@ -630,24 +617,6 @@ unittest // changes names edited, added and removed files; nothing when the same
     assert(changes(r1, r2) == [Change(ChangeKind.edited, "x.md")]);
     assert(changes(a, r1) == [Change(ChangeKind.added, "x.md")]);
     assert(changes(r1, a) == [Change(ChangeKind.removed, "x.md")]);
-}
-
-unittest // the same files with attachments since: no change
-{
-    Startup st;
-    st.root = "/r";
-    st.sources = [Source("/r", file(st.graph, "/r/AGENTS.md", "top"))];
-    st.initialDirs = ["/r"];
-    DirRead pkg = DirRead("/r/pkg");
-    pkg.files = [file(pkg.graph, "/r/pkg/AGENTS.md", "pkg rule")];
-    auto s = attach(begin(st), st, [pkg], null, "pkg/x", true).state;
-    assert(s.searchedReads.length == 1);
-    assert(changes(st, st) is null && nestedChanges(s.searchedReads, [pkg], st.root, null) is null);
-    // A nested edit is named.
-    DirRead edited = DirRead("/r/pkg");
-    edited.files = [file(edited.graph, "/r/pkg/AGENTS.md", "pkg rule, revised")];
-    auto n = nestedChanges(s.searchedReads, [edited], st.root, null);
-    assert(describe(n) == "[instructions reloaded: nested pkg/AGENTS.md edited]");
 }
 
 unittest // describe: working directory and the cap

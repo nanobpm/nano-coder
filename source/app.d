@@ -5491,20 +5491,24 @@ int runMain(string[] args)
         import nano.instructions : Change, ChangeKind, describe;
         static string text(Option!ProjectInstructions i) { return i.match!(pi => pi.render, () => string.init); }
         auto fresh = discoverInstructions(cfg, cwd);
-        // Name what changed on disk; the session's attachment state alone
-        // (nested files, pending ones) is not a change, so no false alarm.
+        // Same files read (texts, imports, rules), and the nested directories
+        // searched for tool calls still read the same: nothing to do.
+        const sameFiles = instructionsDir == cwd && instructions.match!(
+            old => fresh.match!(f => old.sameFiles(f), () => false),
+            () => fresh.match!(f => false, () => true));
+        if (sameFiles && !instructions.match!(pi => pi.nestedChanged, () => false)) return null;
+        const sameText = instructionsDir == cwd && text(fresh) == text(instructions);
+        // Name what changed, for the notice (computed before the swap).
         Change[] changed;
         if (instructionsDir != cwd)
-            {
+        {
             import nano.paths : tildePath;
             changed = [Change(ChangeKind.workingDirectory, tildePath(cwd, environment.get("HOME", "")))];
         }
-        else
+        else if (!sameText)
             changed = instructions.match!(
                 old => fresh.match!(f => old.changesTo(f), () => old.allFiles(false)),
                 () => fresh.match!(f => f.allFiles(true), () => Change[].init));
-        if (!changed.length) return null;
-        const sameText = instructionsDir == cwd && text(fresh) == text(instructions);
         instructionsDir = cwd;
         instructions = fresh;
         agent.instructions = fresh;
