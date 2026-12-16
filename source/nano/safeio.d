@@ -1822,20 +1822,37 @@ unittest
 /// file's permissions, or `newFileMode` for a fresh one) in a single step, so
 /// it is never wider than that final mode. The name is bounded so a
 /// long `base` can't push it past the filesystem's component limit.
-string writeTemp(string dir, string base, const(ubyte)[] content, uint mode) @trusted
+string writeTemp(string dir, string base, const(ubyte)[] content, uint mode)
+{
+    import std.conv : octal;
+    import std.file : FileException, remove;
+    string tmp;
+    auto f = createScratch(dir, base, tmp);
+    scope (failure) { f.close(); try remove(tmp); catch (FileException) {} } // best effort; the write error propagates
+    f.rawWrite(content);
+    f.flush();
+    // Apply the final mode once: never widen past it, even briefly.
+    if (fchmodFd(f.fileno, mode & octal!7777) != 0) throw new FileException(tmp, "cannot set its mode");
+    f.close();
+    return tmp;
+}
+
+/// Create a fresh, empty, private (0600) scratch file beside `base` in `dir`,
+/// opened exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) under an
+/// unpredictable name, and return it open for binary writing with its path
+/// in `path`. A directory the sandboxed command can write to may hold a
+/// planted symlink at any predictable name; this descriptor never follows one.
+File createScratch(string dir, string base, out string path) @trusted
 {
     import core.sys.posix.fcntl : open, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
-    import core.sys.posix.unistd : posixWrite = write, close;
-    import core.stdc.errno : errno, EEXIST, EINTR;
+    import core.stdc.errno : errno, EEXIST;
     import std.process : thisProcessID;
-    import std.file : FileException, remove;
+    import std.file : FileException;
     import std.format : format;
     import std.path : buildPath;
     import std.conv : octal;
     import std.random : uniform;
     import std.string : toStringz;
-    // A 255-byte component limit is common; the suffix needs a dot, the PID
-    // and 16 hex digits, so cap the basename to keep the whole name under it.
     enum maxBase = 240 - 20 - 10;
     if (base.length > maxBase) base = base[$ - maxBase .. $];
     foreach (_; 0 .. 100)
@@ -1847,24 +1864,30 @@ string writeTemp(string dir, string base, const(ubyte)[] content, uint mode) @tr
             if (errno == EEXIST) continue;
             throw new FileException(tmp, errno);
         }
-        scope (exit) close(fd);
-        scope (failure) { try remove(tmp); catch (FileException) {} } // best effort; the write error propagates
-        auto rest = content;
-        while (rest.length)
-        {
-            auto n = posixWrite(fd, rest.ptr, rest.length);
-            if (n < 0)
-            {
-                if (errno == EINTR) continue;
-                throw new FileException(tmp, errno);
-            }
-            rest = rest[n .. $];
-        }
-        // Apply the final mode once: never widen past it, even briefly.
-        if (fchmodFd(fd, mode & octal!7777) != 0) throw new FileException(tmp, errno);
-        return tmp;
+        fchmodFd(fd, octal!600); // never wider, whatever the umask
+        File f;
+        f.fdopen(fd, "wb");
+        path = tmp;
+        return f;
     }
-    throw new FileException(dir, "could not create a unique temporary file");
+    throw new FileException(dir, "could not create a unique scratch file");
+}
+
+unittest // createScratch never follows a planted symlink and is private
+{
+    import std.conv : octal;
+    import std.file : getAttributes, remove, tempDir, readText, write, symlink, exists;
+    import std.path : buildPath;
+    auto victim = buildPath(tempDir, "nano-scratch-victim-" ~ imported!"std.conv".to!string(imported!"std.process".thisProcessID));
+    write(victim, "keep");
+    scope (exit) remove(victim);
+    string p;
+    auto f = createScratch(tempDir, "nano-scratch", p);
+    f.rawWrite("x");
+    f.close();
+    scope (exit) remove(p);
+    assert(readText(p) == "x" && readText(victim) == "keep");
+    assert((getAttributes(p) & octal!7777) == octal!600);
 }
 
 unittest // writeTemp applies the caller's final mode directly; a 0600 target's replacement is never widened

@@ -505,8 +505,13 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
     auto counts = new size_t[values.length];
     immutable keep = values.map!(v => v.value.length).maxElement - 1;
     enum chunkBytes = 64 * 1024;
-    auto tmp = path ~ ".masked";
-    auto inF = File(path, "rb"), outF = File(tmp, "wb");
+    // The scratch file sits in a directory the sandboxed command can write
+    // to, so it is made exclusively under an unpredictable name: a planted
+    // symlink can't redirect this unsandboxed write.
+    import std.path : baseName, dirName;
+    string tmp;
+    auto inF = File(path, "rb");
+    auto outF = imported!"nano.safeio".createScratch(path.dirName, path.baseName ~ ".masked", tmp);
     ubyte[] pending;
     auto chunk = new ubyte[chunkBytes];
     // Index the values by first byte, longest first, so a byte no value
