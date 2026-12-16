@@ -379,8 +379,13 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
         if (k.value.indexOf('\n') >= 0)
             foreach (line; k.value.splitter('\n'))
             {
-                if (line.length && line[$ - 1] == '\r') line = line[0 .. $ - 1];
-                if (line.length >= minKnownLength && !o.allow.canFind(line)) forms ~= line;
+                // Public lines (blank, indentation, PEM armor, ordinary
+                // words) would mask unrelated text everywhere: skip them,
+                // as learnPem and learn do.
+                line = line.strip;
+                if (line.length < minKnownLength || line.startsWith("-----")
+                    || ordinaryValue(line, true) || o.allow.canFind(line)) continue;
+                forms ~= line;
             }
         foreach (f; forms)
             for (size_t from = 0;;)
@@ -1779,4 +1784,18 @@ unittest // issue #491: a multiline known value is masked line by line, so a num
     // grep-style prefixes too.
     auto g = maskSecrets("a.pem:2:Line2-Hk3Jd9Wm4Pz6Rx0B\n", o).text;
     assert(g.indexOf("Hk3Jd9Wm4Pz6Rx0B") < 0, g);
+}
+
+unittest // issue #491: public lines of a multiline known value are not masked everywhere
+{
+    import std.string : indexOf;
+    MaskOptions o;
+    o.enabled = true;
+    o.known = [KnownSecret("declared:key", "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        ~ "        \nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA\n-----END OPENSSH PRIVATE KEY-----")];
+    const other = "footer: -----END OPENSSH PRIVATE KEY-----\n        indented code\n";
+    auto t = maskSecrets(other, o).text;
+    assert(t == other, "[" ~ t ~ "]");
+    auto b = maskSecrets("  1\tb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA\n", o).text;
+    assert(b.indexOf("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA") < 0, b);
 }
