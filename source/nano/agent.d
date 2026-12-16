@@ -3947,7 +3947,9 @@ class Agent
                 // since would reach its context unmasked (issue #491).
                 {
                     import nano.secretmask : maskSecrets;
-                    rep.text = maskSecrets(rep.text, secretMask).text;
+                    auto mr = maskSecrets(rep.text, secretMask);
+                    rep.text = mr.text;
+                    rep.redactions = mr.redactions.idup;
                 }
                 // After a dispatch failure the channel is closed and the
                 // child already woke; the put is a harmless no-op then.

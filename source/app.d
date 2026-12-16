@@ -4383,7 +4383,7 @@ int runMain(string[] args)
         return built.match!((Agent a) => a.registerDeclaredSecret(name, value), () => string.init);
     }, (const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe {
         built.ifSome((Agent a) { a.noteSecretsUsed(names, masked); });
-    }, () @safe => built.match!((Agent a) => a.retainedSecrets, () => (const(imported!"nano.secretmask".KnownSecret)[]).init)));
+    }, () @safe => built.match!((Agent a) => a.retainedSecrets, () => (const(imported!"nano.secretmask".KnownSecret)[]).init), cfg.secretsFragments));
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers
     // follows `[web] fetch_permission` (allow by default; ask or deny on
@@ -4620,8 +4620,10 @@ int runMain(string[] args)
         {
             import nano.named_secrets : presentEnvSecrets;
             foreach (p; presentEnvSecrets(cfg.secretSpecs, environment.toAA))
-                // A full budget: the rest are refused when resolved instead.
-                if (agent.registerDeclaredSecret(p[0], p[1]).length) break;
+                // A full budget would leave a value readable from our own
+                // environment unmasked: refuse to start instead.
+                if (auto err = agent.registerDeclaredSecret(p[0], p[1]))
+                    throw new Exception(err ~ " (declared env secrets exceed the mask budget)");
         }
         // A key from `api_key_command` is in neither the config nor the
         // environment; nano-coder holds it, so it is masked too.

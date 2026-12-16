@@ -391,6 +391,10 @@ struct SecretUse
     /// too, so a later call that prints an earlier secret without asking
     /// for it can't have a cut leave a fragment the session masker misses.
     const(imported!"nano.secretmask".KnownSecret)[] delegate() @safe retained;
+    /// `[secrets] fragments`: the merged pass also masks each half of a
+    /// long value, as the session masker would, so a shorter overlapping
+    /// value can't mask part of a half first and leave the rest exposed.
+    bool fragments;
 }
 
 /// The names in a call's `secrets` argument.
@@ -556,14 +560,14 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
 /// (`[secrets] mask` and `allow` already applied): a resolved value it
 /// doesn't hold isn't masked either, as the session masker wouldn't.
 private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] resolved,
-    const(imported!"nano.secretmask".KnownSecret)[] retained, bool policed)
+    const(imported!"nano.secretmask".KnownSecret)[] retained, bool policed, bool fragments = false)
 {
     import std.algorithm : canFind;
     import std.base64 : Base64;
     import std.string : representation;
     import std.uri : encodeComponent;
     import nano.named_secrets : declaredPrefix;
-    import nano.secretmask : KnownSecret;
+    import nano.secretmask : KnownSecret, minFragmentSource;
     KnownSecret[] raw;
     foreach (ref x; resolved)
         if (x.value.length && (!policed || retained.canFind!(k => k.value == x.value)))
@@ -580,6 +584,12 @@ private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] res
     {
         add(k.name, Base64.encode(k.value.representation).idup);
         add(k.name, encodeComponent(k.value));
+        if (fragments && k.value.length >= minFragmentSource)
+        {
+            const half = k.value.length / 2;
+            add(k.name, k.value[0 .. half]);
+            add(k.name, k.value[half .. $]);
+        }
     }
     return r;
 }
@@ -617,7 +627,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
     import nano.secretmask : KnownSecret;
-    auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null);
+    auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
     if (toMask.length)
     {
         auto masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
@@ -952,6 +962,16 @@ unittest // issue #491: a later call printing an earlier declared value is maske
     assert(!cut.canFind("line-") && cut.canFind("[redacted:declared:gw]"), cut);
     assert(!cut.canFind("not-declared"), cut);
     assert(used.length == 0 && maskedN == 2, "counted without naming it used");
+}
+
+unittest // issue #491: with `fragments`, each half of a long value joins the merged pass
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    enum v = "AAAAAAAAAAAAHALFONE-BBBBBBBBBBBBHALFTWO-";
+    auto r = maskValues(null, [KnownSecret("declared:x", v)], true, true);
+    assert(r.canFind!(k => k.value == v[0 .. $ / 2]) && r.canFind!(k => k.value == v[$ / 2 .. $]));
+    assert(!maskValues(null, [KnownSecret("declared:x", v)], true, false).canFind!(k => k.value == v[0 .. $ / 2]));
 }
 
 unittest // issue #491: encoded forms join the merged pass under their raw value's label
