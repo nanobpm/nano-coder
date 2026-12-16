@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.57.0", "date": "2026-12-17", "items": [
+      {"type":"feat","scope":"secrets","title":"use a secret by name without its value entering the context","pr":494}
+    ]},
     {"version": "1.56.0", "date": "2026-12-17", "items": [
       {"type":"feat","scope":"http","title":"trust a CA bundle named in the environment","pr":486}
     ]},
@@ -302,10 +305,6 @@
     ]},
     {"version": "1.7.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"plan","title":"show plan item marks as symbols in the terminal","pr":245}
-    ]},
-    {"version": "1.6.6", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"session","title":"show the full nano-coder --resume command in session hints","pr":250},
-      {"type":"fix","scope":"frame","title":"render the resume replay in one frame","pr":247}
     ]}
   ]
 }
