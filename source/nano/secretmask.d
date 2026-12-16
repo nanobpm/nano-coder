@@ -362,9 +362,13 @@ string[] multilineForms(string value, const(string)[] allow) pure
     if (value.indexOf('\n') < 0) return forms;
     foreach (line; value.splitter('\n'))
     {
+        import std.ascii : isDigit;
         line = line.strip;
+        // A digit-only line of a declared secret (a recovery code) is
+        // secret material, though ordinaryValue calls numbers public.
+        immutable numeric = line.all!isDigit;
         if (line.length < minKnownLength || line.startsWith("-----")
-            || ordinaryValue(line, true) || allow.canFind(line)) continue;
+            || (!numeric && ordinaryValue(line, true)) || allow.canFind(line)) continue;
         forms ~= line;
     }
     return forms;
@@ -376,6 +380,8 @@ unittest
     assert(f == ["Qz7vLm2pXw9tR4abc"]);
     assert(multilineForms("Qz7vLm2pXw9tR4abc", null).length == 0);
     assert(multilineForms("a\nQz7vLm2pXw9tR4abc", ["Qz7vLm2pXw9tR4abc"]).length == 0);
+    // Recovery codes: digit-only lines are kept (issue #491).
+    assert(multilineForms("4829175036\n1234\n9017264583", null) == ["4829175036", "9017264583"]);
 }
 
 private void maskKnown(ref Masked m, const ref MaskOptions o)

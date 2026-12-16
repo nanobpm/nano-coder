@@ -242,6 +242,10 @@ Result!(string, string) resolve(const ref SecretSpec s)
     if (v.length && v[$ - 1] == '\n') v = v[0 .. $ - 1];
     if (v.length && v[$ - 1] == '\r') v = v[0 .. $ - 1];
     if (!v.length) return R.err(format("secret %s: its source gave an empty value", name));
+    // An exported environment value ends at its first NUL, so the command
+    // would see a prefix the full-value masker can't recognise.
+    import std.string : indexOf;
+    if (v.indexOf('\0') >= 0) return R.err(format("secret %s: its source gave a value containing a NUL byte", name));
     return R.ok(v);
 }
 
@@ -424,6 +428,12 @@ unittest // a relative file source is refused; an oversized env value is refused
     auto s = parsed("[secrets.big]\nenv = \"NANO_SECRET_BIG_TEST\"\n");
     assert(resolve(s[0]).unwrapErr("too long").canFind("longer than"));
     assert(envSourceVars(s) == ["NANO_SECRET_BIG_TEST"]);
+}
+
+unittest // a value with a NUL byte is refused: the exported variable would be cut short
+{
+    auto s = parsed("[secrets.nul]\ncommand = \"printf 'abcd\\\\0efgh1234'\"\n");
+    assert(resolve(s[0]).unwrapErr("has a NUL").canFind("NUL byte"));
 }
 
 unittest // a source's descendants are killed when it prints too much; a cancel stops it at once
