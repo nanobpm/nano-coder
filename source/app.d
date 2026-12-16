@@ -4383,7 +4383,7 @@ int runMain(string[] args)
         return built.match!((Agent a) => a.registerDeclaredSecret(name, value), () => string.init);
     }, (const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe {
         built.ifSome((Agent a) { a.noteSecretsUsed(names, masked); });
-    }));
+    }, () @safe => built.match!((Agent a) => a.retainedSecrets, () => (const(imported!"nano.secretmask".KnownSecret)[]).init)));
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers
     // follows `[web] fetch_permission` (allow by default; ask or deny on

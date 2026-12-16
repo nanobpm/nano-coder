@@ -386,6 +386,11 @@ struct SecretUse
     /// Told, once the command has started, which secrets it received and
     /// what the tool masked in its output itself (before cutting it).
     void delegate(const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe onUsed;
+    /// The values the masker already holds (named with their masker
+    /// prefix); the declared ones are masked in the output before it is cut
+    /// too, so a later call that prints an earlier secret without asking
+    /// for it can't have a cut leave a fragment the session masker misses.
+    const(imported!"nano.secretmask".KnownSecret)[] delegate() @safe retained;
 }
 
 /// The names in a call's `secrets` argument.
@@ -472,6 +477,10 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
         }
         return best;
     }
+    // Leading bytes of `pending` already replaced by a marker, kept only so
+    // a match starting inside them that runs on is still caught (after a
+    // forced flush of a self-overlapping run); they are never written.
+    size_t covered;
     // Mask `pending` and write what can no longer be part of a match (all
     // of it at EOF); a merged range still growing waits for more input,
     // unless the buffer is already large (a self-overlapping run).
@@ -484,6 +493,8 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
         {
             size_t which;
             auto end = matchEnd(pos, which);
+            immutable continuation = pos < covered;
+            if (continuation && end <= covered) { ++pos; continue; }
             if (!end) { o ~= pending[pos++]; continue; }
             // Merge every match starting inside the range.
             for (size_t q = pos + 1; q < end; ++q)
@@ -493,12 +504,22 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
                 if (e > end) end = e;
             }
             if (!eof && end + keep > pending.length && pending.length < 16 * chunkBytes) break;
-            o ~= ("[redacted:" ~ declaredPrefix ~ values[which].name ~ "]").representation;
-            ++counts[which];
+            // A run continuing masked context already has its marker.
+            if (!continuation)
+            {
+                o ~= ("[redacted:" ~ declaredPrefix ~ values[which].name ~ "]").representation;
+                ++counts[which];
+            }
             pos = end;
+            if (end > covered) covered = end;
         }
         outF.rawWrite(o.data);
-        pending = pending[pos .. $].dup;
+        // Right after a marker, keep up to `keep` of its masked bytes as
+        // context; bytes already written can't be taken back, so never
+        // keep those.
+        immutable from = pos <= covered ? (pos < covered ? pos : saturatingSub(pos, keep)) : pos;
+        covered = saturatingSub(covered, from);
+        pending = pending[from .. $].dup;
     }
     for (;;)
     {
@@ -548,10 +569,20 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         imported!"nano.named_secrets".envSourceVars(secrets.specs));
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
-    if (resolved.length)
+    auto toMask = resolved.dup;
+    if (secrets.retained !is null)
     {
-        auto masked = maskFile(outPath, resolved) ~ maskFile(errPath, resolved);
-        if (secrets.onUsed !is null) secrets.onUsed(resolved.map!(x => x.name).array, masked);
+        import std.algorithm : canFind, startsWith;
+        import nano.named_secrets : declaredPrefix;
+        foreach (ref k; secrets.retained())
+            if (k.name.startsWith(declaredPrefix) && !toMask.canFind!(x => x.value == k.value))
+                toMask ~= Resolved(k.name[declaredPrefix.length .. $], k.value);
+    }
+    if (toMask.length)
+    {
+        auto masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
+        if (secrets.onUsed !is null && (resolved.length || masked.length))
+            secrets.onUsed(resolved.map!(x => x.name).array, masked);
     }
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
@@ -852,4 +883,30 @@ unittest // issue #491: maskFile merges overlapping values in either order, acro
     auto o = run(pad ~ "secret-value-1" ~ " secret-value-1".replicate(1000), [Resolved("s", "secret-value-1")], rs);
     assert(!o.canFind("secret-value"), "boundary copy left");
     assert(rs.length == 1 && rs[0].count == 1001, "aggregated");
+    // A self-overlapping run past the forced-flush size leaves no fragment:
+    // the 8-byte periodic value over 1 MiB + 4 bytes, and + 1..7 bytes.
+    import std.algorithm : startsWith, endsWith;
+    foreach (extra; 1 .. 8)
+    {
+        auto run_ = "abcdabcd".replicate(16 * 64 * 1024 / 8) ~ "abcdabcd"[0 .. extra] ~ "abcd";
+        auto f = run(run_ ~ "!", [Resolved("p", "abcdabcd")], rs);
+        assert(f.startsWith("[redacted:declared:p]") && f.endsWith("!") && !f.canFind("abcd"), f[$ - 40 .. $]);
+        assert(rs.length == 1 && rs[0].count == 1);
+    }
+}
+
+unittest // issue #491: a later call printing an earlier declared value is masked before the cut
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto known = [KnownSecret("declared:gw", "line-one-aaaa\nline-two-bbbb\nline-three-cc\nline-four-ddd"),
+        KnownSecret("env:OTHER", "not-declared-value")];
+    size_t maskedN;
+    string[] used;
+    SecretUse use = { retained: () => known,
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; maskedN += rs.length; } };
+    auto cut = execute(parseJSON(`{"command":"printf 'line-one-aaaa\\nline-two-bbbb\\nline-three-cc\\nline-four-ddd\\n'; printf not-declared-value","max_output_length":30}`),
+        5, SandboxConfig.init, use);
+    assert(!cut.canFind("line-") && cut.canFind("[redacted:declared:gw]"), cut);
+    assert(used.length == 0 && maskedN == 1, "counted without naming it used");
 }

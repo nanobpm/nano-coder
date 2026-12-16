@@ -5037,6 +5037,12 @@ class Agent
         secretMask.addOrRelabel(declaredSecretPrefix ~ name, value);
         return null;
     }
+    /// The values the masker holds, for a tool that masks before cutting
+    /// its output (bash masks the declared ones, issue #491).
+    const(imported!"nano.secretmask".KnownSecret)[] retainedSecrets() const
+    {
+        return secretMask.known;
+    }
     /// The running call's command started with these declared secrets:
     /// their names go on its result (`secrets_used`), and what the tool
     /// masked itself counts toward its redactions.
