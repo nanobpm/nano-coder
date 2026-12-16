@@ -1084,6 +1084,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                             stdErr.writeln(console.dim("[quitting: the turn did not stop]"));
                             import nano.procreap : killLive;
                             killLive();
+                            if (gFrame) gFrame.releaseForExit();
                             exitProcess(130); // atexit handlers restore the terminal
                     }
                 }

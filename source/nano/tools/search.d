@@ -203,7 +203,8 @@ enum WalkEnd
 /// Visit every regular file under `root` (relative paths) in sorted
 /// depth-first order, honouring .gitignore and leaving out paths `denied`
 /// hides. `onFile` returns false to stop the walk. Stops after `maxEntries`
-/// entries or on cancel; `visited` counts the entries seen. Lazy, so the
+/// entries are listed or on cancel; `visited` counts the entries seen (the
+/// entries listed, when the budget stopped it). Lazy, so the
 /// work is bounded by what the caller needs, not by the tree's size.
 WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @safe onFile,
     out size_t visited, size_t maxEntries = maxWalkEntries)
@@ -212,6 +213,11 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
     Ignores ig;
     ig.denied = denied;
     size_t seen;
+    // Every listed entry counts, including ones still buffered in ancestor
+    // directories' pending listings, so the walk never holds or enumerates
+    // more than `maxEntries` names in total.
+    size_t listed;
+    bool budgetHit;
     WalkEnd end = WalkEnd.done;
     bool visit(string relDir)
     {
@@ -225,7 +231,8 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         // huge flat directory can't be enumerated (or buffered) unboundedly.
         string[] keys;
         eachDirEntry(relDir.length ? buildPath(root, relDir) : root, (ref DirEntry e) {
-            if (seen + keys.length >= maxEntries) { end = WalkEnd.budget; return false; }
+            if (listed >= maxEntries) { budgetHit = true; end = WalkEnd.budget; return false; }
+            listed++;
             if ((keys.length + 1) % cancelPollEntries == 0 && cancelRequested())
             {
                 end = WalkEnd.cancelled;
@@ -246,7 +253,6 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         {
             auto name = key.endsWith("/") ? key[0 .. $ - 1] : key;
             if (name == ".git") continue;
-            if (seen >= maxEntries) { end = WalkEnd.budget; return false; }
             seen++;
             if (seen % cancelPollEntries == 0 && cancelRequested()) { end = WalkEnd.cancelled; return false; }
             auto rel = relDir.length ? relDir ~ "/" ~ name : name;
@@ -262,7 +268,11 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         return true;
     }
     visit("");
-    visited = seen;
+    // On budget, report the listed count: that is what the budget caps.
+    visited = budgetHit ? listed : seen;
+    // A visitor stop after the budget was hit still reports the budget, so
+    // callers note that the results came from a truncated listing.
+    if (budgetHit && end == WalkEnd.stopped) end = WalkEnd.budget;
     return end;
 }
 
@@ -1045,4 +1055,30 @@ unittest
     assert(end == WalkEnd.done && visited == 600);
     end = walkFiles(root, null, (string rel) => true, visited, 599);
     assert(end == WalkEnd.budget && visited == 599);
+}
+
+// The budget is walk-wide: names buffered in ancestor listings count, so a
+// wide nested tree can't enumerate past it (issue #485). A visitor stop after
+// the budget was hit still reports the budget.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    auto root = buildPath(tempDir, "nano-d-search-wide");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (d; 0 .. 10)
+    {
+        mkdirRecurse(buildPath(root, format("d%d", d)));
+        foreach (i; 0 .. 10) write(buildPath(root, format("d%d", d), format("f%d", i)), "");
+    }
+    size_t visited, files;
+    // 10 directories listed at the root leave room for 2 names in d0.
+    auto end = walkFiles(root, null, (string rel) { files++; return true; }, visited, 12);
+    assert(end == WalkEnd.budget && files == 2, format("%s %s %s", end, visited, files));
+    files = 0;
+    end = walkFiles(root, null, (string rel) => ++files < 2, visited, 12);
+    assert(end == WalkEnd.budget && files == 2, format("%s %s", end, files));
+    // Without a budget hit, a visitor stop is just a stop.
+    end = walkFiles(root, null, (string rel) => false, visited);
+    assert(end == WalkEnd.stopped);
 }

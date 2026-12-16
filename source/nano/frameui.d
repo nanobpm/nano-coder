@@ -120,6 +120,20 @@ struct FrameUi
         return lines.dup;
     }
 
+    /// Gives fd 1 and 2 back to the tty and shows the cursor and turns off
+    /// bracketed paste there, without waiting on the frame thread: for a
+    /// forced exit while a turn is stuck, so the atexit handlers' resets
+    /// reach the terminal instead of the capture pipe.
+    void releaseForExit()
+    {
+        stdOut.flush();
+        stdErr.flush();
+        dup2Fd(tty, 1);
+        dup2Fd(tty, 2);
+        ttyOut = 1;
+        writeFd(tty, "\x1b[?25h\x1b[?2004l\r\n");
+    }
+
     /// Hands the real terminal to a child (a pager) until `resume`.
     void suspend()
     {
