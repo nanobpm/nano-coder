@@ -106,3 +106,31 @@ unittest
     const msg = collectExceptionMsg(get());
     assert(msg.indexOf("NANO_CODER_CA_BUNDLE") >= 0, msg);
 }
+
+/// A missing bundle fails the request at once with the variable's name; it is
+/// not mistaken for a network outage and waited out (postJson and performOnline).
+unittest
+{
+    import std.json : JSONValue;
+    import std.process : environment;
+    import std.string : indexOf;
+    import core.time : seconds;
+    import nano.retry : RetryPolicy;
+    foreach (v; caBundleVars) environment.remove(v);
+    scope (exit) foreach (v; caBundleVars) environment.remove(v);
+    environment["SSL_CERT_FILE"] = "/nonexistent/nano-ca.pem";
+    RetryPolicy p;
+    p.offlineBudget = 3600.seconds; // an outage wait would hang the test
+    string msg;
+    try postJson("http://127.0.0.1:9/x", null, JSONValue(1), "probe", p, [], 5);
+    catch (RequestException e) msg = e.msg;
+    assert(msg.indexOf("SSL_CERT_FILE") >= 0, msg);
+    msg = null;
+    Request req;
+    req.url = "http://127.0.0.1:9/x";
+    req.method = "GET";
+    string body_;
+    try performOnline(req, body_, "probe", p);
+    catch (RequestException e) msg = e.msg;
+    assert(msg.indexOf("SSL_CERT_FILE") >= 0, msg);
+}

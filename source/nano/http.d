@@ -198,7 +198,7 @@ unittest
 }
 
 /// The CA bundle the environment names, checked to be a readable file.
-/// Throws `CurlException` naming the variable when it is not: a silent
+/// Throws `RequestException` (never retried as an outage) naming the variable when it is not: a silent
 /// fallback to the default store would hide a misconfigured proxy.
 imported!"nano.option".Option!CaBundle envCaBundle()
 {
@@ -219,7 +219,7 @@ void checkCaBundle(CaBundle b)
     }
     catch (FileException e) ok = false; // reported below with the variable name
     if (!ok)
-        throw new CurlException(format("%s names CA bundle %s, which is missing or unreadable", b.var, b.path));
+        throw new RequestException(format("%s names CA bundle %s, which is missing or unreadable", b.var, b.path));
 }
 
 unittest
