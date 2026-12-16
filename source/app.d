@@ -4993,6 +4993,13 @@ int runMain(string[] args)
         // tool result.
         bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
         bashHeartbeatSink = (string line) => server.heartbeat(line);
+        {
+            // wait_for's polls are short bash runs that never reach the bash
+            // heartbeat, so its progress rows feed the heartbeat instead,
+            // throttled to the same interval.
+            import nano.tools.waitfor : waitProgressSink = progressSink, throttled;
+            waitProgressSink = throttled((string line) => server.heartbeat(line), bashHeartbeatInterval);
+        }
         stdErr.writefln("ACP harness ready (provider: %s, model: %s)", client.providerName, client.modelName);
         if (!server.serveStdio())
         {

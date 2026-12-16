@@ -12,7 +12,7 @@ module nano.tools.waitfor;
 
 @safe:
 
-import core.time : Duration, seconds, minutes, msecs;
+import core.time : Duration, MonoTime, seconds, minutes, msecs;
 import std.format : format;
 import std.json;
 import nano.clock : monoNow, sleepFor;
@@ -271,6 +271,22 @@ Runner bashRunner(const imported!"nano.sandbox".SandboxConfig sandbox)
 /// Where the progress row goes (set by the front-end; null: nowhere).
 void delegate(string) @safe progressSink;
 
+/// `sink`, called at most once per `every` (the first call passes): a
+/// supervisor heartbeat built from the per-second progress rows, so a long
+/// wait stays visible without flooding the stream.
+void delegate(string) @safe throttled(void delegate(string) @safe sink, Duration every)
+{
+    bool sent;
+    MonoTime last;
+    return (string line) {
+        auto t = monoNow;
+        if (sent && t - last < every) return;
+        sent = true;
+        last = t;
+        sink(line);
+    };
+}
+
 /// The richer handler the agent calls to get the log figures too.
 alias WaitHandler = WaitResult delegate(JSONValue args) @safe;
 
@@ -397,4 +413,16 @@ unittest // argument validation
     assert(m(`{"command":"x","exit":"0"}`).canFind("integer"));
     assert(m(`{"command":"x","until":"a","interval":"soon"}`).canFind("interval"));
     assert(m(`{"command":"x","until":"a","interval":"10s","timeout":"1h"}`) is null);
+}
+
+unittest // a throttled heartbeat fires through a long fake-clock wait
+{
+    auto clock = fakeClock();
+    size_t n;
+    Runner run = (string c, Duration t) { n++; return Check("", "", n >= 4 ? 0 : 1); };
+    string[] beats;
+    auto s = parseSpec(parseJSON(`{"command":"x","exit":0,"interval":"10m","timeout":"1h"}`));
+    auto r = waitFor(s, run, throttled((string l) { beats ~= l; }, 60.seconds));
+    assert(r.end == WaitEnd.met && r.checks == 4);
+    assert(beats.length >= 29 && beats.length <= 31, format("%s", beats.length)); // ~one per minute over 30m
 }
