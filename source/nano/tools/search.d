@@ -219,12 +219,19 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         ig.load(root, relDir);
         auto saved = ig.rules.length;
         scope (exit) ig.rules = ig.rules[0 .. saved];
-        string[] names;
+        // A directory sorts as `name/`, so this depth-first order equals the
+        // byte order of the full relative paths ("a.txt" before "a/b.txt").
+        string[] keys;
         foreach (DirEntry e; listDir(relDir.length ? buildPath(root, relDir) : root, SpanMode.shallow))
-            names ~= e.name.baseName;
-        names.sort();
-        foreach (name; names)
         {
+            // linkAttributes is lstat's result, cached by the listing: no throw.
+            import std.file : attrIsDir;
+            keys ~= e.name.baseName ~ (attrIsDir(e.linkAttributes) ? "/" : "");
+        }
+        keys.sort();
+        foreach (key; keys)
+        {
+            auto name = key.endsWith("/") ? key[0 .. $ - 1] : key;
             if (name == ".git") continue;
             if (seen >= maxEntries) { end = WalkEnd.budget; return false; }
             seen++;
@@ -980,4 +987,27 @@ unittest
     assert(end == WalkEnd.cancelled && visited < 40 + 2 * cancelPollEntries && files < total);
     auto c = glob(args, null, maxWalkEntries, visited);
     assert(visited == 0 && c.canFind("[cancelled after visiting 0 entries]"), c);
+}
+
+// The lazy walk visits files in full-path byte order, as the tools promise:
+// "a.txt" sorts before "a/b.txt" ('.' < '/'), and a limit keeps the first by path.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    auto root = buildPath(tempDir, "nano-d-search-order");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(buildPath(root, "a"));
+    write(buildPath(root, "a", "b.txt"), "hit\n");
+    write(buildPath(root, "a.txt"), "hit\n");
+    write(buildPath(root, "a-c.txt"), "hit\n");
+    string[] order;
+    size_t visited;
+    walkFiles(root, null, (string rel) { order ~= rel; return true; }, visited);
+    assert(order == ["a-c.txt", "a.txt", "a/b.txt"], format("%s", order));
+    auto p = JSONValue(root).toString;
+    auto g = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ p ~ `}`));
+    assert(g.indexOf("a.txt") < g.indexOf("a/b.txt"), g);
+    auto l = glob(parseJSON(`{"pattern":"*.txt","limit":2,"path":` ~ p ~ `}`));
+    assert(l.indexOf("a/b.txt") < 0 && l.indexOf("a.txt") >= 0, l);
 }
