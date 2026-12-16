@@ -154,6 +154,81 @@ unittest
         assert(o.option != CurlOption.timeout || o.value == 0);
 }
 
+/// The environment variables that name a CA bundle, in precedence order.
+/// libcurl reads none of them itself (only the curl CLI reads
+/// `CURL_CA_BUNDLE`), so a TLS-intercepting proxy such as `varlock proxy run`,
+/// which sets `SSL_CERT_FILE` and `CURL_CA_BUNDLE`, needs them applied by hand.
+immutable string[3] caBundleVars = ["NANO_CODER_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE"];
+
+/// A CA bundle named in the environment: the file and the variable naming it.
+struct CaBundle
+{
+    string var; /// the variable it came from, for error messages
+    string path; /// the bundle file (it replaces libcurl's default trust store)
+}
+
+/// The CA bundle `lookup` (an environment read) names, by `caBundleVars`
+/// precedence; an empty value counts as unset. `none` keeps libcurl's default.
+imported!"nano.option".Option!CaBundle caBundleFrom(scope string delegate(string) @safe lookup)
+{
+    import nano.option : some, none, Option;
+    foreach (v; caBundleVars)
+    {
+        const p = lookup(v);
+        if (p.length) return some(CaBundle(v, p));
+    }
+    return Option!CaBundle(none);
+}
+
+// Each variable sets CURLOPT_CAINFO in precedence order; none: left unset.
+unittest
+{
+    import nano.option : unwrap;
+    string[string] env;
+    auto get() => caBundleFrom((string k) => env.get(k, ""));
+    assert(get().isNone);
+    env["CURL_CA_BUNDLE"] = "/c";
+    assert(get().unwrap("set") == CaBundle("CURL_CA_BUNDLE", "/c"));
+    env["SSL_CERT_FILE"] = "/s";
+    assert(get().unwrap("set") == CaBundle("SSL_CERT_FILE", "/s"));
+    env["NANO_CODER_CA_BUNDLE"] = "/n";
+    assert(get().unwrap("set") == CaBundle("NANO_CODER_CA_BUNDLE", "/n"));
+    env["NANO_CODER_CA_BUNDLE"] = "";
+    assert(get().unwrap("set").var == "SSL_CERT_FILE");
+}
+
+/// The CA bundle the environment names, checked to be a readable file.
+/// Throws `CurlException` naming the variable when it is not: a silent
+/// fallback to the default store would hide a misconfigured proxy.
+imported!"nano.option".Option!CaBundle envCaBundle()
+{
+    import std.process : environment;
+    auto b = caBundleFrom((string k) => environment.get(k, ""));
+    foreach (x; b) checkCaBundle(x);
+    return b;
+}
+
+/// Throws unless `b.path` is a readable regular file.
+void checkCaBundle(CaBundle b)
+{
+    import std.file : isFile, read, FileException;
+    bool ok;
+    try
+    {
+        if (b.path.isFile) ok = read(b.path, 1).length > 0;
+    }
+    catch (FileException e) ok = false; // reported below with the variable name
+    if (!ok)
+        throw new CurlException(format("%s names CA bundle %s, which is missing or unreadable", b.var, b.path));
+}
+
+unittest
+{
+    import std.exception : collectExceptionMsg;
+    auto msg = collectExceptionMsg(checkCaBundle(CaBundle("SSL_CERT_FILE", "/nonexistent/ca.pem")));
+    assert(msg.indexOf("SSL_CERT_FILE") >= 0 && msg.indexOf("/nonexistent/ca.pem") >= 0, msg);
+}
+
 int perform(const ref Request req, out string body_, scope void delegate(const(char)[]) @safe onChunk = null)
 {
     ResponseMeta meta;
@@ -189,6 +264,9 @@ int perform(const ref Request req, out string body_, out ResponseMeta meta,
             http.handle.set(CurlOption.maxredirs, 0L); // backstop: never follow even if followlocation flips
         }
         if (req.noProxy) http.handle.set(CurlOption.noproxy, "*");
+        // A bundle from the environment replaces the trust store; peer and host
+        // verification stay on, so web_fetch's pinned checks are unchanged.
+        foreach (b; envCaBundle()) http.handle.set(CurlOption.cainfo, b.path);
         enum long httpAndHttps = 1 | 2; // CURLPROTO_HTTP | CURLPROTO_HTTPS
         if (req.httpOnly)
         {

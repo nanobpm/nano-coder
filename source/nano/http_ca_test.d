@@ -1,0 +1,108 @@
+/// Tests that a CA bundle named in the environment (issue #483) is what lets
+/// a request through to a TLS server whose certificate the default store
+/// does not trust.
+module nano.http_ca_test;
+
+@safe:
+import nano.http;
+
+version (unittest):
+
+/// Runs `argv`, true when it exits 0 (output discarded).
+private bool run(string[] argv)
+{
+    import std.process : execute;
+    try return execute(argv).status == 0;
+    catch (Exception e) return false; // a missing binary: the caller skips
+}
+
+/// A self-signed CA certificate for 127.0.0.1 at `dir/name.pem` (key `.key`).
+private bool makeCert(string dir, string name)
+{
+    import std.path : buildPath;
+    return run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-keyout", buildPath(dir, name ~ ".key"), "-out", buildPath(dir, name ~ ".pem")]);
+}
+
+/// A free local TCP port.
+private ushort freePort()
+{
+    import std.socket : TcpSocket, InternetAddress;
+    auto s = new TcpSocket;
+    scope (exit) s.close();
+    s.bind(new InternetAddress("127.0.0.1", 0));
+    import std.conv : to;
+    return s.localAddress.toPortString.to!ushort;
+}
+
+// The request reaches the local TLS server only when the bundle variable
+// names its CA: unset, or naming another CA, verification fails; a missing
+// file fails with the variable named.
+unittest
+{
+    import std.process : environment, spawnProcess, wait, Pid;
+    import nano.safeio : killProcess;
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse;
+    import std.path : buildPath;
+    import std.format : format;
+    import std.stdio : File;
+    import std.exception : collectExceptionMsg;
+    import std.string : indexOf;
+    import nano.clock : sleepFor;
+    import core.time : msecs, seconds;
+
+    const dir = buildPath(tempDir, format("nano-http-ca-%s", imported!"std.process".thisProcessID));
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    if (!makeCert(dir, "server") || !makeCert(dir, "other")) return; // no openssl: nothing to test against
+    const port = freePort();
+    auto devNull = File("/dev/null", "r+");
+    Pid pid = spawnProcess(["openssl", "s_server", "-quiet", "-www", "-accept", format("%s", port),
+        "-cert", buildPath(dir, "server.pem"), "-key", buildPath(dir, "server.key")],
+        devNull, devNull, devNull);
+    scope (exit) { killProcess(pid); wait(pid); }
+
+    foreach (v; caBundleVars) environment.remove(v);
+    scope (exit) foreach (v; caBundleVars) environment.remove(v);
+
+    Request req;
+    req.url = format("https://127.0.0.1:%s/", port);
+    req.method = "GET";
+    req.connectTimeout = 2.seconds;
+    req.totalTimeout = 2.seconds;
+    req.noProxy = true;
+    int get()
+    {
+        string body_;
+        return perform(req, body_);
+    }
+    bool fails()
+    {
+        try { get(); return false; }
+        catch (Exception e) return true; // TLS verification failed, as expected
+    }
+
+    // Wait for the server to listen: with its own CA trusted it answers.
+    environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "server.pem");
+    int status;
+    foreach (i; 0 .. 100)
+    {
+        try { status = get(); break; }
+        catch (Exception e) sleepFor(20.msecs); // not listening yet
+    }
+    assert(status == 200);
+    environment.remove("NANO_CODER_CA_BUNDLE");
+
+    assert(fails()); // default store: the self-signed CA is untrusted
+    environment["CURL_CA_BUNDLE"] = buildPath(dir, "other.pem");
+    assert(fails());
+    environment["SSL_CERT_FILE"] = buildPath(dir, "server.pem"); // outranks CURL_CA_BUNDLE
+    assert(get() == 200);
+    environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "other.pem"); // outranks both
+    assert(fails());
+    environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "missing.pem");
+    const msg = collectExceptionMsg(get());
+    assert(msg.indexOf("NANO_CODER_CA_BUNDLE") >= 0, msg);
+}

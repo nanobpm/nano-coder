@@ -39,6 +39,8 @@ Connection errors and HTTP 408/409/425/429/5xx/529 are retried with backoff (see
   only on localhost: see [Local servers on another machine](providers.md#local-servers-on-another-machine-macos).
 - A slow model that is silent for a long time hits the idle timeout; raise the
   provider's `timeout_secs`.
+- Behind a TLS-intercepting proxy, TLS verification fails unless a CA bundle is named in
+  the environment: see [Proxies and CA bundles](configuration.md#proxies-and-ca-bundles).
 - In the `workspace` or `read-only` sandbox, `network = false` blocks outbound connections
   from shell commands (not from nano-coder's own model calls).
 

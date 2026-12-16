@@ -247,3 +247,28 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `providers.<name>.models.<model>.base_url` | string |  | Endpoint for this model, overriding the provider's |
 
 <!-- END GENERATED -->
+
+## Proxies and CA bundles
+
+nano-coder's HTTP client (libcurl) uses `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`
+from the environment. libcurl does not read CA bundles from the environment, so
+nano-coder does: the first of these that is set (non-empty) names the CA bundle
+for every request, model calls and `web_fetch` alike:
+
+1. `NANO_CODER_CA_BUNDLE`
+2. `SSL_CERT_FILE`
+3. `CURL_CA_BUNDLE`
+
+This lets nano-coder run behind a TLS-intercepting proxy such as
+[varlock's credential proxy](https://varlock.dev/guides/proxy/)
+(`varlock proxy run -- nano-coder`), which sets `SSL_CERT_FILE` and
+`CURL_CA_BUNDLE` to its CA.
+
+The bundle **replaces** the default trust store, it is not added to it. It must
+also contain the public roots for any host reached without the proxy (for
+example `web_fetch`, which always connects directly to the addresses it
+checked): use a combined bundle, or append the proxy CA to a copy of the system
+bundle. Certificate and host-name verification stay on.
+
+If the named file is missing or unreadable, every request fails with an error
+naming the variable; nano-coder does not fall back to the default store.
