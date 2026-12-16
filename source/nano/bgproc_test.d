@@ -1,0 +1,161 @@
+/// Real-process tests of the `process` tool (nano.bgproc, issue #490):
+/// start/list/tail/stop, the session's end, kept processes and the keep
+/// switch of headless sessions. Listed in scripts/slow-tests.
+module nano.bgproc_test;
+
+@safe:
+
+import core.time : msecs, seconds;
+import std.algorithm : canFind;
+import std.conv : to;
+import std.format : format;
+import std.json : parseJSON, JSONValue;
+
+import nano.bgproc;
+import nano.clock : sleepFor;
+
+private ProcessTable table(string dir)
+{
+    ProcessTable t;
+    t.logDir = dir;
+    t.grace = 300.msecs;
+    t.peek = 60.msecs;
+    return t;
+}
+
+private string tmpDir(string tag)
+{
+    import std.file : tempDir, mkdirRecurse;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    auto d = buildPath(tempDir, format("nano-bgproc-%s-%s", tag, thisProcessID));
+    mkdirRecurse(d);
+    return d;
+}
+
+private void rmDir(string d)
+{
+    import std.file : rmdirRecurse, exists;
+    if (exists(d)) rmdirRecurse(d);
+}
+
+unittest // start, list, tail and stop an echo loop
+{
+    auto dir = tmpDir("life");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto out_ = t.execute(parseJSON(`{"action":"start","command":"echo hello; while :; do echo tick; sleep 0.05; done","name":"ticker"}`), dir);
+    assert(out_.canFind("Started process 1 (ticker)") && out_.canFind("hello"), out_);
+    assert(t.lastFields["action"].str == "start" && t.lastFields["id"].integer == 1);
+    auto pid = t.items[0].pid;
+    assert(ProcessTable.sameProcess(t.items[0]));
+    auto l = t.execute(parseJSON(`{"action":"list"}`), dir);
+    assert(l.canFind("1 ticker") && l.canFind("running") && l.canFind(pid.to!string), l);
+    sleepFor(120.msecs);
+    auto tl = t.execute(parseJSON(`{"action":"tail","id":1,"bytes":10}`), dir);
+    assert(tl.canFind("tick") && tl.canFind("last 10 bytes"), tl);
+    auto s = t.execute(parseJSON(`{"action":"stop","id":1}`), dir);
+    assert(s.canFind("Stopped process 1") && s.canFind("signal 15"), s);
+    assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "agent");
+    assert(!ProcessTable.sameProcess(t.items[0]));
+    assert(t.execute(parseJSON(`{"action":"stop","id":1}`), dir).canFind("already stopped"));
+}
+
+unittest // a process that ignores SIGTERM is killed after the grace period
+{
+    auto dir = tmpDir("kill");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.execute(parseJSON(`{"action":"start","command":"trap '' TERM; echo up; while :; do sleep 0.05; done"}`), dir);
+    auto s = t.stop(1, "TERM", "agent");
+    assert(s.canFind("SIGKILL") && s.canFind("signal 9"), s);
+}
+
+unittest // the session's end stops everything; keep is ignored when not allowed
+{
+    auto dir = tmpDir("end");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto o = t.start("sleep 30", "a", dir, true);
+    assert(o.canFind("keep is ignored"), o);
+    t.start("sleep 30", "b", dir, false);
+    auto c = t.endSession();
+    assert(c.stopped == 2 && c.kept == 0);
+    foreach (ref p; t.items) assert(p.state == ProcState.stopped && p.stoppedBy == "session_end");
+}
+
+unittest // a kept process survives the session's end, is reported, and a resume adopts it
+{
+    auto dir = tmpDir("keep");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.allowKeep = true;
+    t.start("sleep 30", "server", dir, true);
+    auto c = t.endSession();
+    assert(c.stopped == 0 && c.kept == 1 && c.keptNotes[0].canFind("server"), c.keptNotes.to!string);
+    assert(ProcessTable.sameProcess(t.items[0]));
+    // Still this nano-coder's child: the agent or user can stop it later.
+    assert(t.stop(1, "KILL", "user").canFind("Stopped process 1"));
+}
+
+unittest // a resume adopts a live process that is no longer its child and can stop it
+{
+    import std.process : execute;
+    import std.string : strip;
+    import nano.safeio : processStartTime;
+    // A session leader whose parent exited: reparented, as a kept process is
+    // once its nano-coder has gone.
+    auto r = execute(["perl", "-e", `use POSIX; if (fork) { exit 0 } POSIX::setsid(); $| = 1; print "$$\n"; `
+        ~ `close STDOUT; close STDERR; exec "sleep", "30"`]);
+    assert(r.status == 0, r.output);
+    auto pid = r.output.strip.to!int;
+    long st;
+    foreach (_; 0 .. 50)
+    {
+        st = processStartTime(pid);
+        if (st) break;
+        sleepFor(5.msecs);
+    }
+    auto saved = parseJSON(format(`{"last_id":1,"items":[{"id":1,"pid":%s,"start_time":%s,"state":"running",`
+        ~ `"name":"server","command":"sleep 30","keep":true}]}`, pid, st));
+    auto dir = tmpDir("adopt");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto alive = t.adopt(saved);
+    assert(alive.length == 1 && t.items[0].adopted && alive[0].canFind("server"), alive.to!string);
+    auto s = t.stop(1, "TERM", "user");
+    assert(s.canFind("Stopped process 1"), s);
+    assert(t.items[0].state == ProcState.stopped);
+}
+
+unittest // an exit is noticed and reported with its code
+{
+    auto dir = tmpDir("exit");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto o = t.start("echo bye; exit 3", null, dir, false);
+    foreach (_; 0 .. 50)
+    {
+        t.refresh();
+        if (t.items[0].state != ProcState.running) break;
+        sleepFor(10.msecs);
+    }
+    assert(t.items[0].state == ProcState.exited && t.items[0].exitCode == 3, o);
+    assert(t.list().canFind("exit code 3"));
+}
+
+unittest // a chatty process's log stays under its cap
+{
+    import std.file : getSize;
+    auto dir = tmpDir("cap");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.logCap = 4096;
+    t.start("head -c 20000 /dev/zero | tr '\\0' x; sleep 30", null, dir, false);
+    sleepFor(100.msecs);
+    t.refresh();
+    auto p = t.items[0].logPath;
+    assert(getSize(p) <= 4096 && getSize(p ~ ".1") == 2048);
+    assert(readTail(p, 100).length == 100);
+    t.endSession();
+}

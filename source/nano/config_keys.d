@@ -49,6 +49,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("reminders.loop_warning", "boolean", "true", "Warn about the same tool call repeated with the same result"),
     ConfigKey("reminders.loop_hard_stop", "boolean", "true", "End the turn when the repeated call goes on after the warnings"),
     ConfigKey("reminders.verify_before_complete", "boolean", "true", "Bounce report_outcome(completed) once after unchecked edits"),
+    ConfigKey("reminders.background_hint", "boolean", "true", "Point a bash command that backgrounds a process (`&`, `nohup`) at the process tool"),
     ConfigKey("verify_before_complete", "boolean", "true", "Remind the agent to verify edits before it finishes"),
     ConfigKey("check_updates", "boolean", "true", "Check for a newer release at startup"),
     ConfigKey("show_release_notes", "boolean", "true", "After an update, show what changed"),

@@ -1755,7 +1755,18 @@ class Agent
             if (isError && call.name == outcomeToolName && imported!"std.algorithm".startsWith(result, verifyReminder))
                 tagReminder(tags, ReminderKind.verifyBeforeComplete);
             if (remindersEnabled) result ~= remind(call, !isError, result, loopStop, tags);
+            // A bash command that backgrounds a process nothing owns: point
+            // it at the process tool (issue #490).
+            if (dispatched && call.name == "bash" && reminderOn(ReminderKind.backgroundHint)
+                && tools.has(imported!"nano.bgproc".toolName))
+                if (auto cmd = "command" in effectiveArgs)
+                    if (cmd.type == JSONType.string && imported!"nano.bgproc".backgrounds(cmd.str))
+                    {
+                        result ~= "\n\n" ~ wrap(imported!"nano.bgproc".backgroundHint);
+                        tagReminder(tags, ReminderKind.backgroundHint);
+                    }
         }
+
         ev.toolEnd(call, toolResultDisplay(result, attachments), isError);
         auto msg = Message.toolResult(call.id, call.name, result, isError);
         msg.reminders = tags;
@@ -1771,6 +1782,13 @@ class Agent
         msg.declaredSecretMasked = declaredHits;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
+        // `{"process": {action, id}}` on the result, for `stats tools` (issue #490).
+        if (c.ran && call.name == imported!"nano.bgproc".toolName && processes.lastFields.type == JSONType.object)
+        {
+            JSONValue ex = ["process": processes.lastFields];
+            msg.extra = ex;
+            processes.lastFields = JSONValue.init;
+        }
         // Commit this call's recall changes only once the result
         // carrying their notes is durable: a failed append rolls them
         // back, so a resume never treats unseen notes as seen.
@@ -4583,6 +4601,8 @@ class Agent
         // before the conversation and log are replaced, for every loader
         // (`/resume`, ACP `session/load`).
         leaveSessionSubagents();
+        // So do its background processes (issue #490).
+        endSessionProcesses();
         // Values learned in the session being left don't spend the loaded
         // one's budget (issue #467); seeded values stay.
         secretMask.forgetLearned();
@@ -4676,6 +4696,7 @@ class Agent
         try t = Timers.fromJSON(r.timers);
         catch (Exception e) dropped ~= "the saved timers: " ~ e.msg; // malformed timers are dropped, the session resumes
         setTimers(t);
+        adoptProcesses(r.processes);
         restoreRecall(r.recall);
         reminders = Reminders.init;
         calibLen = calibTokens = 0;
@@ -4765,6 +4786,8 @@ class Agent
     {
         // Sub-agents belong to the session being left (issue #266).
         leaveSessionSubagents();
+        // So do its background processes (issue #490).
+        endSessionProcesses();
         // A new session gets its own learned-value budget (issue #467).
         secretMask.forgetLearned();
         // Setting requests queued for the session being left must not apply
@@ -5240,6 +5263,142 @@ class Agent
 
     /// Timers the agent set for itself (`timer_*` tools).
     Timers timers;
+    /// The session's background processes (the `process` tool, issue #490).
+    imported!"nano.bgproc".ProcessTable processes;
+    /// Lines for the user about background processes: kept at a session's
+    /// end, or still alive from a resumed session's previous run. The front
+    /// end prints and clears them (`takeProcessNotes`).
+    private string[] processNotes;
+
+    /// Offer the `process` tool: commands run under `sandbox`; `allowKeep`
+    /// (interactive sessions only) lets one outlive the session.
+    void enableProcessTool(imported!"nano.sandbox".SandboxConfig sandbox, bool allowKeep)
+    {
+        import nano.bgproc : definition;
+        processes.sandbox = sandbox;
+        processes.allowKeep = allowKeep;
+        tools.register(definition(allowKeep), (JSONValue a) => processCall(a));
+    }
+
+    /// Run one `process` call and record the registry in the session log.
+    private string processCall(JSONValue a)
+    {
+        import std.file : getcwd;
+        processes.logDir = processLogDir();
+        processes.lastFields = JSONValue.init;
+        scope (exit) processesChanged();
+        return processes.execute(a, getcwd());
+    }
+
+    /// The session's process log directory: beside the session log, or a
+    /// temp directory for an unlogged session.
+    private string processLogDir()
+    {
+        import std.path : buildPath, stripExtension, dirName, baseName;
+        import std.file : tempDir;
+        import std.process : thisProcessID;
+        string dir = buildPath(tempDir, format("nano-coder-processes-%s", thisProcessID));
+        log.ifSome((SessionLog l) { dir = buildPath(dirName(l.path), "processes", baseName(l.path).stripExtension); });
+        return dir;
+    }
+
+    private void processesChanged()
+    {
+        auto j = processes.toJSON;
+        log.ifSome((SessionLog l) {
+            // Best effort: the registry still stops its processes at the
+            // session's end if this record is lost.
+            // A log write failure must not fail the call that started a process.
+            imported!"std.exception".collectException(l.processes(j));
+        });
+    }
+
+    /// The session is ending (exit, `/restart`, `/resume`, ACP shutdown):
+    /// stop its processes, except kept ones where keep is honoured, and log
+    /// `process_cleanup`. Kept processes are reported in `takeProcessNotes`.
+    void endSessionProcesses()
+    {
+        if (!processes.items.length) return;
+        auto done = processes.endSession();
+        log.ifSome((SessionLog l) {
+            // The processes are stopped either way; only the record is lost.
+            import std.exception : collectException;
+            if (collectException(l.processCleanup(done.stopped, done.kept)) is null)
+                collectException(l.processes(processes.toJSON));
+        });
+        if (done.kept > 0)
+        {
+            processNotes ~= format("Kept %s background process%s running:", done.kept, done.kept == 1 ? "" : "es");
+            foreach (n; done.keptNotes) processNotes ~= "  " ~ n;
+        }
+        if (done.stopped > 0)
+            processNotes ~= format("Stopped %s background process%s.", done.stopped, done.stopped == 1 ? "" : "es");
+        auto keepCfg = processes;
+        processes = typeof(processes).init;
+        processes.sandbox = keepCfg.sandbox;
+        processes.allowKeep = keepCfg.allowKeep;
+        processes.grace = keepCfg.grace;
+    }
+
+    /// Adopt a resumed session's saved registry: report the processes still
+    /// alive from its previous run (matched on pid and start time) to the
+    /// user and, once, to the model, which may stop them.
+    private void adoptProcesses(JSONValue saved)
+    {
+        if (saved.type != JSONType.object) return;
+        auto alive = processes.adopt(saved);
+        processesChanged();
+        if (!alive.length) return;
+        processNotes ~= format("%s background process%s from this session's previous run %s still running "
+            ~ "(/processes lists them; /processes stop ID stops one):", alive.length, alive.length == 1 ? "" : "es",
+            alive.length == 1 ? "is" : "are");
+        foreach (l; alive) processNotes ~= "  " ~ l;
+        if (!tools.has(imported!"nano.bgproc".toolName)) return;
+        import std.array : join;
+        auto note = Message.user(wrapReminder("Background processes from this session's previous run are still running "
+            ~ "(the process tool manages them; stop the ones no longer needed):\n" ~ alive.join("\n")));
+        note.hookContext = true;
+        import nano.session : nowStamp;
+        note.timestamp = nowStamp();
+        log.ifSome((SessionLog l) { note.logLine = l.append(note); });
+        messages ~= note;
+    }
+
+    /// `/processes [stop ID|all]`: list the session's background processes,
+    /// or stop one or all of them (the user's own stop, logged like the agent's).
+    string processesCommand(string arg)
+    {
+        import std.string : strip, split;
+        import std.conv : to, ConvException;
+        import nano.tools : ToolError;
+        auto words = arg.strip.split;
+        processes.refresh();
+        if (!words.length) return processes.list().strip;
+        if (words[0] != "stop" || words.length != 2) return "Usage: /processes [stop ID|all]";
+        scope (exit) processesChanged();
+        if (words[1] == "all")
+        {
+            string[] out_;
+            foreach (ref p; processes.items)
+                if (p.state == imported!"nano.bgproc".ProcState.running) out_ ~= processes.stop(p.id, "TERM", "user");
+            import std.array : join;
+            return out_.length ? out_.join("\n") : "No background process is running.";
+        }
+        uint id;
+        try id = words[1].to!uint;
+        catch (ConvException) return "Usage: /processes [stop ID|all]"; // not a number: show the usage
+        if (processes.find(id) is null) return format("No process %s (/processes lists them).", id);
+        try return processes.stop(id, "TERM", "user");
+        catch (ToolError e) return e.msg;
+    }
+
+    /// The pending process notes for the user, cleared.
+    string[] takeProcessNotes()
+    {
+        auto n = processNotes;
+        processNotes = null;
+        return n;
+    }
     /// Offer the timer tools (off for ACP, which has no idle loop to fire them).
     bool timerTools = true;
     /// The nano-coder version, reported by `session_settings get`.

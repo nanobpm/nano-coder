@@ -4200,7 +4200,8 @@ JSONValue referenceJson()
     registerBuiltinTools(reg, cfg, new ReadState, (string root) @safe => Denied.init);
     auto defs = reg.definitions ~ [searchDefinition(), fetchDefinition(WebConfig.init), skillsDefinition(),
         questionDefinition()] ~ memoryDefinitions(true)
-        ~ Agent.agentToolDefinitions(true, true, true, true, true, true, true, true, true);
+        ~ Agent.agentToolDefinitions(true, true, true, true, true, true, true, true, true)
+        ~ [imported!"nano.bgproc".definition(true)];
     foreach (d; defs)
         toolList ~= JSONValue(["name": JSONValue(d.name), "description": JSONValue(d.description),
             "parameters": d.parameters, "readOnly": JSONValue(planAllows(d.name))]);
@@ -4666,6 +4667,15 @@ int runMain(string[] args)
     // stay. Installed before the `--acp` and `-p` returns: a child thread
     // left waiting on its parent would otherwise hang process exit.
     scope (exit) agent.stopSubagents();
+    // The session's background processes (issue #490): `keep` only in an
+    // interactive session; headless and ACP runs stop everything at the end.
+    agent.enableProcessTool(cfg.sandbox, !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1));
+    scope (exit)
+    {
+        agent.endSessionProcesses();
+        // ACP's stdout is the protocol: its notes go to stderr.
+        foreach (n; agent.takeProcessNotes) (o.acp ? stdErr : stdOut).writeln(n);
+    }
     agent.memory = memory;
     agent.memoryRecallMode = parseRecallMode(cfg.memoryRecall);
     // Resolve the repo entity once: a `cwd` never changes during a session,
@@ -4983,6 +4993,7 @@ int runMain(string[] args)
         if (!agent.timers.empty)
             notes ~= format("%s timer%s still set (/timers lists them)", agent.timers.items.length,
                 agent.timers.items.length == 1 ? "" : "s");
+        notes ~= agent.takeProcessNotes;
         notes ~= format("resumed %s (%s messages)", restored.id, agent.messages.length - 1);
         resumedInputs = some(restored.recentInputs);
         if (restored.pendingInput.length)
@@ -6331,6 +6342,7 @@ int runMain(string[] args)
                     nano.progstatus.update((ref ProgSession s) { s = ProgSession.init; });
                     if (gFrame) gFrame.clear();
                     refreshStatus();
+                    foreach (n; agent.takeProcessNotes) writeln(n);
                     log.match!(l => writefln("Session: %s (resume with nano-coder --resume %s)", l.id, l.id),
                         () => writefln("Session: %s", newSessionId()));
                     continue;
@@ -6518,6 +6530,9 @@ int runMain(string[] args)
                     if (!has) writeln("Tweet mode limits what you type at the interactive prompt; there is none here");
                     continue;
                 }
+                case "/processes":
+                    writeln(agent.processesCommand(arg));
+                    continue;
                 case "/name":
                 {
                     // A backstop: a failed rename is reported, never ends the session.

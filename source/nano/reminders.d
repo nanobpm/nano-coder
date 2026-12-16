@@ -51,6 +51,7 @@ enum ReminderKind
     loopWarning, /// the repeated-call warning
     loopHardStop, /// the repeated-call hard stop
     verifyBeforeComplete, /// report_outcome(completed) bounced after unchecked edits
+    backgroundHint, /// a bash command backgrounded something: use the process tool (issue #490)
 }
 
 /// The config and log name of a kind, e.g. `plan_nudge`.
@@ -66,6 +67,7 @@ string kindName(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopWarning: return "loop_warning";
         case ReminderKind.loopHardStop: return "loop_hard_stop";
         case ReminderKind.verifyBeforeComplete: return "verify_before_complete";
+        case ReminderKind.backgroundHint: return "background_hint";
     }
 }
 

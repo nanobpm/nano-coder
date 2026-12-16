@@ -1433,6 +1433,24 @@ class SessionLog
         write_(record("timers", d));
     }
 
+    /// The background processes after a change (issue #490); the latest
+    /// record wins.
+    void processes(JSONValue processes)
+    {
+        JSONValue d = ["recorded_at": nowStamp()];
+        d["processes"] = processes;
+        write_(record("processes", d));
+    }
+
+    /// What the session's end did to its background processes (issue #490),
+    /// for `nano-coder stats tools`.
+    void processCleanup(size_t stopped, size_t kept)
+    {
+        JSONValue d = ["recorded_at": nowStamp()];
+        d["process_cleanup"] = JSONValue(["stopped": JSONValue(long(stopped)), "kept": JSONValue(long(kept))]);
+        write_(record("process_cleanup", d));
+    }
+
     /// The memory-recall state after a change (`{seen, fired}`); the latest
     /// record wins. A compaction appends an empty one.
     void recall(JSONValue recall)
@@ -1809,6 +1827,8 @@ struct Restored
     JSONValue plan;
     /// The latest timers record (`{last_id, items}`), or null.
     JSONValue timers;
+    /// The latest background-process registry (`{last_id, items}`), or null.
+    JSONValue processes;
     /// The session's handle (issue #300) as of the latest `name` record.
     string name;
     /// The memory-recall state (`{seen, fired}`) as of the latest recall
@@ -2722,6 +2742,11 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
         case "timers":
             r.timers = data["timers"];
             break;
+        case "processes":
+            if (auto p = "processes" in data) r.processes = *p;
+            break;
+        case "process_cleanup":
+            break;
         case "name":
             if (auto n = "name" in data) r.name = n.type == JSONType.string ? n.str : null;
             break;
@@ -3163,9 +3188,9 @@ private struct ForkCopier
             return;
         }
         auto t = skimType(asChars(head));
-        if (t == "timers" || t == "name")
+        if (t == "timers" || t == "name" || t == "processes")
         {
-            emit((t == "timers" ? forkNoTimers ~ "\n" : forkNoName ~ "\n").representation);
+            emit((t == "timers" ? forkNoTimers ~ "\n" : t == "name" ? forkNoName ~ "\n" : forkNoProcesses ~ "\n").representation);
             mode = Mode.drop;
             return;
         }
@@ -5506,7 +5531,8 @@ enum string forkNoteMarker = "This session is a fork: forked from";
 /// dropping them keeps every copied record on its original line, so `#N`
 /// message IDs mean the same in the fork.
 private enum string forkNoTimers = `{"type":"timers","data":{"timers":null}}`,
-    forkNoName = `{"type":"name","data":{"name":null}}`;
+    forkNoName = `{"type":"name","data":{"name":null}}`,
+    forkNoProcesses = `{"type":"processes","data":{"processes":null}}`;
 
 /// The fork's version of one copied line: the header renamed to `newId` with
 /// `forked_from` and a fresh `created_at`, timers and name records
@@ -5530,6 +5556,7 @@ string forkLine(const(char)[] line, size_t index, string newId, const ForkOrigin
     auto t = skimType(line);
     if (t == "timers") return forkNoTimers ~ "\n";
     if (t == "name") return forkNoName ~ "\n";
+    if (t == "processes") return forkNoProcesses ~ "\n";
     return line.idup ~ "\n";
 }
 

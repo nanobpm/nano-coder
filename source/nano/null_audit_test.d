@@ -10,6 +10,7 @@ import nano.nullaudit;
 static import nano.acp;
 static import nano.agent;
 static import nano.clock;
+static import nano.bgproc;
 static import nano.procreap;
 static import nano.agent_status;
 static import nano.system_prompt;
@@ -211,6 +212,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.temperature,
     nano.thinking,
     nano.timers,
+    nano.bgproc,
     nano.toml,
     nano.turn,
     nano.toml_edit,

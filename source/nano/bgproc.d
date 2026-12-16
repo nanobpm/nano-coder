@@ -1,0 +1,870 @@
+/// Session-owned background processes: the `process` tool (issue #490).
+///
+/// Agents start servers and watchers. A `bash` call kills everything it
+/// started when it returns, and a `nohup … &` that escapes it belongs to
+/// nobody, so it outlives the session. The `process` tool starts a command
+/// in a session of its own (the same permission check and sandbox as
+/// `bash`), sends its output to a byte-capped log file, and records it in a
+/// registry the session owns: the registry is saved in the session log, the
+/// session stops every process it owns when it ends (unless one was started
+/// with `keep` in an interactive session), and a resumed session reports the
+/// ones still alive, matched on pid *and* start time so a reused pid is
+/// never signalled.
+module nano.bgproc;
+
+@safe:
+
+import core.time : Duration, msecs, seconds;
+import std.conv : to;
+import std.format : format;
+import std.json;
+import std.process : Pid, ProcessException, Config, spawnProcess, tryWait;
+import std.stdio : File;
+
+import nano.clock : monoNow, sleepFor, stdTimeNow;
+import nano.arith : saturatingSub;
+import std.exception : ErrnoException;
+import std.file : FileException;
+import nano.llm : ToolDefinition;
+import nano.sandbox : SandboxConfig, sandboxCacheEnv;
+import nano.tools : ToolError, requireString, optInt, lossyUtf8;
+
+/// The tool's name.
+enum toolName = "process";
+
+/// A process log's byte cap: past it the log keeps its last half in
+/// `<log>.1` and starts again, so one log never takes more than 1.5× this.
+enum size_t defaultLogCap = 1 << 20;
+
+/// The most a `tail` returns, and its default.
+enum size_t maxTailBytes = 64 * 1024, defaultTailBytes = 4096;
+
+/// The first output a `start` returns: what the command printed in its
+/// first moments (a bind error, a "listening on" line).
+enum size_t startPeekBytes = 2048;
+
+/// How long `start` waits for that first output.
+enum Duration startPeekWait = 300.msecs;
+
+/// The registry's bound: at most this many entries, running or finished.
+/// The oldest finished entries make room; a start beyond it with every
+/// entry running is refused.
+enum size_t maxEntries = 32;
+
+/// How long `stop` waits after the first signal before SIGKILL.
+enum Duration defaultGrace = 5.seconds;
+
+/// One process's state.
+enum ProcState
+{
+    running, /// alive (as far as the last check saw)
+    exited, /// ended on its own
+    stopped, /// stopped by the agent, the user or the session's end
+}
+
+/// The log name of a state.
+string stateName(ProcState s) pure nothrow @nogc
+{
+    final switch (s)
+    {
+        case ProcState.running: return "running";
+        case ProcState.exited: return "exited";
+        case ProcState.stopped: return "stopped";
+    }
+}
+
+/// The state a log name names; `running` for an unknown one.
+ProcState parseState(string s) pure nothrow
+{
+    switch (s)
+    {
+        case "exited": return ProcState.exited;
+        case "stopped": return ProcState.stopped;
+        default: return ProcState.running;
+    }
+}
+
+/// One registry entry. `pid` leads its own session and process group
+/// (`setsid`), so `pid` is also the group the stop signals go to.
+struct BgProcess
+{
+    uint id;
+    string name;
+    string command;
+    string cwd;
+    /// The output log (stdout and stderr); `<logPath>.1` holds the rotated half.
+    string logPath;
+    int pid;
+    /// `nano.safeio.processStartTime(pid)` when it started: with the pid it
+    /// tells this process from an unrelated one that reused the pid.
+    long startTime;
+    /// When it started, unix seconds.
+    long startedAt;
+    bool keep;
+    ProcState state;
+    /// The exit status once known (-N: killed by signal N); unknown is -1000.
+    int exitCode = unknownExit;
+    /// Who stopped it: `agent`, `user` or `session_end`.
+    string stoppedBy;
+    /// Found alive on resume: not a child of this nano-coder, so it can't be
+    /// reaped, only signalled after its start time is checked again.
+    bool adopted;
+}
+
+/// `BgProcess.exitCode` before the exit is known.
+enum int unknownExit = -1000;
+
+/// What `endSession` did.
+struct Cleanup
+{
+    size_t stopped;
+    size_t kept;
+    /// One line per kept process: id, name, pid and listening ports.
+    string[] keptNotes;
+}
+
+/// The tool definition.
+ToolDefinition definition(bool allowKeep) pure
+{
+    return ToolDefinition(toolName,
+        "Run and manage background processes the session owns (servers, watchers). "
+        ~ "Use this instead of `nohup`/`&` in bash: every process started here is stopped when the session ends"
+        ~ (allowKeep ? " unless started with keep: true" : "")
+        ~ ". Actions: start {command, name?, cwd?" ~ (allowKeep ? ", keep?" : "") ~ "} returns an id, the pid and the first output; "
+        ~ "list; tail {id, bytes?} returns the last bytes of its output log; stop {id, signal?} sends SIGTERM "
+        ~ "(or the signal given) to its process group, then SIGKILL after a grace period.",
+        parseJSON(`{
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["start", "list", "tail", "stop"] },
+                "command": { "type": "string", "description": "start: the shell command (run with bash -c)" },
+                "name": { "type": "string", "description": "start: a short label" },
+                "cwd": { "type": "string", "description": "start: the working directory (default: the session's)" },`
+            ~ (allowKeep ? `
+                "keep": { "type": "boolean", "description": "start: leave it running when the session ends (interactive sessions only)" },` : "")
+            ~ `
+                "id": { "type": "integer", "description": "tail/stop: the process id from start or list" },
+                "bytes": { "type": "integer", "description": "tail: how many bytes (default 4096, max 65536)" },
+                "signal": { "type": "string", "enum": ["TERM", "INT", "HUP", "KILL"], "description": "stop: the first signal (default TERM)" }
+            },
+            "required": ["action"]
+        }`));
+}
+
+/// Whether a bash command backgrounds something the session won't own: a
+/// lone trailing `&` or a `nohup`. Text inside quotes is ignored; `&&` and
+/// redirections (`2>&1`, `&>`) are not backgrounding.
+bool backgrounds(string command) pure nothrow
+{
+    import std.string : strip;
+    import std.ascii : isAlphaNum;
+    char quote = 0;
+    bool trailingAmp;
+    bool lastWasAmp;
+    size_t i;
+    while (i < command.length)
+    {
+        immutable c = command[i];
+        if (quote)
+        {
+            if (c == '\\' && quote == '"' && i + 1 < command.length) { i += 2; continue; }
+            if (c == quote) quote = 0;
+            i++;
+            continue;
+        }
+        if (c == '\\') { i += 2; trailingAmp = false; continue; }
+        if (c == '\'' || c == '"') { quote = c; trailingAmp = false; i++; continue; }
+        if (c == '#' && (i == 0 || command[i - 1] == ' ' || command[i - 1] == '\t' || command[i - 1] == '\n'))
+        {
+            while (i < command.length && command[i] != '\n') i++;
+            continue;
+        }
+        if (c == 'n' && i + 5 <= command.length && command[i .. i + 5] == "nohup"
+            && (i == 0 || (!isAlphaNum(command[i - 1]) && command[i - 1] != '_' && command[i - 1] != '-'))
+            && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
+            return true;
+        if (c == '&')
+        {
+            bool dbl = i + 1 < command.length && command[i + 1] == '&';
+            bool redirect = (i > 0 && (command[i - 1] == '>' || command[i - 1] == '<'))
+                || (i + 1 < command.length && command[i + 1] == '>');
+            if (dbl) { i += 2; trailingAmp = false; continue; }
+            if (!redirect) { trailingAmp = true; lastWasAmp = true; i++; continue; }
+        }
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ';')
+            trailingAmp = false;
+        i++;
+    }
+    return trailingAmp;
+}
+
+unittest
+{
+    assert(backgrounds("python -m http.server 8000 &"));
+    assert(backgrounds("python -m http.server 8000 &  "));
+    assert(backgrounds("nohup ./server > log 2>&1"));
+    assert(backgrounds("cd x && nohup make serve"));
+    assert(backgrounds("./server &\n"));
+    assert(!backgrounds("make && make test"));
+    assert(!backgrounds("cmd 2>&1"));
+    assert(!backgrounds("cmd &> out"));
+    assert(!backgrounds("echo 'a &'"));
+    assert(!backgrounds(`echo "nohup x &"`));
+    assert(!backgrounds("grep nohupx file"));
+    assert(!backgrounds("ls # run it with &"));
+    assert(!backgrounds("sleep 1 & wait"));
+}
+
+/// The one-line hint added to a bash result that backgrounds something.
+enum backgroundHint = "This command backgrounds a process (`&` or `nohup`) that nothing owns: "
+    ~ "use the process tool so it is stopped when the session ends.";
+
+extern (C) private int setsid() nothrow @nogc;
+
+/// The session's background processes.
+struct ProcessTable
+{
+    BgProcess[] items;
+    uint lastId;
+    /// Where logs go (the session's data dir); created on the first start.
+    string logDir;
+    size_t logCap = defaultLogCap;
+    Duration grace = defaultGrace;
+    /// How long `start` waits for first output (`startPeekWait`).
+    Duration peek = startPeekWait;
+    SandboxConfig sandbox;
+    /// Whether `keep` is honoured: interactive sessions only. Headless and
+    /// ACP workers stop everything when the job ends.
+    bool allowKeep;
+    /// The fields the last call logs with its result (`{action, id}`).
+    JSONValue lastFields;
+    /// The child handles of the processes this nano-coder started.
+    private Pid[uint] children;
+
+    /// Whether any entry is (as far as known) running.
+    bool anyRunning() const pure nothrow
+    {
+        foreach (ref p; items) if (p.state == ProcState.running) return true;
+        return false;
+    }
+
+    /// Run one tool call. Throws `ToolError` for a bad call.
+    string execute(JSONValue args, string sessionCwd)
+    {
+        if (args.type != JSONType.object) throw new ToolError("process arguments must be a JSON object");
+        auto action = requireString(args, "action", toolName);
+        lastFields = JSONValue(["action": action]);
+        refresh();
+        switch (action)
+        {
+            case "start":
+            {
+                auto command = requireString(args, "command", toolName);
+                string name, cwd = sessionCwd;
+                if (auto n = "name" in args) if (n.type == JSONType.string) name = n.str;
+                if (auto c = "cwd" in args) if (c.type == JSONType.string && c.str.length) cwd = c.str;
+                bool keep;
+                if (auto k = "keep" in args) keep = k.type == JSONType.true_;
+                return start(command, name, cwd, keep);
+            }
+            case "list": return list();
+            case "tail":
+            {
+                auto id = idArg(args);
+                auto bytes = optInt(args, "bytes", defaultTailBytes);
+                if (bytes <= 0 || bytes > maxTailBytes)
+                    throw new ToolError(format(`process argument "bytes" must be between 1 and %s`, maxTailBytes));
+                return tail(id, bytes.to!size_t);
+            }
+            case "stop":
+            {
+                auto id = idArg(args);
+                string sig = "TERM";
+                if (auto s = "signal" in args) if (s.type == JSONType.string) sig = s.str;
+                return stop(id, sig, "agent");
+            }
+            default:
+                throw new ToolError(format(`process: unknown action "%s" (start, list, tail or stop)`, action));
+        }
+    }
+
+    private uint idArg(JSONValue args)
+    {
+        auto v = "id" in args;
+        if (v is null || v.type != JSONType.integer || v.integer <= 0)
+            throw new ToolError(`process: missing required argument "id" (a positive integer)`);
+        auto id = clampU(v.integer);
+        lastFields["id"] = long(id);
+        if (find(id) is null) throw new ToolError(format("process: no process %s (list shows them)", id));
+        return id;
+    }
+
+    /// The entry `id`, or null.
+    BgProcess* find(uint id) return pure nothrow
+    {
+        foreach (ref p; items) if (p.id == id) return &p;
+        return null;
+    }
+
+    /// Start `command`.
+    string start(string command, string name, string cwd, bool keep)
+    {
+        import std.file : mkdirRecurse, exists, isDir;
+        import std.path : buildPath, absolutePath;
+        import std.string : indexOf;
+        if (command.indexOf('\0') >= 0) throw new ToolError(`process argument "command" contains a NUL byte`);
+        if (cwd.length && !(exists(cwd) && isDir(cwd)))
+            throw new ToolError(format("process: the working directory %s does not exist", cwd));
+        if (!makeRoom()) throw new ToolError(format("process: %s processes are running; stop one first", maxEntries));
+        string note;
+        if (keep && !allowKeep)
+        {
+            keep = false;
+            note = "\n(keep is ignored in a headless session: it stops when the job ends)";
+        }
+        auto dir = logDir.length ? logDir : buildPath(imported!"std.file".tempDir, "nano-coder-processes");
+        mkdirRecurse(dir);
+        immutable id = ++lastId;
+        lastFields["id"] = long(id);
+        auto logPath = buildPath(dir, format("%s-%s.log", id, stdTimeNow)).absolutePath;
+        auto outF = File(logPath, "a"), inF = File("/dev/null", "r");
+        Config cfg;
+        cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+        string[] argv = ["bash", "-c", command];
+        string[string] env;
+        if (sandbox.active)
+        {
+            env = sandboxCacheEnv();
+            // Fails closed: an exception when the sandbox can't be applied.
+            argv = sandbox.command("bash", command, cwd);
+        }
+        Pid pid;
+        try pid = spawnProcess(argv, inF, outF, outF, env, cfg, cwd);
+        catch (ProcessException e)
+        {
+            import nano.tools.bash : handleSpawnFailure;
+            throw new ToolError(handleSpawnFailure(e.msg));
+        }
+        outF.close();
+        import nano.safeio : processStartTime;
+        immutable p = pid.processID;
+        // A process the session must stop is killed on a fatal signal or an
+        // ACP shutdown too (procreap); a kept one is left alone.
+        if (!keep)
+        {
+            import nano.procreap : track;
+            track(p);
+        }
+        BgProcess e;
+        e.id = id;
+        e.name = name;
+        e.command = command;
+        e.cwd = cwd;
+        e.logPath = logPath;
+        e.pid = p;
+        e.startTime = processStartTime(p);
+        e.startedAt = stdTimeNow / 10_000_000 - 62_135_596_800;
+        e.keep = keep;
+        items ~= e;
+        children[id] = pid;
+        // Its first output: wait briefly for a line or for it to exit.
+        auto deadline = monoNow + peek;
+        while (monoNow < deadline)
+        {
+            refresh();
+            auto cur = find(id);
+            if (cur.state != ProcState.running) break;
+            import std.file : getSize;
+            ulong size;
+            try size = getSize(logPath);
+            catch (FileException) {} // not there yet: keep waiting
+            if (size > 0) { sleepFor(30.msecs); break; }
+            sleepFor(10.msecs);
+        }
+        refresh();
+        auto cur = *find(id);
+        auto head = readHead(cur.logPath, startPeekBytes);
+        auto text = format("Started process %s%s: pid %s%s.\nLog: %s", id, name.length ? " (" ~ name ~ ")" : "", p,
+            keep ? ", kept when the session ends" : "", logPath);
+        if (cur.state != ProcState.running)
+            text ~= format("\nIt already exited (%s).", exitText(cur.exitCode));
+        text ~= head.length ? "\nFirst output:\n" ~ head : "\n(no output yet)";
+        return text ~ note;
+    }
+
+    /// Drop the oldest finished entries until one more fits; false when
+    /// every entry is running.
+    private bool makeRoom()
+    {
+        while (items.length >= maxEntries)
+        {
+            size_t idx = size_t.max;
+            foreach (i, ref p; items) if (p.state != ProcState.running) { idx = i; break; }
+            if (idx == size_t.max) return false;
+            removeLogs(items[idx].logPath);
+            children.remove(items[idx].id);
+            import std.algorithm : remove;
+            items = items.remove(idx);
+        }
+        return true;
+    }
+
+    /// Reap exited children, check adopted ones and rotate logs over the cap.
+    void refresh()
+    {
+        import nano.safeio : processExists, processStartTime;
+        foreach (ref p; items)
+        {
+            if (p.state != ProcState.running) continue;
+            if (auto c = p.id in children)
+            {
+                auto r = tryWait(*c);
+                if (r.terminated)
+                {
+                    finish(p, ProcState.exited, r.status, null);
+                    children.remove(p.id);
+                }
+            }
+            else if (!sameProcess(p))
+                finish(p, ProcState.exited, unknownExit, null);
+            if (p.state == ProcState.running) rotate(p.logPath, logCap);
+        }
+    }
+
+    private static void finish(ref BgProcess p, ProcState state, int code, string by)
+    {
+        import nano.procreap : sweepSession, untrack;
+        p.state = state;
+        p.exitCode = code;
+        p.stoppedBy = by;
+        // Nothing else of its session may outlive it (a background child).
+        if (!p.adopted) sweepSession(p.pid);
+        untrack(p.pid);
+    }
+
+    /// Whether the entry's pid still names the process it started (its
+    /// start time matches): false for a dead or reused pid.
+    static bool sameProcess(const ref BgProcess p)
+    {
+        import nano.safeio : processExists, processStartTime;
+        if (!processExists(p.pid)) return false;
+        auto t = processStartTime(p.pid);
+        return t != 0 && t == p.startTime;
+    }
+
+    /// The registry, one line per entry.
+    string list()
+    {
+        if (!items.length) return "No background processes.";
+        string s;
+        foreach (ref p; items) s ~= line(p) ~ "\n";
+        return s;
+    }
+
+    /// One entry's line: id, name, pid, state, uptime, exit code, log size.
+    string line(const ref BgProcess p)
+    {
+        import std.file : getSize, exists;
+        ulong size;
+        foreach (path; [p.logPath, p.logPath ~ ".1"])
+            if (path.length && exists(path))
+            {
+                try size += getSize(path);
+                catch (FileException) {} // vanished between the checks: count nothing
+            }
+        auto now = stdTimeNow / 10_000_000 - 62_135_596_800;
+        auto up = p.state == ProcState.running ? format(", up %s", humanSecs(now - p.startedAt)) : "";
+        auto exit = p.state == ProcState.running ? "" : ", " ~ exitText(p.exitCode)
+            ~ (p.stoppedBy.length ? " (stopped by " ~ p.stoppedBy.replaceUnderscore ~ ")" : "");
+        return format("%s%s  pid %s  %s%s%s  log %s bytes%s  $ %s", p.id, p.name.length ? " " ~ p.name : "", p.pid,
+            stateName(p.state), up, exit, size, p.keep ? "  kept" : "", oneLine(p.command));
+    }
+
+    /// The last `bytes` bytes of entry `id`'s log.
+    string tail(uint id, size_t bytes)
+    {
+        auto p = find(id);
+        auto t = readTail(p.logPath, bytes);
+        lastFields["bytes"] = long(t.length);
+        auto head = format("[process %s, %s, last %s bytes of %s]\n", id, stateName(p.state), t.length, p.logPath);
+        return head ~ (t.length ? lossyUtf8(t) : "(no output)");
+    }
+
+    /// Stop entry `id`: `sig` to its group, SIGKILL after the grace period.
+    string stop(uint id, string sig, string by)
+    {
+        import core.sys.posix.signal : SIGTERM, SIGINT, SIGHUP, SIGKILL;
+        int signo;
+        switch (sig)
+        {
+            case "TERM", "SIGTERM": signo = SIGTERM; break;
+            case "INT", "SIGINT": signo = SIGINT; break;
+            case "HUP", "SIGHUP": signo = SIGHUP; break;
+            case "KILL", "SIGKILL": signo = SIGKILL; break;
+            default: throw new ToolError(format(`process: unknown signal "%s" (TERM, INT, HUP or KILL)`, sig));
+        }
+        auto p = find(id);
+        if (p.state != ProcState.running)
+            return format("Process %s already %s (%s).", id, stateName(p.state), exitText(p.exitCode));
+        bool killed = signalAndWait(*p, signo, by);
+        return format("Stopped process %s%s: %s%s.", id, p.name.length ? " (" ~ p.name ~ ")" : "",
+            exitText(p.exitCode), killed ? format(", SIGKILL after %s s", grace.total!"msecs" / 1000.0) : "");
+    }
+
+    /// Signal the group, wait up to `grace`, then SIGKILL. True when SIGKILL
+    /// was needed.
+    private bool signalAndWait(ref BgProcess p, int signo, string by)
+    {
+        import core.sys.posix.signal : SIGKILL;
+        import nano.safeio : killPid;
+        // An adopted process is signalled only while its start time still
+        // matches: its pid may have been reused since.
+        if (p.adopted && !sameProcess(p)) { finish(p, ProcState.exited, unknownExit, null); return false; }
+        killPid(-p.pid, signo);
+        auto deadline = monoNow + grace;
+        bool killed;
+        for (;;)
+        {
+            if (auto c = p.id in children)
+            {
+                auto r = tryWait(*c);
+                if (r.terminated)
+                {
+                    finish(p, ProcState.stopped, r.status, by);
+                    children.remove(p.id);
+                    return killed;
+                }
+            }
+            else if (!sameProcess(p)) { finish(p, ProcState.stopped, unknownExit, by); return killed; }
+            if (monoNow >= deadline && !killed)
+            {
+                if (!p.adopted || sameProcess(p)) killPid(-p.pid, SIGKILL);
+                killed = true;
+                deadline = monoNow + 2.seconds; // SIGKILL can't be ignored; only reaping remains
+            }
+            else if (monoNow >= deadline)
+            {
+                finish(p, ProcState.stopped, unknownExit, by);
+                return killed;
+            }
+            sleepFor(10.msecs);
+        }
+    }
+
+    /// The session ends: stop every running process, except a kept one when
+    /// `keep` is honoured. Returns what it did, with a line per kept process.
+    Cleanup endSession()
+    {
+        refresh();
+        Cleanup c;
+        foreach (ref p; items)
+        {
+            if (p.state != ProcState.running) continue;
+            if (p.keep && allowKeep)
+            {
+                c.kept++;
+                auto ports = listeningPorts(p.pid);
+                c.keptNotes ~= format("process %s%s: pid %s%s, log %s", p.id, p.name.length ? " (" ~ p.name ~ ")" : "", p.pid,
+                    ports.length ? ", listening on " ~ ports : "", p.logPath);
+                continue;
+            }
+            signalAndWait(p, imported!"core.sys.posix.signal".SIGTERM, "session_end");
+            c.stopped++;
+            children.remove(p.id);
+        }
+        return c;
+    }
+
+    /// The registry as saved in the session log.
+    JSONValue toJSON() const
+    {
+        JSONValue[] arr;
+        foreach (ref p; items)
+        {
+            JSONValue j = ["id": JSONValue(long(p.id)), "pid": JSONValue(p.pid), "pgid": JSONValue(p.pid),
+                "start_time": JSONValue(p.startTime), "started_at": JSONValue(p.startedAt),
+                "state": JSONValue(stateName(p.state)), "keep": JSONValue(p.keep)];
+            j["name"] = p.name;
+            j["command"] = p.command;
+            j["cwd"] = p.cwd;
+            j["log"] = p.logPath;
+            if (p.exitCode != unknownExit) j["exit_code"] = p.exitCode;
+            if (p.stoppedBy.length) j["stopped_by"] = p.stoppedBy;
+            arr ~= j;
+        }
+        JSONValue o = ["last_id": JSONValue(long(lastId))];
+        o["items"] = JSONValue(arr);
+        return o;
+    }
+
+    /// Adopt a saved registry (a resume): entries saved as running are
+    /// checked, and kept as running (adopted) only when the pid is alive
+    /// with the saved start time. Returns a line per live one.
+    string[] adopt(JSONValue saved)
+    {
+        items = null;
+        children = null;
+        lastId = 0;
+        string[] alive;
+        if (saved.type != JSONType.object) return null;
+        if (auto l = "last_id" in saved) if (l.type == JSONType.integer && l.integer > 0) lastId = clampU(l.integer);
+        auto arr = "items" in saved;
+        if (arr is null || arr.type != JSONType.array) return null;
+        foreach (j; arr.arrayNoRef)
+        {
+            if (j.type != JSONType.object) continue;
+            BgProcess p;
+            p.id = clampU(intField(j, "id"));
+            p.pid = clampI(intField(j, "pid"));
+            if (!p.id || p.pid <= 0) continue;
+            p.startTime = intField(j, "start_time");
+            p.startedAt = intField(j, "started_at");
+            p.name = strField(j, "name");
+            p.command = strField(j, "command");
+            p.cwd = strField(j, "cwd");
+            p.logPath = strField(j, "log");
+            p.state = parseState(strField(j, "state"));
+            p.stoppedBy = strField(j, "stopped_by");
+            if (auto k = "keep" in j) p.keep = k.type == JSONType.true_;
+            if (auto e = "exit_code" in j) if (e.type == JSONType.integer) p.exitCode = clampI(e.integer);
+            if (p.state == ProcState.running)
+            {
+                if (p.startTime != 0 && sameProcess(p))
+                {
+                    p.adopted = true;
+                    if (!p.keep) imported!"nano.procreap".track(p.pid);
+                }
+                else p.state = ProcState.exited;
+            }
+            if (p.id > lastId) lastId = p.id;
+            if (items.length >= maxEntries) continue;
+            items ~= p;
+            if (p.state == ProcState.running) alive ~= line(items[$ - 1]);
+        }
+        return alive;
+    }
+}
+
+private uint clampU(long v) pure
+{
+    import std.algorithm : clamp;
+    return clamp(v, 0, uint.max).to!uint;
+}
+
+private int clampI(long v) pure
+{
+    import std.algorithm : clamp;
+    return clamp(v, int.min, int.max).to!int;
+}
+
+private long intField(const ref JSONValue j, string k)
+{
+    if (auto v = k in j) if (v.type == JSONType.integer) return v.integer;
+    return 0;
+}
+
+private string strField(const ref JSONValue j, string k)
+{
+    if (auto v = k in j) if (v.type == JSONType.string) return v.str;
+    return null;
+}
+
+private string replaceUnderscore(string s) pure
+{
+    import std.array : replace;
+    return s.replace("_", " ");
+}
+
+/// An exit status as text.
+string exitText(int code) pure
+{
+    if (code == unknownExit) return "exit code unknown";
+    if (code < 0) return format("killed by signal %s", -code);
+    return format("exit code %s", code);
+}
+
+private string humanSecs(long s) pure
+{
+    if (s < 0) s = 0;
+    if (s < 60) return format("%ss", s);
+    if (s < 3600) return format("%sm%02ss", s / 60, s % 60);
+    return format("%sh%02sm", s / 3600, s % 3600 / 60);
+}
+
+private string oneLine(string s) pure
+{
+    import std.array : replace;
+    auto t = s.replace("\n", " ");
+    return t.length > 80 ? t[0 .. 80] ~ "…" : t;
+}
+
+/// The first `n` bytes of a log, as text.
+private string readHead(string path, size_t n)
+{
+    import std.file : exists;
+    if (!exists(path)) return null;
+    try
+    {
+        auto f = File(path, "rb");
+        auto buf = new ubyte[n];
+        return lossyUtf8(f.rawRead(buf));
+    }
+    catch (ErrnoException) return null; // unreadable: show no output
+}
+
+/// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
+ubyte[] readTail(string path, size_t n)
+{
+    import nano.safeio : readFrom;
+    import std.file : getSize, exists;
+    ubyte[] cur;
+    if (exists(path))
+    {
+        try
+        {
+            auto size = getSize(path);
+            cur = readFrom(path, saturatingSub(size, n));
+        }
+        catch (FileException) {} // vanished mid-read: nothing from it
+        catch (ErrnoException) {} // ditto, between the size and the read
+    }
+    if (cur.length > n) cur = cur[$ - n .. $];
+    if (cur.length < n && exists(path ~ ".1"))
+    {
+        auto need = n - cur.length;
+        try
+        {
+            auto size = getSize(path ~ ".1");
+            auto prev = readFrom(path ~ ".1", saturatingSub(size, need));
+            if (prev.length > need) prev = prev[$ - need .. $];
+            cur = prev ~ cur;
+        }
+        catch (FileException) {} // vanished mid-read: the current half alone
+        catch (ErrnoException) {} // ditto, between the size and the read
+    }
+    return cur;
+}
+
+/// Keep a log under `cap` bytes: past it, its last half moves to `<path>.1`
+/// and the log starts again (the child appends with O_APPEND, so it carries
+/// on at the new end). Output written between the copy and the truncation is
+/// lost; the cap matters more than those bytes.
+void rotate(string path, size_t cap)
+{
+    import std.file : getSize, exists, fwrite = write;
+    import nano.safeio : readFrom;
+    if (!path.length || !exists(path)) return;
+    try
+    {
+        auto size = getSize(path);
+        if (size <= cap) return;
+        auto keep = readFrom(path, size - cap / 2);
+        if (keep.length > cap / 2) keep = keep[$ - cap / 2 .. $];
+        fwrite(path ~ ".1", keep);
+        fwrite(path, "");
+    }
+    catch (FileException) {} // a failed rotation is retried on the next check
+    catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
+}
+
+private void removeLogs(string path)
+{
+    import std.file : exists, remove;
+    foreach (p; [path, path ~ ".1"])
+        if (p.length && exists(p))
+        {
+            try remove(p);
+            catch (FileException) {} // already gone: nothing to remove
+        }
+}
+
+/// The TCP ports process group `pgid` listens on, best effort (`lsof`), or
+/// null when unknown.
+string listeningPorts(int pgid)
+{
+    import std.process : execute;
+    import std.string : lineSplitter, lastIndexOf;
+    import std.algorithm : canFind;
+    string[] ports;
+    try
+    {
+        auto r = execute(["lsof", "-a", "-g", pgid.to!string, "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fn"]);
+        if (r.status != 0) return null;
+        foreach (l; r.output.lineSplitter)
+            if (l.length > 1 && l[0] == 'n')
+            {
+                auto c = l.lastIndexOf(':');
+                if (c >= 0 && !ports.canFind(l[c + 1 .. $])) ports ~= l[c + 1 .. $].idup;
+            }
+    }
+    catch (ProcessException) return null; // no lsof: ports unknown
+    import std.array : join;
+    return ports.join(", ");
+}
+
+unittest // the log keeps under its byte cap, with the rotated half readable by tail
+{
+    import std.file : tempDir, exists, remove, fwrite = write, getSize;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    auto path = buildPath(tempDir, format("nano-bgproc-rot-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    fwrite(path, "a".replicate(900) ~ "b".replicate(200));
+    rotate(path, 1000);
+    assert(getSize(path) == 0 && getSize(path ~ ".1") == 500);
+    rotate(path, 1000);
+    assert(getSize(path ~ ".1") == 500);
+    imported!"std.file".append(path, "c".replicate(10));
+    auto t = readTail(path, 20);
+    assert(lossyUtf8(t) == "b".replicate(10) ~ "c".replicate(10));
+    assert(lossyUtf8(readTail(path, 5)) == "ccccc");
+}
+
+unittest // a saved entry whose pid is alive with another start time is not adopted (a reused pid)
+{
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    auto me = thisProcessID;
+    JSONValue saved = parseJSON(format(`{"last_id":3,"items":[
+        {"id":1,"pid":%s,"start_time":%s,"state":"running","command":"x"},
+        {"id":2,"pid":%s,"start_time":%s,"state":"running","command":"y"},
+        {"id":3,"pid":%s,"start_time":0,"state":"stopped","command":"z","exit_code":0}]}`,
+        me, processStartTime(me) + 12345, me, processStartTime(me), me));
+    ProcessTable t;
+    auto alive = t.adopt(saved);
+    assert(t.lastId == 3 && t.items.length == 3);
+    assert(t.items[0].state == ProcState.exited, "a reused pid must not be adopted");
+    assert(t.items[1].state == ProcState.running && t.items[1].adopted);
+    assert(alive.length == 1);
+    // Stopping the reused-pid entry never signals it: it is already exited.
+    assert(t.stop(1, "TERM", "agent").canFindText("already exited"));
+    // Don't stop entry 2 (it is this test process): forget it.
+    t.items[1].state = ProcState.exited;
+    imported!"nano.procreap".untrack(me);
+    // The round trip keeps every field the resume needs.
+    auto back = parseJSON(t.toJSON.toString);
+    assert(back["items"].arrayNoRef.length == 3 && back["items"][0]["pgid"].integer == me);
+}
+
+private bool canFindText(string hay, string needle) pure
+{
+    import std.algorithm : canFind;
+    return hay.canFind(needle);
+}
+
+unittest // argument validation
+{
+    import std.exception : collectExceptionMsg;
+    import std.algorithm : canFind;
+    ProcessTable t;
+    assert(collectExceptionMsg(t.execute(parseJSON(`{}`), ".")).canFind(`"action"`));
+    assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"fly"}`), ".")).canFind("unknown action"));
+    assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"stop","id":4}`), ".")).canFind("no process 4"));
+    assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"tail"}`), ".")).canFind(`"id"`));
+    assert(t.execute(parseJSON(`{"action":"list"}`), ".") == "No background processes.");
+    assert(t.lastFields["action"].str == "list");
+    auto d = definition(false);
+    assert(("keep" in d.parameters["properties"]) is null);
+    assert(("keep" in definition(true).parameters["properties"]) !is null);
+}

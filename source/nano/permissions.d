@@ -353,6 +353,11 @@ struct Policy
                 auto c = stringArg(args, "command");
                 if (c !is null) ask = checkCommand(c, cwd);
                 return null;
+            case "process":
+                // A start runs a shell command: the same checks as bash.
+                if (stringArg(args, "action") == "start")
+                    if (auto c = stringArg(args, "command")) ask = checkCommand(c, cwd);
+                return null;
             case "read_file", "write_file", "edit_file":
                 auto path = stringArg(args, "path");
                 if (path is null) return null;
