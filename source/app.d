@@ -661,6 +661,15 @@ string takeLine(Chan!string inbox)
     return inbox.take(l) ? l : null;
 }
 
+/// Prints a stuck-turn notice. With the frame UI up it goes straight to the
+/// tty, so a frame thread that stopped draining the capture pipe cannot block
+/// the key reader before the next Ctrl-C reaches the forced exit.
+private void stuckNote(string line)
+{
+    if (gFrame) gFrame.emergencyNote(line);
+    else stdErr.writeln(line);
+}
+
 /// What a Ctrl-C does once the turn was already cancelled but has not
 /// stopped (a tool that ignores the cancel): the first such press warns,
 /// the second quits the process, so a stuck tool can always be escaped.
@@ -1076,12 +1085,12 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                     {
                         case StuckAction.none: break;
                         case StuckAction.warn:
-                            stdErr.writeln(console.dim("[still stopping; Ctrl-C once more quits nano-coder]"));
+                            stuckNote(console.dim("[still stopping; Ctrl-C once more quits nano-coder]"));
                             break;
                         case StuckAction.exit:
                             // The session log is appended as the turn runs, so it holds
                             // everything up to the stuck step; `--resume` continues it.
-                            stdErr.writeln(console.dim("[quitting: the turn did not stop]"));
+                            stuckNote(console.dim("[quitting: the turn did not stop]"));
                             import nano.procreap : killLive;
                             killLive();
                             if (gFrame) gFrame.releaseForExit();

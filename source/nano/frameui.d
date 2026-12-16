@@ -124,14 +124,25 @@ struct FrameUi
     /// bracketed paste there, without waiting on the frame thread: for a
     /// forced exit while a turn is stuck, so the atexit handlers' resets
     /// reach the terminal instead of the capture pipe.
+    ///
+    /// fd 1 and 2 are moved to the tty before anything is flushed: a frame
+    /// thread that stopped draining the capture pipe must not block the exit.
     void releaseForExit()
     {
-        stdOut.flush();
-        stdErr.flush();
         dup2Fd(tty, 1);
         dup2Fd(tty, 2);
         ttyOut = 1;
         writeFd(tty, "\x1b[?25h\x1b[?2004l\r\n");
+        stdOut.flush();
+        stdErr.flush();
+    }
+
+    /// Writes `line` straight to the saved terminal, bypassing the capture
+    /// pipe, so an emergency notice (the forced-exit path) cannot block on a
+    /// frame thread that stopped draining it. Best effort.
+    void emergencyNote(string line)
+    {
+        writeFd(tty, "\r\n" ~ line ~ "\r\n");
     }
 
     /// Hands the real terminal to a child (a pager) until `resume`.
