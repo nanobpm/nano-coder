@@ -399,6 +399,9 @@ struct SecretUse
     /// it, in bounded chunks, so the masker learns the full credentials it
     /// shows; the rewrite would leave only markers to learn from.
     void delegate(string text) @safe learnFrom;
+    /// `[secrets] allow`: values never masked. The per-line forms of a
+    /// multiline value skip an allowed line, as the session masker does.
+    const(string)[] allow;
 }
 
 /// The names in a call's `secrets` argument.
@@ -616,7 +619,8 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
 /// (`[secrets] mask` and `allow` already applied): a resolved value it
 /// doesn't hold isn't masked either, as the session masker wouldn't.
 private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] resolved,
-    const(imported!"nano.secretmask".KnownSecret)[] retained, bool policed, bool fragments = false)
+    const(imported!"nano.secretmask".KnownSecret)[] retained, bool policed, bool fragments = false,
+    const(string)[] allow = null)
 {
     import std.algorithm : canFind;
     import std.base64 : Base64;
@@ -650,7 +654,7 @@ private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] res
         // shorter value that overlaps one line of a multiline value would
         // mask only a prefix, and the later masker could no longer find
         // the whole line, leaving its rest shown.
-        foreach (line; multilineForms(k.value, null)) add(k.name, line);
+        foreach (line; multilineForms(k.value, allow)) add(k.name, line);
     }
     return r;
 }
@@ -694,7 +698,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     scope (exit)
         if (secrets.onUsed !is null && (resolved.length || masked.length))
             secrets.onUsed(resolved.map!(x => x.name).array, masked);
-    auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
+    auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments, secrets.allow);
     if (r.cancelled && toMask.length)
     {
         // The command was killed by the cancel, which is still set, so
@@ -712,7 +716,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
             learnFromFile(errPath, secrets.learnFrom);
             // Learning may add a credential that extends a known value:
             // rebuild the list so the rewrite masks it whole.
-            toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
+            toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments, secrets.allow);
         }
         masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
     }
@@ -1191,4 +1195,14 @@ unittest // issue #491: a shorter value overlapping one line of a multiline valu
     maskFile(p, vs);
     auto got = readText(p);
     assert(got == "[redacted:declared:multi]\n", got);
+}
+
+unittest // issue #491: an allow-listed line of a multiline value stays shown, as in the session masker
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto v = "-----BEGIN X-----\nQz7vLm2pXw9tR4abc\nPublicLine9876543\n-----END X-----";
+    auto vs = maskValues(null, [KnownSecret("declared:multi", v)], true, false, ["PublicLine9876543"]);
+    assert(vs.canFind!(k => k.value == "Qz7vLm2pXw9tR4abc"));
+    assert(!vs.canFind!(k => k.value == "PublicLine9876543"));
 }
