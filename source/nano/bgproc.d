@@ -648,7 +648,9 @@ struct ProcessTable
     }
 
     /// The registry as saved in the session log.
-    JSONValue toJSON() const
+    /// Command and label are masked here: the session log writer doesn't
+    /// mask, and adoption needs neither for execution.
+    JSONValue toJSON()
     {
         JSONValue[] arr;
         foreach (ref p; items)
@@ -656,8 +658,8 @@ struct ProcessTable
             JSONValue j = ["id": JSONValue(long(p.id)), "pid": JSONValue(p.pid), "pgid": JSONValue(p.pid),
                 "start_time": JSONValue(p.startTime), "started_at": JSONValue(p.startedAt),
                 "state": JSONValue(stateName(p.state)), "keep": JSONValue(p.keep)];
-            j["name"] = p.name;
-            j["command"] = p.command;
+            j["name"] = masked(p.name);
+            j["command"] = masked(p.command);
             j["cwd"] = p.cwd;
             j["log"] = p.logPath;
             if (p.exitCode != unknownExit) j["exit_code"] = p.exitCode;
@@ -707,10 +709,20 @@ struct ProcessTable
                 // the start time, so it could hit a reused pid. `endSession`
                 // stops it, rechecking the start time.
                 p.adopted = true; // before the check: it reaps an exited former child
-                if (p.startTime == 0 || !sameProcess(p)) { p.adopted = false; p.state = ProcState.exited; }
-                // Note its members now: a leader that exits before the first
-                // refresh must not leave its server children behind.
-                else p.members = noteMembers(null, p.pid);
+                // Note its members before `sameProcess` may reap an exited
+                // leader: its server children must not be left behind. Only
+                // for a verified identity, so a reused pid's session is never noted.
+                import nano.safeio : processExists, processStartTime;
+                if (p.startTime != 0 && processExists(p.pid) && processStartTime(p.pid) == p.startTime)
+                    p.members = noteMembers(null, p.pid);
+                // A leader that already exited stays running while members
+                // live, so the next refresh or cleanup kills them.
+                if (p.startTime == 0 || (!sameProcess(p) && !p.members.length))
+                {
+                    p.adopted = false;
+                    p.state = ProcState.exited;
+                    p.members = null;
+                }
             }
             if (p.id > lastId) lastId = p.id;
             if (items.length >= maxEntries) continue;
@@ -1156,4 +1168,43 @@ unittest // a label is masked too, in the listing and in a kept-process note
     auto l = t.line(p);
     assert(l.canFind("[masked]") && !l.canFind("S3CRET"));
     assert(t.labelText(p, " (", ")") == " (api TOKEN=[masked])");
+}
+
+unittest // the saved registry masks command and label: the session log writer doesn't
+{
+    import std.algorithm : canFind;
+    import std.array : replace;
+    import nano.option : some;
+    ProcessTable t;
+    t.maskCommand = some!(string delegate(string) @safe)((string s) => s.replace("s3cret", "***"));
+    BgProcess b;
+    b.id = 1;
+    b.pid = 2;
+    b.name = "srv s3cret";
+    b.command = "run --token s3cret";
+    b.state = ProcState.exited;
+    t.items ~= b;
+    auto j = t.toJSON.toString;
+    assert(!j.canFind("s3cret"), j);
+    assert(t.items[0].command.canFind("s3cret"), "the entry itself is unchanged");
+}
+
+unittest // an already-exited adopted leader with a live session child stays tracked
+{
+    import std.conv : text;
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : processStartTime, exitedUnreaped, killPid;
+    // setsid in a non-leader child execs sh in place, so sh's pid is the session.
+    auto pid = spawnProcess(["setsid", "sh", "-c", "sleep 5 & exit 0"]);
+    immutable leader = pid.processID;
+    immutable st = processStartTime(leader);
+    while (!exitedUnreaped(leader)) {}
+    ProcessTable t;
+    auto saved = parseJSON(text(`{"last_id":1,"items":[{"id":1,"pid":`, leader, `,"start_time":`, st,
+        `,"state":"running","command":"x"}]}`));
+    t.adopt(saved);
+    auto members = t.items[0].members.dup;
+    foreach (m; members) killPid(m.pid, SIGKILL);
+    assert(members.length == 1, "the live sleeper must be noted before the leader is reaped");
+    assert(t.items[0].state == ProcState.running, "a leader with live members must stay tracked");
 }
