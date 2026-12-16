@@ -1714,7 +1714,7 @@ class Agent
             if (auto hint = takeSetuidHint(call.id))
                 if (call.name == "bash" && dispatched && reminderOn(ReminderKind.setuidBlocked))
                 {
-                    result ~= hint;
+                    result ~= maskExtra(hint);
                     tagReminder(tags, ReminderKind.setuidBlocked);
                 }
             {
