@@ -36,6 +36,7 @@ string marker(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopWarning: return "You have now made this same";
         case ReminderKind.loopHardStop: return "it has repeated too many times";
         case ReminderKind.verifyBeforeComplete: return "You changed files after your last check";
+        case ReminderKind.setuidBlocked: return "macOS sandbox can't run setuid programs";
     }
 }
 
@@ -50,7 +51,8 @@ private bool asked(ReminderKind k, string tool, out bool measurable) pure nothro
         case ReminderKind.memorySave: return tool == "memory_save";
         case ReminderKind.historyHint: return tool == "history_search" || tool == "history_read";
         case ReminderKind.verifyBeforeComplete: return tool == "bash";
-        case ReminderKind.memoryRecall, ReminderKind.loopWarning, ReminderKind.loopHardStop:
+        case ReminderKind.memoryRecall, ReminderKind.loopWarning, ReminderKind.loopHardStop,
+            ReminderKind.setuidBlocked:
             measurable = false;
             return false;
     }

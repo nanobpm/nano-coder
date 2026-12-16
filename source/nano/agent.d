@@ -1752,6 +1752,22 @@ class Agent
                 result ~= "\n\n" ~ hist.failedToolHint;
                 tagReminder(tags, ReminderKind.historyHint);
             }
+            // The bash tool's setuid hint (#492): tagged, or dropped when off.
+            if (call.name == "bash" && dispatched)
+            {
+                import nano.sandbox : setuidHintPrefix;
+                import std.string : indexOf;
+                auto at = result.indexOf("\n" ~ setuidHintPrefix);
+                if (at >= 0)
+                {
+                    if (reminderOn(ReminderKind.setuidBlocked)) tagReminder(tags, ReminderKind.setuidBlocked);
+                    else
+                    {
+                        auto end = result.indexOf('\n', at + 1);
+                        result = result[0 .. at] ~ (end < 0 ? "" : result[end .. $]);
+                    }
+                }
+            }
             if (isError && call.name == outcomeToolName && imported!"std.algorithm".startsWith(result, verifyReminder))
                 tagReminder(tags, ReminderKind.verifyBeforeComplete);
             if (remindersEnabled) result ~= remind(call, !isError, result, loopStop, tags);

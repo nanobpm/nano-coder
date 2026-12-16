@@ -846,6 +846,13 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
             import std.file : getcwd;
             text ~= format("\nNote: %s.", sandbox.describe(getcwd()));
         }
+        // macOS refuses setuid exec under any Seatbelt profile (#492).
+        version (OSX) if (sandbox.active)
+        {
+            import nano.sandbox : setuidBlockedPath, setuidHint, isSetuidProgram;
+            if (auto p = setuidBlockedPath(text, (string q) => isSetuidProgram(q)))
+                text ~= "\n" ~ setuidHint(p);
+        }
     }
     if (!text.length) text = "(no output)";
     return text;

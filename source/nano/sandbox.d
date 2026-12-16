@@ -1510,6 +1510,106 @@ string[] listDir(string d)
     return names;
 }
 
+/// The most bytes of a result's head and of its tail `setuidBlockedPath`
+/// scans: a spawn error is near either end, and a result can be megabytes.
+enum size_t setuidScanBytes = 64 * 1024;
+
+/// The anchor of the setuid hint `setuidHint` appends to a bash result
+/// (also the `stats reminders` marker of kind `setuid_blocked`).
+enum setuidHintPrefix = "note: macOS sandbox can't run setuid programs (";
+
+/// The one-line hint for a sandboxed command whose exec of the setuid
+/// program `path` was refused (issue #492): it tells the agent the failure
+/// is the platform's, not its code's.
+string setuidHint(string path) pure
+{
+    return setuidHintPrefix ~ path
+        ~ "); this isn't a bug in your code — see docs/permissions-sandbox.md#macos-limits";
+}
+
+/// The path of a program whose exec `output` reports refused, when
+/// `isSetuid` says it is setuid/setgid; null otherwise. Recognises
+/// `execvp() of '<path>' failed: Operation not permitted` (shells, env),
+/// Node's `spawn[Sync] <path> EPERM` and Python's
+/// `[Errno 1] Operation not permitted: '<path>'`. Only the first and last
+/// `setuidScanBytes` of `output` are read, so the cost is bounded. Why:
+/// macOS refuses setuid exec under any Seatbelt profile, and an agent that
+/// isn't told so debugs its own code instead.
+string setuidBlockedPath(string output, scope bool delegate(string) @safe isSetuid)
+{
+    if (output.length > 2 * setuidScanBytes)
+    {
+        if (auto p = setuidBlockedPath(output[0 .. setuidScanBytes], isSetuid)) return p;
+        return setuidBlockedPath(output[$ - setuidScanBytes .. $], isSetuid);
+    }
+    import std.regex : ctRegex, matchAll;
+    static immutable string[] forms = [
+        `execvp\(\) of '([^'\n]+)' failed: Operation not permitted`,
+        `spawn(?:Sync)? (\S+) EPERM`,
+        `\[Errno 1\] Operation not permitted: '([^'\n]+)'`,
+    ];
+    static foreach (f; forms)
+        foreach (m; matchAll(output, ctRegex!f))
+        {
+            auto path = m[1];
+            if (isSetuid(path)) return path;
+        }
+    return null;
+}
+
+/// Whether `name` (a path, or a bare name looked up in the system program
+/// directories) is a regular file with the setuid or setgid bit.
+bool isSetuidProgram(string name)
+{
+    import nano.safeio : statMode;
+    import core.sys.posix.sys.stat : S_ISUID, S_ISGID, S_IFMT, S_IFREG;
+    bool check(string p)
+    {
+        uint mode;
+        return statMode(p, mode) && (mode & S_IFMT) == S_IFREG && (mode & (S_ISUID | S_ISGID)) != 0;
+    }
+    if (name.canFind('/')) return check(name);
+    foreach (dir; ["/bin", "/usr/bin", "/sbin", "/usr/sbin"])
+        if (check(dir ~ "/" ~ name)) return true;
+    return false;
+}
+
+unittest // issue #492: the setuid-exec detector
+{
+    bool fake(string p) { return p == "/bin/ps" || p == "ps" || p == "/usr/bin/sudo"; }
+    assert(setuidBlockedPath("bash: line 1: execvp() of '/bin/ps' failed: Operation not permitted\n", &fake) == "/bin/ps");
+    assert(setuidBlockedPath("Error: spawnSync ps EPERM\n    at Object.spawnSync", &fake) == "ps");
+    assert(setuidBlockedPath("Error: spawn /usr/bin/sudo EPERM", &fake) == "/usr/bin/sudo");
+    assert(setuidBlockedPath("PermissionError: [Errno 1] Operation not permitted: '/bin/ps'", &fake) == "/bin/ps");
+    // Unrelated EPERMs, and refused programs that aren't setuid.
+    assert(setuidBlockedPath("rm: /etc/x: Operation not permitted", &fake) is null);
+    assert(setuidBlockedPath("Error: EPERM: operation not permitted, open '/etc/x'", &fake) is null);
+    assert(setuidBlockedPath("execvp() of '/usr/bin/id' failed: Operation not permitted", &fake) is null);
+    // Only the head and tail of a huge output are read.
+    import std.array : replicate;
+    auto pad = "x".replicate(3 * setuidScanBytes);
+    assert(setuidBlockedPath(pad ~ "spawn ps EPERM" ~ pad, &fake) is null);
+    assert(setuidBlockedPath(pad ~ "spawn ps EPERM", &fake) == "ps");
+    assert(setuidHint("/bin/ps").startsWith(setuidHintPrefix ~ "/bin/ps)"));
+}
+
+version (OSX) unittest // issue #492: macOS refuses setuid exec under the generated profile
+{
+    // If this fails because /bin/ps now runs, macOS lifted the limit:
+    // update docs/permissions-sandbox.md#macos-limits and the hint.
+    if (skipUnderTempRoot("setuid exec test") || skipInsideOsSandbox("setuid exec test")) return;
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    bool ok;
+    string text;
+    if (!run(c, ws, "/usr/bin/id -u", ok, text)) return;
+    assert(ok, "/usr/bin/id failed under the sandbox: " ~ text);
+    if (!run(c, ws, "/bin/ps -o comm= -p $$ 2>&1", ok, text)) return;
+    assert(!ok, "/bin/ps ran under the sandbox; macOS lifted the setuid limit: " ~ text);
+    assert(setuidBlockedPath(text, (string p) => isSetuidProgram(p)) == "/bin/ps", text);
+}
+
 /// Whether `output` of a failed sandboxed command looks like a sandbox denial.
 bool looksDenied(scope const(char)[] output) pure nothrow @nogc
 {

@@ -51,6 +51,7 @@ enum ReminderKind
     loopWarning, /// the repeated-call warning
     loopHardStop, /// the repeated-call hard stop
     verifyBeforeComplete, /// report_outcome(completed) bounced after unchecked edits
+    setuidBlocked, /// macOS sandbox refused a setuid program (issue #492)
 }
 
 /// The config and log name of a kind, e.g. `plan_nudge`.
@@ -66,6 +67,7 @@ string kindName(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopWarning: return "loop_warning";
         case ReminderKind.loopHardStop: return "loop_hard_stop";
         case ReminderKind.verifyBeforeComplete: return "verify_before_complete";
+        case ReminderKind.setuidBlocked: return "setuid_blocked";
     }
 }
 
