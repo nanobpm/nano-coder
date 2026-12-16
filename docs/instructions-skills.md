@@ -36,7 +36,12 @@ limit is named, with a note to read it with `read_file`.
 
 **Edits take effect at the next turn.** Before each prompt the files are read again. If what
 they add to the system prompt has changed (a file was edited, added or removed), the system
-prompt is rebuilt and a dim `[instruction files changed: ...]` line says so, so there's no
+prompt is rebuilt and a dim line names what changed, for example
+`[instructions reloaded: AGENTS.md edited, docs/AGENTS.md added]`,
+`[instructions reloaded: working directory changed to ~/workspace/foo]` or
+`[instructions reloaded: nested source/nano/AGENTS.md edited]` (at most three names, then
+"+N more"). When the files on disk are unchanged nothing is reloaded and nothing is printed,
+even if nested files have attached since. So there's no
 need to restart and lose the conversation. Resuming a session (`--resume`) also rebuilds it
 from the current files. The provider's prompt cache misses once, on the turn after a change.
 Edits to rules scoped with `paths:` and the files they import are picked up too, as are edits

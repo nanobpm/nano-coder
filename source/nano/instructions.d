@@ -23,7 +23,7 @@ import std.regex : Regex, regex, matchFirst;
 import std.string : strip, stripLeft, stripRight, indexOf, lineSplitter, KeepTerminator;
 import std.uni : isWhite;
 import nano.paths : canonicalize, startsWithPath, isSymlink, homeDir;
-public import nano.instruction_state : InstructionFile, Kind, Options, maxTotalBytes;
+public import nano.instruction_state : InstructionFile, Kind, Options, maxTotalBytes, Change, ChangeKind, describe;
 import nano.instruction_state : Graph, Read, DirRead, RuleRead, Source, Startup, State, begin, attach, forget, needsRead;
 static import st = nano.instruction_state;
 
@@ -726,6 +726,26 @@ class ProjectInstructions
         auto r = reader();
         foreach (read; state.searchedReads) if (r.dir(read.dir) != read) return true;
         return false;
+    }
+
+    /// What another read (`other`) says differently from this one: files
+    /// edited, added or removed, and nested directories searched since that
+    /// read differently now. Empty when only the attachments differ.
+    Change[] changesTo(const ProjectInstructions other)
+    {
+        import nano.instruction_state : changes, nestedChanges;
+        auto r = reader();
+        DirRead[] now;
+        foreach (read; state.searchedReads) now ~= r.dir(read.dir);
+        return changes(startup, other.startup) ~ nestedChanges(state.searchedReads, now, startup.root, startup.home);
+    }
+
+    /// Every file of this read, as added (`added`) or removed: the change
+    /// when instructions appear or disappear altogether.
+    Change[] allFiles(bool added) const pure
+    {
+        import nano.instruction_state : changes;
+        return added ? changes(Startup.init, startup) : changes(startup, Startup.init);
     }
 
     /// Files in the prompt, for the banner, `/context` and ACP.

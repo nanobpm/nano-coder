@@ -5486,23 +5486,31 @@ int runMain(string[] args)
     // the system prompt rebuilds it (true); a change to on-demand rules (or
     // their imports) only swaps the rules. A change starts attachment over:
     // a rule or nested file may attach once more, but never stays stale.
-    bool reloadInstructions()
+    string reloadInstructions()
     {
+        import nano.instructions : Change, ChangeKind, describe;
         static string text(Option!ProjectInstructions i) { return i.match!(pi => pi.render, () => string.init); }
         auto fresh = discoverInstructions(cfg, cwd);
-        // Same files read (texts, imports, rules), and the nested directories
-        // searched for tool calls still read the same: nothing to do.
-        const sameFiles = instructionsDir == cwd && instructions.match!(
-            old => fresh.match!(f => old.sameFiles(f), () => false),
-            () => fresh.match!(f => false, () => true));
-        if (sameFiles && !instructions.match!(pi => pi.nestedChanged, () => false)) return false;
+        // Name what changed on disk; the session's attachment state alone
+        // (nested files, pending ones) is not a change, so no false alarm.
+        Change[] changed;
+        if (instructionsDir != cwd)
+            {
+            import nano.paths : tildePath;
+            changed = [Change(ChangeKind.workingDirectory, tildePath(cwd, environment.get("HOME", "")))];
+        }
+        else
+            changed = instructions.match!(
+                old => fresh.match!(f => old.changesTo(f), () => old.allFiles(false)),
+                () => fresh.match!(f => f.allFiles(true), () => Change[].init));
+        if (!changed.length) return null;
         const sameText = instructionsDir == cwd && text(fresh) == text(instructions);
         instructionsDir = cwd;
         instructions = fresh;
         agent.instructions = fresh;
-        if (sameText) return false;
+        if (sameText) return null;
         agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-        return true;
+        return describe(changed);
     }
 
     // `h.cfg` points at runMain's `cfg`, which outlives every settings
@@ -5660,8 +5668,8 @@ int runMain(string[] args)
             stdErr.writeln(console.dim("skills: " ~ skillChange));
             agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
         }
-        if (reloadInstructions())
-            stdErr.writeln(console.dim("[instruction files changed: the system prompt now follows them]"));
+        auto reloaded = reloadInstructions();
+        if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);
