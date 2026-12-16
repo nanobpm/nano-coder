@@ -81,6 +81,7 @@ static import nano.qwen;
 static import nano.recents;
 static import nano.release_notes;
 static import nano.reminder_stats;
+static import nano.tool_stats;
 static import nano.reminders;
 static import nano.resume;
 static import nano.retry;
@@ -191,6 +192,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.recents,
     nano.release_notes,
     nano.reminder_stats,
+    nano.tool_stats,
     nano.reminders,
     nano.resume,
     nano.retry,

@@ -695,6 +695,52 @@ struct Plan
 import nano.safeio : jsonGet;
 private alias field = jsonGet;
 
+/// The items a `plan_update` call marks done and dropped, decoded the way
+/// `Plan.update` reads them (a list, a JSON string or one object; status
+/// aliases normalised). Used by `nano-coder stats` to count outcomes.
+UpdateCounts countUpdateStatuses(const JSONValue args) pure
+{
+    UpdateCounts n;
+    JSONValue[] updates;
+    auto u = field(args, "updates");
+    if (u is null) updates = [JSONValue(args)];
+    else
+    {
+        auto dr = decoded(*u);
+        if (dr.isErr) return n;
+        auto d = dr.unwrap("isOk");
+        if (d.type == JSONType.array) updates = d.arrayNoRef;
+        else if (d.type == JSONType.null_) updates = [JSONValue(args)];
+        else updates = [d];
+    }
+    foreach (up; updates)
+        if (auto s = field(up, "status"))
+            if (s.type == JSONType.string)
+            {
+                auto r = parseStatus(s.str);
+                if (r.isOk)
+                {
+                    auto st = r.unwrap("isOk");
+                    if (st == Status.done) ++n.done;
+                    else if (st == Status.dropped) ++n.dropped;
+                }
+            }
+    return n;
+}
+
+/// The done and dropped item counts of one `plan_update` call.
+struct UpdateCounts { size_t done; /** marked done */ size_t dropped; /** marked dropped */ }
+
+unittest // update statuses: aliases, JSON-string batches, no top-level double count
+{
+    auto n = countUpdateStatuses(parseJSON(`{"status":"done","updates":"[{\"id\":1,\"status\":\"completed\"},{\"id\":2,\"status\":\"cancelled\"}]"}`));
+    assert(n.done == 1 && n.dropped == 1);
+    n = countUpdateStatuses(parseJSON(`{"id":1,"status":"Complete"}`));
+    assert(n.done == 1 && n.dropped == 0);
+    n = countUpdateStatuses(parseJSON(`{"updates":{"id":1,"status":"skipped"}}`));
+    assert(n.done == 0 && n.dropped == 1);
+}
+
 /// Models sometimes send a nested list as a JSON string; decode it.
 private PlanResult!JSONValue decoded(const JSONValue v) pure
 {

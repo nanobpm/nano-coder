@@ -1005,15 +1005,26 @@ string realPath(string path) @trusted
 }
 
 import std.file : DirEntry, SpanMode;
-/// `std.file.dirEntries` collected into an array. Phobos marks the iterator
-/// @system only for its reference-counted handle; the entries themselves are
-/// plain values. Throws `FileException` as `dirEntries` does.
-DirEntry[] listDir(string dir, SpanMode mode, bool followSymlink = false) @trusted
+/// `std.file.dirEntries` collected into an array (see `eachDirEntry`).
+/// Throws `FileException` as `dirEntries` does.
+DirEntry[] listDir(string dir, SpanMode mode, bool followSymlink = false)
+{
+    DirEntry[] r;
+    eachDirEntry(dir, (ref DirEntry e) { r ~= e; return true; }, mode, followSymlink);
+    return r;
+}
+
+/// Visit the entries of `dir` lazily (no array of the whole listing):
+/// `onEntry` returns false to stop early, so a caller can bound and cancel
+/// the enumeration of a huge flat directory. Throws `FileException` as
+/// `dirEntries` does. Phobos marks the iterator @system only for its
+/// reference-counted handle; the entries themselves are plain values.
+void eachDirEntry(string dir, scope bool delegate(ref DirEntry) @safe onEntry,
+    SpanMode mode = SpanMode.shallow, bool followSymlink = false) @trusted
 {
     import std.file : dirEntries;
-    DirEntry[] r;
-    foreach (DirEntry e; dirEntries(dir, mode, followSymlink)) r ~= e;
-    return r;
+    foreach (DirEntry e; dirEntries(dir, mode, followSymlink))
+        if (!onEntry(e)) return;
 }
 
 /// Make `fd` non-blocking (`fcntl(F_SETFL, … | O_NONBLOCK)`).
@@ -1087,6 +1098,15 @@ noreturn exitProcess(int status) @trusted
 {
     import core.stdc.stdlib : exit;
     exit(status);
+}
+
+/// `_exit(2)`: end the process at once, without atexit handlers or stdio
+/// flushes. For the forced exit, where another thread may hold a stdio lock
+/// while blocked on a full pipe.
+noreturn quickExitProcess(int status) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : _exit;
+    _exit(status);
 }
 
 /// `std.stdio.readln` on stdin (@system only for the `__gshared` stdin).

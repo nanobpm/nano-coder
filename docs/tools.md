@@ -42,6 +42,9 @@ The agent works through tools. This page describes them; the generated reference
 - `grep` and `glob` respect `.gitignore` (a subset: comments, `!` negation, directory
   patterns, anchored patterns, `*`/`?`/`**`), skip `.git`, symlinks, binary files and files
   over 16 MiB, return results sorted by path, and say when the `limit` cut results short.
+  The walk stops as soon as `limit` is reached, after visiting 200 000 entries (the output
+  then ends with `[stopped after visiting N entries; narrow path or pattern]`), or when the
+  turn is cancelled (Esc Esc or Ctrl-C ends the search within a fraction of a second).
   Files covered by a `Read(...)` deny rule never appear in their output — neither contents
   nor names — and `Grep`/`Glob` rules can deny the tools outright (see
   [Permissions and Sandbox](permissions-sandbox.md#permissions-and-sandbox)).

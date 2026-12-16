@@ -125,7 +125,8 @@ kinds worth an A/B run. A reminder counts against the call it was attached to in
 and counted (`unreadable`); a directory that can't be listed or a broken symlink is skipped and
 counted (`skipped`), so one bad path never stops the report. The report ends with the secrets
 masked in tool output, by detector and by tool (see
-[Secrets](permissions-sandbox.md#secrets)).
+[Secrets](permissions-sandbox.md#secrets)). For the same measure over every tool, see
+[Tool usage statistics](sessions.md#tool-usage-statistics).
 
 ## Outcomes
 

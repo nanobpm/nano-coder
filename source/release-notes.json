@@ -1,5 +1,14 @@
 {
   "releases": [
+    {"version": "1.56.0", "date": "2026-12-17", "items": [
+      {"type":"feat","scope":"http","title":"trust a CA bundle named in the environment","pr":486}
+    ]},
+    {"version": "1.55.0", "date": "2026-12-17", "items": [
+      {"type":"feat","scope":"stats","title":"nano-coder stats tools: measure how agents use each tool, and where they hit friction","pr":493}
+    ]},
+    {"version": "1.54.1", "date": "2026-12-16", "items": [
+      {"type":"fix","scope":"tools","title":"bound and cancel glob/grep tree walks","pr":487}
+    ]},
     {"version": "1.54.0", "date": "2026-12-15", "items": [
       {"type":"feat","scope":"secrets","title":"learn known values from credential files and from earlier redactions","pr":482}
     ]},
@@ -297,15 +306,6 @@
     {"version": "1.6.6", "date": "2026-11-23", "items": [
       {"type":"fix","scope":"session","title":"show the full nano-coder --resume command in session hints","pr":250},
       {"type":"fix","scope":"frame","title":"render the resume replay in one frame","pr":247}
-    ]},
-    {"version": "1.6.5", "date": "2026-11-22", "items": [
-      {"type":"perf","scope":"gc","title":"use small fixed-size GC pools so a resume's freed heap returns to the OS","pr":243}
-    ]},
-    {"version": "1.6.4", "date": "2026-11-22", "items": [
-      {"type":"fix","scope":"session","title":"read pinned_base/folded_base/restated as uinteger on restore","pr":242}
-    ]},
-    {"version": "1.6.3", "date": "2026-11-22", "items": [
-      {"type":"fix","scope":"resume","title":"replay the loaded transcript on the frame after --resume, /resume and /relaunch","pr":218}
     ]}
   ]
 }

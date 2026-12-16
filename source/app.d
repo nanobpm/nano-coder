@@ -9,7 +9,7 @@ import nano.arith : saturatingSub, toSize;
 import nano.option : Option, some, none, match, ifSome, unwrap, notNull, NotNull, nullable;
 import nano.result : match, unwrap, unwrapErr, orThrow;
 
-import nano.safeio : Chan, Isolated, Join, JoinHandle, Locked, Shared, deepCopy, spawn, spawnDaemon, exitProcess, stdErr, stdinLine, stdOut;
+import nano.safeio : Chan, Isolated, Join, JoinHandle, Locked, Shared, deepCopy, spawn, spawnDaemon, exitProcess, quickExitProcess, stdErr, stdinLine, stdOut;
 
 import std.stdio;
 import std.json;
@@ -59,7 +59,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.54.0";
+enum string packageVersion = "1.56.0";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -69,6 +69,7 @@ enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] 
        nano-coder --list-sessions [--all] [--json]
        nano-coder --trajectory SESSION_ID [--json|--markdown]
        nano-coder stats reminders [--json]   (or --stats reminders)
+       nano-coder stats tools [--since DATE] [--sessions DIR]... [--json]
        nano-coder --list-models PROVIDER[/model]
        nano-coder --decide FILE|- [--model provider/model]
        nano-coder --memory-migrate [--dry-run]
@@ -142,7 +143,9 @@ immutable Flag[] flags = [
     Flag("--json", [], "", "With `--list-sessions`, `--trajectory` or `--stats`: print JSON"),
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
-    Flag("--stats", [], "reminders", "Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output (`nano-coder stats reminders` does the same)"),
+    Flag("--stats", [], "reminders|tools", "`reminders`: print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output. `tools`: print how agents use each tool, its errors, refusals and result bytes, tool-specific outcomes and friction signals (`nano-coder stats reminders|tools` does the same)"),
+    Flag("--since", [], "DATE", "With `--stats tools`: only sessions created on or after DATE (`YYYY-MM-DD` or an RFC 3339 time)"),
+    Flag("--sessions", [], "DIR", "With `--stats tools`: read the session logs in DIR instead of the configured session directory (repeatable; several directories may follow one flag)"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
     Flag("--decide", [], "FILE|-", "Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON"),
     Flag("--memory-migrate", [], "", "Tag, merge and supersede saved memories with the model's help, asking before each change"),
@@ -201,8 +204,12 @@ struct Options
     bool memoryMigrate, dryRun;
     /// `--decide`: the decision input file (`-` for stdin); null when not given.
     string decide;
-    /// `--stats` / `stats`: which statistics to print (`reminders`); null when not given.
+    /// `--stats` / `stats`: which statistics to print (`reminders`, `tools`); null when not given.
     string stats;
+    /// `--since` (with `--stats tools`): the earliest session creation time kept; null: all.
+    string since;
+    /// `--sessions` (with `--stats tools`): the session directories to read; empty: the configured one.
+    string[] sessionDirs;
     string[] allow, deny;
 }
 
@@ -271,7 +278,21 @@ Options parseArgs(string[] args)
             case "--trajectory": o.trajectory = value(); break;
             case "--stats":
                 o.stats = value();
-                if (o.stats != "reminders") fail("--stats takes reminders, got " ~ o.stats);
+                if (o.stats != "reminders" && o.stats != "tools") fail("--stats takes reminders or tools, got " ~ o.stats);
+                break;
+            case "--since":
+            {
+                o.since = value();
+                import std.datetime : DateTimeException;
+                import nano.tool_stats : sinceInstant;
+                try sinceInstant(o.since);
+                catch (DateTimeException) fail("--since takes a date (YYYY-MM-DD) or an RFC 3339 time, got " ~ o.since);
+                break;
+            }
+            case "--sessions":
+                o.sessionDirs ~= value();
+                // `--sessions a b c`: the directories up to the next flag.
+                while (eq <= 0 && i + 1 < args.length && !args[i + 1].startsWith("-")) o.sessionDirs ~= args[++i];
                 break;
             case "--no-session": o.noSession = true; break;
             case "--wait-timers": o.waitTimers = true; break;
@@ -325,6 +346,8 @@ Options parseArgs(string[] args)
     if (o.stats !is null && (o.hasResume || o.acp || o.listModels.length || o.prompt.length || o.login.length
             || o.listSessions || o.trajectory !is null || o.memoryMigrate || o.decide !is null || o.markdown))
         fail("--stats can only be combined with --json and --config");
+    if ((o.since !is null || o.sessionDirs.length) && o.stats != "tools")
+        fail("--since and --sessions require --stats tools");
     if (o.all && !o.listSessions) fail("--all requires --list-sessions");
     if (o.listSessions && o.trajectory !is null) fail("--list-sessions and --trajectory are mutually exclusive");
     if (o.hasResume && o.trajectory !is null) fail("--resume and --trajectory are mutually exclusive");
@@ -359,6 +382,11 @@ unittest
     assert(ok("stats", "reminders") && ok("stats", "reminders", "--json") && ok("--stats", "reminders"));
     assert(parseArgs(["nano-coder", "stats", "reminders"]).stats == "reminders");
     assert(!ok("stats", "tokens") && !ok("stats", "reminders", "-p", "x") && !ok("stats", "reminders", "--markdown"));
+    assert(ok("stats", "tools") && ok("stats", "tools", "--json", "--since", "2026-12-01"));
+    auto st = parseArgs(["nano-coder", "stats", "tools", "--sessions", "a", "b", "--json", "--sessions=c"]);
+    assert(st.stats == "tools" && st.sessionDirs == ["a", "b", "c"] && st.json);
+    assert(!ok("stats", "reminders", "--since", "2026-12-01") && !ok("stats", "tools", "--since", "yesterday"));
+    assert(!ok("--sessions", "a"));
     assert(!ok("--list-sessions", "--resume", "sess-1") && !ok("--resume", "sess-1", "--list-sessions"));
     assert(!ok("--list-sessions", "--resume"));
     assert(!ok("--list-sessions", "--trajectory", "sess-1") && !ok("--trajectory", "sess-1", "--list-sessions", "--json"));
@@ -502,6 +530,17 @@ int printReminderStats(string sessionDir, bool json)
 {
     static import nano.reminder_stats;
     auto st = nano.reminder_stats.collect(sessionDir);
+    writeln(json ? st.toJson.jsonText : st.toText);
+    return 0;
+}
+
+/// `stats tools [--since DATE] [--sessions DIR...] [--json]` (issue #488):
+/// per-tool usage, errors, refusals, result bytes, tool-specific outcomes
+/// and friction signals over the saved session logs.
+int printToolStats(const string[] dirs, string since, bool json)
+{
+    static import nano.tool_stats;
+    auto st = nano.tool_stats.collect(dirs, since);
     writeln(json ? st.toJson.jsonText : st.toText);
     return 0;
 }
@@ -659,6 +698,33 @@ string takeLine(Chan!string inbox)
 {
     string l;
     return inbox.take(l) ? l : null;
+}
+
+/// Prints a stuck-turn notice. With the frame UI up it goes straight to the
+/// tty, so a frame thread that stopped draining the capture pipe cannot block
+/// the key reader before the next Ctrl-C reaches the forced exit.
+private void stuckNote(string line)
+{
+    if (gFrame) gFrame.emergencyNote(line);
+    else stdErr.writeln(line);
+}
+
+/// What a Ctrl-C does once the turn was already cancelled but has not
+/// stopped (a tool that ignores the cancel): the first such press warns,
+/// the second quits the process, so a stuck tool can always be escaped.
+enum StuckAction { none, warn, exit }
+
+/// ditto: `presses` counts Ctrl-C presses after the cancel (from 1).
+StuckAction stuckInterrupt(size_t presses) pure nothrow @nogc
+{
+    return presses == 0 ? StuckAction.none : presses == 1 ? StuckAction.warn : StuckAction.exit;
+}
+
+unittest
+{
+    assert(stuckInterrupt(0) == StuckAction.none);
+    assert(stuckInterrupt(1) == StuckAction.warn);
+    assert(stuckInterrupt(2) == StuckAction.exit);
 }
 
 /// Keys during a turn (runs on its own thread until `done`).
@@ -1008,6 +1074,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                 ~ "/queue remove %s to withdraw", id, id)));
         }
     }
+    size_t stuckPresses; // Ctrl-C pressed after the cancel, while the turn still runs
     while (!atomicLoad(*done))
     {
         // The glyph placeholder becomes the busy spinner (nano.frame).
@@ -1050,6 +1117,25 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                 {
                     gControl.cancel();
                     stdErr.writeln(console.dim("[cancelling...]"));
+                }
+                else if (r.outcome == Outcome.interrupt)
+                {
+                    final switch (stuckInterrupt(++stuckPresses))
+                    {
+                        case StuckAction.none: break;
+                        case StuckAction.warn:
+                            stuckNote(console.dim("[still stopping; Ctrl-C once more quits nano-coder]"));
+                            break;
+                        case StuckAction.exit:
+                            // The session log is appended as the turn runs, so it holds
+                            // everything up to the stuck step; `--resume` continues it.
+                            stuckNote(console.dim("[quitting: the turn did not stop]"));
+                            import nano.procreap : killLive;
+                            killLive();
+                            if (gFrame) gFrame.releaseForExit();
+                            else leaveKeyMode();
+                            quickExitProcess(130); // no stdio flush: a stuck writer may hold its lock
+                    }
                 }
                 break;
             case Outcome.line, Outcome.queue:
@@ -4174,6 +4260,7 @@ int runMain(string[] args)
     if (!cfg.persistSessions) o.noSession = true;
     if (o.trajectory !is null) return printTrajectory(sessionDir, o.trajectory, o.json, o.markdown);
     if (o.listSessions) return printSessions(sessionDir, o.all, o.json);
+    if (o.stats == "tools") return printToolStats(o.sessionDirs.length ? o.sessionDirs : [sessionDir], o.since, o.json);
     if (o.stats !is null) return printReminderStats(sessionDir, o.json);
     if (o.fork !is null && o.noSession)
         die("--fork writes a new session, but persist_sessions = false saves none");
@@ -4920,7 +5007,7 @@ int runMain(string[] args)
             foreach (n; loadSession(resumePath.length ? resumePath : findSession(sessionDir, o.resume, cwd))) stdErr.writeln(n);
         else if (!o.noSession)
         {
-            auto log = new SessionLog(sessionDir, spec, cwd);
+            auto log = new SessionLog(sessionDir, spec, cwd, null, headless ? "prompt" : "interactive");
             foreach (m; agent.messages) log.append(m);
             agent.log = some(log);
         }
@@ -6205,7 +6292,7 @@ int runMain(string[] args)
                     // previous log stays on disk and is still resumable.
                     import nano.session : newSessionId;
                     try agent.restartWith(() => o.noSession ? Option!SessionLog(none)
-                            : some(new SessionLog(sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd)),
+                            : some(new SessionLog(sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd, null, "interactive")),
                         () => systemFor(cwd, false));
                     catch (Exception e) { writeln(console.red("error: " ~ e.msg)); continue; }
                     auto log = agent.log;
