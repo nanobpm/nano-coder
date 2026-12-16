@@ -444,14 +444,25 @@ private Resolved[] resolveSecrets(JSONValue args, string command, const ref Secr
 /// marker, whatever order the values were requested in, so no fragment of
 /// either is left. Run before the output is cut, so a cut can't leave part
 /// of a value unmasked. Returns one record per secret, with its count.
-private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resolved[] values)
+private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resolved[] resolved)
+{
+    import nano.named_secrets : declaredPrefix;
+    import nano.secretmask : KnownSecret;
+    return maskFile(path, resolved.map!(x => KnownSecret(declaredPrefix ~ x.name, x.value)).array);
+}
+
+/// The same, for values already labelled with their masker name (e.g.
+/// `declared:gw`, `env:TOKEN`, `provider:openai`): every value the masker
+/// knows is merged in one pass, so a declared value that is a prefix of a
+/// provider or env credential can't leave that credential's suffix behind.
+private imported!"nano.secretmask".Redaction[] maskFile(string path,
+    const(imported!"nano.secretmask".KnownSecret)[] values)
 {
     import std.algorithm : maxElement;
     import std.array : Appender;
     import std.file : exists, rename;
     import std.stdio : File;
     import std.string : representation;
-    import nano.named_secrets : declaredPrefix;
     import nano.secretmask : Redaction;
     Redaction[] rs;
     if (!values.length || !path.exists) return rs;
@@ -507,7 +518,7 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
             // A run continuing masked context already has its marker.
             if (!continuation)
             {
-                o ~= ("[redacted:" ~ declaredPrefix ~ values[which].name ~ "]").representation;
+                o ~= ("[redacted:" ~ values[which].name ~ "]").representation;
                 ++counts[which];
             }
             pos = end;
@@ -533,7 +544,7 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
     outF.close();
     rename(tmp, path);
     foreach (i, n; counts)
-        if (n) rs ~= Redaction("known_value", declaredPrefix ~ values[i].name, n);
+        if (n) rs ~= Redaction("known_value", values[i].name, n);
     return rs;
 }
 
@@ -569,14 +580,17 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         imported!"nano.named_secrets".envSourceVars(secrets.specs));
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
-    auto toMask = resolved.dup;
-    if (secrets.retained !is null)
+    import nano.secretmask : KnownSecret;
+    KnownSecret[] toMask;
     {
-        import std.algorithm : canFind, startsWith;
+        import std.algorithm : canFind;
         import nano.named_secrets : declaredPrefix;
-        foreach (ref k; secrets.retained())
-            if (k.name.startsWith(declaredPrefix) && !toMask.canFind!(x => x.value == k.value))
-                toMask ~= Resolved(k.name[declaredPrefix.length .. $], k.value);
+        foreach (ref x; resolved) toMask ~= KnownSecret(declaredPrefix ~ x.name, x.value);
+        // Every value the masker holds, not only declared ones: merging
+        // them all in one pass leaves no suffix of a longer credential.
+        if (secrets.retained !is null)
+            foreach (ref k; secrets.retained())
+                if (k.value.length && !toMask.canFind!(x => x.value == k.value)) toMask ~= k;
     }
     if (toMask.length)
     {
@@ -890,7 +904,9 @@ unittest // issue #491: maskFile merges overlapping values in either order, acro
     {
         auto run_ = "abcdabcd".replicate(16 * 64 * 1024 / 8) ~ "abcdabcd"[0 .. extra] ~ "abcd";
         auto f = run(run_ ~ "!", [Resolved("p", "abcdabcd")], rs);
-        assert(f.startsWith("[redacted:declared:p]") && f.endsWith("!") && !f.canFind("abcd"), f[$ - 40 .. $]);
+        // Only the tail no copy covers (e.g. `aabcd` for extra 1) is left.
+        assert(f.startsWith("[redacted:declared:p]") && f.endsWith("!") && !f.canFind("abcdabcd")
+            && f.length < "[redacted:declared:p]".length + 8 + 1, f.length > 40 ? f[$ - 40 .. $] : f);
         assert(rs.length == 1 && rs[0].count == 1);
     }
 }
@@ -905,8 +921,9 @@ unittest // issue #491: a later call printing an earlier declared value is maske
     string[] used;
     SecretUse use = { retained: () => known,
         onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; maskedN += rs.length; } };
-    auto cut = execute(parseJSON(`{"command":"printf 'line-one-aaaa\\nline-two-bbbb\\nline-three-cc\\nline-four-ddd\\n'; printf not-declared-value","max_output_length":30}`),
+    auto cut = execute(parseJSON(`{"command":"printf 'line-one-aaaa\\nline-two-bbbb\\nline-three-cc\\nline-four-ddd\\n'; printf not-declared-value","max_output_length":60}`),
         5, SandboxConfig.init, use);
     assert(!cut.canFind("line-") && cut.canFind("[redacted:declared:gw]"), cut);
-    assert(used.length == 0 && maskedN == 1, "counted without naming it used");
+    assert(!cut.canFind("not-declared"), cut);
+    assert(used.length == 0 && maskedN == 2, "counted without naming it used");
 }

@@ -122,6 +122,27 @@ string[] envSourceVars(const SecretSpec[] specs) pure
     return r;
 }
 
+/// The `env` secrets whose variable is set in `env` (name and value), so
+/// the session masks them from the start: the variable stays readable in
+/// nano-coder's own `/proc/<pid>/environ`, so a command could print it
+/// before it was ever resolved.
+string[2][] presentEnvSecrets(const SecretSpec[] specs, const string[string] env) pure
+{
+    string[2][] r;
+    foreach (ref s; specs)
+        if (s.source.kind == SourceKind.env)
+            if (auto v = s.source.spec in env)
+                if ((*v).length) r ~= [s.name, *v];
+    return r;
+}
+
+unittest // env secrets present at startup are listed for seeding; others are not
+{
+    auto s = parsed("[secrets.w]\nenv = \"WORKER_VALUE\"\n[secrets.gone]\nenv = \"UNSET_X\"\n[secrets.c]\ncommand = \"echo hi\"\n");
+    auto r = presentEnvSecrets(s, ["WORKER_VALUE": "wv-123456789", "OTHER": "x"]);
+    assert(r == [["w", "wv-123456789"]]);
+}
+
 private bool validName(string n) pure nothrow
 {
     import std.string : representation;

@@ -4566,6 +4566,15 @@ int runMain(string[] args)
     Agent agent = new Agent(client, tools, policy, systemFor(cwd, o.plan));
     agent.harnessVersion = packageVersion;
     built = some(agent);
+    {
+        // Declared `env` secrets stay readable in our own environment
+        // (/proc/<pid>/environ), so mask them before any tool runs (#491).
+        import std.process : environment;
+        import nano.named_secrets : presentEnvSecrets;
+        foreach (p; presentEnvSecrets(cfg.secretSpecs, environment.toAA))
+            // A full budget: the rest are refused when resolved instead.
+            if (agent.registerDeclaredSecret(p[0], p[1]).length) break;
+    }
     mainAgent = some(agent);
     // Exiting stops every sub-agent, background ones included; their logs
     // stay. Installed before the `--acp` and `-p` returns: a child thread

@@ -239,5 +239,6 @@ unittest // issue #491: promoting a value already known from a seed file is char
     // Re-registering a value already declared is free.
     auto again = "keep-" ~ "y".replicate(16);
     auto fresh = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
-    assert(fresh.registerDeclaredSecret("a", again) is null && fresh.registerDeclaredSecret("a", again) is null);
+    assert(fresh.registerDeclaredSecret("a", again) is null);
+    assert(fresh.registerDeclaredSecret("a", again) is null, "re-registering is charged");
 }

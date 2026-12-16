@@ -5038,7 +5038,7 @@ class Agent
         return null;
     }
     /// The values the masker holds, for a tool that masks before cutting
-    /// its output (bash masks the declared ones, issue #491).
+    /// its output (bash masks them all, issue #491).
     const(imported!"nano.secretmask".KnownSecret)[] retainedSecrets() const
     {
         return secretMask.known;
