@@ -473,6 +473,7 @@ private void learnFromFile(string path, scope void delegate(string) @safe learn,
     char[] carry;
     for (;;)
     {
+        if (cancelRequested()) throw new ToolError("the turn was cancelled while scanning the output for secrets");
         auto got = f.rawRead(buf);
         if (!got.length) break;
         auto window = carry ~ got;
@@ -508,20 +509,30 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
     auto inF = File(path, "rb"), outF = File(tmp, "wb");
     ubyte[] pending;
     auto chunk = new ubyte[chunkBytes];
+    // Index the values by first byte, longest first, so a byte no value
+    // starts with costs one lookup however many values there are, and the
+    // first match found is the longest.
+    size_t[][256] byFirst;
+    foreach (i, ref v; values)
+        if (v.value.length) byFirst[v.value.representation[0]] ~= i;
+    foreach (ref bucket; byFirst)
+    {
+        import std.algorithm : sort;
+        bucket.sort!((a, b) => values[a].value.length > values[b].value.length);
+    }
     // The end of the longest value matching at `at`, and its index; 0 if none.
     size_t matchEnd(size_t at, out size_t which)
     {
-        size_t best;
-        foreach (i, ref v; values)
+        foreach (i; byFirst[pending[at]])
         {
-            auto b = v.value.representation;
-            if (pending.length - at >= b.length && pending[at .. at + b.length] == b && at + b.length > best)
+            auto b = values[i].value.representation;
+            if (pending.length - at >= b.length && pending[at .. at + b.length] == b)
             {
-                best = at + b.length;
                 which = i;
+                return at + b.length;
             }
         }
-        return best;
+        return 0;
     }
     // Leading bytes of `pending` already replaced by a marker, kept only so
     // a match starting inside them that runs on is still caught (after a
@@ -567,8 +578,17 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
         covered = saturatingSub(covered, from);
         pending = pending[from .. $].dup;
     }
+    scope (failure)
+    {
+        outF.close();
+        if (tmp.exists) imported!"std.file".remove(tmp);
+    }
     for (;;)
     {
+        // Masking runs after the command ended, on output that may be
+        // large: a cancel stops it rather than waiting it out. The output
+        // is then not shown at all, so nothing unmasked escapes.
+        if (cancelRequested()) throw new ToolError("the turn was cancelled while masking secrets in the output");
         auto got = inF.rawRead(chunk);
         if (!got.length) break;
         pending ~= got;
@@ -1080,4 +1100,31 @@ unittest // issue #491: with a masker policy, only what it masks is rewritten
     assert(maskValues([Resolved("gw", "gw-value-123")], null, true).length == 0);
     // No policy (a bare caller): the resolved values are masked.
     assert(maskValues([Resolved("gw", "gw-value-123")], null, false).length >= 1);
+}
+
+unittest // issue #491: masking polls cancellation, and many values don't cost a scan each per byte
+{
+    import std.file : exists, readText, remove, write;
+    import std.array : replicate;
+    import std.conv : to;
+    import nano.control : pushCancelScope, popCancelScope;
+    import nano.secretmask : KnownSecret;
+    auto p = tempStem() ~ ".cancel";
+    scope (exit) if (p.exists) remove(p);
+    KnownSecret[] vs;
+    foreach (i; 0 .. 1024) vs ~= KnownSecret("declared:s" ~ i.to!string, "zz-secret-" ~ i.to!string ~ "-value");
+    // 1 MiB of output none of the values starts in: one lookup per byte.
+    write(p, "a".replicate(1024 * 1024) ~ " zz-secret-7-value");
+    auto rs = maskFile(p, vs);
+    assert(readText(p).length < 1024 * 1024 + 40 && rs.length == 1 && rs[0].kind == "declared:s7");
+    // A cancel stops masking with an error, and leaves no scratch file.
+    auto flag = new shared(bool);
+    imported!"core.atomic".atomicStore(*flag, true);
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    write(p, "x zz-secret-1-value");
+    bool threw;
+    try maskFile(p, vs);
+    catch (ToolError) threw = true;
+    assert(threw && !(p ~ ".masked").exists);
 }

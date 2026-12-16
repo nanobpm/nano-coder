@@ -517,6 +517,7 @@ struct SessionTally
         long timerId = -1; /// timer_cancel / timer_done: the timer
         bool delayFromResult; /// timer_set with `at`: its delay is read from the result's `(in …)`
         bool outcome; /// report_outcome: the harness echoes its answer as an assistant message
+        size_t secretsRequested; /// names in the call's `secrets` argument (older logs only)
     }
     private Pending[string] pending; // call id -> call, for the latest step only
     private bool compacted, planMade, planUpdated, usedProcess;
@@ -689,7 +690,7 @@ struct SessionTally
         // Secrets passed by name (the `secrets` argument of the coming tool).
         if (c.arguments.type == JSONType.object)
             if (auto s = "secrets" in c.arguments.objectNoRef)
-                if (s.type == JSONType.array) bump("secrets", "secrets_used", s.arrayNoRef.length);
+                if (s.type == JSONType.array) p.secretsRequested = s.arrayNoRef.length;
         return p;
     }
 
@@ -742,12 +743,21 @@ struct SessionTally
         });
         if (blocked) awaits ~= Await(Await.Kind.refusal, name, refusalReason(m.content), null, 1);
         if (!m.isError && !blocked) ran(p, m.content);
+        // Secrets used: the result names those its command really started
+        // with. A log written before that field existed only has the call's
+        // request, so count it there unless the call was refused or failed.
+        if (m.secretsUsed.length) bump("secrets", "secrets_used", m.secretsUsed.length);
+        else if (p.secretsRequested && !m.isError && !blocked) bump("secrets", "secrets_used", p.secretsRequested);
+        bool legacyDeclared = !m.declaredSecretMasked;
+        if (m.declaredSecretMasked) bump("secrets", "declared_secret_masked", m.declaredSecretMasked);
         foreach (r; m.redactions)
         {
             bump("secrets", "masked");
             bump("secrets_by_kind", r);
-            // The exact value of a secret nano-coder knows by name.
-            if (r.startsWith("known_value/")) bump("secrets", "declared_secret_masked");
+            // Older logs: one hit per tag naming a declared secret's value
+            // (provider and env values are known values too, not declared).
+            import nano.named_secrets : declaredPrefix;
+            if (legacyDeclared && r.startsWith("known_value/" ~ declaredPrefix)) bump("secrets", "declared_secret_masked");
         }
         // A memory recall reminder on this result (tagged, or by its text).
         if (m.reminders.canFind("memory_recall") || (!m.remindersTagged && !m.reminders.length
@@ -1173,7 +1183,7 @@ unittest // tool-specific outcomes: timers, plans, memories, history, agents, we
     auto recall = res("6", "bash", "ok\n\n<system-reminder>📌 note from an earlier session: [mem-0123456789abcdef] x</system-reminder>");
     recall.reminders = ["memory_recall"];
     auto masked = res("9", "bash", "token=[masked]");
-    masked.redactions = ["key_name/declared_secret", "known_value/GH_TOKEN"];
+    masked.redactions = ["key_name/declared_secret", "known_value/declared:GH", "known_value/env:GH_TOKEN"];
     ToolStats st;
     st.addSession([
         calls(tc("1", "timer_set", `{"after":"10m"}`), tc("2", "timer_set", `{"after":"30s"}`),
@@ -1203,7 +1213,7 @@ unittest // tool-specific outcomes: timers, plans, memories, history, agents, we
     assert(o["plan"]["plans_created"] == 1 && o["plan"]["sessions_never_updated"] == 1);
     assert(o["memory"]["recalls"] == 1 && o["memory"]["recalls_acted_on"] == 1);
     assert(o["memory"]["searches"] == 2 && o["memory"]["search_hits"] == 1);
-    assert(o["secrets"]["masked"] == 2 && o["secrets"]["declared_secret_masked"] == 1 && o["secrets"]["secrets_used"] == 1);
+    assert(o["secrets"]["masked"] == 3 && o["secrets"]["declared_secret_masked"] == 1 && o["secrets"]["secrets_used"] == 1);
     assert(o["agent"]["background"] == 1 && o["agent"]["foreground"] == 1 && o["agent"]["timeouts"] == 1);
     assert(st.hists["agent.tokens"].quantile(1000) == 2047);
     assert(o["web"]["web_fetch_refused"] == 1 && o["wait_for"]["met"] == 1 && st.hists["wait_for.checks"].count == 1);
@@ -1419,4 +1429,28 @@ unittest // review round 4: idle timer firings, absolute-time timers, resumed re
     assert(st.outcomes["timer_set"]["fired"] == 1 && st.outcomes["timer_set"].get("never_handled", 0) == 0);
     assert(st.hists["timer_set.delay_s"].count == 1);
     assert(st.all.tools["glob"].hung == 1 && st.all.tools["glob"].errors == 0);
+}
+
+unittest // secrets: counted from the result's metadata; older logs fall back to the call and tags
+{
+    // New log: the result names what its command started with, and how many
+    // declared copies were masked (aggregated in one tag).
+    auto agg = res("1", "bash", "x");
+    agg.secretsUsed = ["gw"];
+    agg.declaredSecretMasked = 1000;
+    agg.redactions = ["known_value/declared:gw", "known_value/provider:openai"];
+    // A refused call that asked for a secret: not a use.
+    auto refused = res("2", "bash", "Blocked by policy: no");
+    // An old log: no metadata, a provider tag is not a declared hit.
+    auto old = res("3", "bash", "y");
+    old.redactions = ["known_value/provider:openai", "known_value/declared:gw"];
+    ToolStats st;
+    st.addSession([
+        calls(tc("1", "bash", `{"command":"a","secrets":["gw"]}`)), agg,
+        calls(tc("2", "bash", `{"command":"b","secrets":["gw","x"]}`)), refused,
+        calls(tc("3", "bash", `{"command":"c","secrets":["gw"]}`)), old,
+    ]);
+    auto o = st.outcomes;
+    assert(o["secrets"]["secrets_used"] == 2, format("%s", o["secrets"]));
+    assert(o["secrets"]["declared_secret_masked"] == 1001, format("%s", o["secrets"]));
 }
