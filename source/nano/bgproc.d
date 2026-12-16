@@ -109,6 +109,10 @@ struct BgProcess
     /// Found alive on resume: not a child of this nano-coder, so it can't be
     /// reaped, only signalled after its start time is checked again.
     bool adopted;
+    /// An adopted entry's session members, by pid and start time, noted while
+    /// its leader lives: once the leader is gone its session id may be reused,
+    /// so the survivors are found from these. Not saved.
+    Member[] members;
 }
 
 /// `BgProcess.exitCode` before the exit is known.
@@ -425,7 +429,12 @@ struct ProcessTable
             if (p.state != ProcState.running) continue;
             if (p.id in children) reapIfExited(p, ProcState.exited, null);
             else if (!sameProcess(p))
+            {
+                // The leader exited on its own: its noted descendants must not outlive it.
+                killMembers(p.members);
                 finish(p, ProcState.exited, unknownExit, null);
+            }
+            else if (p.adopted) p.members = noteMembers(p.members, p.pid);
         }
         // Finished entries too: their last output may have crossed the cap.
         foreach (ref p; items) rotate(p.logPath, logCap);
@@ -452,6 +461,7 @@ struct ProcessTable
         p.stoppedBy = by;
         // Nothing else of its session may outlive it (a background child).
         if (!p.adopted) sweepSession(p.pid);
+        p.members = null;
         untrack(p.pid);
     }
 
@@ -460,13 +470,15 @@ struct ProcessTable
     static bool sameProcess(const ref BgProcess p)
     {
         import nano.safeio : processExists, processStartTime, reapExitedChild;
+        if (!processExists(p.pid)) return false;
+        auto t = processStartTime(p.pid);
+        // Identity first: a reused pid may be another child of ours, whose
+        // status its owner must still be able to wait for.
+        if (t == 0 || t != p.startTime) return false;
         // An adopted entry may still be our child (a kept one after
         // `/resume` or `/relaunch`): reap it once it exits, or its zombie
         // would pass for a running process.
-        if (p.adopted && reapExitedChild(p.pid)) return false;
-        if (!processExists(p.pid)) return false;
-        auto t = processStartTime(p.pid);
-        return t != 0 && t == p.startTime;
+        return !(p.adopted && reapExitedChild(p.pid));
     }
 
     /// The registry, one line per entry.
@@ -501,15 +513,17 @@ struct ProcessTable
     string tail(uint id, size_t bytes)
     {
         auto p = find(id);
-        auto raw = readTail(p.logPath, bytes);
-        string t = lossyUtf8(raw);
+        // One byte more than asked tells a cut tail from a whole log.
+        auto raw = readTail(p.logPath, bytes + 1);
+        string t;
         // A cut tail may start inside a secret's value, keyless: start at a
         // safe line boundary so the masker still sees the key (tools/package.d).
-        if (raw.length >= bytes)
+        if (raw.length > bytes)
         {
             import nano.tools : lineTail, dropOrphanIndent;
-            t = dropOrphanIndent(lineTail(t)).idup;
+            t = dropOrphanIndent(lineTail(lossyUtf8(raw[1 .. $]), raw[0] == '\n')).idup;
         }
+        else t = lossyUtf8(raw);
         lastFields["bytes"] = long(t.length);
         auto head = format("[process %s, %s, last %s bytes of %s]\n", id, stateName(p.state), t.length, p.logPath);
         return head ~ (t.length ? t : "(no output)");
@@ -548,7 +562,7 @@ struct ProcessTable
         // An adopted session can't be swept by id once its leader is gone
         // (the id may be reused), so note its members now, by pid and start
         // time, and finish them off once the leader exits.
-        auto members = p.adopted ? sessionMembers(p.pid) : null;
+        auto members = p.adopted ? noteMembers(p.members, p.pid) : null;
         killPid(-p.pid, signo);
         auto deadline = monoNow + grace;
         bool killed;
@@ -690,6 +704,21 @@ private Member[] sessionMembers(int sid)
     return m;
 }
 
+/// `old`'s members that are still the same process, plus session `sid`'s
+/// current ones, each pid once.
+private Member[] noteMembers(const Member[] old, int sid)
+{
+    import nano.safeio : processExists, processStartTime;
+    Member[] m = sessionMembers(sid);
+    foreach (o; old)
+    {
+        bool seen;
+        foreach (x; m) if (x.pid == o.pid) { seen = true; break; }
+        if (!seen && processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
+    }
+    return m;
+}
+
 /// SIGKILL every noted member that is still the same process.
 private void killMembers(const Member[] members)
 {
@@ -756,16 +785,22 @@ private string oneLine(string s) pure
     return t[0 .. n] ~ "…";
 }
 
-/// The first `n` bytes of a log, as text.
+/// The first `n` bytes of a log, as text. A cut head ends at a safe line
+/// boundary (`nano.tools.lineHead`), so a secret spanning the cut can't
+/// reach the masker without its tail.
 private string readHead(string path, size_t n)
 {
     import std.file : exists;
+    import nano.tools : lineHead;
     if (!exists(path)) return null;
     try
     {
         auto f = File(path, "rb");
-        auto buf = new ubyte[n];
-        return lossyUtf8(f.rawRead(buf));
+        // One byte more than shown tells a cut head from a whole log.
+        auto buf = new ubyte[n + 1];
+        auto got = f.rawRead(buf);
+        if (got.length <= n) return lossyUtf8(got);
+        return lineHead(lossyUtf8(got[0 .. n]), got[n] == '\n').idup;
     }
     catch (ErrnoException) return null; // unreadable: show no output
 }
@@ -990,4 +1025,45 @@ unittest // an exited former child adopted on resume is reaped, not reported run
     b.startTime = st;
     b.adopted = true;
     assert(!ProcessTable.sameProcess(b), "a zombie former child must not pass for running");
+}
+
+unittest // a whole log is never cut as a tail; a cut head or tail stops at a safe line boundary
+{
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.algorithm : canFind;
+    auto path = buildPath(tempDir, format("nano-bgproc-cut-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    ProcessTable t;
+    BgProcess b;
+    b.id = 1;
+    b.logPath = path;
+    b.state = ProcState.exited;
+    t.items ~= b;
+    fwrite(path, "ready\n");
+    assert(t.tail(1, 6).canFind("\nready\n"), "a complete log must be shown whole");
+    fwrite(path, "x\nready\n");
+    assert(t.tail(1, 6).canFind("\nready\n"), "a tail starting on a line must keep it");
+    fwrite(path, "TOKEN=abcdefgh\nok\n");
+    assert(!t.tail(1, 10).canFind("efgh"), "a keyless cut value must be dropped");
+    assert(readHead(path, 100) == "TOKEN=abcdefgh\nok\n");
+    assert(readHead(path, 15) == "TOKEN=abcdefgh\n");
+    assert(!readHead(path, 10).canFind("TOKEN=abcd"), "a head cut inside a value must drop it");
+}
+
+unittest // identity is checked before reaping: a reused pid's other child keeps its status
+{
+    import std.process : spawnProcess, wait;
+    import nano.safeio : processStartTime, exitedUnreaped;
+    auto pid = spawnProcess(["true"]);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    while (!exitedUnreaped(p)) {}
+    BgProcess b;
+    b.pid = p;
+    b.startTime = st + 1; // another process's identity at this pid
+    b.adopted = true;
+    assert(!ProcessTable.sameProcess(b));
+    assert(wait(pid) == 0, "the owner must still be able to reap its child");
 }
