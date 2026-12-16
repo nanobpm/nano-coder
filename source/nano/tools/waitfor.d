@@ -394,12 +394,14 @@ unittest // the output is masked before it is cut to the tail
     auto clock = fakeClock();
     outputMask = (string s) @safe { import std.array : replace; return s.replace("SECRETVALUE", "[redacted:token]"); };
     scope (exit) outputMask = null;
-    // The secret straddles the tail cut: without masking first, a fragment survives.
-    auto out_ = "SECRETVALUE" ~ "x".replicate(tailCap - 5);
+    // The secret straddles the tail cut: the raw tail would start at "VALUE"
+    // (11 + pad + 7 == tailCap + 6), so only masking first keeps it out.
+    auto out_ = "SECRETVALUE" ~ "x".replicate(tailCap - 7 - 5);
     Runner run = (string c, Duration t) => Check(out_ ~ "\nMERGED", "", 0);
     auto r = execute(parseJSON(`{"command":"x","until":"MERGED"}`), run);
     assert(r.end == WaitEnd.met);
     assert(!r.text.canFind("VALUE"), r.text);
+    assert(r.text.canFind("xxx"), r.text);
 }
 
 unittest // the fail regex ends the wait at once
