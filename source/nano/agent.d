@@ -3942,15 +3942,10 @@ class Agent
                         rep.text = format("%s failed: %s", m.name, e.msg);
                     }
                 }
-                // Masked with the parent's current mask too: a running
-                // child's mask dates from its launch, so a secret resolved
-                // since would reach its context unmasked (issue #491).
-                {
-                    import nano.secretmask : maskSecrets;
-                    auto mr = maskSecrets(rep.text, secretMask);
-                    rep.text = mr.text;
-                    rep.redactions = mr.redactions.idup;
-                }
+                // The child masks the reply with the union of its mask
+                // and the parent's current one: a secret resolved since its
+                // launch must not reach its context unmasked (issue #491).
+                rep.parentKnown = retainedSecrets.idup;
                 // After a dispatch failure the channel is closed and the
                 // child already woke; the put is a harmless no-op then.
                 subSlots[i].down.put(rep);
@@ -5058,6 +5053,15 @@ class Agent
         if (!secretMask.enabled) return null;
         return secretMask.known.filter!(k => k.value.length >= minKnownLength
             && !secretMask.allow.canFind(k.value)).array;
+    }
+    /// Learn the credentials that `text` shows (a value detected by its
+    /// key or shape), without masking it: for a tool that rewrites known
+    /// values in its output before the session masker sees it, which would
+    /// otherwise hide a longer credential's full value (issue #491).
+    void learnSecretsFrom(string text)
+    {
+        import nano.secretmask : maskSecrets;
+        secretMask.learn(maskSecrets(text, secretMask).learned);
     }
     /// The running call's command started with these declared secrets:
     /// their names go on its result (`secrets_used`), and what the tool

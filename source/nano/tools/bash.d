@@ -395,6 +395,10 @@ struct SecretUse
     /// long value, as the session masker would, so a shorter overlapping
     /// value can't mask part of a half first and leave the rest exposed.
     bool fragments;
+    /// Told the unmodified output before the tool rewrites known values in
+    /// it, in bounded chunks, so the masker learns the full credentials it
+    /// shows; the rewrite would leave only markers to learn from.
+    void delegate(string text) @safe learnFrom;
 }
 
 /// The names in a call's `secrets` argument.
@@ -453,6 +457,29 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
     import nano.named_secrets : declaredPrefix;
     import nano.secretmask : KnownSecret;
     return maskFile(path, resolved.map!(x => KnownSecret(declaredPrefix ~ x.name, x.value)).array);
+}
+
+/// Pass `path` to `learn` in chunks of at most `chunkBytes`, each
+/// overlapping the previous by `overlapBytes` so a value split by a chunk
+/// edge is still seen whole: memory stays bounded however long the output.
+private void learnFromFile(string path, scope void delegate(string) @safe learn,
+    size_t chunkBytes = 1024 * 1024, size_t overlapBytes = 8 * 1024)
+{
+    import std.file : exists;
+    import std.stdio : File;
+    if (!path.exists) return;
+    auto f = File(path, "rb");
+    auto buf = new char[chunkBytes];
+    char[] carry;
+    for (;;)
+    {
+        auto got = f.rawRead(buf);
+        if (!got.length) break;
+        auto window = carry ~ got;
+        learn(window.idup);
+        carry = window.length > overlapBytes ? window[$ - overlapBytes .. $].dup : window.dup;
+        if (got.length < buf.length) break;
+    }
 }
 
 /// The same, for values already labelled with their masker name (e.g.
@@ -630,6 +657,11 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
     if (toMask.length)
     {
+        if (secrets.learnFrom !is null)
+        {
+            learnFromFile(outPath, secrets.learnFrom);
+            learnFromFile(errPath, secrets.learnFrom);
+        }
         auto masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
         if (secrets.onUsed !is null && (resolved.length || masked.length))
             secrets.onUsed(resolved.map!(x => x.name).array, masked);
@@ -962,6 +994,32 @@ unittest // issue #491: a later call printing an earlier declared value is maske
     assert(!cut.canFind("line-") && cut.canFind("[redacted:declared:gw]"), cut);
     assert(!cut.canFind("not-declared"), cut);
     assert(used.length == 0 && maskedN == 2, "counted without naming it used");
+}
+
+unittest // review round 8 (#491): the unmodified output reaches learnFrom before known values are rewritten
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto known = [KnownSecret("declared:gw", "Qz7vLm2p")];
+    string seen;
+    SecretUse use = { retained: () => known, learnFrom: (string t) { seen ~= t; } };
+    auto out_ = execute(parseJSON(`{"command":"printf '{\"password\":\"Qz7vLm2pXw9tR4\"}'; printf Qz7vLm2pErr >&2"}`),
+        5, SandboxConfig.init, use);
+    assert(seen.canFind(`"Qz7vLm2pXw9tR4"`) && seen.canFind("Qz7vLm2pErr"), seen);
+    assert(!out_.canFind("Qz7vLm2p"), out_);
+}
+
+unittest // review round 8 (#491): learnFromFile overlaps chunks so a value across an edge is seen whole
+{
+    import std.algorithm : canFind;
+    import std.file : write, remove;
+    auto p = tempStem() ~ ".learn";
+    scope (exit) remove(p);
+    write(p, "aaaaaaaaaa" ~ "SECRETVALUE" ~ "bbbbbbbbbb");
+    string[] chunks;
+    learnFromFile(p, (string t) { chunks ~= t; }, 16, 12);
+    assert(chunks.canFind!(c => c.canFind("SECRETVALUE")), imported!"std.conv".to!string(chunks));
+    assert(chunks.length >= 2);
 }
 
 unittest // issue #491: with `fragments`, each half of a long value joins the merged pass

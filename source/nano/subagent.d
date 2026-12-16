@@ -371,9 +371,12 @@ struct ToolReply
     /// `read_file` only, on success: the path that was actually read (after
     /// any hook rewrite), so the child's footer lists real reads.
     string effectivePath;
-    /// What the parent's re-mask of the reply redacted, so the child's
-    /// log and note count it (the child only sees markers).
-    immutable(imported!"nano.secretmask".Redaction)[] redactions;
+    /// The values the parent's masker holds now. A running child's mask
+    /// dates from its launch, so it merges these before masking the reply
+    /// itself: one pass with the union of both masks, over the original
+    /// text, so neither mask can hide part of a value from the other and
+    /// the child can still learn from what the reply shows (issue #491).
+    immutable(imported!"nano.secretmask".KnownSecret)[] parentKnown;
 }
 
 /// Set by the parent to stop a sub-agent at its next step: a copyable,
@@ -622,7 +625,7 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
         up.put(m);
         ToolReply r;
         if (!down.take(r)) throw new SubStop("the parent went away");
-        foreach (a; agent) a.notePreRedactions(r.redactions);
+        foreach (a; agent) foreach (k; r.parentKnown) a.secretMask.addKnown(k.name, k.value);
         if (r.isError) throw new ToolError(r.text);
         // The parent reports the path it actually read; a denied, missing or
         // limit-blocked file is not a read, and a hook-rewritten read lists

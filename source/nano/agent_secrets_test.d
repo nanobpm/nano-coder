@@ -255,3 +255,13 @@ unittest // issue #491: retainedSecrets follows `[secrets] mask` and `allow`
     agent.secretMask.enabled = false;
     assert(agent.retainedSecrets().length == 0);
 }
+
+unittest // review round 8 (#491): learnSecretsFrom learns a full credential a known prefix sits inside
+{
+    import nano.secretmask : maskSecrets;
+    auto agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("declared:gw", "Qz7vLm2p")];
+    agent.learnSecretsFrom(`{"password":"Qz7vLm2pXw9tR4"}`);
+    auto bare = maskSecrets("copy: Qz7vLm2pXw9tR4", agent.secretMask).text;
+    assert(!bare.canFind("Xw9tR4"), bare);
+}
