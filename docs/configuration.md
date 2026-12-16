@@ -250,8 +250,8 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 
 ## Proxies and CA bundles
 
-nano-coder's HTTP client (libcurl) uses `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`
-from the environment. libcurl does not read CA bundles from the environment, so
+nano-coder's HTTP client (libcurl) uses `HTTPS_PROXY`, `http_proxy` (lowercase only:
+libcurl ignores `HTTP_PROXY`) and `NO_PROXY` from the environment. libcurl does not read CA bundles from the environment, so
 nano-coder does: the first of these that is set (non-empty) names the CA bundle
 for every request, model calls and `web_fetch` alike:
 

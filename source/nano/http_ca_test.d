@@ -8,12 +8,16 @@ import nano.http;
 
 version (unittest):
 
-/// Runs `argv`, true when it exits 0 (output discarded).
+/// Runs `argv`: false when the binary is missing (the caller skips); a
+/// nonzero exit fails the test with its output.
 private bool run(string[] argv)
 {
     import std.process : execute;
-    try return execute(argv).status == 0;
+    typeof(execute(argv)) r;
+    try r = execute(argv);
     catch (Exception e) return false; // a missing binary: the caller skips
+    assert(r.status == 0, r.output);
+    return true;
 }
 
 /// A self-signed CA certificate for 127.0.0.1 at `dir/name.pem` (key `.key`).
@@ -105,6 +109,12 @@ unittest
     environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "missing.pem");
     const msg = collectExceptionMsg(get());
     assert(msg.indexOf("NANO_CODER_CA_BUNDLE") >= 0, msg);
+    // Readable but not a PEM bundle: libcurl cannot load it, reported as configuration.
+    import std.file : write;
+    write(buildPath(dir, "bad.pem"), "not a certificate\n");
+    environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "bad.pem");
+    try { get(); assert(false, "a bad bundle was accepted"); }
+    catch (RequestException e) assert(e.msg.indexOf("NANO_CODER_CA_BUNDLE") >= 0, e.msg);
 }
 
 /// A missing bundle fails the request at once with the variable's name; it is

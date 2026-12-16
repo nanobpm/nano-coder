@@ -229,6 +229,24 @@ unittest
     assert(msg.indexOf("SSL_CERT_FILE") >= 0 && msg.indexOf("/nonexistent/ca.pem") >= 0, msg);
 }
 
+/// Whether a libcurl error message reports a CA file it could not load
+/// (CURLE_SSL_CACERT_BADFILE), a configuration error rather than an outage.
+bool isCaLoadError(const(char)[] msg) pure
+{
+    import std.uni : toLower;
+    const m = msg.toLower;
+    return m.indexOf("certificate file") >= 0 || m.indexOf("ssl ca cert") >= 0
+        || m.indexOf("cacert") >= 0 || m.indexOf("ca file") >= 0;
+}
+
+unittest
+{
+    assert(isCaLoadError("error setting certificate file: /x.pem"));
+    assert(isCaLoadError("Problem with the SSL CA cert (path? access rights?)"));
+    assert(!isCaLoadError("Couldn't connect to server"));
+    assert(!isCaLoadError("SSL certificate problem: self-signed certificate"));
+}
+
 int perform(const ref Request req, out string body_, scope void delegate(const(char)[]) @safe onChunk = null)
 {
     ResponseMeta meta;
@@ -253,6 +271,7 @@ int perform(const ref Request req, out string body_, out ResponseMeta meta,
         else http.addRequestHeader(k, v);
     }
     http.connectTimeout = req.connectTimeout;
+    auto bundle = envCaBundle();
     foreach (o; timeoutOptions(req.idleTimeout))
         http.handle.set(o.option, o.value);
     {
@@ -266,7 +285,14 @@ int perform(const ref Request req, out string body_, out ResponseMeta meta,
         if (req.noProxy) http.handle.set(CurlOption.noproxy, "*");
         // A bundle from the environment replaces the trust store; peer and host
         // verification stay on, so web_fetch's pinned checks are unchanged.
-        foreach (b; envCaBundle()) http.handle.set(CurlOption.cainfo, b.path);
+        // CAPATH is cleared too: on OpenSSL builds the default CA directory would
+        // otherwise keep trusting system roots the bundle leaves out.
+        foreach (b; bundle)
+        {
+            http.handle.set(CurlOption.cainfo, b.path);
+            void* noDir = null;
+            http.handle.set(CurlOption.capath, noDir);
+        }
         enum long httpAndHttps = 1 | 2; // CURLPROTO_HTTP | CURLPROTO_HTTPS
         if (req.httpOnly)
         {
@@ -333,6 +359,10 @@ int perform(const ref Request req, out string body_, out ResponseMeta meta,
     try http.perform();
     catch (CurlException e)
     {
+        foreach (b; bundle)
+            if (isCaLoadError(e.msg))
+                throw new RequestException(format("%s names CA bundle %s, which libcurl cannot load: %s",
+                    b.var, b.path, e.msg));
         if (!meta.truncated) throw e;
     }
     body_ = buf.length ? lossyText(buf) : null;
