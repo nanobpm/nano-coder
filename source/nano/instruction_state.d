@@ -350,56 +350,44 @@ struct Change
 
 private bool present(const Read r) { return r.text !is null && r.refused is null; }
 
-private Change[] graphChanges(const Graph a, const Graph b, string root, string home)
+/// Each present file's text by display name: graph reads and rule sources
+/// together, so a file reached at several depths, or moving between the
+/// graph and the rules, is one entry.
+private string[string] textsByName(const Startup st, string root, string home)
 {
-    import std.algorithm : sort;
-    Change[] out_;
-    string[] keys;
-    foreach (k, _; a) keys ~= k;
-    foreach (k, _; b) if (!(k in a)) keys ~= k;
-    keys.sort();
-    foreach (k; keys)
+    string[string] out_;
+    foreach (k, ref r; st.graph)
     {
-        auto x = k in a, y = k in b;
-        const was = x !is null && present(*x), now = y !is null && present(*y);
-        const path = y !is null && y.path.length ? y.path : x !is null ? x.path : k;
+        if (!present(r)) continue;
+        const path = r.path.length ? r.path : k;
         if (path is null) continue;
-        const name = display(path, root, home);
-        if (was && now)
-        {
-            if (x.text != y.text || x.imports != y.imports) out_ ~= Change(ChangeKind.edited, name);
-        }
-        else if (now) out_ ~= Change(ChangeKind.added, name);
-        else if (was) out_ ~= Change(ChangeKind.removed, name);
+        out_[display(path, root, home)] = r.text;
     }
+    foreach (r; st.rules) out_[display(r.path, root, home)] = r.source;
     return out_;
 }
 
 /// What differs between the instructions read at `old`'s start and a fresh
-/// read: each file edited, added or removed (rules by their source too).
-/// Empty when the same files say the same, whatever was attached since.
+/// read: each file edited, added or removed (rules by their source too),
+/// once per file. A file counts as edited only when its own text changed:
+/// an import target appearing is that target's addition, not its importer's
+/// edit. Empty when the same files say the same, whatever was attached since.
 Change[] changes(const Startup old, const Startup fresh)
 {
+    import std.algorithm : sort;
     const root = fresh.root.length ? fresh.root : old.root;
     const home = fresh.home.length ? fresh.home : old.home;
-    auto out_ = graphChanges(old.graph, fresh.graph, root, home);
-    foreach (r; fresh.rules)
+    auto a = textsByName(old, root, home), b = textsByName(fresh, root, home);
+    string[] names = a.keys;
+    foreach (n, _; b) if (!(n in a)) names ~= n;
+    names.sort();
+    Change[] out_;
+    foreach (n; names)
     {
-        const name = display(r.path, root, home);
-        bool found;
-        foreach (o; old.rules) if (o.path == r.path)
-        {
-            found = true;
-            if (o.source != r.source && !out_.canFind!(c => c.name == name))
-                out_ ~= Change(ChangeKind.edited, name);
-        }
-        if (!found && !out_.canFind!(c => c.name == name)) out_ ~= Change(ChangeKind.added, name);
-    }
-    foreach (o; old.rules)
-    {
-        const name = display(o.path, root, home);
-        if (!fresh.rules.canFind!(r => r.path == o.path) && !out_.canFind!(c => c.name == name))
-            out_ ~= Change(ChangeKind.removed, name);
+        auto x = n in a, y = n in b;
+        if (x !is null && y !is null) { if (*x != *y) out_ ~= Change(ChangeKind.edited, n); }
+        else if (y !is null) out_ ~= Change(ChangeKind.added, n);
+        else out_ ~= Change(ChangeKind.removed, n);
     }
     if (!out_.length && !sameFiles(old, fresh)) out_ ~= Change(ChangeKind.other, "file order");
     return out_;
@@ -617,6 +605,33 @@ unittest // changes names edited, added and removed files; nothing when the same
     assert(changes(r1, r2) == [Change(ChangeKind.edited, "x.md")]);
     assert(changes(a, r1) == [Change(ChangeKind.added, "x.md")]);
     assert(changes(r1, a) == [Change(ChangeKind.removed, "x.md")]);
+}
+
+unittest // changes: importer unchanged, one entry per file, graph/rule moves are edits
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    // An import target appearing is the target's addition only.
+    a.sources = [Source("/r", file(a.graph, "/r/CLAUDE.md", "@extra.md", ["/r/extra.md"]))];
+    file(a.graph, "/r/extra.md", null);
+    b.sources = [Source("/r", file(b.graph, "/r/CLAUDE.md", "@extra.md", ["/r/extra.md"]))];
+    file(b.graph, "/r/extra.md", "hi");
+    assert(changes(a, b) == [Change(ChangeKind.added, "extra.md")]);
+    assert(changes(b, a) == [Change(ChangeKind.removed, "extra.md")]);
+    // A file reached under two keys (another depth) is one edit.
+    Startup c = b, d = b;
+    c.graph = b.graph.dup; d.graph = b.graph.dup;
+    c.graph["/r/extra.md#2"] = Read("/r/extra.md", "/r/extra.md", "hi", Kind.project, false, null, null);
+    d.graph["/r/extra.md"].text = "ho";
+    d.graph["/r/extra.md#2"] = Read("/r/extra.md", "/r/extra.md", "ho", Kind.project, false, null, null);
+    assert(changes(c, d) == [Change(ChangeKind.edited, "extra.md")]);
+    // An unscoped rule gaining paths: moves from the graph to the rules.
+    Startup g1, g2;
+    g1.root = g2.root = "/r";
+    file(g1.graph, "/r/rule.md", "body");
+    g2.rules = [RuleRead("/r/rule.md", "/r/rule.md", "---\npaths: x\n---\nbody", "body", false)];
+    assert(changes(g1, g2) == [Change(ChangeKind.edited, "rule.md")]);
+    assert(changes(g2, g1) == [Change(ChangeKind.edited, "rule.md")]);
 }
 
 unittest // describe: working directory and the cap
