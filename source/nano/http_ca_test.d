@@ -115,6 +115,19 @@ unittest
     environment.remove("NANO_CODER_CA_BUNDLE");
 
     assert(fails()); // default store: the self-signed CA is untrusted
+    // Each variable is honoured on its own: naming the right CA succeeds,
+    // naming another CA fails.
+    environment["CURL_CA_BUNDLE"] = buildPath(dir, "server.pem");
+    assert(get() == 200);
+    environment["CURL_CA_BUNDLE"] = buildPath(dir, "other.pem");
+    assert(fails());
+    environment.remove("CURL_CA_BUNDLE");
+    environment["SSL_CERT_FILE"] = buildPath(dir, "server.pem");
+    assert(get() == 200);
+    environment["SSL_CERT_FILE"] = buildPath(dir, "other.pem");
+    assert(fails());
+    environment.remove("SSL_CERT_FILE");
+    // Precedence order.
     environment["CURL_CA_BUNDLE"] = buildPath(dir, "other.pem");
     assert(fails());
     environment["SSL_CERT_FILE"] = buildPath(dir, "server.pem"); // outranks CURL_CA_BUNDLE
