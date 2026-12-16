@@ -570,7 +570,10 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
     Redaction[] rs;
     if (!values.length || !path.exists) return rs;
     auto counts = new size_t[values.length];
-    immutable keep = values.map!(v => v.value.length).maxElement - 1;
+    // A boundary prefix (below) is only known once the bytes after it, up
+    // to a whole truncation marker, are read: keep that many as well.
+    enum truncMarker = " [line truncated]";
+    immutable keep = values.map!(v => v.value.length).maxElement - 1 + truncMarker.length;
     enum chunkBytes = 64 * 1024;
     // The scratch file sits in a directory the sandboxed command can write
     // to, so it is made exclusively under an unpredictable name: a planted
@@ -593,9 +596,13 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
         bucket.sort!((a, b) => values[a].value.length > values[b].value.length);
     }
     // The end of the longest value matching at `at`, and its index; 0 if none.
+    // `eof`: `pending` ends at the end of the output, a truncation
+    // boundary like a line-truncation marker; an intermediate chunk edge
+    // never counts as one.
+    bool atEof;
     size_t matchEnd(size_t at, out size_t which)
     {
-        import nano.secretmask : extendedPrefix, truncatedPrefixLength;
+        import nano.secretmask : extendedPrefix, minKnownLength, truncatedPrefixLength;
         size_t best;
         foreach (i; byFirst[pending[at]])
         {
@@ -614,6 +621,25 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
                 const n = extendedPrefix!ubyte(pending[at .. $], b);
                 if (at + n > best) { which = i; best = at + n; }
             }
+            // A prefix of minKnownLength or more cut off by the end of
+            // the output or a truncation marker is masked too, as the
+            // session masker does: a shorter value replaced first would
+            // otherwise hide it from that masker.
+            size_t n;
+            while (n < b.length && at + n < pending.length && pending[at + n] == b[n]) ++n;
+            size_t cut;
+            if (atEof && at + n == pending.length) cut = n;
+            if (n >= minKnownLength)
+            {
+                import std.algorithm : find;
+                import std.algorithm.comparison : min;
+                // The marker can't match `b` byte for byte past its own
+                // first byte, so the first marker found ends the prefix.
+                const win = pending[at + minKnownLength .. min(pending.length, at + n + truncMarker.length)];
+                const rest = win.find(truncMarker.representation);
+                if (rest.length) cut = cut > win.length - rest.length + minKnownLength ? cut : win.length - rest.length + minKnownLength;
+            }
+            if (cut >= minKnownLength && at + cut > best) { which = i; best = at + cut; }
         }
         return best;
     }
@@ -626,6 +652,7 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
     // unless the buffer is already large (a self-overlapping run).
     void flush(bool eof)
     {
+        atEof = eof;
         Appender!(ubyte[]) o;
         size_t pos;
         immutable limit = eof ? pending.length : saturatingSub(pending.length, keep);
@@ -1198,6 +1225,25 @@ unittest // issue #491: encoded forms join the merged pass under their raw value
     auto got = readText(p);
     assert(got == "x [redacted:provider:p] y", got);
     assert(rs.length == 1 && rs[0].kind == "provider:p");
+}
+
+unittest // issue #491: a long value's prefix cut by EOF or a truncation marker is merged with an overlapping short value
+{
+    import std.file : exists, readText, remove, write;
+    import nano.secretmask : KnownSecret;
+    auto vs = [KnownSecret("declared:short", "abcdefgh"), KnownSecret("provider:p", "cdefghijklmnop-long-credential")];
+    auto p = tempStem() ~ ".edge";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "x abcdefghijkl");
+    maskFile(p, vs);
+    assert(readText(p) == "x [redacted:declared:short]", readText(p));
+    write(p, "x abcdefghijkl [line truncated]\nmore");
+    maskFile(p, vs);
+    assert(readText(p) == "x [redacted:declared:short] [line truncated]\nmore", readText(p));
+    // A prefix not at a boundary stays a partial: only the short value goes.
+    write(p, "x abcdefghijkl tail");
+    maskFile(p, vs);
+    assert(readText(p) == "x [redacted:declared:short]ijkl tail", readText(p));
 }
 
 unittest // issue #491: with a masker policy, only what it masks is rewritten
