@@ -1189,8 +1189,8 @@ unittest // the saved registry masks command and label: the session log writer d
     assert(t.items[0].command.canFind("s3cret"), "the entry itself is unchanged");
 }
 
-unittest // an already-exited adopted leader with a live session child stays tracked
-{
+version (linux) unittest // an already-exited adopted leader with a live session child stays tracked
+{ // setsid(1) is util-linux; macOS has no such binary.
     import std.conv : text;
     import core.sys.posix.signal : SIGKILL;
     import nano.safeio : processStartTime, exitedUnreaped, killPid;
@@ -1198,7 +1198,12 @@ unittest // an already-exited adopted leader with a live session child stays tra
     auto pid = spawnProcess(["setsid", "sh", "-c", "sleep 5 & exit 0"]);
     immutable leader = pid.processID;
     immutable st = processStartTime(leader);
-    while (!exitedUnreaped(leader)) {}
+    immutable deadline = monoNow + 900.msecs;
+    while (!exitedUnreaped(leader))
+    {
+        assert(monoNow < deadline, "the setsid leader never exited");
+        sleepFor(1.msecs);
+    }
     ProcessTable t;
     auto saved = parseJSON(text(`{"last_id":1,"items":[{"id":1,"pid":`, leader, `,"start_time":`, st,
         `,"state":"running","command":"x"}]}`));
