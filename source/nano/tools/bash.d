@@ -476,7 +476,11 @@ private void learnFromFile(string path, scope void delegate(string) @safe learn,
         auto got = f.rawRead(buf);
         if (!got.length) break;
         auto window = carry ~ got;
-        learn(window.idup);
+        // Raw bytes may be binary or end mid code point: decode lossily so
+        // the masker never sees invalid UTF-8. A code point cut at the edge
+        // is seen whole in the next window, which overlaps this one.
+        import std.string : representation;
+        learn(imported!"nano.tools".lossyUtf8(window.representation));
         carry = window.length > overlapBytes ? window[$ - overlapBytes .. $].dup : window.dup;
         if (got.length < buf.length) break;
     }
@@ -661,6 +665,9 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         {
             learnFromFile(outPath, secrets.learnFrom);
             learnFromFile(errPath, secrets.learnFrom);
+            // Learning may add a credential that extends a known value:
+            // rebuild the list so the rewrite masks it whole.
+            toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
         }
         auto masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
         if (secrets.onUsed !is null && (resolved.length || masked.length))
@@ -1007,6 +1014,20 @@ unittest // review round 8 (#491): the unmodified output reaches learnFrom befor
         5, SandboxConfig.init, use);
     assert(seen.canFind(`"Qz7vLm2pXw9tR4"`) && seen.canFind("Qz7vLm2pErr"), seen);
     assert(!out_.canFind("Qz7vLm2p"), out_);
+}
+
+unittest // review round 9 (#491): learnFromFile hands only valid UTF-8 to the learner
+{
+    import std.file : write, remove;
+    import std.utf : validate;
+    auto p = tempStem() ~ ".bin";
+    scope (exit) remove(p);
+    const ubyte[] raw = [0x61, 0xff, 0xfe, 0xe2, 0x82, 0xac, 0x62];
+    write(p, raw);
+    string[] chunks;
+    learnFromFile(p, (string t) { chunks ~= t; }, 4, 2);
+    assert(chunks.length);
+    foreach (c; chunks) validate(c);
 }
 
 unittest // review round 8 (#491): learnFromFile overlaps chunks so a value across an edge is seen whole

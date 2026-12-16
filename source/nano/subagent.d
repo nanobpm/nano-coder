@@ -625,7 +625,14 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
         up.put(m);
         ToolReply r;
         if (!down.take(r)) throw new SubStop("the parent went away");
-        foreach (a; agent) foreach (k; r.parentKnown) a.secretMask.addKnown(k.name, k.value);
+        foreach (a; agent) foreach (k; r.parentKnown)
+        {
+            // A parent-declared value keeps its declared label, so a child
+            // seed refresh can't drop it and its hits stay attributed.
+            import std.algorithm : startsWith;
+            if (k.name.startsWith(imported!"nano.named_secrets".declaredPrefix)) a.secretMask.addOrRelabel(k.name, k.value);
+            else a.secretMask.addKnown(k.name, k.value);
+        }
         if (r.isError) throw new ToolError(r.text);
         // The parent reports the path it actually read; a denied, missing or
         // limit-blocked file is not a read, and a hook-rewritten read lists
