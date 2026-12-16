@@ -1040,7 +1040,7 @@ unittest
     size_t visited, files;
     auto end = walkFiles(root, null, (string rel) { files++; return true; }, visited, 5);
     assert(end == WalkEnd.budget && visited == 5 && files == 5, format("%s %s %s", end, visited, files));
-    // Exactly the budget's worth of entries, with nothing after it, still reports budget.
+    // A budget equal to the entry count finishes; one less reports budget.
     end = walkFiles(root, null, (string rel) => true, visited, 600);
     assert(end == WalkEnd.done && visited == 600);
     end = walkFiles(root, null, (string rel) => true, visited, 599);
