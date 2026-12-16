@@ -88,6 +88,9 @@ Result!(SecretSpec[], string) parseSecretSpecs(JSONValue table) pure
         }
         if (sources != 1)
             return R.err(format("[secrets.%s] needs exactly one of command, file or env", name));
+        foreach (ref o; specs)
+            if (envName(o.name) == envName(name))
+                return R.err(format("[secrets.%s] and [secrets.%s] both map to %s", o.name, name, envName(name)));
         specs ~= s;
     }
     import std.algorithm : sort;
@@ -238,27 +241,37 @@ private Result!(string, string) runSource(string name, string command)
     pid = spawnProcess(["bash", "-c", command], File("/dev/null", "r"), p.writeEnd, File("/dev/null", "w"),
         null, Config.none);
     p.writeEnd.close();
-    // A source writes far less than a pipe buffer; one that fills it or hangs
-    // (an ssh prompt) is killed at the deadline.
+    // The pipe is drained while the command runs: a source that prints more
+    // than a pipe buffer would otherwise block on write until the deadline.
+    // One that hangs (an ssh prompt) is killed at the deadline.
+    import nano.safeio : readFd, setNonBlocking;
+    setNonBlocking(p.readEnd.fileno);
     auto deadline = monoNow + resolveTimeoutSecs.seconds;
-    bool timedOut;
+    bool timedOut, tooBig;
+    ubyte[] buf;
+    ubyte[4096] chunk;
+    bool drain()
+    {
+        for (;;)
+        {
+            auto n = readFd(p.readEnd.fileno, chunk[]);
+            if (n <= 0) return n == 0;
+            buf ~= chunk[0 .. n];
+            if (buf.length > maxSecretBytes) { tooBig = true; return true; }
+        }
+    }
     while (!exitedUnreaped(pid.processID))
     {
+        drain();
+        if (tooBig) { killPid(pid.processID, 9); break; }
         if (monoNow >= deadline) { killPid(pid.processID, 9); timedOut = true; break; }
         sleepFor(5.msecs);
     }
     auto status = wait(pid);
+    if (!tooBig && !timedOut) drain();
+    p.readEnd.close();
+    if (tooBig) return R.err(format("secret %s: its command printed more than %s bytes", name, maxSecretBytes));
     if (timedOut) return R.err(format("secret %s: its command timed out after %s s", name, resolveTimeoutSecs));
-    import nano.safeio : readFd;
-    ubyte[] buf;
-    ubyte[4096] chunk;
-    for (;;)
-    {
-        auto n = readFd(p.readEnd.fileno, chunk[]);
-        if (n <= 0) break;
-        buf ~= chunk[0 .. n];
-        if (buf.length > maxSecretBytes) return R.err(format("secret %s: its command printed more than %s bytes", name, maxSecretBytes));
-    }
     p.readEnd.close();
     if (status != 0) return R.err(format("secret %s: its command exited with status %s", name, status));
     import std.encoding : isValid;
@@ -291,6 +304,22 @@ unittest // a table with no source, two sources or an unknown key is an error
     import nano.toml : parseToml;
     foreach (t; ["[secrets.a]\npurpose = \"x\"\n", "[secrets.a]\nenv = \"A\"\nfile = \"f\"\n", "[secrets.a]\nenv = \"A\"\nvalue = \"v\"\n"])
         assert(parseSecretSpecs(parseToml(t).unwrap("valid TOML")["secrets"]).isErr, t);
+}
+
+unittest // two names that map to the same SECRET_ variable are an error
+{
+    import nano.toml : parseToml;
+    auto r = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"A\"\n[secrets.GW]\nenv = \"B\"\n").unwrap("valid TOML")["secrets"]);
+    assert(r.isErr);
+}
+
+unittest // a command printing more than a pipe buffer is read while it runs
+{
+    auto s = parsed("[secrets.big]\ncommand = \"head -c 20000 /dev/zero | tr '\\\\0' a\"\n"
+        ~ "[secrets.huge]\ncommand = \"head -c 200000 /dev/zero | tr '\\\\0' a\"\n");
+    assert(resolve(s[0]).orElse("").length == 20000);
+    auto e = resolve(s[1]).unwrapErr("too big");
+    assert(e.canFind("printed more than"), e);
 }
 
 unittest // select: an unknown name and a command outside `allow` are refused
