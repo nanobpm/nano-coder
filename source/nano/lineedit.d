@@ -969,7 +969,9 @@ final class LineEditor
                 case K.interrupt:
                     state.clear();
                     erase();
-                    return Result(turn ? Outcome.cancel : Outcome.interrupt);
+                    // Ctrl-C stays distinct from Esc Esc in a turn too, so the
+                    // caller can count repeated presses on a stuck turn.
+                    return Result(Outcome.interrupt);
                 case K.closed:
                     finish();
                     return Result(Outcome.eof);
@@ -1506,7 +1508,7 @@ unittest // history recall; Ctrl-D; Ctrl-C
     assert(e.readLine("> ", "> ").outcome == Outcome.interrupt);
     assert(e.readLine("> ", "> ").text == "ok");
     e = editor("x\x03", screen);
-    assert(e.readLine("", "", true).outcome == Outcome.cancel);
+    assert(e.readLine("", "", true).outcome == Outcome.interrupt, "Ctrl-C in a turn is an interrupt, not Esc Esc's cancel");
 }
 
 // rust: lineedit.rs::double_escape_clears_a_command_menu_line_in_two_presses

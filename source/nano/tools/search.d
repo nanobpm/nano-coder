@@ -5,7 +5,7 @@ module nano.tools.search;
 
 @safe:
 
-import nano.safeio : jsonText, listDir, ownText, readCapped;
+import nano.safeio : eachDirEntry, jsonText, ownText, readCapped;
 
 import std.json;
 import std.format : format;
@@ -221,13 +221,26 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         scope (exit) ig.rules = ig.rules[0 .. saved];
         // A directory sorts as `name/`, so this depth-first order equals the
         // byte order of the full relative paths ("a.txt" before "a/b.txt").
+        // The listing itself counts against the budget and polls cancel, so a
+        // huge flat directory can't be enumerated (or buffered) unboundedly.
         string[] keys;
-        foreach (DirEntry e; listDir(relDir.length ? buildPath(root, relDir) : root, SpanMode.shallow))
-        {
+        eachDirEntry(relDir.length ? buildPath(root, relDir) : root, (ref DirEntry e) {
+            if (seen + keys.length >= maxEntries) { end = WalkEnd.budget; return false; }
+            if ((keys.length + 1) % cancelPollEntries == 0 && cancelRequested())
+            {
+                end = WalkEnd.cancelled;
+                return false;
+            }
             // linkAttributes is lstat's result, cached by the listing: no throw.
             import std.file : attrIsDir;
             keys ~= e.name.baseName ~ (attrIsDir(e.linkAttributes) ? "/" : "");
-        }
+            return true;
+        });
+        if (end == WalkEnd.cancelled) return false;
+        // On budget, the entries listed so far are still visited (in order)
+        // below; the walk then ends as budget-stopped.
+        bool truncated = end == WalkEnd.budget;
+        end = WalkEnd.done;
         keys.sort();
         foreach (key; keys)
         {
@@ -245,6 +258,7 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
             if (dir) { if (!visit(rel)) return false; }
             else if (full.isFile && !onFile(rel)) { end = WalkEnd.stopped; return false; }
         }
+        if (truncated) { end = WalkEnd.budget; return false; }
         return true;
     }
     visit("");
@@ -1010,4 +1024,25 @@ unittest
     assert(g.indexOf("a.txt") < g.indexOf("a/b.txt"), g);
     auto l = glob(parseJSON(`{"pattern":"*.txt","limit":2,"path":` ~ p ~ `}`));
     assert(l.indexOf("a/b.txt") < 0 && l.indexOf("a.txt") >= 0, l);
+}
+
+// A huge flat directory is listed only up to the entry budget (issue #485):
+// the listing stops at `maxEntries`, so a tiny budget ends the walk with a
+// budget note instead of enumerating and sorting every name first.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    auto root = buildPath(tempDir, "nano-d-search-flat");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(root);
+    foreach (i; 0 .. 600) write(buildPath(root, format("f%04d.txt", i)), "");
+    size_t visited, files;
+    auto end = walkFiles(root, null, (string rel) { files++; return true; }, visited, 5);
+    assert(end == WalkEnd.budget && visited == 5 && files == 5, format("%s %s %s", end, visited, files));
+    // Exactly the budget's worth of entries, with nothing after it, still reports budget.
+    end = walkFiles(root, null, (string rel) => true, visited, 600);
+    assert(end == WalkEnd.done && visited == 600);
+    end = walkFiles(root, null, (string rel) => true, visited, 599);
+    assert(end == WalkEnd.budget && visited == 599);
 }
