@@ -489,6 +489,20 @@ struct ProcessTable
         return !(p.adopted && reapExitedChild(p.pid));
     }
 
+    /// `text` through `maskCommand` when one is set: commands and labels
+    /// both reach user-visible output and may carry a credential.
+    string masked(string text)
+    {
+        return imported!"nano.option".match!((m) => m(text), () => text)(maskCommand);
+    }
+
+    /// The process label as shown: masked, on one line, with `pre`/`post`
+    /// around it; empty when the entry has no label.
+    string labelText(const ref BgProcess p, string pre, string post)
+    {
+        return p.name.length ? pre ~ oneLine(masked(p.name)) ~ post : "";
+    }
+
     /// The registry, one line per entry.
     string list()
     {
@@ -513,9 +527,9 @@ struct ProcessTable
         auto up = p.state == ProcState.running ? format(", up %s", humanSecs(now - p.startedAt)) : "";
         auto exit = p.state == ProcState.running ? "" : ", " ~ exitText(p.exitCode)
             ~ (p.stoppedBy.length ? " (stopped by " ~ p.stoppedBy.replaceUnderscore ~ ")" : "");
-        return format("%s%s  pid %s  %s%s%s  log %s bytes%s  $ %s", p.id, p.name.length ? " " ~ p.name : "", p.pid,
+        return format("%s%s  pid %s  %s%s%s  log %s bytes%s  $ %s", p.id, labelText(p, " ", ""), p.pid,
             stateName(p.state), up, exit, size, p.keep ? "  kept" : "",
-            oneLine(imported!"nano.option".match!((m) => m(p.command), () => p.command)(maskCommand)));
+            oneLine(masked(p.command)));
     }
 
     /// The last `bytes` bytes of entry `id`'s log.
@@ -555,7 +569,7 @@ struct ProcessTable
         if (p.state != ProcState.running)
             return format("Process %s already %s (%s).", id, stateName(p.state), exitText(p.exitCode));
         bool killed = signalAndWait(*p, signo, by);
-        return format("Stopped process %s%s: %s%s.", id, p.name.length ? " (" ~ p.name ~ ")" : "",
+        return format("Stopped process %s%s: %s%s.", id, labelText(*p, " (", ")"),
             exitText(p.exitCode), killed ? format(", SIGKILL after %s s", grace.total!"msecs" / 1000.0) : "");
     }
 
@@ -622,7 +636,7 @@ struct ProcessTable
             {
                 c.kept++;
                 auto ports = listeningPorts(p.pid);
-                c.keptNotes ~= format("process %s%s: pid %s%s, log %s", p.id, p.name.length ? " (" ~ p.name ~ ")" : "", p.pid,
+                c.keptNotes ~= format("process %s%s: pid %s%s, log %s", p.id, labelText(p, " (", ")"), p.pid,
                     ports.length ? ", listening on " ~ ports : "", p.logPath);
                 continue;
             }
@@ -1125,4 +1139,21 @@ unittest // the whole command is masked before the display cut, so a secret acro
     auto l = t.line(p);
     assert(l.canFind("[masked]"));
     assert(!l.canFind("S3CRET"));
+}
+
+unittest // a label is masked too, in the listing and in a kept-process note
+{
+    import std.algorithm : canFind;
+    import std.array : replace;
+    import nano.option : some;
+    ProcessTable t;
+    BgProcess p;
+    p.id = 1;
+    p.state = ProcState.exited;
+    p.name = "api TOKEN=S3CRETLABEL";
+    p.command = "true";
+    t.maskCommand = some!(string delegate(string) @safe)((string c) => c.replace("S3CRETLABEL", "[masked]"));
+    auto l = t.line(p);
+    assert(l.canFind("[masked]") && !l.canFind("S3CRET"));
+    assert(t.labelText(p, " (", ")") == " (api TOKEN=[masked])");
 }
