@@ -354,6 +354,14 @@ struct Policy
                 if (c !is null) ask = checkCommand(c, cwd);
                 return null;
             case "process":
+                // A tool-level or argument rule (`deny = ["process"]`) applies
+                // to every action first.
+                {
+                    auto text = args.jsonText;
+                    foreach (rule; deny)
+                        if (rule.subject == Subject.arguments && rule.appliesTo(tool) && rule.matches(text))
+                            return format("rule `%s` denies %s", rule.source, tool);
+                }
                 // A start runs a shell command: the same checks (and Bash
                 // rules) as bash, judged in the directory it will run in.
                 if (stringArg(args, "action") == "start")
@@ -725,6 +733,13 @@ unittest
     // A user Bash rule covers a background process start too.
     assert(p.check("process", proc("git push origin feature/x")) !is null);
     assert(parseRule("Bash(git push:*)").appliesTo("process"));
+    // A tool-level deny disables the process tool, every action.
+    {
+        Policy q;
+        q.deny = [parseRule("process")];
+        assert(q.check("process", proc("ls")) !is null);
+        assert(q.check("process", JSONValue(["action": "list"])) !is null);
+    }
     assert(p.check("edit_file", JSONValue(["path": "/x/y/.env"])) !is null);
     assert(p.check("edit_file", JSONValue(["path": "/x/y/env.d"])) is null);
     // A tool-level deny of apply_patch blocks it outright, not only per path.

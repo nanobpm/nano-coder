@@ -18,7 +18,7 @@ import core.time : Duration, msecs, seconds;
 import std.conv : to;
 import std.format : format;
 import std.json;
-import std.process : Pid, ProcessException, Config, spawnProcess, tryWait;
+import std.process : Pid, ProcessException, Config, spawnProcess, wait;
 import std.stdio : File;
 
 import nano.clock : monoNow, sleepFor, stdTimeNow;
@@ -270,7 +270,7 @@ struct ProcessTable
                     }
                 bool keep;
                 if (auto k = "keep" in args) keep = k.type == JSONType.true_;
-                return start(command, name, cwd, keep);
+                return start(command, name, cwd, keep, sessionCwd);
             }
             case "list": return list();
             case "tail":
@@ -311,8 +311,10 @@ struct ProcessTable
         return null;
     }
 
-    /// Start `command`.
-    string start(string command, string name, string cwd, bool keep)
+    /// Start `command` in `cwd`. The sandbox's grants are derived from
+    /// `sandboxRoot` (the session's workspace; `cwd` when null), never from
+    /// the requested directory, so choosing a `cwd` can't move the boundary.
+    string start(string command, string name, string cwd, bool keep, string sandboxRoot = null)
     {
         import std.file : mkdirRecurse, exists, isDir;
         import std.path : buildPath, absolutePath;
@@ -341,7 +343,7 @@ struct ProcessTable
         {
             env = sandboxCacheEnv();
             // Fails closed: an exception when the sandbox can't be applied.
-            argv = sandbox.command("bash", command, cwd);
+            argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd);
         }
         Pid pid;
         try pid = spawnProcess(argv, inF, outF, outF, env, cfg, cwd);
@@ -421,19 +423,25 @@ struct ProcessTable
         foreach (ref p; items)
         {
             if (p.state != ProcState.running) continue;
-            if (auto c = p.id in children)
-            {
-                auto r = tryWait(*c);
-                if (r.terminated)
-                {
-                    finish(p, ProcState.exited, r.status, null);
-                    children.remove(p.id);
-                }
-            }
+            if (p.id in children) reapIfExited(p, ProcState.exited, null);
             else if (!sameProcess(p))
                 finish(p, ProcState.exited, unknownExit, null);
-            if (p.state == ProcState.running) rotate(p.logPath, logCap);
         }
+        // Finished entries too: their last output may have crossed the cap.
+        foreach (ref p; items) rotate(p.logPath, logCap);
+    }
+
+    /// If child `p` has exited, sweep its session and untrack it while its
+    /// zombie still reserves the pid, then reap it. True when it had exited.
+    private bool reapIfExited(ref BgProcess p, ProcState state, string by)
+    {
+        import nano.safeio : exitedUnreaped;
+        auto c = p.id in children;
+        if (c is null || !exitedUnreaped(p.pid)) return false;
+        finish(p, state, unknownExit, by);
+        p.exitCode = wait(*c);
+        children.remove(p.id);
+        return true;
     }
 
     private static void finish(ref BgProcess p, ProcState state, int code, string by)
@@ -525,22 +533,25 @@ struct ProcessTable
         // An adopted process is signalled only while its start time still
         // matches: its pid may have been reused since.
         if (p.adopted && !sameProcess(p)) { finish(p, ProcState.exited, unknownExit, null); return false; }
+        // An adopted session can't be swept by id once its leader is gone
+        // (the id may be reused), so note its members now, by pid and start
+        // time, and finish them off once the leader exits.
+        auto members = p.adopted ? sessionMembers(p.pid) : null;
         killPid(-p.pid, signo);
         auto deadline = monoNow + grace;
         bool killed;
         for (;;)
         {
-            if (auto c = p.id in children)
+            if (p.id in children)
             {
-                auto r = tryWait(*c);
-                if (r.terminated)
-                {
-                    finish(p, ProcState.stopped, r.status, by);
-                    children.remove(p.id);
-                    return killed;
-                }
+                if (reapIfExited(p, ProcState.stopped, by)) return killed;
             }
-            else if (!sameProcess(p)) { finish(p, ProcState.stopped, unknownExit, by); return killed; }
+            else if (!sameProcess(p))
+            {
+                killMembers(members);
+                finish(p, ProcState.stopped, unknownExit, by);
+                return killed;
+            }
             if (monoNow >= deadline && !killed)
             {
                 if (!p.adopted || sameProcess(p)) killPid(-p.pid, SIGKILL);
@@ -549,6 +560,7 @@ struct ProcessTable
             }
             else if (monoNow >= deadline)
             {
+                killMembers(members);
                 finish(p, ProcState.stopped, unknownExit, by);
                 return killed;
             }
@@ -630,15 +642,16 @@ struct ProcessTable
             p.logPath = strField(j, "log");
             p.state = parseState(strField(j, "state"));
             p.stoppedBy = strField(j, "stopped_by");
-            if (auto k = "keep" in j) p.keep = k.type == JSONType.true_;
+            // keep is honoured only where this session allows it.
+            if (auto k = "keep" in j) p.keep = allowKeep && k.type == JSONType.true_;
             if (auto e = "exit_code" in j) if (e.type == JSONType.integer) p.exitCode = clampI(e.integer);
             if (p.state == ProcState.running)
             {
-                if (p.startTime != 0 && sameProcess(p))
-                {
-                    p.adopted = true;
-                    if (!p.keep) imported!"nano.procreap".track(p.pid);
-                }
+                // Not tracked in procreap: its pid isn't reserved (it is no
+                // child of ours), and the signal-time reaper can't recheck
+                // the start time, so it could hit a reused pid. `endSession`
+                // stops it, rechecking the start time.
+                if (p.startTime != 0 && sameProcess(p)) p.adopted = true;
                 else p.state = ProcState.exited;
             }
             if (p.id > lastId) lastId = p.id;
@@ -648,6 +661,30 @@ struct ProcessTable
         }
         return alive;
     }
+}
+
+/// A process noted by pid and start time, signalled only while both match.
+private struct Member { int pid; long startTime; }
+
+/// The members of session `sid` other than its leader.
+private Member[] sessionMembers(int sid)
+{
+    import nano.safeio : allPids, sessionOf, processStartTime;
+    Member[] m;
+    if (sid <= 1) return null;
+    foreach (q; allPids())
+        if (q > 1 && q != sid && sessionOf(q) == sid)
+            if (auto t = processStartTime(q)) m ~= Member(q, t);
+    return m;
+}
+
+/// SIGKILL every noted member that is still the same process.
+private void killMembers(const Member[] members)
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid, processExists, processStartTime;
+    foreach (m; members)
+        if (processExists(m.pid) && processStartTime(m.pid) == m.startTime) killPid(m.pid, SIGKILL);
 }
 
 private uint clampU(long v) pure
@@ -717,10 +754,19 @@ private string readHead(string path, size_t n)
     catch (ErrnoException) return null; // unreadable: show no output
 }
 
+/// At most `n` bytes of `path` from `offset`: a fixed-size read, so output
+/// appended meanwhile can't grow it.
+private ubyte[] readRange(string path, ulong offset, size_t n)
+{
+    auto f = File(path, "rb");
+    f.seek(offset);
+    auto buf = new ubyte[n];
+    return f.rawRead(buf);
+}
+
 /// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
 ubyte[] readTail(string path, size_t n)
 {
-    import nano.safeio : readFrom;
     import std.file : getSize, exists;
     ubyte[] cur;
     if (exists(path))
@@ -728,7 +774,7 @@ ubyte[] readTail(string path, size_t n)
         try
         {
             auto size = getSize(path);
-            cur = readFrom(path, saturatingSub(size, n));
+            cur = readRange(path, saturatingSub(size, n), n);
         }
         catch (FileException) {} // vanished mid-read: nothing from it
         catch (ErrnoException) {} // ditto, between the size and the read
@@ -740,7 +786,7 @@ ubyte[] readTail(string path, size_t n)
         try
         {
             auto size = getSize(path ~ ".1");
-            auto prev = readFrom(path ~ ".1", saturatingSub(size, need));
+            auto prev = readRange(path ~ ".1", saturatingSub(size, need), need);
             if (prev.length > need) prev = prev[$ - need .. $];
             cur = prev ~ cur;
         }
@@ -757,13 +803,12 @@ ubyte[] readTail(string path, size_t n)
 void rotate(string path, size_t cap)
 {
     import std.file : getSize, exists, fwrite = write;
-    import nano.safeio : readFrom;
     if (!path.length || !exists(path)) return;
     try
     {
         auto size = getSize(path);
         if (size <= cap) return;
-        auto keep = readFrom(path, size - cap / 2);
+        auto keep = readRange(path, size - cap / 2, cap / 2);
         if (keep.length > cap / 2) keep = keep[$ - cap / 2 .. $];
         fwrite(path ~ ".1", keep);
         fwrite(path, "");
@@ -850,6 +895,34 @@ unittest // a saved entry whose pid is alive with another start time is not adop
     // The round trip keeps every field the resume needs.
     auto back = parseJSON(t.toJSON.toString);
     assert(back["items"].arrayNoRef.length == 3 && back["items"][0]["pgid"].integer == me);
+}
+
+unittest // a restored keep is dropped where keep isn't honoured; reads stay within their byte bound
+{
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    auto me = thisProcessID;
+    auto saved = parseJSON(format(`{"items":[{"id":1,"pid":%s,"start_time":%s,"state":"running","keep":true}]}`,
+        me, processStartTime(me)));
+    ProcessTable headless;
+    headless.adopt(saved);
+    assert(!headless.items[0].keep, "a headless session must not honour a restored keep");
+    ProcessTable interactive;
+    interactive.allowKeep = true;
+    interactive.adopt(saved);
+    assert(interactive.items[0].keep);
+    // An adopted entry is never in the signal-time reaper (its pid isn't reserved).
+    import std.algorithm : canFind;
+    assert(!imported!"nano.procreap".live().canFind(me));
+
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    auto path = buildPath(tempDir, format("nano-bgproc-range-%s.log", me));
+    scope (exit) removeLogs(path);
+    fwrite(path, "x".replicate(1000));
+    assert(readRange(path, 10, 5).length == 5);
+    assert(readRange(path, 998, 5).length == 2);
 }
 
 private bool canFindText(string hay, string needle) pure
