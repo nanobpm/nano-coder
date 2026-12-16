@@ -8,14 +8,29 @@ import nano.http;
 
 version (unittest):
 
-/// Runs `argv`: false when the binary is missing (the caller skips); a
-/// nonzero exit fails the test with its output.
+/// Whether a missing `openssl` must fail the test rather than skip it: on
+/// macOS (the system LibreSSL `openssl` and Secure Transport/LibreSSL libcurl
+/// the macOS workers use) and in CI, so the bundle is proven honoured there.
+private bool opensslRequired()
+{
+    import std.process : environment;
+    version (OSX) return true;
+    else return environment.get("CI", "").length > 0;
+}
+
+/// Runs `argv`: false when the binary is missing (the caller skips, unless
+/// `opensslRequired`); a nonzero exit fails the test with its output.
 private bool run(string[] argv)
 {
     import std.process : execute;
     typeof(execute(argv)) r;
     try r = execute(argv);
-    catch (Exception e) return false; // a missing binary: the caller skips
+    catch (Exception e)
+    {
+        // A missing binary: skip, except where the test must run.
+        assert(!opensslRequired(), "openssl is required here to test the CA bundle: " ~ e.msg);
+        return false;
+    }
     assert(r.status == 0, r.output);
     return true;
 }
