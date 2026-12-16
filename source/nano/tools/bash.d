@@ -677,9 +677,24 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         imported!"nano.named_secrets".envSourceVars(secrets.specs));
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
-    import nano.secretmask : KnownSecret;
+    // Recorded on every way out, so a cancel during masking still counts
+    // a command that did receive secrets.
+    import nano.secretmask : KnownSecret, Redaction;
+    Redaction[] masked;
+    scope (exit)
+        if (secrets.onUsed !is null && (resolved.length || masked.length))
+            secrets.onUsed(resolved.map!(x => x.name).array, masked);
     auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
-    if (toMask.length)
+    if (r.cancelled && toMask.length)
+    {
+        // The command was killed by the cancel, which is still set, so
+        // masking would stop at once: drop its partial output instead, so
+        // nothing unmasked is shown and the cancel message survives.
+        import std.file : write;
+        if (outPath.exists) write(outPath, "");
+        if (errPath.exists) write(errPath, "");
+    }
+    else if (toMask.length)
     {
         if (secrets.learnFrom !is null)
         {
@@ -689,9 +704,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
             // rebuild the list so the rewrite masks it whole.
             toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments);
         }
-        auto masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
-        if (secrets.onUsed !is null && (resolved.length || masked.length))
-            secrets.onUsed(resolved.map!(x => x.name).array, masked);
+        masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
     }
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
@@ -1127,4 +1140,31 @@ unittest // issue #491: masking polls cancellation, and many values don't cost a
     try maskFile(p, vs);
     catch (ToolError) threw = true;
     assert(threw && !(p ~ ".masked").exists);
+}
+
+unittest // issue #491: a command killed by a cancel keeps its cancel message and still records its secrets
+{
+    import std.algorithm : canFind;
+    import std.process : environment;
+    import nano.toml : parseToml;
+    import nano.named_secrets : parseSecretSpecs;
+    import nano.result : unwrap;
+    import nano.control : pushCancelScope, popCancelScope;
+    environment["NANO_BASH_SECRET_CANCEL"] = "s3cr3t-cancel-491";
+    scope (exit) environment.remove("NANO_BASH_SECRET_CANCEL");
+    auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_BASH_SECRET_CANCEL\"\nallow = [\"printf *\"]\n")
+        .unwrap("valid TOML")["secrets"]).unwrap("valid");
+    auto flag = new shared(bool);
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    string[] used;
+    // Cancel once the secret is resolved: the command starts, then is killed.
+    SecretUse use = { specs: specs,
+        onResolved: (string n, string v) { imported!"core.atomic".atomicStore(*flag, true); return string.init; },
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; } };
+    auto out_ = execute(parseJSON(`{"command":"printf %s \"$SECRET_GW\"; sleep 5","secrets":["gw"]}`),
+        5, SandboxConfig.init, use);
+    assert(out_.canFind("the turn was cancelled; the command was killed"), out_);
+    assert(!out_.canFind("s3cr3t"), out_);
+    assert(used == ["gw"]);
 }
