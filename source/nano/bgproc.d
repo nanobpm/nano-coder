@@ -246,6 +246,10 @@ struct ProcessTable
     /// Masks a whole command before `line` shortens it for display, so a
     /// cut can't leave an unmatched prefix of a secret (set by the agent).
     imported!"nano.option".Option!(string delegate(string) @safe) maskCommand;
+    /// Environment variables a started command must not inherit: those of
+    /// `env` secret sources, which a command sees only through `bash`'s
+    /// `secrets` argument after its `allow` check (as `bash` strips them).
+    string[] stripEnv;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
 
@@ -357,6 +361,15 @@ struct ProcessTable
             env = sandboxCacheEnv();
             // Fails closed: an exception when the sandbox can't be applied.
             argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd);
+        }
+        if (stripEnv.length)
+        {
+            import std.process : environment;
+            auto full = environment.toAA;
+            foreach (string k; stripEnv) full.remove(k);
+            foreach (k, v; env) full[k] = v;
+            env = full;
+            cfg.flags |= Config.Flags.newEnv;
         }
         Pid pid;
         try pid = spawnProcess(argv, inF, outF, outF, env, cfg, cwd);
@@ -471,7 +484,9 @@ struct ProcessTable
         // Nothing else of its session may outlive it (a background child).
         if (!p.adopted) sweepSession(p.pid);
         p.members = null;
-        untrack(p.pid);
+        // An adopted entry was never tracked: its pid may since name a
+        // newly tracked command, whose slot must stay.
+        if (!p.adopted) untrack(p.pid);
     }
 
     /// Whether the entry's pid still names the process it started (its
@@ -1289,4 +1304,18 @@ unittest // saved members survive a round trip, and only still-live ones are res
     assert(saved.length == 2, "members must be saved");
     auto live = liveMembers(saved);
     assert(live.length == 1 && live[0].startTime == processStartTime(self), "a stale start time must be dropped");
+}
+
+unittest // finishing an adopted entry leaves a tracked slot with its (reused) pid alone
+{
+    import std.algorithm : canFind;
+    import nano.procreap : track, untrack, live;
+    enum fake = 434343;
+    assert(track(fake));
+    scope (exit) untrack(fake);
+    BgProcess p;
+    p.pid = fake;
+    p.adopted = true;
+    ProcessTable.finish(p, ProcState.exited, unknownExit, null);
+    assert(live().canFind(fake));
 }

@@ -5287,9 +5287,12 @@ class Agent
 
     /// Offer the `process` tool: commands run under `sandbox`; `allowKeep`
     /// (interactive sessions only) lets one outlive the session.
-    void enableProcessTool(imported!"nano.sandbox".SandboxConfig sandbox, bool allowKeep)
+    /// `stripEnv` names the variables a command must not inherit (the
+    /// `env` secret sources).
+    void enableProcessTool(imported!"nano.sandbox".SandboxConfig sandbox, bool allowKeep, string[] stripEnv = null)
     {
         import nano.bgproc : definition;
+        processes.stripEnv = stripEnv;
         processes.sandbox = sandbox;
         processes.allowKeep = allowKeep;
         processes.maskCommand = processCommandMask();

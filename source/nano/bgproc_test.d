@@ -171,3 +171,19 @@ unittest // the start result masks the label too
     auto out_ = t.execute(parseJSON(`{"action":"start","command":"true","name":"api LBLSECRET"}`), dir);
     assert(out_.canFind("Started process 1 (api [masked])") && !out_.canFind("LBLSECRET"), out_);
 }
+
+unittest // an `env` secret source variable is not inherited by a started command
+{
+    import std.process : environment;
+    auto dir = tmpDir("strip");
+    scope (exit) rmDir(dir);
+    environment["NANO_BGPROC_STRIP_TEST"] = "inherited-value-490";
+    scope (exit) environment.remove("NANO_BGPROC_STRIP_TEST");
+    auto t = table(dir);
+    t.stripEnv = ["NANO_BGPROC_STRIP_TEST"];
+    t.execute(parseJSON(`{"action":"start","command":"echo \"v=${NANO_BGPROC_STRIP_TEST:-unset}\" ; echo PATH=${PATH:+set}"}`), dir);
+    sleepFor(150.msecs);
+    auto tl = t.execute(parseJSON(`{"action":"tail","id":1}`), dir);
+    assert(tl.canFind("v=unset") && tl.canFind("PATH=set") && !tl.canFind("inherited-value-490"), tl);
+    t.endSession();
+}

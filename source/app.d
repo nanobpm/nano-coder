@@ -4669,7 +4669,8 @@ int runMain(string[] args)
     scope (exit) agent.stopSubagents();
     // The session's background processes (issue #490): `keep` only in an
     // interactive session; headless and ACP runs stop everything at the end.
-    agent.enableProcessTool(cfg.sandbox, !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1));
+    agent.enableProcessTool(cfg.sandbox, !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1),
+        imported!"nano.named_secrets".envSourceVars(cfg.secretSpecs));
     scope (exit)
     {
         agent.endSessionProcesses();
