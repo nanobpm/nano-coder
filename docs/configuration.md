@@ -266,8 +266,9 @@ This lets nano-coder run behind a TLS-intercepting proxy such as
 
 The bundle **replaces** the default trust store, it is not added to it. It must
 also contain the public roots for any host reached without the proxy (for
-example `web_fetch`, which always connects directly to the addresses it
-checked): use a combined bundle, or append the proxy CA to a copy of the system
+example `web_fetch` when it has checked the host's addresses: it then connects
+directly to them, bypassing the proxy; a `web_fetch` request with no checked
+addresses goes through the configured proxy like any other request): use a combined bundle, or append the proxy CA to a copy of the system
 bundle. Certificate and host-name verification stay on.
 
 If the named file is missing or unreadable, every request fails with an error
