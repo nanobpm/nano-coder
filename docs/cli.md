@@ -46,7 +46,9 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--json` |  |  | With `--list-sessions`, `--trajectory` or `--stats`: print JSON |
 | `--markdown` |  |  | With `--trajectory`: print Markdown |
 | `--trajectory` |  | `SESSION_ID` | Print a session's turn-by-turn trajectory |
-| `--stats` |  | `reminders` | Print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output (`nano-coder stats reminders` does the same) |
+| `--stats` |  | `reminders\|tools` | `reminders`: print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output. `tools`: print how agents use each tool, its errors, refusals and result bytes, tool-specific outcomes and friction signals (`nano-coder stats reminders\|tools` does the same) |
+| `--since` |  | `DATE` | With `--stats tools`: only sessions created on or after DATE (`YYYY-MM-DD` or an RFC 3339 time) |
+| `--sessions` |  | `DIR` | With `--stats tools`: read the session logs in DIR instead of the configured session directory (repeatable; several directories may follow one flag) |
 | `--list-models` |  | `PROVIDER[/model]` | List a provider's models |
 | `--decide` |  | `FILE\|-` | Answer decision questions: read a state and choice, yes/no and score questions as JSON (`-` for stdin), print the answers as JSON |
 | `--memory-migrate` |  |  | Tag, merge and supersede saved memories with the model's help, asking before each change |

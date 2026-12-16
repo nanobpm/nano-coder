@@ -1201,7 +1201,7 @@ final class AcpServer : AgentEvents
         // this new session in memory (issue #248).
         if (host.sessionDir !is null)
         {
-            auto log = new SessionLog(host.sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd);
+            auto log = new SessionLog(host.sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd, null, "acp");
             // Close on failure only until the agent adopts the log: after
             // `restart` takes it (even if it throws later) it is the agent's
             // live writer, and a later failure must not close it — the same

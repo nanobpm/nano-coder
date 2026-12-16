@@ -183,3 +183,81 @@ then "…and N more" with a compare link.
   since 1.8.0. It never fetches: versions the build's notes lack give a compare link.
 - A fetched start-up notice is recorded only once shown: quitting before it arrives shows it
   again at the next start.
+
+## Tool usage statistics
+
+`nano-coder stats tools` (or `--stats tools`) reads the saved session logs and reports how
+agents use each tool and where they hit friction. It streams each log a record at a time, so
+memory stays bounded over gigabytes of logs; sub-agent logs below a session are included.
+
+```sh
+nano-coder stats tools                                   # the configured session directory
+nano-coder stats tools --since 2026-12-01                # sessions created on or after a date
+nano-coder stats tools --sessions ~/a/sessions ~/b/sessions --json
+```
+
+Per tool it prints calls, the sessions that used it (and the % of sessions), calls per 100
+turns (a turn is one model reply), the error rate (results marked as errors), permission
+refusals (results starting `Blocked by …`, from the guard or the sandbox), the bytes each
+result added to the context (median and p95, to within a factor of two), and hung calls (no
+result before the session ended or was killed). The table is printed for all sessions, then
+for **interactive** and **headless** sessions separately, then per model.
+
+A session's audience comes from the `origin` field of its log header: `interactive` (the
+REPL), `prompt` (`-p`), `acp` (ACP clients such as nwf workers) or `subagent`; the last three
+count as headless. Logs written before the field existed are headless when their working
+directory is inside an `agent-runs/` workspace (an nwf run), and `unknown` otherwise.
+
+### Outcomes
+
+| Section | Counters |
+|---|---|
+| `timer_set` | `set`, `fired`, `done` (`timer_done` calls), `cancelled`, `never_handled` (set minus the larger of fired and done, minus cancelled); value `timer_set.delay_s` |
+| `wait_for` | `met`, `timeout`, `failed`, `cancelled`, `other`; value `wait_for.checks` |
+| `process` | calls by `action` (`start`, `stop`, …); `orphans` (bash commands with `nohup` or a trailing `&` in sessions with no `process` call), `sessions_with_orphans`, `background_bash_with_process` |
+| `secrets` | `secrets_used` (names passed in a `secrets` argument), `masked` (every masker hit: each is a leak), `declared_secret_masked`; `secrets_by_kind` by `detector/kind` |
+| `memory` | `saves`, `searches`, `search_hits`, `recalls` (recall notes), `recalls_acted_on` (a recalled memory id appears in the next 2 calls or replies) |
+| `history` | `searches_`/`reads_` `before_compaction`/`after_compaction`, `reads_acted_on` (a non-history call within 2 calls of a read) |
+| `agent` | `foreground`, `background`, `timeouts`; value `agent.tokens` |
+| `plan` | `plans_created`, `items_done`, `items_dropped`, `sessions_never_updated` (a plan was made but never updated) |
+| `web` | `web_search_refused`, `web_fetch_refused` (refused URLs such as private addresses); calls and bytes are in the tool table |
+
+Sections for tools a log never used are absent. The counters for `wait_for`, `process` and
+secrets by name read what those tools log; run the scanner on the logs from before they ship
+for a baseline, then compare with `--since`.
+
+### Friction signals
+
+**Guard refusals by reason** group refusals by their reason, with the command text removed
+(`a loop body (…)`, `a here-doc`, …), and say what the agent did in the next step:
+`retried` (called the same tool again), `asked` (`question`), `gave_up` (`report_outcome`),
+`other_tool`, `stopped` (ended its turn in text) or `session_ended`. **Hung tools** are the
+`hung` column of the tool table.
+
+### JSON and merging a fleet
+
+`--json` prints one object (schema version `1` in `schema`; fields are added without a bump,
+changed or removed ones bump it):
+
+```text
+{schema, unreadable, skipped, filtered,
+ all: GROUP, by_audience: {name: GROUP}, by_model: {name: GROUP},
+ outcomes: {section: {counter: n}},
+ values: {name: {count, median, p95, hist}},
+ refusals: {reason: {next_action: n}}}
+GROUP = {sessions, turns, tools: {name: {calls, sessions, errors, refusals, hung,
+                                         bytes_median, bytes_p95, bytes_hist}}}
+```
+
+`hist` and `bytes_hist` map each power-of-two bucket's upper bound (`"1023"`) to a count, so
+reports merge exactly. Worker sessions live on several hosts; nano-coder collects nothing over
+the network. Run the report on each host and merge the files:
+
+```sh
+for h in jwulf-mac agents-vm agents-vm-syd macbook omarchy; do
+  ssh "$h" nano-coder stats tools --json --since 2026-12-01 > "stats-$h.json"
+done
+scripts/stats-merge.py stats-*.json > fleet.json
+```
+
+`scripts/stats-merge.py` sums the counts and histograms and recomputes the medians and p95s.

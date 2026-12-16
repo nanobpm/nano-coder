@@ -936,8 +936,10 @@ class SessionLog
     /// Lines written so far: the next record's physical line is `lines + 1`.
     private ulong lines;
 
-    /// Create a new log in `dir`.
-    this(string dir, string model, string cwd, string id = null)
+    /// Create a new log in `dir`. `origin` says what started the session
+    /// (`interactive`, `prompt`, `acp`, `subagent`), recorded in the header so
+    /// `stats tools` can tell humans from headless workers; null: not recorded.
+    this(string dir, string model, string cwd, string id = null, string origin = null)
     {
         this.id = id.length ? id : newSessionId();
         validateId(this.id);
@@ -951,6 +953,7 @@ class SessionLog
         scope (failure) close();
         JSONValue h = ["id": this.id, "created_at": nowStamp(), "cwd": cwd, "model": model];
         h["version"] = formatVersion;
+        if (origin.length) h["origin"] = origin;
         write_(record("session", h));
     }
 

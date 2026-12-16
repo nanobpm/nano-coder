@@ -996,7 +996,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
             bool taken(string i) { return buildPath(spec.logDir, i ~ ".jsonl").exists
                 || buildPath(spec.logDir, i ~ compressedExtension).exists; }
             for (size_t n = 2; taken(id); n++) id = format("%s-%s", spec.logId, n);
-            auto log = new SessionLog(spec.logDir, spec.model, spec.cwd, id);
+            auto log = new SessionLog(spec.logDir, spec.model, spec.cwd, id, "subagent");
             agent.log = some(log);
             res.logPath = log.path;
             SubMsg m;
