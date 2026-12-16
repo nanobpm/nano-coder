@@ -243,10 +243,41 @@ unittest
     assert(j["summary"].str == "bash tool unavailable: restart nano-coder");
 }
 
+/// Create `path` empty and owner-only (0600), exclusively and without
+/// following a symlink, so the raw (unmasked) output written to it is never
+/// readable by another local user, even under a 022 umask in a shared /tmp.
+private void createPrivate(string path)
+{
+    import core.sys.posix.fcntl : O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
+    import core.sys.posix.unistd : close;
+    import std.conv : octal;
+    import nano.safeio : openPath;
+    immutable fd = openPath(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal!600);
+    if (fd < 0) throw new ToolError("cannot create output file " ~ path);
+    close(fd);
+}
+
+unittest
+{
+    import std.file : getAttributes, exists, remove, tempDir;
+    import std.path : buildPath;
+    import std.conv : octal;
+    auto p = buildPath(tempDir, "nano-coder-createprivate-test");
+    if (p.exists) remove(p);
+    scope (exit) if (p.exists) remove(p);
+    createPrivate(p);
+    assert((getAttributes(p) & octal!777) == octal!600);
+    bool threw;
+    try createPrivate(p); catch (ToolError) threw = true;
+    assert(threw, "an existing path is refused");
+}
+
 private RunStatus runToFiles(string command, Duration timeout, string outPath, string errPath,
     string cwd = null, const SandboxConfig sandbox = SandboxConfig.init, const string[string] extraEnv = null,
     const string[] stripEnv = null)
 {
+    createPrivate(outPath);
+    createPrivate(errPath);
     auto outF = File(outPath, "w"), errF = File(errPath, "w"), inF = File("/dev/null", "r");
     Config cfg;
     cfg.preExecFunction = () nothrow @nogc { newSession(); return true; };
