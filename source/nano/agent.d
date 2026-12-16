@@ -5058,10 +5058,18 @@ class Agent
     /// key or shape), without masking it: for a tool that rewrites known
     /// values in its output before the session masker sees it, which would
     /// otherwise hide a longer credential's full value (issue #491).
-    void learnSecretsFrom(string text)
+    /// Detection runs on `text` as given, with no known-value substitution,
+    /// so a known prefix can't hide the credential it sits in. Returns what
+    /// it detected (without allowed or too-short values) for the caller to
+    /// mask in this output even once the session's learning budget is full.
+    string[] learnSecretsFrom(string text)
     {
-        import nano.secretmask : maskSecrets;
-        secretMask.learn(maskSecrets(text, secretMask).learned);
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        import nano.secretmask : detectSecrets, minKnownLength;
+        auto found = detectSecrets(text, secretMask);
+        secretMask.learn(found);
+        return found.filter!(v => v.length >= minKnownLength && !secretMask.allow.canFind(v)).array;
     }
     /// The running call's command started with these declared secrets:
     /// their names go on its result (`secrets_used`), and what the tool

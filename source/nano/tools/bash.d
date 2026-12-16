@@ -397,8 +397,10 @@ struct SecretUse
     bool fragments;
     /// Told the unmodified output before the tool rewrites known values in
     /// it, in bounded chunks, so the masker learns the full credentials it
-    /// shows; the rewrite would leave only markers to learn from.
-    void delegate(string text) @safe learnFrom;
+    /// shows; the rewrite would leave only markers to learn from. Returns
+    /// the credentials it detected, which this call masks whether or not
+    /// the session had room to keep them.
+    string[] delegate(string text) @safe learnFrom;
     /// `[secrets] allow`: values never masked. The per-line forms of a
     /// multiline value skip an allowed line, as the session masker does.
     const(string)[] allow;
@@ -462,15 +464,28 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
     return maskFile(path, resolved.map!(x => KnownSecret(declaredPrefix ~ x.name, x.value)).array);
 }
 
+/// Most bytes of detected credentials one call masks itself: past this the
+/// output is withheld rather than shown partly protected (issue #491).
+enum size_t maxCallDetectedBytes = 1024 * 1024;
+
 /// Pass `path` to `learn` in chunks of at most `chunkBytes`, each
 /// overlapping the previous by `overlapBytes` so a value split by a chunk
 /// edge is still seen whole: memory stays bounded however long the output.
-private void learnFromFile(string path, scope void delegate(string) @safe learn,
-    size_t chunkBytes = 1024 * 1024, size_t overlapBytes = 8 * 1024)
+/// A detected value that reaches into the overlap may be cut by the edge,
+/// so the next window starts `keyContext` bytes before it instead, so its
+/// key and whole value are seen again (fail closed: a value longer than a
+/// chunk can't be seen whole, and the output is withheld). Returns the
+/// distinct values detected, at most `maxCallDetectedBytes` of them.
+private string[] learnFromFile(string path, scope string[] delegate(string) @safe learn,
+    size_t chunkBytes = 1024 * 1024, size_t overlapBytes = 8 * 1024, size_t keyContext = 256)
 {
+    import std.algorithm : canFind, min;
     import std.file : exists;
     import std.stdio : File;
-    if (!path.exists) return;
+    import std.string : lastIndexOf, representation;
+    string[] found;
+    size_t foundBytes;
+    if (!path.exists) return found;
     auto f = File(path, "rb");
     auto buf = new char[chunkBytes];
     char[] carry;
@@ -483,11 +498,29 @@ private void learnFromFile(string path, scope void delegate(string) @safe learn,
         // Raw bytes may be binary or end mid code point: decode lossily so
         // the masker never sees invalid UTF-8. A code point cut at the edge
         // is seen whole in the next window, which overlaps this one.
-        import std.string : representation;
-        learn(imported!"nano.tools".lossyUtf8(window.representation));
-        carry = window.length > overlapBytes ? window[$ - overlapBytes .. $].dup : window.dup;
+        auto text = imported!"nano.tools".lossyUtf8(window.representation);
+        auto start = saturatingSub(window.length, overlapBytes);
+        foreach (v; learn(text))
+        {
+            if (!found.canFind(v))
+            {
+                foundBytes += v.length;
+                if (foundBytes > maxCallDetectedBytes)
+                    throw new ToolError("the output shows more credentials than can be masked; it was withheld");
+                found ~= v;
+            }
+            // Where the value sits in the raw window (the lossy text can
+            // differ in length); a value not found raw is left to the overlap.
+            auto at = window.lastIndexOf(v);
+            if (at >= 0 && at + v.length > start)
+                start = min(start, saturatingSub(at, keyContext));
+        }
         if (got.length < buf.length) break;
+        if (window.length - start > chunkBytes)
+            throw new ToolError("the output has a credential too long to scan whole; it was withheld");
+        carry = window[start .. $].dup;
     }
+    return found;
 }
 
 /// The same, for values already labelled with their masker name (e.g.
@@ -712,11 +745,16 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     {
         if (secrets.learnFrom !is null)
         {
-            learnFromFile(outPath, secrets.learnFrom);
-            learnFromFile(errPath, secrets.learnFrom);
+            // What learning detected is masked in this output whatever the
+            // session kept (its budget may be full), so a known prefix of it
+            // can't be rewritten alone and leave its suffix shown.
+            KnownSecret[] detected;
+            foreach (v; learnFromFile(outPath, secrets.learnFrom) ~ learnFromFile(errPath, secrets.learnFrom))
+                detected ~= KnownSecret(imported!"nano.secretmask".learnedPrefix ~ "secret", v);
             // Learning may add a credential that extends a known value:
             // rebuild the list so the rewrite masks it whole.
-            toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments, secrets.allow);
+            auto kept = secrets.retained is null ? null : secrets.retained();
+            toMask = maskValues(resolved, kept ~ detected, secrets.retained !is null, secrets.fragments, secrets.allow);
         }
         masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
     }
@@ -1056,7 +1094,7 @@ unittest // review round 8 (#491): the unmodified output reaches learnFrom befor
     import nano.secretmask : KnownSecret;
     auto known = [KnownSecret("declared:gw", "Qz7vLm2p")];
     string seen;
-    SecretUse use = { retained: () => known, learnFrom: (string t) { seen ~= t; } };
+    SecretUse use = { retained: () => known, learnFrom: (string t) { seen ~= t; return (string[]).init; } };
     auto out_ = execute(parseJSON(`{"command":"printf '{\"password\":\"Qz7vLm2pXw9tR4\"}'; printf Qz7vLm2pErr >&2"}`),
         5, SandboxConfig.init, use);
     assert(seen.canFind(`"Qz7vLm2pXw9tR4"`) && seen.canFind("Qz7vLm2pErr"), seen);
@@ -1072,7 +1110,7 @@ unittest // review round 9 (#491): learnFromFile hands only valid UTF-8 to the l
     const ubyte[] raw = [0x61, 0xff, 0xfe, 0xe2, 0x82, 0xac, 0x62];
     write(p, raw);
     string[] chunks;
-    learnFromFile(p, (string t) { chunks ~= t; }, 4, 2);
+    learnFromFile(p, (string t) { chunks ~= t; return (string[]).init; }, 4, 2);
     assert(chunks.length);
     foreach (c; chunks) validate(c);
 }
@@ -1085,7 +1123,7 @@ unittest // review round 8 (#491): learnFromFile overlaps chunks so a value acro
     scope (exit) remove(p);
     write(p, "aaaaaaaaaa" ~ "SECRETVALUE" ~ "bbbbbbbbbb");
     string[] chunks;
-    learnFromFile(p, (string t) { chunks ~= t; }, 16, 12);
+    learnFromFile(p, (string t) { chunks ~= t; return (string[]).init; }, 16, 12);
     assert(chunks.canFind!(c => c.canFind("SECRETVALUE")), imported!"std.conv".to!string(chunks));
     assert(chunks.length >= 2);
 }
@@ -1205,4 +1243,36 @@ unittest // issue #491: an allow-listed line of a multiline value stays shown, a
     auto vs = maskValues(null, [KnownSecret("declared:multi", v)], true, false, ["PublicLine9876543"]);
     assert(vs.canFind!(k => k.value == "Qz7vLm2pXw9tR4abc"));
     assert(!vs.canFind!(k => k.value == "PublicLine9876543"));
+}
+
+unittest // review round 6 (#494): a detected value cut by a chunk edge is seen whole, key included, in the next window
+{
+    import std.algorithm : canFind;
+    import std.file : write, remove;
+    import std.string : indexOf;
+    auto p = tempStem() ~ ".edge";
+    scope (exit) remove(p);
+    write(p, "aaaaaaaa KEY=SECRETVALUELONGER bbbbbbbbbbbbbbbbbb");
+    // A detector that takes what follows `KEY=` up to a space or the end,
+    // as a keyed detector does with an unterminated value.
+    string[] detect(string t)
+    {
+        auto i = t.indexOf("KEY=");
+        if (i < 0) return null;
+        auto rest = t[i + 4 .. $];
+        auto e = rest.indexOf(' ');
+        return [e < 0 ? rest : rest[0 .. e]];
+    }
+    auto found = learnFromFile(p, &detect, 16, 2, 5);
+    assert(found.canFind("SECRETVALUELONGER"), imported!"std.conv".to!string(found));
+}
+
+unittest // review round 6 (#494): a detected value the session didn't keep (budget full) is still masked whole
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto known = [KnownSecret("declared:gw", "Qz7vLm2p")];
+    SecretUse use = { retained: () => known, learnFrom: (string t) => ["Qz7vLm2pXw9tR4kept"] };
+    auto out_ = execute(parseJSON(`{"command":"printf 'copy: Qz7vLm2pXw9tR4kept\\n'"}`), 5, SandboxConfig.init, use);
+    assert(!out_.canFind("Xw9tR4"), out_);
 }

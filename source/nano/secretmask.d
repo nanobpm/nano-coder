@@ -252,15 +252,24 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     // A known value inside a longer secret was already replaced, so what
     // the detectors captured holds a marker, not the credential. Learn
     // from the original text instead (issue #467); the masking stays.
-    if (knownHit && m.learned.length)
-    {
-        Masked raw;
-        raw.text = text;
-        maskShapes(raw, o);
-        maskKeyNames(raw, o);
-        m.learned = raw.learned;
-    }
+    // Even when the detectors found nothing: a known prefix replaced first
+    // can hide the shape of the longer credential it sits in.
+    if (knownHit) m.learned = detectSecrets(text, o);
     return m;
+}
+
+/// The credentials the shape and key detectors find in `text`, run on the
+/// text as given, with no known-value substitution first: a known value
+/// that prefixes a longer credential would otherwise hide that credential
+/// from detection (issue #491). For learning only; it masks nothing.
+string[] detectSecrets(string text, const ref MaskOptions o)
+{
+    Masked raw;
+    raw.text = text;
+    if (!o.enabled || !text.length) return null;
+    maskShapes(raw, o);
+    maskKeyNames(raw, o);
+    return raw.learned;
 }
 
 /// The note appended to a tool result in which `rs` were masked, telling

@@ -4477,7 +4477,7 @@ int runMain(string[] args)
         return built.match!((Agent a) { a.refreshSecretSeeds(); return a.retainedSecrets; },
             () => (const(imported!"nano.secretmask".KnownSecret)[]).init);
     }, cfg.secretsFragments,
-        (string text) @safe { built.ifSome((Agent a) { a.learnSecretsFrom(text); }); },
+        (string text) @safe => built.match!((Agent a) => a.learnSecretsFrom(text), () => (string[]).init),
         cfg.secretsAllow));
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers

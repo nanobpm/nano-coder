@@ -265,3 +265,15 @@ unittest // review round 8 (#491): learnSecretsFrom learns a full credential a k
     auto bare = maskSecrets("copy: Qz7vLm2pXw9tR4", agent.secretMask).text;
     assert(!bare.canFind("Xw9tR4"), bare);
 }
+
+unittest // review round 6 (#494): a known prefix can't hide a longer token from learning
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : maskSecrets;
+    auto agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("declared:gw", "ghp_abcd")];
+    enum tok = "ghp_abcdEFGH1234ijklMNOP5678qrstUVWX90yz";
+    auto found = agent.learnSecretsFrom("token " ~ tok ~ "\n");
+    assert(found.canFind(tok), imported!"std.conv".to!string(found));
+    assert(!maskSecrets("copy " ~ tok, agent.secretMask).text.canFind("EFGH1234"));
+}
