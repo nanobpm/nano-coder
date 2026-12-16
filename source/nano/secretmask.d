@@ -28,6 +28,7 @@ import std.ascii : isAlpha, isAlphaNum, isDigit, isLower, isUpper;
 import std.json : JSONValue, JSONType;
 import std.regex : Captures, matchAll, matchFirst, Regex;
 import std.string : strip, toLower;
+import nano.arith : saturatingSub;
 import nano.memsecret : re, secretShapes, isPlaceholder;
 
 /// One masked value: the detector that found it and the kind of secret
@@ -417,6 +418,50 @@ private size_t[] truncationBoundaries(string text) pure nothrow
     return r;
 }
 
+/// The length of the longest prefix of `f` that `window` ends with, found
+/// in one linear KMP pass rather than by trying every length.
+size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f) pure nothrow
+{
+    if (!f.length) return 0;
+    auto fail = new size_t[f.length];
+    for (size_t i = 1, k = 0; i < f.length; ++i)
+    {
+        while (k && f[i] != f[k]) k = fail[k - 1];
+        if (f[i] == f[k]) ++k;
+        fail[i] = k;
+    }
+    size_t k;
+    foreach (c; window)
+    {
+        while (k && (k == f.length || c != f[k])) k = fail[k - 1];
+        if (c == f[k]) ++k;
+    }
+    return k;
+}
+
+/// How far `text` keeps matching `f` from its start, rounded back to a
+/// UTF-8 character boundary so replacing that range never leaves an
+/// orphan continuation byte (a full match is kept whole).
+size_t extendedPrefix(T)(const(T)[] text, const(T)[] f) pure nothrow
+{
+    size_t n;
+    while (n < text.length && n < f.length && text[n] == f[n]) ++n;
+    if (n < f.length)
+        while (n && n < text.length && (text[n] & 0xC0) == 0x80) --n;
+    return n;
+}
+
+unittest
+{
+    assert(longestPrefixEndingAt("xxabcab", "abcabd") == 5);
+    assert(longestPrefixEndingAt("zzz", "abc") == 0);
+    assert(longestPrefixEndingAt("aaaa", "aaab") == 3);
+    // A shared lead byte of differing multibyte characters is not kept.
+    assert(extendedPrefix("ab\u00EAz", "ab\u00E9") == 2);
+    assert(extendedPrefix("ab\u00E9z", "ab\u00E9") == 4);
+    assert(extendedPrefix("abq", "abc") == 2);
+}
+
 private void maskKnown(ref Masked m, const ref MaskOptions o)
 {
     import std.base64 : Base64;
@@ -429,6 +474,7 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
     // leaving the rest of it exposed.
     static struct Hit { size_t start, end; string name; }
     Hit[] hits;
+    const boundaries = truncationBoundaries(m.text);
     foreach (ref k; o.known)
     {
         if (k.value.length < minKnownLength || o.allow.canFind(k.value)) continue;
@@ -469,13 +515,11 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
             // A value that starts late on a long line is cut after only a
             // few bytes: a prefix of minKnownLength or more that ends right
             // at a truncation boundary is masked too.
-            foreach (b; truncationBoundaries(m.text))
-                for (size_t n = f.length < b ? f.length - 1 : b; n >= minKnownLength; --n)
-                    if (m.text[b - 1] == f[n - 1] && m.text[b - n .. b] == f[0 .. n])
-                    {
-                        hits ~= Hit(b - n, b, k.name);
-                        break;
-                    }
+            foreach (b; boundaries)
+            {
+                const n = longestPrefixEndingAt(m.text[saturatingSub(b, f.length - 1) .. b], f);
+                if (n >= minKnownLength) hits ~= Hit(b - n, b, k.name);
+            }
             if (f.length <= truncatedPrefixLength) continue;
             const head = f[0 .. truncatedPrefixLength];
             for (size_t from = 0;;)
@@ -483,9 +527,7 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
                 auto at = m.text[from .. $].indexOf(head);
                 if (at < 0) break;
                 const start = from + at;
-                size_t end = start + head.length;
-                while (end < m.text.length && end - start < f.length && m.text[end] == f[end - start]) ++end;
-                hits ~= Hit(start, end, k.name);
+                hits ~= Hit(start, start + extendedPrefix(m.text[start .. $], f), k.name);
                 from = start + 1;
             }
         }

@@ -564,16 +564,27 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
     // The end of the longest value matching at `at`, and its index; 0 if none.
     size_t matchEnd(size_t at, out size_t which)
     {
+        import nano.secretmask : extendedPrefix, truncatedPrefixLength;
+        size_t best;
         foreach (i; byFirst[pending[at]])
         {
             auto b = values[i].value.representation;
             if (pending.length - at >= b.length && pending[at .. at + b.length] == b)
             {
-                which = i;
-                return at + b.length;
+                if (at + b.length > best) { which = i; best = at + b.length; }
+                break;
+            }
+            // A long value's truncated copy (a 256-byte or longer prefix)
+            // is matched too, as the session masker does, so a shorter
+            // value overlapping its start can't hide it from that masker.
+            if (b.length > truncatedPrefixLength && pending.length - at >= truncatedPrefixLength
+                && pending[at .. at + truncatedPrefixLength] == b[0 .. truncatedPrefixLength])
+            {
+                const n = extendedPrefix!ubyte(pending[at .. $], b);
+                if (at + n > best) { which = i; best = at + n; }
             }
         }
-        return 0;
+        return best;
     }
     // Leading bytes of `pending` already replaced by a marker, kept only so
     // a match starting inside them that runs on is still caught (after a
@@ -1275,4 +1286,29 @@ unittest // review round 6 (#494): a detected value the session didn't keep (bud
     SecretUse use = { retained: () => known, learnFrom: (string t) => ["Qz7vLm2pXw9tR4kept"] };
     auto out_ = execute(parseJSON(`{"command":"printf 'copy: Qz7vLm2pXw9tR4kept\\n'"}`), 5, SandboxConfig.init, use);
     assert(!out_.canFind("Xw9tR4"), out_);
+}
+
+unittest // review round 8 (#491): a truncated copy of a long value is merged with a shorter value overlapping its start
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    import std.file : remove, write;
+    import nano.secretmask : KnownSecret;
+    auto longV = "Zq9" ~ "x7Kp".replicate(100); // 403 bytes
+    auto partial = longV[0 .. 300];
+    auto vs = [KnownSecret("a", "Zq9x7Kpx7Kp"), KnownSecret("b", longV)];
+    auto p = tempStem() ~ ".part";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "x " ~ partial ~ "\n");
+    maskFile(p, vs);
+    auto got = readText(p);
+    assert(!got.canFind("x7Kp"), got);
+    // A shared lead byte of differing UTF-8 characters is not swallowed.
+    auto uv = "Zq9" ~ "x7Kp".replicate(70) ~ "\u00E9tail";
+    write(p, "x " ~ uv[0 .. $ - 6] ~ "\u00EA y");
+    maskFile(p, [KnownSecret("u", uv)]);
+    got = readText(p);
+    import std.utf : validate;
+    validate(got);
+    assert(got.canFind("\u00EA y") && !got.canFind("x7Kp"), got);
 }
