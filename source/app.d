@@ -661,6 +661,24 @@ string takeLine(Chan!string inbox)
     return inbox.take(l) ? l : null;
 }
 
+/// What a Ctrl-C does once the turn was already cancelled but has not
+/// stopped (a tool that ignores the cancel): the first such press warns,
+/// the second quits the process, so a stuck tool can always be escaped.
+enum StuckAction { none, warn, exit }
+
+/// ditto: `presses` counts Ctrl-C presses after the cancel (from 1).
+StuckAction stuckInterrupt(size_t presses) pure nothrow @nogc
+{
+    return presses == 0 ? StuckAction.none : presses == 1 ? StuckAction.warn : StuckAction.exit;
+}
+
+unittest
+{
+    assert(stuckInterrupt(0) == StuckAction.none);
+    assert(stuckInterrupt(1) == StuckAction.warn);
+    assert(stuckInterrupt(2) == StuckAction.exit);
+}
+
 /// Keys during a turn (runs on its own thread until `done`).
 /// `/queue …` (not `/queueX`): the parsed edit, or null.
 string queueArgs(string text) pure
@@ -1008,6 +1026,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                 ~ "/queue remove %s to withdraw", id, id)));
         }
     }
+    size_t stuckPresses; // Ctrl-C pressed after the cancel, while the turn still runs
     while (!atomicLoad(*done))
     {
         // The glyph placeholder becomes the busy spinner (nano.frame).
@@ -1050,6 +1069,23 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                 {
                     gControl.cancel();
                     stdErr.writeln(console.dim("[cancelling...]"));
+                }
+                else if (r.outcome == Outcome.interrupt)
+                {
+                    final switch (stuckInterrupt(++stuckPresses))
+                    {
+                        case StuckAction.none: break;
+                        case StuckAction.warn:
+                            stdErr.writeln(console.dim("[still stopping; Ctrl-C once more quits nano-coder]"));
+                            break;
+                        case StuckAction.exit:
+                            // The session log is appended as the turn runs, so it holds
+                            // everything up to the stuck step; `--resume` continues it.
+                            stdErr.writeln(console.dim("[quitting: the turn did not stop]"));
+                            import nano.procreap : killLive;
+                            killLive();
+                            exitProcess(130); // atexit handlers restore the terminal
+                    }
                 }
                 break;
             case Outcome.line, Outcome.queue:
