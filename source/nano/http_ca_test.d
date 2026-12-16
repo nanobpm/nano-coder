@@ -35,14 +35,39 @@ private bool run(string[] argv)
     return true;
 }
 
-/// A self-signed CA certificate for 127.0.0.1 at `dir/name.pem` (key `.key`).
+/// A CA at `dir/name-ca.pem` and a server certificate it signs for
+/// 127.0.0.1 at `dir/name.pem` (key `name.key`). The server certificate is a
+/// leaf (CA:FALSE) with the key usages and serverAuth EKU Apple's TLS policy
+/// requires (Secure Transport rejects a self-signed CA used as the leaf).
 private bool makeCert(string dir, string name)
 {
     import std.path : buildPath;
-    return run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-        "-addext", "basicConstraints=critical,CA:TRUE",
-        "-keyout", buildPath(dir, name ~ ".key"), "-out", buildPath(dir, name ~ ".pem")]);
+    import std.file : write;
+    const ca = buildPath(dir, name ~ "-ca");
+    const leaf = buildPath(dir, name);
+    write(leaf ~ ".ext", "basicConstraints=critical,CA:FALSE\n"
+        ~ "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        ~ "extendedKeyUsage=serverAuth\n"
+        ~ "subjectAltName=IP:127.0.0.1\n");
+    write(ca ~ ".ext", "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n");
+    return run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=nano test CA " ~ name, "-keyout", ca ~ ".key", "-out", ca ~ ".csr"])
+        && run(["openssl", "x509", "-req", "-days", "2", "-in", ca ~ ".csr", "-signkey", ca ~ ".key",
+            "-extfile", ca ~ ".ext", "-out", ca ~ ".pem"])
+        && run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=127.0.0.1", "-keyout", leaf ~ ".key", "-out", leaf ~ ".csr"])
+        && run(["openssl", "x509", "-req", "-days", "2", "-in", leaf ~ ".csr", "-CA", ca ~ ".pem",
+            "-CAkey", ca ~ ".key", "-set_serial", "1", "-extfile", leaf ~ ".ext", "-out", leaf ~ ".pem"]);
+}
+
+/// Whether something accepts TCP connections on 127.0.0.1:`port`.
+private bool listening(ushort port)
+{
+    import std.socket : TcpSocket, InternetAddress;
+    auto s = new TcpSocket;
+    scope (exit) s.close();
+    try { s.connect(new InternetAddress("127.0.0.1", port)); return true; }
+    catch (Exception e) return false; // refused: the server is not up yet
 }
 
 /// A free local TCP port.
@@ -69,7 +94,7 @@ unittest
     import std.stdio : File;
     import std.exception : collectExceptionMsg;
     import std.string : indexOf;
-    import nano.clock : sleepFor;
+    import nano.clock : sleepFor, monoNow;
     import core.time : msecs, seconds;
 
     const dir = buildPath(tempDir, format("nano-http-ca-%s", imported!"std.process".thisProcessID));
@@ -103,36 +128,47 @@ unittest
         catch (Exception e) return true; // TLS verification failed, as expected
     }
 
-    // Wait for the server to listen: with its own CA trusted it answers.
-    environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "server.pem");
+    // Wait for the server to accept TCP, then trust its CA: it must answer.
+    const deadline = monoNow() + 10.seconds;
+    while (!listening(port))
+    {
+        assert(monoNow() < deadline, "openssl s_server never listened");
+        sleepFor(20.msecs);
+    }
+    const serverCa = buildPath(dir, "server-ca.pem");
+    const otherCa = buildPath(dir, "other-ca.pem");
+    environment["NANO_CODER_CA_BUNDLE"] = serverCa;
     int status;
-    foreach (i; 0 .. 100)
+    string lastError;
+    while (true)
     {
         try { status = get(); break; }
-        catch (Exception e) sleepFor(20.msecs); // not listening yet
+        catch (Exception e) lastError = e.msg; // s_server may still be starting its TLS loop
+        if (monoNow() >= deadline) break;
+        sleepFor(20.msecs);
     }
-    assert(status == 200);
+    assert(status == 200, "the trusted CA was rejected: " ~ lastError);
     environment.remove("NANO_CODER_CA_BUNDLE");
 
     assert(fails()); // default store: the self-signed CA is untrusted
     // Each variable is honoured on its own: naming the right CA succeeds,
     // naming another CA fails.
-    environment["CURL_CA_BUNDLE"] = buildPath(dir, "server.pem");
+    environment["CURL_CA_BUNDLE"] = serverCa;
     assert(get() == 200);
-    environment["CURL_CA_BUNDLE"] = buildPath(dir, "other.pem");
+    environment["CURL_CA_BUNDLE"] = otherCa;
     assert(fails());
     environment.remove("CURL_CA_BUNDLE");
-    environment["SSL_CERT_FILE"] = buildPath(dir, "server.pem");
+    environment["SSL_CERT_FILE"] = serverCa;
     assert(get() == 200);
-    environment["SSL_CERT_FILE"] = buildPath(dir, "other.pem");
+    environment["SSL_CERT_FILE"] = otherCa;
     assert(fails());
     environment.remove("SSL_CERT_FILE");
     // Precedence order.
-    environment["CURL_CA_BUNDLE"] = buildPath(dir, "other.pem");
+    environment["CURL_CA_BUNDLE"] = otherCa;
     assert(fails());
-    environment["SSL_CERT_FILE"] = buildPath(dir, "server.pem"); // outranks CURL_CA_BUNDLE
+    environment["SSL_CERT_FILE"] = serverCa; // outranks CURL_CA_BUNDLE
     assert(get() == 200);
-    environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "other.pem"); // outranks both
+    environment["NANO_CODER_CA_BUNDLE"] = otherCa; // outranks both
     assert(fails());
     environment["NANO_CODER_CA_BUNDLE"] = buildPath(dir, "missing.pem");
     const msg = collectExceptionMsg(get());
