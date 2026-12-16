@@ -283,8 +283,10 @@ Options parseArgs(string[] args)
             case "--since":
             {
                 o.since = value();
-                import std.regex : matchFirst, ctRegex;
-                if (!o.since.matchFirst(ctRegex!`^\d{4}-\d{2}-\d{2}`)) fail("--since takes a date (YYYY-MM-DD), got " ~ o.since);
+                import std.datetime : DateTimeException;
+                import nano.tool_stats : sinceInstant;
+                try sinceInstant(o.since);
+                catch (DateTimeException) fail("--since takes a date (YYYY-MM-DD) or an RFC 3339 time, got " ~ o.since);
                 break;
             }
             case "--sessions":
@@ -4923,7 +4925,7 @@ int runMain(string[] args)
             foreach (n; loadSession(resumePath.length ? resumePath : findSession(sessionDir, o.resume, cwd))) stdErr.writeln(n);
         else if (!o.noSession)
         {
-            auto log = new SessionLog(sessionDir, spec, cwd, null, o.prompt.length ? "prompt" : "interactive");
+            auto log = new SessionLog(sessionDir, spec, cwd, null, headless ? "prompt" : "interactive");
             foreach (m; agent.messages) log.append(m);
             agent.log = some(log);
         }

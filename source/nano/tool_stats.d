@@ -209,28 +209,56 @@ unittest
     assert(refusalReason("Blocked by the sandbox: write outside the workspace\nmore") == "Blocked by the sandbox");
 }
 
-/// Seconds in a `timer_set` `after` value (`90`, `90s`, `10m`, `2h`, `1d`), or -1.
-private long delaySeconds(string s) pure nothrow
+/// Seconds in a `timer_set` `after` value, read by the timer tool's own
+/// parser (`90`, `10m`, `1h30m`, `1.5h`), or -1 when it rejects it.
+private long delaySeconds(string s) pure
 {
-    import std.string : strip;
-    s = s.strip;
+    import nano.timers : parseDelay, TimerError;
     if (!s.length) return -1;
-    long n;
-    size_t i;
-    for (; i < s.length && s[i] >= '0' && s[i] <= '9'; ++i) n = n * 10 + (s[i] - '0');
-    if (!i) return -1;
-    auto unit = s[i .. $].strip;
-    if (unit == "" || unit == "s" || unit.startsWith("sec")) return n;
-    if (unit == "m" || unit.startsWith("min")) return n * 60;
-    if (unit == "h" || unit.startsWith("hour")) return n * 3600;
-    if (unit == "d" || unit.startsWith("day")) return n * 86_400;
-    return -1;
+    try return parseDelay(s);
+    catch (TimerError) return -1; // the call failed too: no delay to record
 }
 
 unittest
 {
     assert(delaySeconds("10m") == 600 && delaySeconds("90") == 90 && delaySeconds("2 hours") == 7200);
-    assert(delaySeconds("soon") == -1);
+    assert(delaySeconds("1h30m") == 5400 && delaySeconds("1.5h") == 5400);
+    assert(delaySeconds("soon") == -1 && delaySeconds(null) == -1);
+}
+
+/// The ids in `Timer <id>` mentions of a text that are followed by `tail`
+/// (` set for`, `, set at`), at most a few.
+private long[] timerIds(string s, string tail) pure
+{
+    import std.string : indexOf;
+    long[] ids;
+    size_t from;
+    while (ids.length < 16)
+    {
+        auto rel = s[from .. $].indexOf("Timer ");
+        if (rel < 0) break;
+        size_t b = from + rel + 6, e = b;
+        long n;
+        while (e < s.length && s[e] >= '0' && s[e] <= '9' && e - b < 18) n = n * 10 + (s[e++] - '0');
+        if (e > b && s[e .. $].startsWith(tail)) ids ~= n;
+        from = e > b ? e : b;
+    }
+    return ids;
+}
+
+unittest
+{
+    assert(timerIds("Timer 3 set for 10:00", " set for") == [3]);
+    assert(timerIds("Timer 1, set at 9, fired: a\nTimer 2, set at 9, fired: b", ", set at") == [1, 2]);
+    assert(timerIds("Timer 1 marked done.", ", set at") == []);
+}
+
+private long intArg(const ref ToolCall c, string key) pure
+{
+    if (c.arguments.type != JSONType.object) return -1;
+    if (auto v = key in c.arguments.objectNoRef)
+        if (v.type == JSONType.integer) return v.integer;
+    return -1;
 }
 
 /// Whether a bash command starts a process it leaves behind: `nohup`, or a
@@ -308,6 +336,8 @@ struct SessionTally
     string cwd; /// the header's `cwd`
     size_t turns; /// model replies
     ToolCounts[string] tools; /// by tool name
+    ToolCounts[string][string] modelTools; /// model -> tool -> counts, by the model that made each call
+    size_t[string] modelTurns; /// model -> replies it made
     size_t[string][string] outcomes; /// section -> counter -> n
     Hist[string] hists; /// `section.value` -> histogram
     size_t[string][string] refusals; /// reason -> what the agent did next -> n
@@ -322,9 +352,20 @@ struct SessionTally
         size_t left; /// steps left in the window
     }
     private Await[] awaits;
-    private string[string] pending; // call id -> tool, for the latest step only
+    // A call waiting for its result; its outcomes count only once the
+    // result shows it ran (a refused or failed call changed nothing).
+    private static struct Pending
+    {
+        string name; /// the tool
+        string model; /// the model that made the call
+        bool background; /// bash: starts a process it leaves behind
+        size_t done, dropped; /// plan_update: items it marks done / dropped
+        long timerId = -1; /// timer_cancel / timer_done: the timer
+    }
+    private Pending[string] pending; // call id -> call, for the latest step only
     private bool compacted, planMade, planUpdated, usedProcess;
     private size_t backgrounded;
+    private bool[long] timersSet, timersFired, timersHandled;
 
     private void bump(string section, string key, size_t n = 1) pure
     {
@@ -340,11 +381,11 @@ struct SessionTally
         h.add(v);
     }
 
-    private ref ToolCounts tool(string name) pure return
+    // Apply `f` to the counts of `name`, overall and for `model`.
+    private void tool(string name, string model, scope void delegate(ref ToolCounts) pure @safe f) pure
     {
-        auto p = name in tools;
-        if (p is null) { tools[name] = ToolCounts.init; p = name in tools; }
-        return *p;
+        f(tools.require(name));
+        f(modelTools.require(modelName(model), null).require(name));
     }
 
     /// The session header (`session` record data).
@@ -375,7 +416,7 @@ struct SessionTally
 
     private void flushPending() pure
     {
-        foreach (id, name; pending) ++tool(name).hung;
+        foreach (id, ref p; pending) tool(p.name, p.model, (ref c) { ++c.hung; });
         pending = null;
     }
 
@@ -387,7 +428,13 @@ struct SessionTally
             case Role.system: return;
             case Role.user:
                 flushPending();
-                if (m.timer && !m.continuation) bump("timer_set", "fired");
+                if (m.timer && !m.continuation)
+                {
+                    // Fired timers, not nudges about pending ones; a firing can carry several.
+                    foreach (id; timerIds(m.content, ", set at")) timersFired[id] = true;
+                    // A background sub-agent's report.
+                    subagentReport(m.content);
+                }
                 return;
             case Role.assistant: return step(m);
             case Role.tool: return result(m);
@@ -397,6 +444,7 @@ struct SessionTally
     private void step(const ref Message m) pure
     {
         ++turns;
+        ++modelTurns.require(modelName(model), 0);
         flushPending();
         // Earlier events see this step.
         Await[] still;
@@ -427,28 +475,27 @@ struct SessionTally
         awaits = still;
         foreach (ref c; m.toolCalls)
         {
-            ++tool(c.name).calls;
-            pending[c.id] = c.name;
-            called(c);
+            tool(c.name, model, (ref t) { ++t.calls; });
+            pending[c.id] = called(c);
         }
     }
 
     // Outcomes read from a call's arguments.
-    private void called(const ref ToolCall c) pure
+    private Pending called(const ref ToolCall c) pure
     {
+        auto p = Pending(c.name, model);
         switch (c.name)
         {
             case "bash":
                 auto cmd = strArg(c, "command");
-                if (cmd !is null && backgrounds(cmd)) ++backgrounded;
+                p.background = cmd.length && backgrounds(cmd);
                 break;
             case "timer_set":
                 bump("timer_set", "set");
                 auto d = delaySeconds(strArg(c, "after"));
                 if (d >= 0) hist("timer_set.delay_s", d);
                 break;
-            case "timer_cancel": bump("timer_set", "cancelled"); break;
-            case "timer_done": bump("timer_set", "done"); break;
+            case "timer_cancel", "timer_done": p.timerId = intArg(c, "id"); break;
             case "process":
                 usedProcess = true;
                 auto act = strArg(c, "action");
@@ -463,22 +510,16 @@ struct SessionTally
             case "agent":
                 bump("agent", boolArg(c, "background") ? "background" : "foreground");
                 break;
-            case "plan_add":
-                if (!planMade || strArg(c, "goal").length) bump("plan", "plans_created");
-                planMade = true;
-                break;
             case "plan_update":
-                planUpdated = true;
-                auto st = strArg(c, "status");
-                if (st == "done" || st == "dropped") bump("plan", "items_" ~ st);
+                void mark(string st) { if (st == "done") ++p.done; else if (st == "dropped") ++p.dropped; }
+                mark(strArg(c, "status"));
                 if (c.arguments.type == JSONType.object)
                     if (auto u = "updates" in c.arguments.objectNoRef)
                         if (u.type == JSONType.array)
                             foreach (e; u.arrayNoRef)
                                 if (e.type == JSONType.object)
                                     if (auto s = "status" in e.objectNoRef)
-                                        if (s.type == JSONType.string && (s.str == "done" || s.str == "dropped"))
-                                            bump("plan", "items_" ~ s.str);
+                                        if (s.type == JSONType.string) mark(s.str);
                 break;
             default: break;
         }
@@ -486,28 +527,54 @@ struct SessionTally
         if (c.arguments.type == JSONType.object)
             if (auto s = "secrets" in c.arguments.objectNoRef)
                 if (s.type == JSONType.array) bump("secrets", "secrets_used", s.arrayNoRef.length);
+        return p;
+    }
+
+    // A sub-agent's report (a tool result, or a background one's reminder):
+    // its run ended at the time limit.
+    private void subagentReport(string content) pure
+    {
+        if (content.canFind("[truncated: time limit")) bump("agent", "timeouts");
+    }
+
+    /// A `subagent_usage` record: the tokens one finished child used.
+    void subagentUsage(const JSONValue d) pure
+    {
+        if (d.type != JSONType.object) return;
+        ulong n;
+        foreach (k; ["input_tokens", "output_tokens"])
+            if (auto v = k in d.objectNoRef)
+            {
+                if (v.type == JSONType.integer && v.integer > 0) n += v.integer;
+                else if (v.type == JSONType.uinteger) n += v.uinteger;
+            }
+        hist("agent.tokens", n);
     }
 
     private void result(const ref Message m) pure
     {
-        auto p = m.toolCallId in pending;
-        string name = p !is null ? *p : m.toolName.length ? m.toolName : "?";
-        string id = m.toolCallId;
-        if (p !is null) pending.remove(id);
-        else ++tool(name).calls; // a result whose call is not in its turn (old logs, a resumed turn)
-        auto t = &tool(name);
-        t.bytes.add(m.content.length);
-        if (m.isError) ++t.errors;
-        if (m.content.startsWith("Blocked by "))
-        {
-            ++t.refusals;
-            awaits ~= Await(Await.Kind.refusal, name, refusalReason(m.content), null, 1);
-        }
+        Pending p;
+        bool known;
+        string callId = m.toolCallId;
+        if (auto q = callId in pending) { p = *q; known = true; pending.remove(callId); }
+        // A result whose call is not in its turn (old logs, a resumed turn).
+        else p = Pending(m.toolName.length ? m.toolName : "?", model);
+        string name = p.name;
+        immutable blocked = m.content.startsWith("Blocked by ");
+        tool(name, p.model, (ref t) {
+            if (!known) ++t.calls;
+            t.bytes.add(m.content.length);
+            if (m.isError) ++t.errors;
+            if (blocked) ++t.refusals;
+        });
+        if (blocked) awaits ~= Await(Await.Kind.refusal, name, refusalReason(m.content), null, 1);
+        if (!m.isError && !blocked) ran(p, m.content);
         foreach (r; m.redactions)
         {
             bump("secrets", "masked");
             bump("secrets_by_kind", r);
-            if (r.canFind("declared")) bump("secrets", "declared_secret_masked");
+            // The exact value of a secret nano-coder knows by name.
+            if (r.startsWith("known_value/")) bump("secrets", "declared_secret_masked");
         }
         // A memory recall reminder on this result (tagged, or by its text).
         if (m.reminders.canFind("memory_recall") || (!m.remindersTagged && !m.reminders.length
@@ -526,9 +593,7 @@ struct SessionTally
                 if (!m.isError) awaits ~= Await(Await.Kind.historyRead, null, null, null, followUpWindow);
                 break;
             case "agent", "agent_wait":
-                if (m.content.canFind("timed out") || m.content.canFind("truncated")) bump("agent", "timeouts");
-                auto n = numberBefore(m.content, " tokens");
-                if (n >= 0) hist("agent.tokens", n);
+                subagentReport(m.content);
                 break;
             case "wait_for":
                 string o = "other";
@@ -545,6 +610,35 @@ struct SessionTally
         }
     }
 
+    // A call that ran (its result is neither an error nor a refusal).
+    private void ran(const ref Pending call, string content) pure
+    {
+        switch (call.name)
+        {
+            case "bash": if (call.background) ++backgrounded; break;
+            case "timer_set": foreach (id; timerIds(content, " set for")) timersSet[id] = true; break;
+            case "timer_cancel":
+                bump("timer_set", "cancelled");
+                if (call.timerId >= 0) timersHandled[call.timerId] = true;
+                break;
+            case "timer_done":
+                bump("timer_set", "done");
+                if (call.timerId >= 0) timersHandled[call.timerId] = true;
+                break;
+            case "plan_add":
+                // The first plan, or a fresh one after a finished plan (not a goal edit).
+                if (!planMade || content.canFind("started a new plan")) bump("plan", "plans_created");
+                planMade = true;
+                break;
+            case "plan_update":
+                planUpdated = true;
+                if (call.done > 0) bump("plan", "items_done", call.done);
+                if (call.dropped > 0) bump("plan", "items_dropped", call.dropped);
+                break;
+            default: break;
+        }
+    }
+
     /// The session ended: calls still waiting are hung, refusals with no
     /// next step ended the session, and session-level outcomes are settled.
     void end() pure
@@ -553,15 +647,12 @@ struct SessionTally
         foreach (ref a; awaits)
             if (a.kind == Await.Kind.refusal) ++refusals.require(a.reason, null).require("session_ended", 0);
         awaits = null;
-        auto t = "timer_set" in outcomes;
-        if (t !is null)
-        {
-            import nano.arith : saturatingSub;
-            // Fired (or marked done) or cancelled; the rest were never handled.
-            import std.algorithm : max;
-            auto handled = max((*t).get("fired", 0), (*t).get("done", 0)) + (*t).get("cancelled", 0);
-            bump("timer_set", "never_handled", saturatingSub((*t).get("set", 0), handled));
-        }
+        // Each timer once: fired, marked done or cancelled; the rest were never handled.
+        if (timersFired.length) bump("timer_set", "fired", timersFired.length);
+        size_t never;
+        foreach (id, _; timersSet)
+            if (id !in timersFired && id !in timersHandled) ++never;
+        if (timersSet.length) bump("timer_set", "never_handled", never);
         if (planMade && !planUpdated) bump("plan", "sessions_never_updated");
         if (backgrounded)
         {
@@ -628,7 +719,10 @@ struct ToolStats
     {
         all.add(t.turns, t.tools);
         byAudience.require(audience(t.origin, t.cwd)).add(t.turns, t.tools);
-        byModel.require(modelName(t.model)).add(t.turns, t.tools);
+        foreach (m, ref ts; t.modelTools) byModel.require(m).add(t.modelTurns.get(m, 0), ts);
+        foreach (m, n; t.modelTurns)
+            if (m !in t.modelTools) byModel.require(m).add(n, null);
+        if (!t.modelTurns.length && !t.modelTools.length) byModel.require(modelName(t.model)).add(0, null);
         foreach (s, m; t.outcomes)
             foreach (k, n; m) outcomes.require(s, null).require(k, 0) += n;
         foreach (k, ref h; t.hists) hists.require(k).merge(h);
@@ -755,12 +849,13 @@ SessionTally logTally(string path, string origin = null)
         auto type = recordType(line);
         // A replace record can be megabytes: its type is all we need.
         if (type == "replace") { t.compaction(); return true; }
-        if (type != "message" && type != "session" && type != "settings") return true;
+        if (type != "message" && type != "session" && type != "settings" && type != "subagent_usage") return true;
         auto j = parseJSON(line);
         auto d = "data" in j;
         if (d is null) return true;
         if (type == "session") t.header(*d);
         else if (type == "settings") t.settings(*d);
+        else if (type == "subagent_usage") t.subagentUsage(*d);
         else
         {
             auto m = messageFromRecord(*d);
@@ -779,18 +874,49 @@ SessionTally logTally(string path, string origin = null)
 ToolStats collect(const string[] dirs, string since = null)
 {
     ToolStats st;
-    foreach (d; dirs) collectInto(d, st, since);
+    immutable cut = sinceInstant(since);
+    foreach (d; dirs) collectInto(d, st, since.length > 0, cut);
     return st;
 }
 
-private void collectInto(string dir, ref ToolStats st, string since)
+/// The instant `--since` names: a `YYYY-MM-DD` date is its local midnight,
+/// anything else an RFC 3339 time. Throws on any other text.
+long sinceInstant(string since)
+{
+    import std.datetime : Date, SysTime, LocalTime;
+    if (!since.length) return long.min;
+    if (since.length == 10) return SysTime(Date.fromISOExtString(since), LocalTime()).stdTime;
+    return SysTime.fromISOExtString(since).stdTime;
+}
+
+// Whether a header stamp is before the cutoff, compared as instants (logs
+// carry local offsets); a stamp that does not parse is kept.
+private bool createdBefore(string created, long cut)
+{
+    import std.datetime : SysTime, DateTimeException;
+    try return SysTime.fromISOExtString(created).stdTime < cut;
+    catch (DateTimeException) return false; // unreadable stamp: keep the session, as one with none
+}
+
+unittest
+{
+    immutable cut = sinceInstant("2026-12-01T01:00:00+02:00");
+    // 00:30Z is after 23:00Z the day before, though it sorts first as text.
+    assert(!createdBefore("2026-12-01T00:30:00+00:00", cut));
+    assert(createdBefore("2026-11-30T22:59:00+00:00", cut) && !createdBefore("garbage", cut));
+    import std.exception : assertThrown;
+    assertThrown(sinceInstant("2026-13-01"));
+    assertThrown(sinceInstant("yesterday"));
+}
+
+private void collectInto(string dir, ref ToolStats st, bool filter, long cut)
 {
     import nano.reminder_stats : walkLogs, WalkErrors;
     WalkErrors w;
     walkLogs(dir, (string path, size_t depth) {
         auto t = logTally(path, depth ? "subagent" : null);
-        // RFC 3339 stamps compare as strings; a log with no stamp is kept.
-        if (since.length && t.created.length && t.created < since) { ++st.filtered; return; }
+        // A log with no stamp is kept.
+        if (filter && t.created.length && createdBefore(t.created, cut)) { ++st.filtered; return; }
         st.addSession(t);
     }, w);
     st.unreadable += w.unreadable;
@@ -843,30 +969,35 @@ unittest // per-tool calls, sessions, errors, refusals, bytes, hung; groups by a
 
 unittest // tool-specific outcomes: timers, plans, memories, history, agents, web, secrets, wait_for, process
 {
-    auto fired = Message.user("timer fired");
+    auto fired = Message.user("Timer 1, set at 10:00, fired: x\nAct on it now");
     fired.timer = true;
     auto recall = res("6", "bash", "ok\n\n<system-reminder>📌 note from an earlier session: [mem-0123456789abcdef] x</system-reminder>");
     recall.reminders = ["memory_recall"];
     auto masked = res("9", "bash", "token=[masked]");
-    masked.redactions = ["key_name/token", "declared/declared_secret"];
+    masked.redactions = ["key_name/declared_secret", "known_value/GH_TOKEN"];
     ToolStats st;
     st.addSession([
         calls(tc("1", "timer_set", `{"after":"10m"}`), tc("2", "timer_set", `{"after":"30s"}`),
             tc("3", "timer_set", `{"after":"1h"}`)),
-        res("1", "timer_set", "ok"), res("2", "timer_set", "ok"), res("3", "timer_set", "ok"),
+        res("1", "timer_set", "Timer 1 set for 10:10 (in 10m)."), res("2", "timer_set", "Timer 2 set for 10:00 (in 30s)."),
+        res("3", "timer_set", "Timer 3 set for 11:00 (in 1h)."),
         fired, calls(tc("4", "timer_cancel", `{"id":2}`)), res("4", "timer_cancel", "ok"),
         calls(tc("5", "plan_add", `{"goal":"g","items":["a"]}`)), res("5", "plan_add", "ok"),
         calls(tc("6", "bash", `{"command":"nohup srv &"}`)), recall,
         calls(tc("7", "memory_search", `{"pattern":"mem-0123456789abcdef"}`)), res("7", "memory_search", "[mem-0123456789abcdef] x"),
         calls(tc("8", "memory_search", `{"pattern":"y"}`)), res("8", "memory_search", "No memories match"),
         calls(tc("9", "bash", `{"command":"cat cfg"}`)), masked,
-        calls(tc("10", "agent", `{"task":"t","background":true}`)), res("10", "agent", "done, 1,234 tokens"),
-        calls(tc("11", "agent", `{"task":"t"}`)), res("11", "agent", "timed out after 600s"),
+        calls(tc("10", "agent", `{"task":"t","background":true}`)), res("10", "agent", "started; limits 1000000 tokens"),
+        calls(tc("11", "agent", `{"task":"t"}`)), res("11", "agent", "x\n\n[truncated: time limit (600s); the report above is partial]"),
         calls(tc("12", "web_fetch", `{"url":"http://10.0.0.1"}`)), res("12", "web_fetch", "refused 10.0.0.1: private address", true),
         calls(tc("13", "wait_for", `{"secrets":["GH"]}`)), res("13", "wait_for", "met after 3 checks"),
         calls(tc("14", "history_read", `{"id":3}`)), res("14", "history_read", "#3 x"),
         calls(tc("15", "read_file")), res("15", "read_file", "x"),
     ]);
+    SessionTally usage;
+    usage.subagentUsage(parseJSON(`{"input_tokens":1000,"output_tokens":234}`));
+    usage.end();
+    st.addSession(usage);
     auto o = st.outcomes;
     assert(o["timer_set"]["set"] == 3 && o["timer_set"]["fired"] == 1 && o["timer_set"]["cancelled"] == 1);
     assert(o["timer_set"]["never_handled"] == 1 && st.hists["timer_set.delay_s"].count == 3);
@@ -951,4 +1082,58 @@ unittest // a large log streams: many records, a bounded tally
     auto st = collect([dir]);
     auto r = st.all.tools["read_file"];
     assert(r.calls == 300 && r.hung == 0 && r.bytes.quantile(500) == 131_071, format("%s", r.bytes.quantile(500)));
+}
+
+unittest // timers counted once from their transitions; nudges and reports are not firings
+{
+    auto nudge = Message.user("You have 1 pending timer: Timer 2 due in 5m");
+    nudge.timer = true;
+    auto both = Message.user("Timer 1, set at 9:00, fired: a\nTimer 2, set at 9:00, fired: b\nAct on it now");
+    both.timer = true;
+    auto report = Message.user("background agent sub-1 finished: x\n\n[truncated: token limit (10 tokens); partial]");
+    report.timer = true;
+    ToolStats st;
+    st.addSession([
+        calls(tc("1", "timer_set", `{"after":"1h30m"}`), tc("2", "timer_set", `{"after":"1.5h"}`),
+            tc("3", "timer_set", `{"after":"5m"}`), tc("4", "timer_set", `{"after":"soon"}`)),
+        res("1", "timer_set", "Timer 1 set for 10:30 (in 1h30m)."), res("2", "timer_set", "Timer 2 set for 10:30 (in 1h30m)."),
+        res("3", "timer_set", "Timer 3 set for 9:05 (in 5m)."), res("4", "timer_set", "can't read the delay soon", true),
+        nudge, both, report,
+        calls(tc("5", "timer_cancel", `{"id":1}`)), res("5", "timer_cancel", "Timer 1 cancelled."),
+    ]);
+    auto t = st.outcomes["timer_set"];
+    assert(t["fired"] == 2 && t["cancelled"] == 1 && t["never_handled"] == 1, imported!"std.conv".to!string(t));
+    assert(st.hists["timer_set.delay_s"].count == 3);
+    assert("agent" !in st.outcomes); // a token-limit truncation is not a timeout
+}
+
+unittest // outcomes count only calls that ran: refused launches, failed plan updates
+{
+    enum blocked = "Blocked by nano-coder permissions: a background job. Ask…";
+    ToolStats st;
+    st.addSession([calls(tc("1", "bash", `{"command":"nohup srv &"}`)), res("1", "bash", blocked, true),
+        calls(tc("2", "plan_add", `{"goal":"g","items":["a"]}`)), res("2", "plan_add", "ok"),
+        calls(tc("3", "plan_add", `{"goal":"g2"}`)), res("3", "plan_add", "set the goal"),
+        calls(tc("4", "plan_update", `{"id":9,"status":"done"}`)), res("4", "plan_update", "no item 9", true),
+        calls(tc("5", "plan_add", `{"items":["b"]}`)), res("5", "plan_add", "started a new plan (the previous one, 1 items, is finished)"),
+    ]);
+    assert("process" !in st.outcomes);
+    auto p = st.outcomes["plan"];
+    assert(p["plans_created"] == 2 && "items_done" !in p && p["sessions_never_updated"] == 1);
+}
+
+unittest // calls are counted under the model that made them
+{
+    SessionTally t;
+    t.header(parseJSON(`{"model":"xai/grok-4","origin":"interactive"}`));
+    auto a = calls(tc("1", "bash"));
+    t.add(a);
+    auto r = res("1", "bash", "x");
+    t.add(r);
+    t.settings(parseJSON(`{"model":"github-copilot/claude-opus-4"}`));
+    t.end();
+    ToolStats st;
+    st.addSession(t);
+    assert(st.byModel["grok-4"].tools["bash"].calls == 1 && st.byModel["grok-4"].turns == 1);
+    assert("claude-opus-4" !in st.byModel);
 }
