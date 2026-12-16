@@ -863,15 +863,28 @@ private string humanSecs(long s) pure
     return format("%sh%02sm", s / 3600, s % 3600 / 60);
 }
 
+/// `s` on one display line: every C0/C1 control, ESC and DEL becomes a
+/// space (so a model-supplied command or label can't move the cursor, style
+/// the terminal or forge frame output), then it is shortened to 80 bytes.
 private string oneLine(string s) pure
 {
-    import std.array : replace;
-    auto t = s.replace("\n", " ");
+    import std.utf : byDchar;
+    import std.array : appender;
+    auto a = appender!string;
+    foreach (dchar c; s.byDchar)
+        a.put(c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x2028 && c <= 0x2029) ? dchar(' ') : c);
+    auto t = a[];
     if (t.length <= 80) return t;
     size_t n = 80;
     // Back up to a code-point boundary: never split a UTF-8 sequence.
     while (n > 0 && (t[n] & 0xC0) == 0x80) --n;
     return t[0 .. n] ~ "…";
+}
+
+unittest // oneLine drops terminal controls before shortening
+{
+    assert(oneLine("a\x1b[2Jb\nc\rd\x07e\u009bf") == "a [2Jb c d e f");
+    assert(oneLine("ok") == "ok");
 }
 
 /// The first `n` bytes of a log, as text. A cut head ends at a safe line
