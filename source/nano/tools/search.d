@@ -188,7 +188,8 @@ alias Denied = bool delegate(string path) @safe;
 /// search over a huge tree ends quickly instead of stat-ing everything
 /// (issue #485).
 enum size_t maxWalkEntries = 200_000;
-/// A walk polls `cancelRequested` at every directory and every this many entries.
+/// A walk polls `cancelRequested` at every directory, after every file it
+/// hands the visitor, and every this many entries while listing or skipping.
 enum size_t cancelPollEntries = 256;
 
 /// Why a walk ended.
@@ -262,7 +263,15 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
             if (ig.ignored(rel, dir)) continue;
             if (denied !is null && denied(full)) continue;
             if (dir) { if (!visit(rel)) return false; }
-            else if (full.isFile && !onFile(rel)) { end = WalkEnd.stopped; return false; }
+            else if (full.isFile)
+            {
+                if (!onFile(rel)) { end = WalkEnd.stopped; return false; }
+                // A visitor may scan the file (grep reads up to `maxFileBytes`),
+                // so poll cancel after every file, not only every
+                // `cancelPollEntries` entries: a cancel stops the walk at the
+                // next file instead of after hundreds of scans.
+                if (cancelRequested()) { end = WalkEnd.cancelled; return false; }
+            }
         }
         if (truncated) { end = WalkEnd.budget; return false; }
         return true;
@@ -435,6 +444,9 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     else end = walkFiles(root, denied, &searchFile, visited, maxEntries);
     auto note = walkNote(end, visited);
     if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
+    // A cancelled search leads with the note, so partial results never read
+    // as a completed search.
+    if (end == WalkEnd.cancelled) return note ~ out_.data;
     if (capped) out_.put(format("[limit of %s reached; narrow the search or raise limit]\n", limit));
     out_.put(note);
     return out_.data;
@@ -476,6 +488,7 @@ string glob(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     if (capped) out_.put(format("[limit of %s reached; narrow the pattern or raise limit]\n", limit));
     auto note = walkNote(end, visited);
     if (!hits.length) return note.length ? "(no matches)\n" ~ note : "(no matches)";
+    if (end == WalkEnd.cancelled) return note ~ out_.data;
     out_.put(note);
     return out_.data;
 }
@@ -1011,6 +1024,33 @@ unittest
     assert(end == WalkEnd.cancelled && visited < 40 + 2 * cancelPollEntries && files < total);
     auto c = glob(args, null, maxWalkEntries, visited);
     assert(visited == 0 && c.canFind("[cancelled after visiting 0 entries]"), c);
+}
+
+// A cancel during a grep over many files stops the scan at the next file and
+// the result says cancelled, never a plain completion (issue #485 review).
+unittest
+{
+    import std.file : mkdirRecurse, rmdirRecurse, write, tempDir;
+    import std.format : format;
+    import core.atomic : atomicStore;
+    import nano.control : pushCancelScope, popCancelScope;
+    auto root = buildPath(tempDir, "nano-d-search-cancel-scan");
+    if (root.exists) rmdirRecurse(root);
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (i; 0 .. 500) write(buildPath(root, format("f%04d.txt", i)), "hit\n");
+    auto flag = new shared bool;
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    size_t scanned, visited;
+    auto end = walkFiles(root, null, (string rel) {
+        if (++scanned == 7) atomicStore(*flag, true);
+        return true;
+    }, visited);
+    assert(end == WalkEnd.cancelled && scanned == 7, format("%s %s", end, scanned));
+    // grep with cancel already set reports cancelled and scans nothing.
+    auto g = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(g.canFind("[cancelled after visiting") && !g.canFind("f0000"), g);
 }
 
 // The lazy walk visits files in full-path byte order, as the tools promise:
