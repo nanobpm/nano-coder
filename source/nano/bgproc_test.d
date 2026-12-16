@@ -159,3 +159,15 @@ unittest // a chatty process's log stays under its cap
     assert(readTail(p, 100).length == 100);
     t.endSession();
 }
+
+unittest // the start result masks the label too
+{
+    import std.array : replace;
+    import nano.option : some;
+    auto dir = tmpDir("startmask");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.maskCommand = some!(string delegate(string) @safe)((string c) => c.replace("LBLSECRET", "[masked]"));
+    auto out_ = t.execute(parseJSON(`{"action":"start","command":"true","name":"api LBLSECRET"}`), dir);
+    assert(out_.canFind("Started process 1 (api [masked])") && !out_.canFind("LBLSECRET"), out_);
+}

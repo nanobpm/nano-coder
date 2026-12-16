@@ -403,7 +403,7 @@ struct ProcessTable
         refresh();
         auto cur = *find(id);
         auto head = readHead(cur.logPath, startPeekBytes);
-        auto text = format("Started process %s%s: pid %s%s.\nLog: %s", id, name.length ? " (" ~ name ~ ")" : "", p,
+        auto text = format("Started process %s%s: pid %s%s.\nLog: %s", id, labelText(cur, " (", ")"), p,
             keep ? ", kept when the session ends" : "", logPath);
         if (cur.state != ProcState.running)
             text ~= format("\nIt already exited (%s).", exitText(cur.exitCode));
