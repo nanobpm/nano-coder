@@ -153,6 +153,11 @@ enum size_t maxLearnedBytes = 64 * 1024;
 /// The name prefix of a value remembered from an earlier redaction.
 enum string learnedPrefix = "seen:";
 
+/// How long a prefix of a known value (or of one of its lines) must be
+/// to be masked as a truncated copy of it: long enough never to match by
+/// chance, shorter than read_file's 2,000-byte line cap.
+enum size_t truncatedPrefixLength = 256;
+
 /// The shortest known value whose halves `[secrets] fragments` masks.
 enum size_t minFragmentSource = 24;
 
@@ -430,6 +435,27 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
                 hits ~= Hit(from + at, from + at + f.length, k.name);
                 from += at + 1;
             }
+        // A tool that truncates long lines (read_file at 2,000 bytes) shows
+        // only a prefix of a long value or line, which no full form matches.
+        // Find a long prefix and extend the hit as far as the text keeps
+        // matching, so the whole visible part is masked (issue #491).
+        string[] longParts = [k.value];
+        longParts ~= multilineForms(k.value, o.allow);
+        foreach (f; longParts)
+        {
+            if (f.length <= truncatedPrefixLength) continue;
+            const head = f[0 .. truncatedPrefixLength];
+            for (size_t from = 0;;)
+            {
+                auto at = m.text[from .. $].indexOf(head);
+                if (at < 0) break;
+                const start = from + at;
+                size_t end = start + head.length;
+                while (end < m.text.length && end - start < f.length && m.text[end] == f[end - start]) ++end;
+                hits ~= Hit(start, end, k.name);
+                from = start + 1;
+            }
+        }
     }
     if (!hits.length) return;
     hits.sort!((a, b) => a.start < b.start || (a.start == b.start && a.end > b.end));
@@ -1833,4 +1859,22 @@ unittest // issue #491: public lines of a multiline known value are not masked e
     assert(t == other, "[" ~ t ~ "]");
     auto b = maskSecrets("  1\tb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA\n", o).text;
     assert(b.indexOf("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA") < 0, b);
+}
+
+unittest // review round 7 (#491): a long known value truncated by read_file is masked
+{
+    import std.array : replicate;
+    import std.string : indexOf;
+    MaskOptions o;
+    o.enabled = true;
+    const v = "Zq9".replicate(1000); // 3,000 bytes, one line
+    o.known = [KnownSecret("BIG", v)];
+    const shown = "     1\t" ~ v[0 .. 2000] ~ " [line truncated]\n";
+    auto m = maskSecrets(shown, o);
+    assert(m.text.indexOf("Zq9Zq9") < 0, m.text);
+    assert(m.text.indexOf("[redacted:BIG] [line truncated]") >= 0, m.text);
+    // A long line of a multiline value, truncated the same way.
+    o.known = [KnownSecret("ML", "short\n" ~ v)];
+    m = maskSecrets("     2\t" ~ v[0 .. 2000] ~ " [line truncated]\n", o);
+    assert(m.text.indexOf("Zq9Zq9") < 0, m.text);
 }
