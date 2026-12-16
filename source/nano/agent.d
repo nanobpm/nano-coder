@@ -5292,6 +5292,7 @@ class Agent
         import nano.bgproc : definition;
         processes.sandbox = sandbox;
         processes.allowKeep = allowKeep;
+        processes.maskCommand = processCommandMask();
         tools.register(definition(allowKeep), (JSONValue a) => processCall(a));
     }
 
@@ -5353,6 +5354,20 @@ class Agent
         processes.sandbox = keepCfg.sandbox;
         processes.allowKeep = keepCfg.allowKeep;
         processes.grace = keepCfg.grace;
+        processes.maskCommand = keepCfg.maskCommand;
+    }
+
+    /// Masks a whole process command with the session's secret mask, so
+    /// the table's display cut can't split a seeded secret.
+    private auto processCommandMask()
+    {
+        import nano.option : some;
+        return some!(string delegate(string) @safe)((string c) {
+            import nano.secretmask : maskSecrets;
+            auto m = maskSecrets(c, secretMask);
+            secretMask.learn(m.learned);
+            return m.text;
+        });
     }
 
     /// Adopt a resumed session's saved registry: report the processes still
@@ -5361,6 +5376,7 @@ class Agent
     private void adoptProcesses(JSONValue saved)
     {
         if (saved.type != JSONType.object) return;
+        processes.maskCommand = processCommandMask();
         auto alive = processes.adopt(saved);
         processesChanged();
         // The saved command and name may hold a seeded secret: mask them

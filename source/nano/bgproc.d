@@ -242,6 +242,9 @@ struct ProcessTable
     bool allowKeep;
     /// The fields the last call logs with its result (`{action, id}`).
     JSONValue lastFields;
+    /// Masks a whole command before `line` shortens it for display, so a
+    /// cut can't leave an unmatched prefix of a secret (set by the agent).
+    imported!"nano.option".Option!(string delegate(string) @safe) maskCommand;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
 
@@ -506,7 +509,8 @@ struct ProcessTable
         auto exit = p.state == ProcState.running ? "" : ", " ~ exitText(p.exitCode)
             ~ (p.stoppedBy.length ? " (stopped by " ~ p.stoppedBy.replaceUnderscore ~ ")" : "");
         return format("%s%s  pid %s  %s%s%s  log %s bytes%s  $ %s", p.id, p.name.length ? " " ~ p.name : "", p.pid,
-            stateName(p.state), up, exit, size, p.keep ? "  kept" : "", oneLine(p.command));
+            stateName(p.state), up, exit, size, p.keep ? "  kept" : "",
+            oneLine(imported!"nano.option".match!((m) => m(p.command), () => p.command)(maskCommand)));
     }
 
     /// The last `bytes` bytes of entry `id`'s log.
@@ -558,7 +562,13 @@ struct ProcessTable
         import nano.safeio : killPid;
         // An adopted process is signalled only while its start time still
         // matches: its pid may have been reused since.
-        if (p.adopted && !sameProcess(p)) { finish(p, ProcState.exited, unknownExit, null); return false; }
+        // Its saved members may outlive it: finish them off first (as refresh does).
+        if (p.adopted && !sameProcess(p))
+        {
+            killMembers(p.members);
+            finish(p, ProcState.exited, unknownExit, null);
+            return false;
+        }
         // An adopted session can't be swept by id once its leader is gone
         // (the id may be reused), so note its members now, by pid and start
         // time, and finish them off once the leader exits.
@@ -1069,4 +1079,21 @@ unittest // identity is checked before reaping: a reused pid's other child keeps
     b.adopted = true;
     assert(!ProcessTable.sameProcess(b));
     assert(wait(pid) == 0, "the owner must still be able to reap its child");
+}
+
+unittest // the whole command is masked before the display cut, so a secret across byte 80 can't leak a prefix
+{
+    import std.algorithm : canFind;
+    import std.array : replace;
+    import nano.option : some;
+    ProcessTable t;
+    BgProcess p;
+    p.id = 1;
+    p.state = ProcState.exited;
+    immutable secret = "S3CRETVALUE".replicateStr(4);
+    p.command = "x".replicateStr(70) ~ " " ~ secret;
+    t.maskCommand = some!(string delegate(string) @safe)((string c) => c.replace(secret, "[masked]"));
+    auto l = t.line(p);
+    assert(l.canFind("[masked]"));
+    assert(!l.canFind("S3CRET"));
 }
