@@ -214,15 +214,38 @@ string refusalReason(string content) pure
         if (ch == '`' || ch == '"') { inQuote = true; q = ch; o ~= "…"; continue; }
         o ~= ch;
     }
+    // Drop path-like words too (`/a/b is outside …`): unquoted file
+    // names would otherwise make one reason per path.
+    import std.array : split, join;
+    auto words = o.split(' ');
+    foreach (ref w; words)
+        if (w.canFind('/') || w.canFind('\\')) w = "…";
     import std.string : strip;
-    o = o.strip;
+    o = words.join(" ").strip;
     return o.length > 80 ? o[0 .. 80] : o.length ? o : "?";
+}
+
+/// Distinct refusal reasons kept per report; later new ones share
+/// `otherReason`, so the maps stay bounded however long the log.
+enum maxRefusalReasons = 64;
+/// ditto
+enum otherReason = "(other reasons)";
+
+// The key `reason` is counted under in `map`, bounded by maxRefusalReasons.
+private string reasonKey(V)(const V[string] map, string reason) pure
+{
+    return reason in map || map.length < maxRefusalReasons ? reason : otherReason;
 }
 
 unittest
 {
     assert(refusalReason("Blocked by nano-coder permissions: a loop body (`for x in y`). Ask…") == "a loop body (…)");
     assert(refusalReason("Blocked by the sandbox: write outside the workspace\nmore") == "Blocked by the sandbox");
+    assert(refusalReason("Blocked by nano-coder permissions: /a/b.d is outside the workspace sandbox's writable directories. x")
+        == refusalReason("Blocked by nano-coder permissions: /c/d.d is outside the workspace sandbox's writable directories. x"));
+    size_t[string] m;
+    foreach (i; 0 .. maxRefusalReasons) m[format("r%s", i)] = 1;
+    assert(reasonKey(m, "r1") == "r1" && reasonKey(m, "new") == otherReason);
 }
 
 /// Seconds in a `timer_set` `after` value, read by the timer tool's own
@@ -240,6 +263,21 @@ unittest
     assert(delaySeconds("10m") == 600 && delaySeconds("90") == 90 && delaySeconds("2 hours") == 7200);
     assert(delaySeconds("1h30m") == 5400 && delaySeconds("1.5h") == 5400);
     assert(delaySeconds("soon") == -1 && delaySeconds(null) == -1);
+}
+
+/// The delay in a `timer_set` result's `(in 1h05m)`, or -1.
+private long resultDelay(string s) pure
+{
+    import std.string : indexOf;
+    auto b = s.indexOf("(in ");
+    if (b < 0) return -1;
+    auto e = s[b .. $].indexOf(')');
+    return e < 0 ? -1 : delaySeconds(s[b + 4 .. b + e]);
+}
+
+unittest
+{
+    assert(resultDelay("Timer 1 set for 14:30 (in 1h05m). When…") == 3900 && resultDelay("x") == -1);
 }
 
 /// The ids in `Timer <id>` mentions of a text that are followed by `tail`
@@ -307,20 +345,51 @@ unittest
     assert(intArg(c, "id") == -1);
 }
 
-/// Whether a bash command starts a process it leaves behind: `nohup`, or a
-/// trailing `&` (not `&&`).
+/// Whether a bash command starts a process it leaves behind: `nohup` in
+/// command position, or an unquoted, unescaped background `&` (not `&&`,
+/// `>&`, `&>` or `|&`). Quoted text and escapes launch nothing.
 bool backgrounds(string command) pure
 {
-    import std.string : strip;
-    auto c = command.strip;
-    if (c.canFind("nohup ")) return true;
-    return c.endsWith("&") && !c.endsWith("&&");
+    char quote = 0; // char.init is 0xFF, not "no quote"
+    bool cmdStart = true; // the next word is in command position
+    for (size_t i = 0; i < command.length; ++i)
+    {
+        immutable ch = command[i];
+        if (quote)
+        {
+            if (ch == '\\' && quote == '"') ++i;
+            else if (ch == quote) quote = 0;
+            continue;
+        }
+        switch (ch)
+        {
+            case '\\': ++i; cmdStart = false; break;
+            case '\'', '"': quote = ch; cmdStart = false; break;
+            case '&':
+                immutable prev = i ? command[i - 1] : ' ', next = i + 1 < command.length ? command[i + 1] : ' ';
+                if (next == '&') { ++i; cmdStart = true; break; }
+                if (prev == '>' || prev == '<' || prev == '|' || next == '>') break;
+                return true;
+            case ';', '|', '(', '\n': cmdStart = true; break;
+            case ' ', '\t': break;
+            default:
+                if (cmdStart && command[i .. $].startsWith("nohup")
+                    && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
+                    return true;
+                cmdStart = false;
+                break;
+        }
+    }
+    return false;
 }
 
 unittest
 {
     assert(backgrounds("nohup ./server > log") && backgrounds("python -m http.server &"));
     assert(!backgrounds("make && make test") && !backgrounds("ls"));
+    assert(!backgrounds(`printf '%s\n' 'nohup server &'`) && !backgrounds(`printf '%s\n' done \&`));
+    assert(!backgrounds("echo nohup x") && !backgrounds("cmd 2>&1 | tee log") && !backgrounds("cmd &> log"));
+    assert(backgrounds("cd x && nohup ./s > log") && backgrounds("./s & echo started") && backgrounds("(sleep 9; x) &"));
 }
 
 /// The first unsigned number before `word` in `s` (`1234 tokens`), or -1.
@@ -355,6 +424,45 @@ private string[] memoryIds(string s) pure
         from = e;
     }
     return ids;
+}
+
+/// The memory id of each recall-note header (`note from an earlier
+/// session (…): [mem-…]`) in a result, once each. With `tags` (one per
+/// appended note) only the last `tags` headers count: earlier ones are
+/// quoted output, not this result's recall.
+private string[] recallIds(string s, size_t tags) pure
+{
+    import std.string : indexOf;
+    enum head = "note from an earlier session";
+    string[] ids;
+    size_t from;
+    while (true)
+    {
+        auto rel = s[from .. $].indexOf(head);
+        if (rel < 0) break;
+        size_t at = from + rel + head.length;
+        from = at;
+        auto line = s[at .. $];
+        auto nl = line.indexOf('\n');
+        if (nl >= 0) line = line[0 .. nl];
+        auto br = line.indexOf("[mem-");
+        if (br < 0) continue;
+        auto got = memoryIds(line[br + 1 .. $]);
+        if (got.length) ids ~= got[0];
+    }
+    if (tags && ids.length > tags) ids = ids[$ - tags .. $];
+    string[] once;
+    foreach (id; ids) if (!once.canFind(id)) once ~= id;
+    return once;
+}
+
+unittest
+{
+    enum n = "📌 note from an earlier session (verify; x): [mem-0123456789abcdef] a mem-fedcba9876543210\n";
+    assert(recallIds("out mem-1111111111111111\n" ~ n, 1) == ["mem-0123456789abcdef"]);
+    enum o = "📌 note from an earlier session (verify; x): [mem-aaaaaaaaaaaaaaaa] q\n";
+    assert(recallIds(o ~ n, 1) == ["mem-0123456789abcdef"] && recallIds(o ~ n, 0).length == 2);
+    assert(recallIds(n ~ n, 2) == ["mem-0123456789abcdef"]);
 }
 
 private string strArg(const ref ToolCall c, string key) pure
@@ -407,6 +515,7 @@ struct SessionTally
         bool background; /// bash: starts a process it leaves behind
         size_t done, dropped; /// plan_update: items it marks done / dropped
         long timerId = -1; /// timer_cancel / timer_done: the timer
+        bool delayFromResult; /// timer_set with `at`: its delay is read from the result's `(in …)`
         bool outcome; /// report_outcome: the harness echoes its answer as an assistant message
     }
     private Pending[string] pending; // call id -> call, for the latest step only
@@ -483,7 +592,8 @@ struct SessionTally
                 // rejection) means the turn went on: no echo follows.
                 synthetic = false;
                 flushPending();
-                if (m.timer && !m.continuation)
+                // Idle deliveries come as automatic input (`auto_initiated`).
+                if ((m.timer || m.autoInitiated) && !m.continuation)
                 {
                     // Fired timers, not nudges about pending ones; a firing can carry several.
                     foreach (id; timerIds(m.content, ", set at"))
@@ -513,7 +623,7 @@ struct SessionTally
             final switch (a.kind)
             {
                 case Await.Kind.refusal:
-                    ++refusals.require(a.reason, null).require(nextAction(m.toolCalls, a.tool), 0);
+                    ++refusals.require(reasonKey(refusals, a.reason), null).require(nextAction(m.toolCalls, a.tool), 0);
                     continue;
                 case Await.Kind.recall:
                     bool acted = m.content.canFind(a.id);
@@ -550,6 +660,7 @@ struct SessionTally
                 bump("timer_set", "set");
                 auto d = delaySeconds(strArg(c, "after"));
                 if (d >= 0) hist("timer_set.delay_s", d);
+                else p.delayFromResult = true;
                 break;
             case "timer_cancel", "timer_done": p.timerId = intArg(c, "id"); break;
             case "report_outcome": p.outcome = true; break;
@@ -616,6 +727,13 @@ struct SessionTally
         else p = Pending(m.toolName.length ? m.toolName : "?", model);
         string name = p.name;
         immutable blocked = m.content.startsWith("Blocked by ");
+        // A resume's synthetic repair for an unfinished call: it hung.
+        import nano.agent : interruptedToolResult;
+        if (m.content == interruptedToolResult)
+        {
+            tool(name, p.model, (ref t) { if (!known) ++t.calls; ++t.hung; });
+            return;
+        }
         tool(name, p.model, (ref t) {
             if (!known) ++t.calls;
             t.bytes.add(m.content.length);
@@ -638,7 +756,7 @@ struct SessionTally
             // One tag per recalled note; each is followed through on its own.
             import std.algorithm : count;
             auto tags = m.reminders.count("memory_recall");
-            auto ids = memoryIds(m.content);
+            auto ids = recallIds(m.content, tags);
             bump("memory", "recalls", tags ? tags : ids.length ? ids.length : 1);
             foreach (id; ids) awaits ~= Await(Await.Kind.recall, null, null, id, followUpWindow);
         }
@@ -674,7 +792,14 @@ struct SessionTally
         switch (call.name)
         {
             case "bash": if (call.background) ++backgrounded; break;
-            case "timer_set": foreach (id; timerIds(content, " set for")) { timersLive[id] = true; timersEverSet = true; } break;
+            case "timer_set":
+                foreach (id; timerIds(content, " set for")) { timersLive[id] = true; timersEverSet = true; }
+                if (call.delayFromResult)
+                {
+                    auto d = resultDelay(content);
+                    if (d >= 0) hist("timer_set.delay_s", d);
+                }
+                break;
             case "timer_cancel":
                 bump("timer_set", "cancelled");
                 if (call.timerId >= 0) { long id = call.timerId; timersLive.remove(id); }
@@ -704,7 +829,7 @@ struct SessionTally
     {
         flushPending();
         foreach (ref a; awaits)
-            if (a.kind == Await.Kind.refusal) ++refusals.require(a.reason, null).require("session_ended", 0);
+            if (a.kind == Await.Kind.refusal) ++refusals.require(reasonKey(refusals, a.reason), null).require("session_ended", 0);
         awaits = null;
         // Each timer once: fired, marked done or cancelled; the rest were never handled.
         if (timersFired) bump("timer_set", "fired", timersFired);
@@ -785,7 +910,7 @@ struct ToolStats
             foreach (k, n; m) outcomes.require(s, null).require(k, 0) += n;
         foreach (k, ref h; t.hists) hists.require(k).merge(h);
         foreach (r, m; t.refusals)
-            foreach (k, n; m) refusals.require(r, null).require(k, 0) += n;
+            foreach (k, n; m) refusals.require(reasonKey(refusals, r), null).require(k, 0) += n;
     }
 
     /// A plain-text report.
@@ -1159,7 +1284,8 @@ unittest // review round 3: outcome status, the outcome echo, batched reports, s
     assert(st.all.turns == 6); // the echoed answers are not model replies
     ToolStats b;
     auto rec = res("1", "agent_wait", "sub-1: [truncated: time limit 10s]\n\nsub-2: [truncated: time limit 10s]"
-        ~ "\n\nnote [mem-0123456789abcdef] and [mem-fedcba9876543210]");
+        ~ "\n\n📌 note from an earlier session (verify): [mem-0123456789abcdef] a"
+        ~ "\n📌 note from an earlier session (verify): [mem-fedcba9876543210] b");
     rec.reminders = ["memory_recall", "memory_recall"];
     b.addSession([calls(tc("1", "agent_wait")), rec, Message.assistant("per mem-fedcba9876543210", null)]);
     assert(b.outcomes["agent"]["timeouts"] == 2 && b.outcomes["memory"]["recalls"] == 2);
@@ -1280,4 +1406,17 @@ unittest // calls are counted under the model that made them
     st.addSession(t);
     assert(st.byModel["grok-4"].tools["bash"].calls == 1 && st.byModel["grok-4"].turns == 1);
     assert("claude-opus-4" !in st.byModel);
+}
+
+unittest // review round 4: idle timer firings, absolute-time timers, resumed repairs
+{
+    import nano.agent : interruptedToolResult;
+    ToolStats st;
+    st.addSession([calls(tc("1", "timer_set", `{"at":"14:30","note":"n"}`)),
+        res("1", "timer_set", "Timer 1 set for 14:30 (in 1h05m). When it fires…"),
+        Message.auto_("Timer 1, set at 13:25, fired: n"),
+        calls(tc("2", "glob")), res("2", "glob", interruptedToolResult, true)]);
+    assert(st.outcomes["timer_set"]["fired"] == 1 && st.outcomes["timer_set"].get("never_handled", 0) == 0);
+    assert(st.hists["timer_set.delay_s"].count == 1);
+    assert(st.all.tools["glob"].hung == 1 && st.all.tools["glob"].errors == 0);
 }
