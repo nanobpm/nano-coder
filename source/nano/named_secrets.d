@@ -16,7 +16,7 @@ module nano.named_secrets;
 @safe:
 
 import std.algorithm : all, canFind, map;
-import std.array : array, join;
+import std.array : array, join, replicate;
 import std.format : format;
 import std.json : JSONType, JSONValue;
 import nano.result : Result, orElse, unwrap, unwrapErr;
@@ -88,6 +88,10 @@ Result!(SecretSpec[], string) parseSecretSpecs(JSONValue table) pure
         }
         if (sources != 1)
             return R.err(format("[secrets.%s] needs exactly one of command, file or env", name));
+        // A relative path would be denied against the startup directory but
+        // read against the directory at use time (ACP sessions change it).
+        if (s.source.kind == SourceKind.file && !isAbsoluteOrHome(s.source.spec))
+            return R.err(format("[secrets.%s] file must be an absolute path or start with ~/", name));
         foreach (ref o; specs)
             if (envName(o.name) == envName(name))
                 return R.err(format("[secrets.%s] and [secrets.%s] both map to %s", o.name, name, envName(name)));
@@ -96,6 +100,26 @@ Result!(SecretSpec[], string) parseSecretSpecs(JSONValue table) pure
     import std.algorithm : sort;
     specs.sort!((a, b) => a.name < b.name);
     return R.ok(specs);
+}
+
+private bool isAbsoluteOrHome(string p) pure nothrow
+{
+    import std.algorithm : startsWith;
+    return p.startsWith("/") || p.startsWith("~/");
+}
+
+/// The masker name prefix of a declared secret's value (`declared:<name>`).
+enum declaredPrefix = "declared:";
+
+/// The environment variables of `env` sources: removed from every bash
+/// command's inherited environment, so a command reaches such a value only
+/// as `SECRET_<NAME>`, through its `allow` check.
+string[] envSourceVars(const SecretSpec[] specs) pure
+{
+    string[] r;
+    foreach (ref s; specs)
+        if (s.source.kind == SourceKind.env) r ~= s.source.spec;
+    return r;
 }
 
 private bool validName(string n) pure nothrow
@@ -206,6 +230,8 @@ private Result!(string, string) envSource(string name, string var)
     alias R = Result!(string, string);
     auto v = environment.get(var);
     if (v is null) return R.err(format("secret %s: environment variable %s is not set", name, var));
+    if (v.length > maxSecretBytes)
+        return R.err(format("secret %s: environment variable %s is longer than %s bytes", name, var, maxSecretBytes));
     return R.ok(v);
 }
 
@@ -227,52 +253,78 @@ private Result!(string, string) readSource(string name, string path)
     return R.ok(v);
 }
 
+extern (C) private int setsid() nothrow @nogc;
+
 private Result!(string, string) runSource(string name, string command)
 {
     import core.time : seconds, msecs;
     import std.process : Pid, pipe, spawnProcess, wait, Config;
     import std.stdio : File;
     import nano.clock : monoNow, sleepFor;
-    import nano.safeio : exitedUnreaped, killPid;
+    import nano.control : cancelRequested;
+    import nano.procreap : track, untrack, sweepSession;
+    import nano.safeio : exitedUnreaped, killPid, readFd, setNonBlocking;
     alias R = Result!(string, string);
-    Pid pid;
     auto p = pipe();
+    // The source leads a session of its own, tracked at once, so a signal to
+    // nano-coder kills it too and every descendant (`sleep 300 & wait`) is
+    // swept when it ends, fails or is killed, as for a bash tool command.
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
     // A failure to start throws a ProcessException naming bash, not the value.
-    pid = spawnProcess(["bash", "-c", command], File("/dev/null", "r"), p.writeEnd, File("/dev/null", "w"),
-        null, Config.none);
+    Pid pid = spawnProcess(["bash", "-c", command], File("/dev/null", "r"), p.writeEnd, File("/dev/null", "w"),
+        null, cfg);
+    immutable sid = pid.processID;
+    track(sid);
     p.writeEnd.close();
+    bool reaped;
+    int status;
+    // Sweep only while the leader is unreaped: once reaped, its pid (= sid)
+    // can be reused by an unrelated session leader.
+    void sweepThenReap()
+    {
+        sweepSession(sid);
+        untrack(sid);
+        reaped = true;
+        status = wait(pid);
+    }
+    scope (exit)
+    {
+        if (!reaped) { killPid(-sid, 9); sweepThenReap(); }
+        p.readEnd.close();
+    }
     // The pipe is drained while the command runs: a source that prints more
     // than a pipe buffer would otherwise block on write until the deadline.
-    // One that hangs (an ssh prompt) is killed at the deadline.
-    import nano.safeio : readFd, setNonBlocking;
+    // One that hangs (an ssh prompt) is killed at the deadline or on cancel.
     setNonBlocking(p.readEnd.fileno);
     auto deadline = monoNow + resolveTimeoutSecs.seconds;
-    bool timedOut, tooBig;
+    bool timedOut, tooBig, cancelled;
     ubyte[] buf;
     ubyte[4096] chunk;
-    bool drain()
+    void drain()
     {
         for (;;)
         {
             auto n = readFd(p.readEnd.fileno, chunk[]);
-            if (n <= 0) return n == 0;
+            if (n <= 0) return;
             buf ~= chunk[0 .. n];
-            if (buf.length > maxSecretBytes) { tooBig = true; return true; }
+            if (buf.length > maxSecretBytes) { tooBig = true; return; }
         }
     }
-    while (!exitedUnreaped(pid.processID))
+    while (!exitedUnreaped(sid))
     {
         drain();
-        if (tooBig) { killPid(pid.processID, 9); break; }
-        if (monoNow >= deadline) { killPid(pid.processID, 9); timedOut = true; break; }
+        if (tooBig) break;
+        if (cancelRequested()) { cancelled = true; break; }
+        if (monoNow >= deadline) { timedOut = true; break; }
         sleepFor(5.msecs);
     }
-    auto status = wait(pid);
-    if (!tooBig && !timedOut) drain();
-    p.readEnd.close();
+    if (tooBig || timedOut || cancelled) killPid(-sid, 9);
+    else drain();
+    sweepThenReap();
+    if (cancelled) return R.err(format("secret %s: resolving it was cancelled", name));
     if (tooBig) return R.err(format("secret %s: its command printed more than %s bytes", name, maxSecretBytes));
     if (timedOut) return R.err(format("secret %s: its command timed out after %s s", name, resolveTimeoutSecs));
-    p.readEnd.close();
     if (status != 0) return R.err(format("secret %s: its command exited with status %s", name, status));
     import std.encoding : isValid;
     import std.string : assumeUTF;
@@ -320,6 +372,44 @@ unittest // a command printing more than a pipe buffer is read while it runs
     assert(resolve(s[0]).orElse("").length == 20000);
     auto e = resolve(s[1]).unwrapErr("too big");
     assert(e.canFind("printed more than"), e);
+}
+
+unittest // a relative file source is refused; an oversized env value is refused
+{
+    import nano.toml : parseToml;
+    import std.process : environment;
+    assert(parseSecretSpecs(parseToml("[secrets.a]\nfile = \"pw\"\n").unwrap("valid TOML")["secrets"]).isErr);
+    assert(parseSecretSpecs(parseToml("[secrets.a]\nfile = \"~/pw\"\n").unwrap("valid TOML")["secrets"]).isOk);
+    environment["NANO_SECRET_BIG_TEST"] = "a".replicate(maxSecretBytes + 1);
+    scope (exit) environment.remove("NANO_SECRET_BIG_TEST");
+    auto s = parsed("[secrets.big]\nenv = \"NANO_SECRET_BIG_TEST\"\n");
+    assert(resolve(s[0]).unwrapErr("too long").canFind("longer than"));
+    assert(envSourceVars(s) == ["NANO_SECRET_BIG_TEST"]);
+}
+
+unittest // a source's descendants are killed when it prints too much; a cancel stops it at once
+{
+    import std.conv : to;
+    import std.file : exists, readText, remove, tempDir;
+    import std.path : buildPath;
+    import std.string : strip;
+    import core.atomic : atomicStore;
+    import nano.control : pushCancelScope, popCancelScope;
+    auto mark = buildPath(tempDir, "nano-secret-desc-test");
+    scope (exit) if (mark.exists) remove(mark);
+    auto s = parsed("[secrets.huge]\ncommand = \"sleep 30 & echo $! > " ~ mark
+        ~ "; head -c 200000 /dev/zero | tr '\\\\0' a; wait\"\n");
+    assert(resolve(s[0]).isErr);
+    auto child = mark.readText.strip;
+    // swept before resolve returned: no longer running (at most a zombie of init's)
+    auto stat = buildPath("/proc", child, "stat");
+    assert(!stat.exists || readText(stat).canFind(") Z"), child);
+    auto hit = new shared bool;
+    atomicStore(*hit, true);
+    pushCancelScope(hit);
+    scope (exit) popCancelScope();
+    auto c = parsed("[secrets.slow]\ncommand = \"sleep 20\"\n");
+    assert(resolve(c[0]).unwrapErr("cancelled").canFind("cancelled"));
 }
 
 unittest // select: an unknown name and a command outside `allow` are refused

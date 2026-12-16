@@ -197,7 +197,8 @@ unittest // issue #491: a declared secret reaches its command by name; echoing i
     auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_AGENT_SECRET_TEST\"\nallow = [\"echo *\"]\n")
         .unwrap("valid TOML")["secrets"]).unwrap("valid");
     Agent agent;
-    SecretUse use = { specs: specs, onResolved: (string n, string v) { agent.noteDeclaredSecret(n, v); } };
+    SecretUse use = { specs: specs, onResolved: (string n, string v) => agent.registerDeclaredSecret(n, v),
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { agent.noteSecretsUsed(ns, rs); } };
     auto reg = new ToolRegistry;
     reg.register(bashDefinition(), (JSONValue a) => bashExecute(a, 10, SandboxConfig.init, use));
     auto mock = new MockClient([

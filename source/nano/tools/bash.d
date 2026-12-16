@@ -4,7 +4,9 @@ module nano.tools.bash;
 
 @safe:
 
-import nano.arith : toSize;
+import nano.arith : saturatingSub, toSize;
+import std.algorithm : map;
+import std.array : array;
 import nano.clock : monoNow, sleepFor, stdTimeNow;
 
 import nano.safeio : killPid, readBytes;
@@ -242,7 +244,8 @@ unittest
 }
 
 private RunStatus runToFiles(string command, Duration timeout, string outPath, string errPath,
-    string cwd = null, const SandboxConfig sandbox = SandboxConfig.init, const string[string] extraEnv = null)
+    string cwd = null, const SandboxConfig sandbox = SandboxConfig.init, const string[string] extraEnv = null,
+    const string[] stripEnv = null)
 {
     auto outF = File(outPath, "w"), errF = File(errPath, "w"), inF = File("/dev/null", "r");
     Config cfg;
@@ -260,6 +263,17 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     }
     // Declared secrets go to this command's environment only (issue #491).
     foreach (k, v; extraEnv) env[k] = v;
+    // The variables of `env` sources are not inherited: a command sees such
+    // a value only as SECRET_<NAME>, after its `allow` check.
+    if (stripEnv.length)
+    {
+        import std.process : environment;
+        auto full = environment.toAA;
+        foreach (string k; stripEnv) full.remove(k);
+        foreach (k, v; env) full[k] = v;
+        env = full;
+        cfg.flags |= Config.Flags.newEnv;
+    }
     Pid pid;
     try pid = spawnProcess(argv, inF, outF, errF, env, cfg, cwd);
     catch (ProcessException e)
@@ -366,9 +380,12 @@ struct SecretUse
     /// The `[secrets.<name>]` tables of the config.
     const(imported!"nano.named_secrets".SecretSpec)[] specs;
     /// Told each resolved secret before the command runs, so the masker
-    /// knows its value (the agent also records the name for the tool
-    /// result). It must never log or show the value.
-    void delegate(string name, string value) @safe onResolved;
+    /// knows its value. Returns an error message (the secret is then not
+    /// exported) or null. It must never log or show the value.
+    string delegate(string name, string value) @safe onResolved;
+    /// Told, once the command has started, which secrets it received and
+    /// what the tool masked in its output itself (before cutting it).
+    void delegate(const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe onUsed;
 }
 
 /// The names in a call's `secrets` argument.
@@ -386,22 +403,93 @@ private string[] secretNames(JSONValue args)
     return r;
 }
 
-/// Resolve the secrets a call names into the environment for its command.
-private string[string] secretEnv(JSONValue args, string command, const ref SecretUse secrets)
+/// A secret resolved for one command: its name and value.
+private struct Resolved
 {
-    import nano.named_secrets : envName, resolve, select;
-    string[string] env;
+    string name;
+    string value;
+}
+
+/// Resolve the secrets a call names. Each is registered with the masker
+/// as soon as it resolves; a cancel stops before the next one.
+private Resolved[] resolveSecrets(JSONValue args, string command, const ref SecretUse secrets)
+{
+    import nano.named_secrets : resolve, select;
+    import nano.control : cancelRequested;
+    Resolved[] r;
     auto names = secretNames(args);
-    if (!names.length) return env;
+    if (!names.length) return r;
     import nano.result : orThrow;
     auto picked = select(secrets.specs, names, command).orThrow!(e => new ToolError(e));
     foreach (ref s; picked)
     {
+        if (cancelRequested()) throw new ToolError("the turn was cancelled while resolving secrets");
         auto value = resolve(s).orThrow!(e => new ToolError(e));
-        if (secrets.onResolved !is null) secrets.onResolved(s.name, value);
-        env[envName(s.name)] = value;
+        if (secrets.onResolved !is null)
+            if (auto why = secrets.onResolved(s.name, value)) throw new ToolError(why);
+        r ~= Resolved(s.name, value);
     }
-    return env;
+    return r;
+}
+
+/// Replace every copy of a resolved value in the file at `path` by its
+/// marker, streaming with an overlap of the longest value so a copy that
+/// spans two chunks is caught and memory stays bounded. Run before the
+/// output is cut, so a cut can't leave part of a value unmasked.
+private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resolved[] values)
+{
+    import std.algorithm : maxElement;
+    import std.array : Appender;
+    import std.file : exists, rename;
+    import std.stdio : File;
+    import std.string : assumeUTF, representation;
+    import nano.named_secrets : declaredPrefix;
+    import nano.secretmask : Redaction;
+    Redaction[] rs;
+    if (!values.length || !path.exists) return rs;
+    immutable keep = values.map!(v => v.value.length).maxElement - 1;
+    auto tmp = path ~ ".masked";
+    auto inF = File(path, "rb"), outF = File(tmp, "wb");
+    ubyte[] pending;
+    auto chunk = new ubyte[64 * 1024 + keep];
+    // Mask `pending` and write all but its last `keep` bytes (or all at EOF).
+    void flush(bool eof)
+    {
+        Appender!(ubyte[]) o;
+        size_t pos;
+        immutable limit = eof ? pending.length : saturatingSub(pending.length, keep);
+        while (pos < limit)
+        {
+            bool hit;
+            foreach (ref v; values)
+            {
+                auto b = v.value.representation;
+                if (pending.length - pos >= b.length && pending[pos .. pos + b.length] == b)
+                {
+                    o ~= ("[redacted:" ~ declaredPrefix ~ v.name ~ "]").representation;
+                    rs ~= Redaction("known_value", declaredPrefix ~ v.name);
+                    pos += b.length;
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) o ~= pending[pos++];
+        }
+        outF.rawWrite(o.data);
+        pending = pending[pos .. $].dup;
+    }
+    for (;;)
+    {
+        auto got = inF.rawRead(chunk[0 .. 64 * 1024]);
+        if (!got.length) break;
+        pending ~= got;
+        flush(false);
+    }
+    flush(true);
+    inF.close();
+    outF.close();
+    rename(tmp, path);
+    return rs;
 }
 
 string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init,
@@ -419,7 +507,12 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     auto limit = optInt(args, "max_output_length", defaultMaxOutput);
     if (limit <= 0 || limit > maxOutputLimit)
         throw new ToolError(format(`bash argument "max_output_length" must be between 1 and %s`, maxOutputLimit));
-    auto extraEnv = secretEnv(args, command, secrets);
+    auto resolved = resolveSecrets(args, command, secrets);
+    string[string] extraEnv;
+    {
+        import nano.named_secrets : envName, envSourceVars;
+        foreach (ref x; resolved) extraEnv[envName(x.name)] = x.value;
+    }
     auto stem = tempStem();
     auto outPath = stem ~ ".out", errPath = stem ~ ".err";
     scope (exit)
@@ -427,7 +520,15 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         if (outPath.exists) remove(outPath);
         if (errPath.exists) remove(errPath);
     }
-    auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv);
+    auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv,
+        imported!"nano.named_secrets".envSourceVars(secrets.specs));
+    // The command ran: mask its output before cutting it, then record which
+    // secrets it received (a failure to resolve or start records none).
+    if (resolved.length)
+    {
+        auto masked = maskFile(outPath, resolved) ~ maskFile(errPath, resolved);
+        if (secrets.onUsed !is null) secrets.onUsed(resolved.map!(x => x.name).array, masked);
+    }
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
     bool checkDenied = sandbox.active && !r.cancelled && !r.timedOut && r.exitCode != 0;
@@ -656,14 +757,32 @@ unittest
     scope (exit) environment.remove("NANO_BASH_SECRET_TEST");
     auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_BASH_SECRET_TEST\"\nallow = [\"printf *\", \"echo *\"]\n"
         ~ "[secrets.bad]\ncommand = \"echo s3cr3t-value-491; exit 2\"\n").unwrap("valid TOML")["secrets"]).unwrap("valid");
-    string[] seen;
-    SecretUse use = { specs: specs, onResolved: (string n, string v) { seen ~= n ~ "=" ~ v; } };
-    auto out_ = execute(parseJSON(`{"command":"printf %s \"$SECRET_GW\"","secrets":["gw"]}`), 5, SandboxConfig.init, use);
-    assert(out_ == "s3cr3t-value-491", out_);
-    assert(seen == ["gw=s3cr3t-value-491"]);
-    // another command without `secrets` doesn't see it
-    auto other = execute(parseJSON(`{"command":"echo \"[${SECRET_GW-}]\""}`), 5, SandboxConfig.init, use);
+    string[] seen, used;
+    size_t maskedN;
+    SecretUse use = { specs: specs, onResolved: (string n, string v) { seen ~= n ~ "=" ~ v; return string.init; },
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; maskedN += rs.length; } };
+    // the command gets the value; its output is masked before it is cut
+    auto out_ = execute(parseJSON(`{"command":"printf %s \"$SECRET_GW\"","secrets":["gw"]}`),
+        5, SandboxConfig.init, use);
+    assert(out_ == "[redacted:declared:gw]", out_);
+    assert(seen == ["gw=s3cr3t-value-491"] && used == ["gw"] && maskedN == 1);
+    // another command without `secrets` doesn't see it, nor the env source's variable
+    auto other = execute(parseJSON(`{"command":"echo \"[${SECRET_GW-}${NANO_BASH_SECRET_TEST-}]\""}`), 5, SandboxConfig.init, use);
     assert(other == "[]\n", other);
+    // a multiline value cut by max_output_length leaves none of its lines
+    environment["NANO_BASH_SECRET_TEST"] = "line-one-aaaa\nline-two-bbbb\nline-three-cc\nline-four-ddd";
+    auto cut = execute(parseJSON(`{"command":"printf '%s\\n' \"$SECRET_GW\" \"$SECRET_GW\"","secrets":["gw"],"max_output_length":30}`),
+        5, SandboxConfig.init, use);
+    assert(!cut.canFind("line-"), cut);
+    // a secret that fails to resolve records none as used, even one resolved before it
+    used = null;
+    try { execute(parseJSON(`{"command":"echo x","secrets":["gw","bad"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(!e.msg.canFind("s3cr3t"), e.msg);
+    assert(!used.length);
+    // a refusal from the masker (its budget is full) stops the command
+    SecretUse full = { specs: specs, onResolved: (string n, string v) => "declared secrets budget is full" };
+    try { execute(parseJSON(`{"command":"echo x","secrets":["gw"]}`), 5, SandboxConfig.init, full); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("budget"), e.msg);
     // outside `allow`: refused before anything runs
     try { execute(parseJSON(`{"command":"cat /etc/hosts","secrets":["gw"]}`), 5, SandboxConfig.init, use); assert(false); }
     catch (ToolError e) assert(e.msg.canFind("allow globs") && !e.msg.canFind("s3cr3t"), e.msg);

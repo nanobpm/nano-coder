@@ -4978,7 +4978,7 @@ class Agent
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
     /// The masker name prefix of a declared secret's value (issue #491).
-    enum declaredSecretPrefix = "declared:";
+    alias declaredSecretPrefix = imported!"nano.named_secrets".declaredPrefix;
 
     /// The credential files whose secret values are masked (issue #467);
     /// re-read by `refreshSecretSeeds` when one changes.
@@ -5006,18 +5006,42 @@ class Agent
         if (!preRedactCall.length || !rs.length) return;
         preRedactions[preRedactCall] ~= rs;
     }
+    /// The most bytes of declared secret values the masker keeps: a
+    /// rotating source adds a value per resolution, and each stays masked
+    /// for the session, so past this a new value is refused (issue #491).
+    enum size_t maxDeclaredBytes = 1024 * 1024;
+    private size_t declaredBytes;
     /// A declared secret was resolved for the running call (issue #491):
-    /// its value is masked for the rest of the session, and its name is
-    /// recorded on the call's result (`secrets_used`). The value is never
-    /// logged.
-    void noteDeclaredSecret(string name, string value)
+    /// its value is masked for the rest of the session. Returns why it can't
+    /// be (the budget is full), or null. The value is never logged.
+    string registerDeclaredSecret(string name, string value)
     {
         import std.algorithm : canFind;
-        secretMask.addKnown(declaredSecretPrefix ~ name, value);
+        import std.format : format;
+        if (!secretMask.known.canFind!(k => k.value == value))
+        {
+            if (declaredBytes + value.length > maxDeclaredBytes)
+                return format("secret %s: too many distinct secret values this session (%s bytes); restart nano-coder",
+                    name, maxDeclaredBytes);
+            declaredBytes += value.length;
+        }
+        secretMask.addOrRelabel(declaredSecretPrefix ~ name, value);
+        return null;
+    }
+    /// The running call's command started with these declared secrets:
+    /// their names go on its result (`secrets_used`), and what the tool
+    /// masked itself counts toward its redactions.
+    void noteSecretsUsed(const string[] names, const imported!"nano.secretmask".Redaction[] masked)
+    {
+        import std.algorithm : canFind;
+        notePreRedactions(masked);
         if (!preRedactCall.length) return;
-        auto used = preRedactCall in secretsUsedBy;
-        if (used is null) secretsUsedBy[preRedactCall] = [name];
-        else if (!(*used).canFind(name)) *used ~= name;
+        foreach (name; names)
+        {
+            auto used = preRedactCall in secretsUsedBy;
+            if (used is null) secretsUsedBy[preRedactCall] = [name];
+            else if (!(*used).canFind(name)) *used ~= name;
+        }
     }
     /// Per call id, the declared secrets its command received; taken by `finishCall`.
     private string[][string] secretsUsedBy;

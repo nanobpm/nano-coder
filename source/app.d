@@ -1963,16 +1963,18 @@ Verbosity verbosity() { return atomicLoad(gVerbosity); }
 /// The built-in tools every session offers: bash, the file tools and
 /// search (`deny` hides read-denied paths from search results).
 ///
-/// `onSecret` learns each declared secret a `bash` call resolves (issue
-/// #491), so the agent masks its value and records its name.
+/// `onSecret` holds the hooks a `bash` call tells each declared secret it
+/// resolves and the secrets its command received (issue #491), so the agent
+/// masks their values and records their names; its specs come from `cfg`.
 void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState readState, DenyScan deny,
-    DenyRules denyRules = null, void delegate(string, string) @safe onSecret = null)
+    DenyRules denyRules = null, imported!"nano.tools.bash".SecretUse onSecret = imported!"nano.tools.bash".SecretUse.init)
 {
     import nano.named_secrets : discoveryNote;
     import nano.tools.bash : SecretUse;
     auto bashTimeout = cfg.bashTimeoutSecs;
     auto sandbox = cfg.sandbox;
-    const SecretUse secrets = { specs: cfg.secretSpecs, onResolved: onSecret };
+    SecretUse secrets = onSecret;
+    secrets.specs = cfg.secretSpecs;
     tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
         (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
     registerFiles(tools, readState);
@@ -4375,10 +4377,13 @@ int runMain(string[] args)
         auto cwd = getcwd();
         auto sources = built.match!(a => a.policy.readDenySources(cwd), () => policy.readDenySources(cwd));
         return sources.length ? cwd ~ sources : null;
-    }, (string name, string value) @safe {
-        // Declared secrets (issue #491): masked for the session, named on the result.
-        built.ifSome((Agent a) { a.noteDeclaredSecret(name, value); });
-    });
+    }, imported!"nano.tools.bash".SecretUse(null, (string name, string value) @safe {
+        // Declared secrets (issue #491): masked for the session, named on the
+        // result once the command starts.
+        return built.match!((Agent a) => a.registerDeclaredSecret(name, value), () => string.init);
+    }, (const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe {
+        built.ifSome((Agent a) { a.noteSecretsUsed(names, masked); });
+    }));
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers
     // follows `[web] fetch_permission` (allow by default; ask or deny on

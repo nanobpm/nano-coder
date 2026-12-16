@@ -73,6 +73,17 @@ struct MaskOptions
         known ~= KnownSecret(name, value);
     }
 
+    /// Register `value` under `name` like `addKnown`, but relabel a copy
+    /// already known (from the environment or a provider key) as `name`, so
+    /// a declared secret's hits are attributed to it (issue #491).
+    void addOrRelabel(string name, string value) pure
+    {
+        if (value.length < minKnownLength) return;
+        foreach (ref k; known)
+            if (k.value == value) { k.name = name; return; }
+        known ~= KnownSecret(name, value);
+    }
+
     /// Remember `values` that a detection masked (`Masked.learned`) as
     /// known secrets, so a later bare copy of one (after `cut`, `jq`, string
     /// concatenation) is masked too (issue #467). Bounded by
@@ -1731,4 +1742,12 @@ unittest // review round 3 (#467): learning reads the original text; forgetLearn
     assert(o.learnedBytes > 0 && o.known.length == 2);
     o.forgetLearned();
     assert(o.learnedBytes == 0 && o.known == [KnownSecret("ENV_TOKEN", "Qz7vLm2p")]);
+}
+
+unittest // a declared value already known keeps one entry, relabelled
+{
+    MaskOptions o;
+    o.addKnown("env:API_TOKEN", "tok-0123456789abcdef");
+    o.addOrRelabel("declared:gw", "tok-0123456789abcdef");
+    assert(o.known.length == 1 && o.known[0].name == "declared:gw");
 }

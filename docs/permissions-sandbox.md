@@ -373,10 +373,12 @@ purpose = "the nwf gateway's basic-auth password"  # shown to the agent (optiona
 Each `[secrets.<name>]` table has exactly one source:
 
 - `command`: nano-coder runs it with `bash -c` itself, outside the sandbox and the agent's
-  bash, and takes its stdout (stderr is discarded; it must finish within 30 s);
-- `file`: the file's contents. The path is added to `[sandbox] deny_read`, so with
+  bash, and takes its stdout (stderr is discarded; it must finish within 30 s, and
+  cancelling the turn stops it; any process it starts is killed when it ends);
+- `file`: the file's contents. The path must be absolute or start with `~/`. It is added to `[sandbox] deny_read`, so with
   `read_confine` on, `read_file`, the search tools and sandboxed commands (`cat`) can't read it;
-- `env`: a variable of nano-coder's environment.
+- `env`: a variable of nano-coder's environment. It is removed from the environment of every
+  `bash` command, so a command gets it only as `SECRET_<NAME>`, through `allow`.
 
 One trailing newline is dropped; a value may be at most 64 KiB.
 
@@ -389,6 +391,10 @@ on every use and isn't cached by the tool. Its value becomes a known value of th
 the rest of the session, so if the command prints it, it shows as
 `[redacted:declared:nwf_gateway]` in the result, the screen and the session log (values
 shorter than 8 characters can't be masked, and with `[secrets] mask = false` nothing is).
+The command's output is masked before `max_output_length` cuts it, so a cut can't leave part
+of a value. A session keeps at most 1 MiB of distinct declared values; past that a call naming
+a secret with a new value (a rotating credential) fails until nano-coder restarts. The
+result names its secrets (`secrets_used`) only when its command started.
 
 - When `allow` is set, the whole command line must match one of its globs (`*` matches
   anything, including spaces); any other command naming the secret is refused before it
