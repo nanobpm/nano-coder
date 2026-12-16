@@ -15,7 +15,7 @@ module nano.bgproc;
 @safe:
 
 import core.time : Duration, msecs, seconds;
-import std.conv : to;
+import std.conv : octal, to;
 import std.format : format;
 import std.json;
 import std.process : Pid, ProcessException, Config, spawnProcess, wait;
@@ -338,9 +338,14 @@ struct ProcessTable
         }
         auto dir = logDir.length ? logDir : buildPath(imported!"std.file".tempDir, "nano-coder-processes");
         mkdirRecurse(dir);
+        // Raw process output may hold secrets: keep the directory and the
+        // logs owner-only, whatever the umask.
+        if (imported!"nano.safeio".chmodPath(dir, octal!700) != 0)
+            throw new ToolError(format("process: can't make %s private", dir));
         immutable id = ++lastId;
         lastFields["id"] = long(id);
         auto logPath = buildPath(dir, format("%s-%s.log", id, stdTimeNow)).absolutePath;
+        ownerOnlyFile(logPath);
         auto outF = File(logPath, "a"), inF = File("/dev/null", "r");
         Config cfg;
         cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
@@ -874,11 +879,35 @@ void rotate(string path, size_t cap)
         if (size <= cap) return;
         auto keep = readRange(path, size - cap / 2, cap / 2);
         if (keep.length > cap / 2) keep = keep[$ - cap / 2 .. $];
+        ownerOnlyFile(path ~ ".1");
         fwrite(path ~ ".1", keep);
         fwrite(path, "");
     }
     catch (FileException) {} // a failed rotation is retried on the next check
     catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
+}
+
+/// Create `path` empty if absent and make it 0600, so a log never holds
+/// output while readable by other users.
+private void ownerOnlyFile(string path)
+{
+    import std.file : exists, fwrite = write, FileException;
+    if (!exists(path)) fwrite(path, "");
+    if (imported!"nano.safeio".chmodPath(path, octal!600) != 0)
+        throw new FileException(path, "can't make the log private");
+}
+
+unittest // logs and their rotated copy are owner-only
+{
+    import std.file : tempDir, getAttributes, remove, fwrite = write;
+    import std.path : buildPath;
+    auto p = buildPath(tempDir, format("nano-bgproc-perm-%s.log", stdTimeNow));
+    scope (exit) removeLogs(p);
+    ownerOnlyFile(p);
+    assert((getAttributes(p) & octal!777) == octal!600);
+    fwrite(p, new char[64]);
+    rotate(p, 16);
+    assert((getAttributes(p ~ ".1") & octal!777) == octal!600);
 }
 
 private void removeLogs(string path)
