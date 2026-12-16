@@ -2063,6 +2063,12 @@ void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState re
     secrets.specs = cfg.secretSpecs;
     tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
         (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
+    {
+        import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, bashRunner, WaitHandler;
+        auto runner = bashRunner(sandbox);
+        tools.register(waitDefinition(), (JSONValue a) => waitExecute(a, runner).text);
+        tools.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, runner));
+    }
     registerFiles(tools, readState);
     registerSearch(tools, deny, denyRules);
 }
@@ -5122,6 +5128,14 @@ int runMain(string[] args)
     // every interval, never in the model's context or the tool result.
     bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
     bashHeartbeatSink = (string line) => console.note(console.dim(line));
+    {
+        // wait_for's progress row replaces the running tool's name in the
+        // status bar (`waiting for <cmd> · 3m12s · next check 12s`).
+        import nano.tools.waitfor : waitProgressSink = progressSink;
+        waitProgressSink = (string line) => updateStatus((ref Stats s) {
+            if (s.activity == Activity.tool) s.tool = line;
+        });
+    }
     setVerbosity(cfg.verbosity);
     atomicStore(gTimestamps, cfg.timestamps);
     if (o.verbosity.length)

@@ -74,6 +74,18 @@ The agent works through tools. This page describes them; the generated reference
 - `timer_set`, `timer_list`, `timer_cancel`, `timer_done` - Timers the agent sets to come back
   to something later in the session. A fired timer is restated until `timer_done`; at most 10
   wait at once, and older ones are auto-closed (with a notice) beyond that.
+- `wait_for` - Poll a command within the turn until a condition holds (issue #489). Arguments:
+  `command`, `until` (a regex on stdout) and/or `exit` (an exit code; with `until`, both must
+  hold), optional `fail` (a regex on stdout and stderr that ends the wait as failed at once, e.g.
+  `CLOSED|FAILURE`), `interval` (default `30s`, at least `5s`) and `timeout` (default `20m`, at
+  most `60m`). The command passes the same permission and sandbox checks as `bash`, once, before
+  the first check; each check re-runs that approved command. Esc Esc cancels the wait within a
+  second. While it waits, the status bar shows `waiting for <command> · 3m12s · next check 12s`.
+  The result is `met after N checks (4m10s)`, `timed out after N checks …`, `failed after …` or
+  `cancelled after …`, plus the last check's exit code and output (its last 4 KB). The session
+  log records `"wait": {"checks": N, "outcome": "met|timeout|failed|cancelled", "elapsed_ms": …}`
+  on the tool result. Use it for waits of up to an hour inside a turn (a PR merging, CI, a
+  deploy); use `timer_set` for longer waits or to stop and come back later.
 - `session_settings` - The agent reads or adjusts its own session's settings: compaction, the
   auto-compaction threshold, verbosity, thinking and model (see
   [Agent-adjusted compaction](context-compaction.md#agent-adjusted-compaction)).
@@ -170,6 +182,7 @@ the prompt and transcript.
 | [glob](#glob) | yes | List files under a path whose name matches a glob pattern. |
 | [grep](#grep) | yes | Search file contents under a path for a regular expression. |
 | [read_file](#read_file) | yes | Read a file. |
+| [wait_for](#wait_for) | no | Re-run a shell command every `interval` until its stdout matches `until` (a regex) and/or it exits with `exit`, or `fail` matches, or `timeout` passes; returns how it ended and the last output's tail. |
 | [write_file](#write_file) | no | Create a file, or overwrite one you have read, creating parent directories. |
 | [web_search](#web_search) | yes | Search the web. |
 | [web_fetch](#web_fetch) | yes | Fetch an http(s) URL and return it as readable text (HTML converted to markdown; text and JSON as is). |
@@ -289,6 +302,21 @@ Available in plan mode: yes (read-only).
 | `limit` | integer | no | Maximum number of lines (text files only, default 2000) |
 | `offset` | integer | no | 1-based first line to return (text files only, default 1) |
 | `path` | string | yes | File path, absolute or relative to the working directory |
+
+### wait_for
+
+Re-run a shell command every `interval` until its stdout matches `until` (a regex) and/or it exits with `exit`, or `fail` matches, or `timeout` passes; returns how it ended and the last output's tail. The command passes the same permission checks as bash. Prefer it over timer_set for waits of up to an hour inside this turn (a PR merging, CI finishing, a deploy settling); use timer_set for longer waits or when you should stop and come back later.
+
+Available in plan mode: no.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `command` | string | yes | Command to run with bash -c at each check |
+| `exit` | integer | no | Exit code that meets the wait (with until, both must hold) |
+| `fail` | string | no | Regex on stdout+stderr that ends the wait as failed at once, e.g. CLOSED\|FAILURE |
+| `interval` | string | no | Time between checks, e.g. "30s" (default 30s, min 5s) |
+| `timeout` | string | no | Give up after this long, e.g. "20m" (default 20m, max 60m) |
+| `until` | string | no | Regex on stdout: the wait is met when it matches |
 
 ### write_file
 

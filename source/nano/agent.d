@@ -44,6 +44,7 @@ import temp = nano.temperature;
 import nano.vision : Vision, resolveVision = resolve;
 import nano.llm : Attachment;
 import nano.tools.files : PatchSnapshot, PatchHandler;
+import nano.tools.waitfor : WaitHandler, waitTool = toolName;
 
 /// A tool result as displayed: the text plus each attached image's placeholder.
 string toolResultDisplay(string text, const(Attachment)[] attachments) pure
@@ -1795,6 +1796,14 @@ class Agent
         msg.declaredSecretMasked = declaredHits;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
+        if (auto w = call.id in waitLogs)
+        {
+            import nano.tools.waitfor : endName;
+            msg.waitOutcome = endName(w.end);
+            msg.waitChecks = w.checks;
+            msg.waitElapsedMs = w.elapsedMs;
+            waitLogs.remove(call.id);
+        }
         // Commit this call's recall changes only once the result
         // carrying their notes is durable: a failed append rolls them
         // back, so a resume never treats unseen notes as seen.
@@ -3213,6 +3222,19 @@ class Agent
                 out_ = readFile(args, childReadState.unwrap("checked isSome"));
             }
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
+            else if (call.name == waitTool)
+            {
+                // The rich handler also returns the figures logged on the
+                // result (issue #489); a plain registration just runs.
+                if (auto h = tools.handlerAs!WaitHandler(waitTool))
+                {
+                    auto w = h(args);
+                    out_ = w.text;
+                    w.text = null; // the result text is out_; keep only the figures
+                    waitLogs[call.id] = w;
+                }
+                else out_ = tools.execute(call.name, args);
+            }
             else
             {
                 out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
@@ -3612,6 +3634,8 @@ class Agent
     private SubSlot[] subSlots;
     private SubGate[string] subGates;
     private string[string] subLogs;
+    /// `wait_for` calls' logged figures by call id, until their result is pushed.
+    private imported!"nano.tools.waitfor".WaitResult[string] waitLogs;
     private Chan!SubMsg subUp;
     private size_t subRunning, subCallSeq;
     /// The last sub-agent number handed out (`sub-N`, `SubSpec.slot`).
@@ -3635,6 +3659,7 @@ class Agent
         dropSlots((ref const SubSlot s) => !s.background);
         subGates = null;
         subLogs = null;
+        waitLogs = null;
         if (!subUp) subUp = Chan!SubMsg.make;
         subEvents = some(ev);
     }
@@ -5916,6 +5941,47 @@ unittest
     assert(!ran);
     import std.string : indexOf;
     assert(mock.seen[1][$ - 1].content.indexOf("Blocked") == 0);
+}
+
+// wait_for (issue #489): its command passes bash's permission checks once,
+// before any poll; a denied command never runs. An allowed one polls until
+// met within the one call, and its figures land on the tool result.
+unittest
+{
+    import nano.providers.mock;
+    import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, WaitHandler, Check, Runner;
+    import nano.clock : FakeClock;
+    import std.datetime.systime : SysTime;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+    import core.time : Duration;
+    auto clock = FakeClock.install(SysTime(DateTime(2026, 1, 1), UTC()));
+    size_t polls;
+    Runner run = (string c, Duration t) { polls++; return Check(polls >= 3 ? "MERGED" : "OPEN", "", 0); };
+    auto reg = new ToolRegistry;
+    reg.register(waitDefinition(), (JSONValue a) => waitExecute(a, run).text);
+    reg.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, run));
+    auto denied = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w1", "wait_for", `{"command":"sudo rm -rf /","until":"x"}`)]),
+        LLMResponse("ok"),
+    ]);
+    auto a1 = new Agent(denied, reg, Policy.init, null);
+    a1.maxIterations = 5;
+    a1.run("x", new NullEvents);
+    assert(polls == 0);
+    import std.string : indexOf;
+    assert(denied.seen[1][$ - 1].content.indexOf("Blocked") == 0, denied.seen[1][$ - 1].content);
+    auto ok = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w2", "wait_for", `{"command":"gh pr view 1","until":"MERGED"}`)]),
+        LLMResponse("done"),
+    ]);
+    auto a2 = new Agent(ok, reg, Policy.init, null);
+    a2.maxIterations = 5;
+    assert(a2.run("x", new NullEvents) == "done");
+    assert(polls == 3);
+    auto res = ok.seen[1][$ - 1];
+    assert(res.content.indexOf("met after 3 checks") == 0, res.content);
+    assert(res.waitOutcome == "met" && res.waitChecks == 3 && res.waitElapsedMs == 60_000);
 }
 
 // A steer sent while a tool runs joins the next model call.

@@ -349,6 +349,12 @@ struct Policy
         {
             switch (tool)
             {
+            case "wait_for":
+                // The same checks as `bash` on its command, once, up front
+                // (issue #489): every poll re-runs that approved command.
+                auto wc = stringArg(args, "command");
+                if (wc is null) return null;
+                return reasonIn("bash", JSONValue(["command": wc]), cwd, ask);
             case "bash":
                 auto c = stringArg(args, "command");
                 if (c !is null) ask = checkCommand(c, cwd);

@@ -1,0 +1,400 @@
+/// The `wait_for` tool (issue #489): poll a command until its output (or
+/// exit code) shows a condition holds, within the current turn. Cheaper than
+/// a `timer_set` per check (no new turn) and, unlike a `sleep` loop in bash,
+/// cancellable within a second and subject to the same permission check as
+/// `bash` once, up front.
+///
+/// The loop (`waitFor`) takes the command runner and the progress sink as
+/// arguments, and reads time through `nano.clock`, so tests drive it with a
+/// fake clock and a fake runner. Memory per call is bounded: only the last
+/// check's output tail (`tailCap` bytes) is kept.
+module nano.tools.waitfor;
+
+@safe:
+
+import core.time : Duration, seconds, minutes, msecs;
+import std.format : format;
+import std.json;
+import nano.clock : monoNow, sleepFor;
+import nano.control : cancelRequested;
+import nano.llm : ToolDefinition;
+import nano.tools : ToolError, requireString, optString;
+
+/// The tool's name.
+enum toolName = "wait_for";
+
+/// Shortest allowed poll interval: a tighter loop is a busy wait.
+enum Duration minInterval = 5.seconds;
+/// Longest allowed wait in one call; longer waits belong to `timer_set`.
+enum Duration maxTimeout = 60.minutes;
+/// Defaults when the call leaves them out.
+enum Duration defaultInterval = 30.seconds, defaultTimeout = 20.minutes;
+/// Bytes of the last check's output kept for the result.
+enum size_t tailCap = 4096;
+/// How often the wait loop polls for cancellation while it sleeps.
+enum Duration cancelSlice = 250.msecs;
+
+/// The tool definition offered to the model.
+ToolDefinition definition() pure
+{
+    return ToolDefinition(toolName,
+        "Re-run a shell command every `interval` until its stdout matches `until` (a regex) and/or it exits "
+        ~ "with `exit`, or `fail` matches, or `timeout` passes; returns how it ended and the last output's tail. "
+        ~ "The command passes the same permission checks as bash. Prefer it over timer_set for waits of up to "
+        ~ "an hour inside this turn (a PR merging, CI finishing, a deploy settling); use timer_set for longer "
+        ~ "waits or when you should stop and come back later.",
+        parseJSON(`{
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "Command to run with bash -c at each check" },
+                "until": { "type": "string", "description": "Regex on stdout: the wait is met when it matches" },
+                "exit": { "type": "integer", "description": "Exit code that meets the wait (with until, both must hold)" },
+                "fail": { "type": "string", "description": "Regex on stdout+stderr that ends the wait as failed at once, e.g. CLOSED|FAILURE" },
+                "interval": { "type": "string", "description": "Time between checks, e.g. \"30s\" (default 30s, min 5s)" },
+                "timeout": { "type": "string", "description": "Give up after this long, e.g. \"20m\" (default 20m, max 60m)" }
+            },
+            "required": ["command"]
+        }`));
+}
+
+/// A parsed, validated call.
+struct WaitSpec
+{
+    string command;
+    string until;      /// regex on stdout (null: not used)
+    bool hasExit;
+    int exitCode;
+    string fail;       /// regex on stdout+stderr (null: not used)
+    Duration interval = defaultInterval;
+    Duration timeout = defaultTimeout;
+}
+
+/// What one check of the command produced.
+struct Check
+{
+    string stdout_;
+    string stderr_;
+    int exitCode;
+    bool cancelled; /// the turn was cancelled while it ran
+    bool timedOut;  /// killed at the per-check deadline
+}
+
+/// Runs the command once, killing it after `timeout`.
+alias Runner = Check delegate(string command, Duration timeout) @safe;
+
+/// How a wait ended.
+enum WaitEnd { met, timeout, failed, cancelled }
+
+/// The result: the text for the model and the figures for the session log.
+struct WaitResult
+{
+    string text;
+    WaitEnd end;
+    size_t checks;
+    long elapsedMs;
+
+    /// The `wait` object logged on the tool result (`nano-coder stats tools`).
+    string logJson() const
+    {
+        JSONValue j;
+        j["checks"] = checks;
+        j["outcome"] = endName(end);
+        j["elapsed_ms"] = elapsedMs;
+        return j.toString;
+    }
+}
+
+/// The outcome's log name.
+string endName(WaitEnd e) pure nothrow @nogc
+{
+    final switch (e)
+    {
+        case WaitEnd.met: return "met";
+        case WaitEnd.timeout: return "timeout";
+        case WaitEnd.failed: return "failed";
+        case WaitEnd.cancelled: return "cancelled";
+    }
+}
+
+private Duration durationArg(JSONValue args, string name, Duration def)
+{
+    auto v = name in args;
+    if (v is null || v.type == JSONType.null_) return def;
+    if (v.type == JSONType.integer) return v.integer.seconds;
+    if (v.type != JSONType.string)
+        throw new ToolError(format(`wait_for argument "%s" must be a duration like "30s"`, name));
+    import nano.timers : parseDelay, TimerError;
+    try return parseDelay(v.str).seconds;
+    catch (TimerError e) throw new ToolError(format(`wait_for argument "%s": %s`, name, e.msg));
+}
+
+/// Parse and validate the call's arguments (regexes included).
+WaitSpec parseSpec(JSONValue args)
+{
+    if (args.type != JSONType.object) throw new ToolError("wait_for arguments must be a JSON object");
+    WaitSpec s;
+    s.command = requireString(args, "command", toolName);
+    import std.string : indexOf, strip;
+    if (!s.command.strip.length) throw new ToolError(`wait_for argument "command" is empty`);
+    if (s.command.indexOf('\0') >= 0) throw new ToolError(`wait_for argument "command" contains a NUL byte`);
+    s.until = optString(args, "until");
+    s.fail = optString(args, "fail");
+    if (auto e = "exit" in args)
+    {
+        if (e.type != JSONType.integer) throw new ToolError(`wait_for argument "exit" must be an integer`);
+        s.hasExit = true;
+        import std.conv : to, ConvException;
+        try s.exitCode = e.integer.to!int;
+        catch (ConvException) throw new ToolError(`wait_for argument "exit" is out of range`);
+    }
+    if (!s.until.length && !s.hasExit)
+        throw new ToolError(`wait_for needs "until" (a regex on stdout) or "exit" (an exit code)`);
+    foreach (pair; [["until", s.until], ["fail", s.fail]])
+        if (pair[1].length)
+        {
+            import std.regex : regex, RegexException;
+            try { auto re = regex(pair[1]); }
+            catch (RegexException e) throw new ToolError(format(`wait_for argument "%s" is not a valid regex: %s`, pair[0], e.msg));
+        }
+    s.interval = durationArg(args, "interval", defaultInterval);
+    s.timeout = durationArg(args, "timeout", defaultTimeout);
+    if (s.interval < minInterval) throw new ToolError(`wait_for argument "interval" must be at least 5s`);
+    if (s.timeout <= Duration.zero || s.timeout > maxTimeout)
+        throw new ToolError(`wait_for argument "timeout" must be more than 0 and at most 60m; use timer_set for longer waits`);
+    return s;
+}
+
+/// `d` as `4m10s` (or `12s`).
+string shortDuration(Duration d) pure
+{
+    auto t = d.total!"seconds";
+    if (t < 0) t = 0;
+    return t >= 60 ? format("%sm%02ss", t / 60, t % 60) : format("%ss", t);
+}
+
+/// At most the last `cap` bytes of `text`, cut on a UTF-8 boundary, as a
+/// fresh copy so the full output can be collected.
+string tailBytes(string text, size_t cap) pure
+{
+    if (text.length <= cap) return text.idup;
+    size_t from = text.length - cap;
+    while (from < text.length && (text[from] & 0xC0) == 0x80) from++;
+    return ("…" ~ text[from .. $]).idup;
+}
+
+/// The command's head, one line, for the progress row.
+string shortCommand(string command)
+{
+    import std.array : array;
+    import std.conv : to;
+    import std.regex : regex, replaceAll;
+    import std.string : strip;
+    import std.utf : byDchar;
+    auto chars = command.byDchar.array.to!string.replaceAll(regex(`\s+`), " ").strip.to!dstring;
+    return chars.length > 40 ? (chars[0 .. 40] ~ "…"d).to!string : chars.to!string;
+}
+
+/// The progress row: `waiting for <cmd> · 3m12s · next check 12s`.
+string progressText(string command, Duration elapsed, Duration untilNext)
+{
+    return format("waiting for %s · %s · next check %s", shortCommand(command),
+        shortDuration(elapsed), shortDuration(untilNext + 999.msecs));
+}
+
+/// Poll `s.command` through `run` until it meets, fails, times out or the
+/// turn is cancelled. `progress` (may be null) gets the progress row about
+/// every `cancelSlice` while it sleeps.
+WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(string) @safe progress = null)
+{
+    import std.regex : regex, matchFirst;
+    import std.algorithm : min, max;
+    auto start = monoNow;
+    auto deadline = start + s.timeout;
+    WaitResult r;
+    string tail;
+    int lastExit;
+    bool any;
+    WaitEnd end;
+    outer: for (;;)
+    {
+        if (cancelRequested()) { end = WaitEnd.cancelled; break; }
+        auto left = deadline - monoNow;
+        auto c = run(s.command, max(left, 1.seconds));
+        r.checks++;
+        any = true;
+        lastExit = c.exitCode;
+        auto both = c.stderr_.length ? c.stdout_ ~ (c.stdout_.length ? "\n" : "") ~ c.stderr_ : c.stdout_;
+        tail = tailBytes(both, tailCap);
+        if (c.cancelled || cancelRequested()) { end = WaitEnd.cancelled; break; }
+        if (s.fail.length && !matchFirst(both, regex(s.fail)).empty) { end = WaitEnd.failed; break; }
+        bool met = !c.timedOut
+            && (!s.hasExit || c.exitCode == s.exitCode)
+            && (!s.until.length || !matchFirst(c.stdout_, regex(s.until)).empty);
+        if (met) { end = WaitEnd.met; break; }
+        auto now = monoNow;
+        if (now >= deadline) { end = WaitEnd.timeout; break; }
+        auto next = min(now + s.interval, deadline);
+        while (monoNow < next)
+        {
+            if (cancelRequested()) { end = WaitEnd.cancelled; break outer; }
+            auto t = monoNow;
+            if (progress !is null) progress(progressText(s.command, t - start, next - t));
+            sleepFor(min(cancelSlice, next - t));
+        }
+    }
+    auto elapsed = monoNow - start;
+    r.end = end;
+    r.elapsedMs = elapsed.total!"msecs";
+    auto checks = r.checks == 1 ? "1 check" : format("%s checks", r.checks);
+    final switch (end)
+    {
+        case WaitEnd.met: r.text = format("met after %s (%s)", checks, shortDuration(elapsed)); break;
+        case WaitEnd.timeout: r.text = format("timed out after %s (%s)", checks, shortDuration(elapsed)); break;
+        case WaitEnd.failed: r.text = format("failed after %s (%s): output matched fail regex", checks, shortDuration(elapsed)); break;
+        case WaitEnd.cancelled: r.text = format("cancelled after %s (%s)", checks, shortDuration(elapsed)); break;
+    }
+    if (any)
+        r.text ~= format("\n\nLast output (exit %s):\n%s", lastExit, tail.length ? tail : "(no output)");
+    return r;
+}
+
+/// The real runner: `nano.tools.bash.run` under the session's sandbox.
+Runner bashRunner(const imported!"nano.sandbox".SandboxConfig sandbox)
+{
+    return (string command, Duration timeout) {
+        import nano.tools.bash : run;
+        auto b = run(command, timeout, null, sandbox);
+        return Check(b.stdout_, b.stderr_, b.exitCode, b.cancelled, b.timedOut);
+    };
+}
+
+/// Where the progress row goes (set by the front-end; null: nowhere).
+void delegate(string) @safe progressSink;
+
+/// The richer handler the agent calls to get the log figures too.
+alias WaitHandler = WaitResult delegate(JSONValue args) @safe;
+
+/// Parse `args` and wait with `run`.
+WaitResult execute(JSONValue args, scope Runner run)
+{
+    auto s = parseSpec(args);
+    return waitFor(s, run, progressSink);
+}
+
+version (unittest)
+private imported!"nano.clock".FakeClock fakeClock()
+{
+    import nano.clock : FakeClock;
+    import std.datetime.systime : SysTime;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+    return FakeClock.install(SysTime(DateTime(2026, 1, 1), UTC()));
+}
+
+unittest // met on the 3rd check
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    auto clock = fakeClock();
+    size_t n;
+    Runner run = (string c, Duration t) { n++; return Check(n >= 3 ? "MERGED\n" : "OPEN\n", "", 0); };
+    string[] rows;
+    auto r = execute(parseJSON(`{"command":"gh pr view 1","until":"^MERGED","interval":"30s","timeout":"20m"}`), run);
+    assert(r.end == WaitEnd.met && r.checks == 3, r.text);
+    assert(r.text.startsWith("met after 3 checks (1m00s)"), r.text);
+    assert(r.text.canFind("MERGED"), r.text);
+    assert(r.elapsedMs == 60_000);
+    assert(parseJSON(r.logJson)["outcome"].str == "met");
+    assert(parseJSON(r.logJson)["checks"].integer == 3);
+}
+
+unittest // exit code condition and progress rows
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    auto clock = fakeClock();
+    size_t n;
+    Runner run = (string c, Duration t) { n++; return Check("", "", n >= 2 ? 0 : 1); };
+    string[] rows;
+    auto s = parseSpec(parseJSON(`{"command":"test -e x","exit":0,"interval":"10s"}`));
+    auto r = waitFor(s, run, (string l) { rows ~= l; });
+    assert(r.end == WaitEnd.met && r.checks == 2);
+    assert(rows.length && rows[0] == "waiting for test -e x · 0s · next check 10s", rows[0]);
+}
+
+unittest // timeout
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    auto clock = fakeClock();
+    Runner run = (string c, Duration t) => Check("OPEN", "", 0);
+    auto r = execute(parseJSON(`{"command":"x","until":"MERGED","interval":"1m","timeout":"5m"}`), run);
+    assert(r.end == WaitEnd.timeout, r.text);
+    assert(r.checks == 6, r.text); // at 0,1,2,3,4,5 minutes
+    assert(r.text.startsWith("timed out after 6 checks (5m00s)"), r.text);
+    assert(parseJSON(r.logJson)["outcome"].str == "timeout");
+}
+
+unittest // the fail regex ends the wait at once
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    auto clock = fakeClock();
+    size_t n;
+    Runner run = (string c, Duration t) { n++; return Check(n == 2 ? "CLOSED" : "OPEN", "", 0); };
+    auto r = execute(parseJSON(`{"command":"x","until":"MERGED","fail":"CLOSED|FAILURE"}`), run);
+    assert(r.end == WaitEnd.failed && r.checks == 2, r.text);
+    assert(parseJSON(r.logJson)["outcome"].str == "failed");
+}
+
+unittest // cancellation stops the wait between checks
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    import nano.control : pushCancelScope, popCancelScope;
+    import core.atomic : atomicStore;
+    auto clock = fakeClock();
+    auto flag = new shared bool;
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    size_t n;
+    Runner run = (string c, Duration t) { n++; return Check("OPEN", "", 0); };
+    size_t rows;
+    auto s = parseSpec(parseJSON(`{"command":"x","until":"MERGED","interval":"30s"}`));
+    auto r = waitFor(s, run, (string l) { if (++rows == 3) atomicStore(*flag, true); });
+    assert(r.end == WaitEnd.cancelled && r.checks == 1, r.text);
+    // Cancelled within a second of the request: 3 slices of 250 ms.
+    assert(r.elapsedMs <= 1000, r.text);
+    assert(parseJSON(r.logJson)["outcome"].str == "cancelled");
+}
+
+unittest // the output tail is capped in bytes on a UTF-8 boundary
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    import std.array : replicate;
+    import std.utf : validate;
+    auto clock = fakeClock();
+    Runner run = (string c, Duration t) => Check("é".replicate(10_000) ~ "MERGED", "", 0);
+    auto r = execute(parseJSON(`{"command":"x","until":"MERGED"}`), run);
+    assert(r.end == WaitEnd.met);
+    validate(r.text);
+    assert(r.text.length < tailCap + 200, format("%s", r.text.length));
+    assert(r.text.canFind("MERGED"));
+    assert(tailBytes("abcdef", 3) == "…def");
+}
+
+unittest // argument validation
+{
+    import std.algorithm : canFind, startsWith;
+    import std.exception : collectExceptionMsg;
+    auto m = (string j) => collectExceptionMsg(parseSpec(parseJSON(j)));
+    assert(m(`{"command":"x"}`).canFind(`"until"`));
+    assert(m(`{"until":"a"}`).canFind("missing"));
+    assert(m(`{"command":"x","until":"a","interval":"2s"}`).canFind("at least 5s"));
+    assert(m(`{"command":"x","until":"a","timeout":"2h"}`).canFind("timer_set"));
+    assert(m(`{"command":"x","until":"("}`).canFind("regex"));
+    assert(m(`{"command":"x","exit":"0"}`).canFind("integer"));
+    assert(m(`{"command":"x","until":"a","interval":"soon"}`).canFind("interval"));
+    assert(m(`{"command":"x","until":"a","interval":"10s","timeout":"1h"}`) is null);
+}
