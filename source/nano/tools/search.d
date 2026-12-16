@@ -5,7 +5,7 @@ module nano.tools.search;
 
 @safe:
 
-import nano.safeio : jsonText, listDir, ownText, readCapped;
+import nano.safeio : eachDirEntry, jsonText, ownText, readCapped;
 
 import std.json;
 import std.format : format;
@@ -184,38 +184,127 @@ bool parseIgnoreLine(string raw, string relDir, out IgnoreRule r)
 /// Whether Read-deny rules hide an absolute path (null: nothing is hidden).
 alias Denied = bool delegate(string path) @safe;
 
-/// Every regular file under `root` (relative paths, sorted), honouring
-/// .gitignore and leaving out paths `denied` hides.
-string[] walk(string root, Denied denied = null)
+/// Entries (files and directories) one walk may visit before it stops, so a
+/// search over a huge tree ends quickly instead of stat-ing everything
+/// (issue #485).
+enum size_t maxWalkEntries = 200_000;
+/// A walk polls `cancelRequested` at every directory, after every file it
+/// hands the visitor, and every this many entries while listing or skipping.
+enum size_t cancelPollEntries = 256;
+
+/// Why a walk ended.
+enum WalkEnd
 {
-    string[] found;
+    done,      /// the whole tree was visited
+    stopped,   /// the visitor asked to stop (enough results)
+    budget,    /// `maxEntries` entries were visited
+    cancelled, /// the turn was cancelled
+}
+
+/// Visit every regular file under `root` (relative paths) in sorted
+/// depth-first order, honouring .gitignore and leaving out paths `denied`
+/// hides. `onFile` returns false to stop the walk. Stops after `maxEntries`
+/// entries are listed or on cancel; `visited` counts the entries seen (the
+/// entries listed, when the budget stopped it). Lazy, so the
+/// work is bounded by what the caller needs, not by the tree's size.
+WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @safe onFile,
+    out size_t visited, size_t maxEntries = maxWalkEntries)
+{
+    import nano.control : cancelRequested;
     Ignores ig;
     ig.denied = denied;
-    void visit(string relDir)
+    size_t seen;
+    // Every listed entry counts, including ones still buffered in ancestor
+    // directories' pending listings, so the walk never holds or enumerates
+    // more than `maxEntries` names in total.
+    size_t listed;
+    bool budgetHit;
+    WalkEnd end = WalkEnd.done;
+    bool visit(string relDir)
     {
+        if (cancelRequested()) { end = WalkEnd.cancelled; return false; }
         ig.load(root, relDir);
         auto saved = ig.rules.length;
-        string[] names;
-        foreach (DirEntry e; listDir(relDir.length ? buildPath(root, relDir) : root, SpanMode.shallow))
-            names ~= e.name.baseName;
-        names.sort();
-        foreach (name; names)
+        scope (exit) ig.rules = ig.rules[0 .. saved];
+        // A directory sorts as `name/`, so this depth-first order equals the
+        // byte order of the full relative paths ("a.txt" before "a/b.txt").
+        // The listing itself counts against the budget and polls cancel, so a
+        // huge flat directory can't be enumerated (or buffered) unboundedly.
+        string[] keys;
+        eachDirEntry(relDir.length ? buildPath(root, relDir) : root, (ref DirEntry e) {
+            if (listed >= maxEntries) { budgetHit = true; end = WalkEnd.budget; return false; }
+            listed++;
+            if ((keys.length + 1) % cancelPollEntries == 0 && cancelRequested())
+            {
+                end = WalkEnd.cancelled;
+                return false;
+            }
+            // linkAttributes is lstat's result, cached by the listing: no throw.
+            import std.file : attrIsDir;
+            keys ~= e.name.baseName ~ (attrIsDir(e.linkAttributes) ? "/" : "");
+            return true;
+        });
+        if (end == WalkEnd.cancelled) return false;
+        // On budget, the entries listed so far are still visited (in order)
+        // below; the walk then ends as budget-stopped.
+        bool truncated = end == WalkEnd.budget;
+        end = WalkEnd.done;
+        keys.sort();
+        foreach (key; keys)
         {
+            auto name = key.endsWith("/") ? key[0 .. $ - 1] : key;
             if (name == ".git") continue;
+            seen++;
+            if (seen % cancelPollEntries == 0 && cancelRequested()) { end = WalkEnd.cancelled; return false; }
             auto rel = relDir.length ? relDir ~ "/" ~ name : name;
             auto full = buildPath(root, rel);
             if (full.isSymlink) continue;
             bool dir = full.isDir;
             if (ig.ignored(rel, dir)) continue;
             if (denied !is null && denied(full)) continue;
-            if (dir) visit(rel);
-            else if (full.isFile) found ~= rel;
+            if (dir) { if (!visit(rel)) return false; }
+            else if (full.isFile)
+            {
+                if (!onFile(rel)) { end = WalkEnd.stopped; return false; }
+                // A visitor may scan the file (grep reads up to `maxFileBytes`),
+                // so poll cancel after every file, not only every
+                // `cancelPollEntries` entries: a cancel stops the walk at the
+                // next file instead of after hundreds of scans.
+                if (cancelRequested()) { end = WalkEnd.cancelled; return false; }
+            }
         }
-        ig.rules = ig.rules[0 .. saved];
+        if (truncated) { end = WalkEnd.budget; return false; }
+        return true;
     }
     visit("");
+    // On budget, report the listed count: that is what the budget caps.
+    visited = budgetHit ? listed : seen;
+    // A visitor stop after the budget was hit still reports the budget, so
+    // callers note that the results came from a truncated listing.
+    if (budgetHit && end == WalkEnd.stopped) end = WalkEnd.budget;
+    return end;
+}
+
+/// Every regular file under `root` (relative paths, sorted), honouring
+/// .gitignore and leaving out paths `denied` hides (bounded like `walkFiles`).
+string[] walk(string root, Denied denied = null)
+{
+    string[] found;
+    size_t visited;
+    walkFiles(root, denied, (string rel) { found ~= rel; return true; }, visited);
     found.sort();
     return found;
+}
+
+/// The note a search appends when its walk ended early (null: it didn't).
+private string walkNote(WalkEnd end, size_t visited) pure
+{
+    final switch (end)
+    {
+        case WalkEnd.done, WalkEnd.stopped: return null;
+        case WalkEnd.budget: return format("[stopped after visiting %s entries; narrow path or pattern]\n", visited);
+        case WalkEnd.cancelled: return format("[cancelled after visiting %s entries]\n", visited);
+    }
 }
 
 private void readLimit(JSONValue args, out long limit) pure
@@ -258,7 +347,15 @@ string glob(JSONValue args, DenyScan scan)
     return glob(args, scan is null ? null : scan(root));
 }
 
+/// Search file contents for a regex (the `grep` tool).
 string grep(JSONValue args, Denied denied = null)
+{
+    size_t visited;
+    return grep(args, denied, maxWalkEntries, visited);
+}
+
+/// ditto, with the walk's entry budget; `visited` counts entries walked.
+string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited)
 {
     auto pattern = requireString(args, "pattern", "grep");
     auto root = resolvePath(optString(args, "path", "."));
@@ -271,24 +368,21 @@ string grep(JSONValue args, Denied denied = null)
     catch (Exception e) throw new ToolError("grep: invalid regular expression: " ~ e.msg);
     if (!root.exists) throw new ToolError(format("grep: %s does not exist", root));
     auto filter = globFilter(optString(args, "glob", ""));
-    string[] files;
-    string base;
-    // A named file is searched even if .gitignore would skip it; deny rules still apply.
-    if (root.isFile) { files = denied !is null && denied(root) ? null : [baseName(root)]; base = dirName(root); }
-    else { files = walk(root, denied); base = root; }
+    string base = root.isFile ? dirName(root) : root;
     auto out_ = appender!string;
     long results;
     bool capped;
     auto cwd = getcwd();
-    foreach (rel; files)
+    // Searches one file; false once the limit is reached.
+    bool searchFile(string rel)
     {
-        if (!filter(rel)) continue;
+        if (!filter(rel)) return true;
         auto full = buildPath(base, rel);
         ubyte[] data;
         try data = readCapped(full, maxFileBytes);
-        catch (Exception) continue; // unreadable files are skipped, as grep -s does
-        if (data is null) continue; // over the cap
-        if (looksBinary(data)) continue;
+        catch (Exception) return true; // unreadable files are skipped, as grep -s does
+        if (data is null) return true; // over the cap
+        if (looksBinary(data)) return true;
         auto shown = full.startsWith(cwd ~ "/") ? full[cwd.length + 1 .. $] : full;
         long n;
         size_t lineNo;
@@ -338,18 +432,36 @@ string grep(JSONValue args, Denied denied = null)
         }
         if (n && mode != "content")
         {
-            if (results >= limit) { capped = true; break; }
+            if (results >= limit) { capped = true; return false; }
             out_.put(mode == "files" ? shown ~ "\n" : format("%s:%s\n", shown, n));
             results++;
         }
-        if (capped) break;
+        return !capped;
     }
-    if (results == 0) return "(no matches)";
+    auto end = WalkEnd.done;
+    // A named file is searched even if .gitignore would skip it; deny rules still apply.
+    if (root.isFile) { if (denied is null || !denied(root)) searchFile(baseName(root)); }
+    else end = walkFiles(root, denied, &searchFile, visited, maxEntries);
+    auto note = walkNote(end, visited);
+    if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
+    // A cancelled search leads with the note, so partial results never read
+    // as a completed search.
+    if (end == WalkEnd.cancelled) return note ~ out_.data;
     if (capped) out_.put(format("[limit of %s reached; narrow the search or raise limit]\n", limit));
+    out_.put(note);
     return out_.data;
 }
 
+/// Find files by name or path pattern (the `glob` tool).
 string glob(JSONValue args, Denied denied = null)
+{
+    size_t visited;
+    return glob(args, denied, maxWalkEntries, visited);
+}
+
+/// ditto, with the walk's entry budget; `visited` counts entries walked.
+/// The walk stops at the first match past `limit`.
+string glob(JSONValue args, Denied denied, size_t maxEntries, out size_t visited)
 {
     auto pattern = requireString(args, "pattern", "glob");
     auto root = resolvePath(optString(args, "path", "."));
@@ -357,22 +469,28 @@ string glob(JSONValue args, Denied denied = null)
     readLimit(args, limit);
     if (!root.exists || !root.isDir) throw new ToolError(format("glob: %s is not a directory", root));
     auto filter = globFilter(pattern);
+    string[] hits;
+    bool capped;
+    auto end = walkFiles(root, denied, (string rel) {
+        if (!filter(rel)) return true;
+        if (hits.length >= limit) { capped = true; return false; }
+        hits ~= rel;
+        return true;
+    }, visited, maxEntries);
+    hits.sort();
     auto out_ = appender!string;
-    long n;
     auto cwd = getcwd();
-    foreach (rel; walk(root, denied))
+    foreach (rel; hits)
     {
-        if (!filter(rel)) continue;
-        if (n >= limit)
-        {
-            out_.put(format("[limit of %s reached; narrow the pattern or raise limit]\n", limit));
-            break;
-        }
         auto full = buildPath(root, rel);
         out_.put((full.startsWith(cwd ~ "/") ? full[cwd.length + 1 .. $] : full) ~ "\n");
-        n++;
     }
-    return n ? out_.data : "(no matches)";
+    if (capped) out_.put(format("[limit of %s reached; narrow the pattern or raise limit]\n", limit));
+    auto note = walkNote(end, visited);
+    if (!hits.length) return note.length ? "(no matches)\n" ~ note : "(no matches)";
+    if (end == WalkEnd.cancelled) return note ~ out_.data;
+    out_.put(note);
+    return out_.data;
 }
 
 /// The Read-deny rules as sendable text for a worker thread: the working
@@ -858,4 +976,149 @@ unittest // a grep hit on a JSON value whose key ended the line before is shown 
     assert(g.canFind(":2-  \"token\":\n"), g);
     auto m = maskSecrets(g, o).text;
     assert(!m.canFind("q8Zr2LmNpXwV7tY1"), m);
+}
+
+// Issue #485: walks are lazy, bounded by an entry budget and cancellable.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    import std.algorithm : canFind;
+    import core.atomic : atomicStore;
+    import nano.control : pushCancelScope, popCancelScope;
+    auto root = buildPath(tempDir, "nano-d-search-budget");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (d; 0 .. 10)
+    {
+        auto dir = buildPath(root, format("d%s", d));
+        mkdirRecurse(dir);
+        foreach (f; 0 .. 30) write(buildPath(dir, format("f%02s.txt", f)), "hit\n");
+    }
+    enum total = 10 + 10 * 30;
+    auto args = parseJSON(`{"pattern":"*","path":` ~ JSONValue(root).toString ~ `}`);
+    size_t visited;
+    // The budget stops the walk and says so.
+    auto b = glob(args, null, 50, visited);
+    assert(visited == 50 && b.canFind("[stopped after visiting 50 entries; narrow path or pattern]"), b);
+    auto gb = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ JSONValue(root).toString ~ `}`), null, 50, visited);
+    assert(visited == 50 && gb.canFind("[stopped after visiting 50 entries"), gb);
+    // A small limit visits far fewer entries than the tree holds.
+    auto l = parseJSON(`{"pattern":"*.txt","limit":3,"path":` ~ JSONValue(root).toString ~ `}`);
+    auto g = glob(l, null, maxWalkEntries, visited);
+    assert(visited < 10 && g.canFind("limit of 3 reached") && !g.canFind("stopped after"), g);
+    auto gl = grep(parseJSON(`{"pattern":"hit","limit":2,"output_mode":"files","path":` ~ JSONValue(root).toString ~ `}`),
+        null, maxWalkEntries, visited);
+    assert(visited < 10 && gl.canFind("limit of 2 reached"), gl);
+    // The whole tree, when nothing stops it.
+    auto all = glob(parseJSON(`{"pattern":"*","limit":5000,"path":` ~ JSONValue(root).toString ~ `}`), null, maxWalkEntries, visited);
+    assert(visited == total && !all.canFind("["), all);
+    // A cancel mid-walk ends it promptly with a note.
+    auto flag = new shared bool;
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    size_t files;
+    auto end = walkFiles(root, null, (string rel) {
+        if (++files == 40) atomicStore(*flag, true);
+        return true;
+    }, visited);
+    assert(end == WalkEnd.cancelled && visited < 40 + 2 * cancelPollEntries && files < total);
+    auto c = glob(args, null, maxWalkEntries, visited);
+    assert(visited == 0 && c.canFind("[cancelled after visiting 0 entries]"), c);
+}
+
+// A cancel during a grep over many files stops the scan at the next file and
+// the result says cancelled, never a plain completion (issue #485 review).
+unittest
+{
+    import std.file : mkdirRecurse, rmdirRecurse, write, tempDir;
+    import std.format : format;
+    import core.atomic : atomicStore;
+    import nano.control : pushCancelScope, popCancelScope;
+    auto root = buildPath(tempDir, "nano-d-search-cancel-scan");
+    if (root.exists) rmdirRecurse(root);
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (i; 0 .. 500) write(buildPath(root, format("f%04d.txt", i)), "hit\n");
+    auto flag = new shared bool;
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    size_t scanned, visited;
+    auto end = walkFiles(root, null, (string rel) {
+        if (++scanned == 7) atomicStore(*flag, true);
+        return true;
+    }, visited);
+    assert(end == WalkEnd.cancelled && scanned == 7, format("%s %s", end, scanned));
+    // grep with cancel already set reports cancelled and scans nothing.
+    auto g = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(g.canFind("[cancelled after visiting") && !g.canFind("f0000"), g);
+}
+
+// The lazy walk visits files in full-path byte order, as the tools promise:
+// "a.txt" sorts before "a/b.txt" ('.' < '/'), and a limit keeps the first by path.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    auto root = buildPath(tempDir, "nano-d-search-order");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(buildPath(root, "a"));
+    write(buildPath(root, "a", "b.txt"), "hit\n");
+    write(buildPath(root, "a.txt"), "hit\n");
+    write(buildPath(root, "a-c.txt"), "hit\n");
+    string[] order;
+    size_t visited;
+    walkFiles(root, null, (string rel) { order ~= rel; return true; }, visited);
+    assert(order == ["a-c.txt", "a.txt", "a/b.txt"], format("%s", order));
+    auto p = JSONValue(root).toString;
+    auto g = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ p ~ `}`));
+    assert(g.indexOf("a.txt") < g.indexOf("a/b.txt"), g);
+    auto l = glob(parseJSON(`{"pattern":"*.txt","limit":2,"path":` ~ p ~ `}`));
+    assert(l.indexOf("a/b.txt") < 0 && l.indexOf("a.txt") >= 0, l);
+}
+
+// A huge flat directory is listed only up to the entry budget (issue #485):
+// the listing stops at `maxEntries`, so a tiny budget ends the walk with a
+// budget note instead of enumerating and sorting every name first.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    auto root = buildPath(tempDir, "nano-d-search-flat");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(root);
+    foreach (i; 0 .. 600) write(buildPath(root, format("f%04d.txt", i)), "");
+    size_t visited, files;
+    auto end = walkFiles(root, null, (string rel) { files++; return true; }, visited, 5);
+    assert(end == WalkEnd.budget && visited == 5 && files == 5, format("%s %s %s", end, visited, files));
+    // A budget equal to the entry count finishes; one less reports budget.
+    end = walkFiles(root, null, (string rel) => true, visited, 600);
+    assert(end == WalkEnd.done && visited == 600);
+    end = walkFiles(root, null, (string rel) => true, visited, 599);
+    assert(end == WalkEnd.budget && visited == 599);
+}
+
+// The budget is walk-wide: names buffered in ancestor listings count, so a
+// wide nested tree can't enumerate past it (issue #485). A visitor stop after
+// the budget was hit still reports the budget.
+unittest
+{
+    import std.file : mkdirRecurse, write, rmdirRecurse, tempDir;
+    auto root = buildPath(tempDir, "nano-d-search-wide");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (d; 0 .. 10)
+    {
+        mkdirRecurse(buildPath(root, format("d%d", d)));
+        foreach (i; 0 .. 10) write(buildPath(root, format("d%d", d), format("f%d", i)), "");
+    }
+    size_t visited, files;
+    // 10 directories listed at the root leave room for 2 names in d0.
+    auto end = walkFiles(root, null, (string rel) { files++; return true; }, visited, 12);
+    assert(end == WalkEnd.budget && files == 2, format("%s %s %s", end, visited, files));
+    files = 0;
+    end = walkFiles(root, null, (string rel) => ++files < 2, visited, 12);
+    assert(end == WalkEnd.budget && files == 2, format("%s %s", end, files));
+    // Without a budget hit, a visitor stop is just a stop.
+    end = walkFiles(root, null, (string rel) => false, visited);
+    assert(end == WalkEnd.stopped);
 }
