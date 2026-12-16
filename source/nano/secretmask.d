@@ -351,6 +351,7 @@ private string substitute(string text, Regex!char r, scope string delegate(Captu
 private void maskKnown(ref Masked m, const ref MaskOptions o)
 {
     import std.base64 : Base64;
+    import std.algorithm : splitter;
     import std.string : indexOf, representation;
     import std.uri : encodeComponent;
     // Every occurrence of every form is found in the original text and
@@ -371,6 +372,16 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
             const half = k.value.length / 2;
             forms ~= [k.value[0 .. half], k.value[half .. $]];
         }
+        // A multiline value is also masked line by line: a tool that
+        // prefixes each line (read_file's numbers, grep's `path:line:`)
+        // breaks the whole value apart, which would leave every line
+        // shown (issue #491).
+        if (k.value.indexOf('\n') >= 0)
+            foreach (line; k.value.splitter('\n'))
+            {
+                if (line.length && line[$ - 1] == '\r') line = line[0 .. $ - 1];
+                if (line.length >= minKnownLength && !o.allow.canFind(line)) forms ~= line;
+            }
         foreach (f; forms)
             for (size_t from = 0;;)
             {
@@ -1754,4 +1765,18 @@ unittest // a declared value already known keeps one entry, relabelled
     o.addKnown("env:API_TOKEN", "tok-0123456789abcdef");
     o.addOrRelabel("declared:gw", "tok-0123456789abcdef");
     assert(o.known.length == 1 && o.known[0].name == "declared:gw");
+}
+
+unittest // issue #491: a multiline known value is masked line by line, so a numbered read can't show it
+{
+    import std.string : indexOf;
+    MaskOptions o;
+    o.enabled = true;
+    o.known = [KnownSecret("declared:key", "Line1-q8Zr2LmNpXwV7tY1\r\nLine2-Hk3Jd9Wm4Pz6Rx0B\nok")];
+    auto t = maskSecrets("     1\tLine1-q8Zr2LmNpXwV7tY1\n     2\tLine2-Hk3Jd9Wm4Pz6Rx0B\n     3\tok\n", o).text;
+    assert(t.indexOf("q8Zr2LmNpXwV7tY1") < 0 && t.indexOf("Hk3Jd9Wm4Pz6Rx0B") < 0, t);
+    assert(t.indexOf("3\tok") >= 0, t); // a short line is not masked everywhere
+    // grep-style prefixes too.
+    auto g = maskSecrets("a.pem:2:Line2-Hk3Jd9Wm4Pz6Rx0B\n", o).text;
+    assert(g.indexOf("Hk3Jd9Wm4Pz6Rx0B") < 0, g);
 }
