@@ -679,6 +679,9 @@ struct ProcessTable
                 // stops it, rechecking the start time.
                 p.adopted = true; // before the check: it reaps an exited former child
                 if (p.startTime == 0 || !sameProcess(p)) { p.adopted = false; p.state = ProcState.exited; }
+                // Note its members now: a leader that exits before the first
+                // refresh must not leave its server children behind.
+                else p.members = noteMembers(null, p.pid);
             }
             if (p.id > lastId) lastId = p.id;
             if (items.length >= maxEntries) continue;

@@ -5363,6 +5363,17 @@ class Agent
         if (saved.type != JSONType.object) return;
         auto alive = processes.adopt(saved);
         processesChanged();
+        // The saved command and name may hold a seeded secret: mask them
+        // like a live process result before the user, model or log see them.
+        {
+            import nano.secretmask : maskSecrets;
+            foreach (ref l; alive)
+            {
+                auto m = maskSecrets(l, secretMask);
+                secretMask.learn(m.learned);
+                l = m.text;
+            }
+        }
         if (!alive.length) return;
         addProcessNote(format("%s background process%s from this session's previous run %s still running "
             ~ "(/processes lists them; /processes stop ID stops one):", alive.length, alive.length == 1 ? "" : "es",
