@@ -174,3 +174,47 @@ unittest // issue #467: a following watch (ACP, app startup) initialises its pat
     assert(agent.secretSeeds.paths == [p]);
     assert(agent.secretMask.frozen.known.canFind!(k => k.value == "Zk4vQm8rTx2pLw9n"));
 }
+
+/// Records what the frame is shown for each tool result.
+class FrameSpy : NullEvents
+{
+    string frame;
+    override void toolEnd(const ref ToolCall c, string res, bool err) pure { frame ~= res; }
+}
+
+unittest // issue #491: a declared secret reaches its command by name; echoing it is masked everywhere
+{
+    import std.process : environment;
+    import nano.named_secrets : parseSecretSpecs;
+    import nano.result : unwrap;
+    import nano.session : messageRecord;
+    import nano.toml : parseToml;
+    import nano.tools.bash : SecretUse, bashDefinition = definition, bashExecute = execute;
+    import nano.sandbox : SandboxConfig;
+    enum value = "gw-pass-4911-zQ8xLm";
+    environment["NANO_AGENT_SECRET_TEST"] = value;
+    scope (exit) environment.remove("NANO_AGENT_SECRET_TEST");
+    auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_AGENT_SECRET_TEST\"\nallow = [\"echo *\"]\n")
+        .unwrap("valid TOML")["secrets"]).unwrap("valid");
+    Agent agent;
+    SecretUse use = { specs: specs, onResolved: (string n, string v) { agent.noteDeclaredSecret(n, v); } };
+    auto reg = new ToolRegistry;
+    reg.register(bashDefinition(), (JSONValue a) => bashExecute(a, 10, SandboxConfig.init, use));
+    auto mock = new MockClient([
+        call("b1", "bash", `{"command":"echo \"pw=$SECRET_GW\"","secrets":["gw"]}`),
+        call("b2", "bash", `{"command":"echo \"other=[${SECRET_GW-}]\""}`),
+        call("b3", "bash", `{"command":"cat /etc/hosts","secrets":["gw"]}`),
+        LLMResponse("done")]);
+    agent = new Agent(mock, reg, Policy.init, "sys");
+    auto ev = new FrameSpy;
+    agent.run("go", ev);
+    auto res = mock.seen[$ - 1].filter!(m => m.toolName == "bash").array;
+    assert(res.length == 3);
+    assert(res[0].content.canFind("pw=[redacted:declared:gw]"), res[0].content);
+    assert(res[0].secretsUsed == ["gw"] && res[0].declaredSecretMasked == 1);
+    assert(res[1].content.canFind("other=[]") && !res[1].secretsUsed.length, res[1].content);
+    assert(res[2].isError && res[2].content.canFind("allow globs") && !res[2].secretsUsed.length, res[2].content);
+    foreach (ref m; agent.messages) assert(!messageRecord(m).toString.canFind(value));
+    foreach (ref m; mock.seen[$ - 1]) assert(!m.content.canFind(value));
+    assert(!ev.frame.canFind(value) && ev.frame.canFind("redacted:declared:gw"), ev.frame);
+}

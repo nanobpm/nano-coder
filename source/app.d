@@ -1962,12 +1962,19 @@ private string spaces(size_t n) pure { import std.array : replicate; return " ".
 Verbosity verbosity() { return atomicLoad(gVerbosity); }
 /// The built-in tools every session offers: bash, the file tools and
 /// search (`deny` hides read-denied paths from search results).
+///
+/// `onSecret` learns each declared secret a `bash` call resolves (issue
+/// #491), so the agent masks its value and records its name.
 void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState readState, DenyScan deny,
-    DenyRules denyRules = null)
+    DenyRules denyRules = null, void delegate(string, string) @safe onSecret = null)
 {
+    import nano.named_secrets : discoveryNote;
+    import nano.tools.bash : SecretUse;
     auto bashTimeout = cfg.bashTimeoutSecs;
     auto sandbox = cfg.sandbox;
-    tools.register(bashDefinition(bashTimeout), (JSONValue a) => bashExecute(a, bashTimeout, sandbox));
+    const SecretUse secrets = { specs: cfg.secretSpecs, onResolved: onSecret };
+    tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
+        (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
     registerFiles(tools, readState);
     registerSearch(tools, deny, denyRules);
 }
@@ -4319,6 +4326,8 @@ int runMain(string[] args)
     {
         import std.path : absolutePath;
         cfg.sandbox.denyRead ~= [absolutePath(cfgPath), absolutePath(imported!"nano.copilot".credentialsPath())];
+        // A declared secret's `file` source is read by nano-coder only (issue #491).
+        cfg.sandbox.denyRead ~= imported!"nano.named_secrets".deniedPaths(cfg.secretSpecs);
     }
     if (headless && cfg.sandbox.active)
         if (auto why = applyFailure(cfg.sandbox, getcwd()))
@@ -4366,6 +4375,9 @@ int runMain(string[] args)
         auto cwd = getcwd();
         auto sources = built.match!(a => a.policy.readDenySources(cwd), () => policy.readDenySources(cwd));
         return sources.length ? cwd ~ sources : null;
+    }, (string name, string value) @safe {
+        // Declared secrets (issue #491): masked for the session, named on the result.
+        built.ifSome((Agent a) { a.noteDeclaredSecret(name, value); });
     });
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers

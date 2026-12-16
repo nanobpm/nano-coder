@@ -163,6 +163,13 @@ struct Message
     /// Tool role: the secrets masked in this result, as `detector/kind`
     /// (`redactions`, e.g. `["key_name/token"]`; issue #463). Never a value.
     string[] redactions;
+    /// Tool role (`bash`): the declared secrets passed to the command by
+    /// name (`secrets_used`; issue #491). Names only, never values.
+    string[] secretsUsed;
+    /// Tool role: how many of `redactions` masked a declared secret's value
+    /// (`declared_secret_masked`; issue #491): each is a leak the feature
+    /// should have prevented, so stats count them apart.
+    size_t declaredSecretMasked;
     /// Tool role (`agent`): the sub-agent's own session log (`sub_log`).
     string subLog;
     /// Assistant: provider reasoning items replayed on later requests.

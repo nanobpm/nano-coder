@@ -1754,6 +1754,15 @@ class Agent
         msg.reminders = tags;
         msg.remindersTagged = true;
         msg.redactions = redactions;
+        // Declared secrets by name, and masker hits on their values (issue #491).
+        if (auto used = call.id in secretsUsedBy)
+        {
+            msg.secretsUsed = *used;
+            string id = call.id;
+            secretsUsedBy.remove(id);
+        }
+        foreach (r; redactions)
+            if (imported!"std.algorithm".startsWith(r, "known_value/" ~ declaredSecretPrefix)) ++msg.declaredSecretMasked;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result
@@ -4968,6 +4977,8 @@ class Agent
 
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
+    /// The masker name prefix of a declared secret's value (issue #491).
+    enum declaredSecretPrefix = "declared:";
 
     /// The credential files whose secret values are masked (issue #467);
     /// re-read by `refreshSecretSeeds` when one changes.
@@ -4995,6 +5006,21 @@ class Agent
         if (!preRedactCall.length || !rs.length) return;
         preRedactions[preRedactCall] ~= rs;
     }
+    /// A declared secret was resolved for the running call (issue #491):
+    /// its value is masked for the rest of the session, and its name is
+    /// recorded on the call's result (`secrets_used`). The value is never
+    /// logged.
+    void noteDeclaredSecret(string name, string value)
+    {
+        import std.algorithm : canFind;
+        secretMask.addKnown(declaredSecretPrefix ~ name, value);
+        if (!preRedactCall.length) return;
+        auto used = preRedactCall in secretsUsedBy;
+        if (used is null) secretsUsedBy[preRedactCall] = [name];
+        else if (!(*used).canFind(name)) *used ~= name;
+    }
+    /// Per call id, the declared secrets its command received; taken by `finishCall`.
+    private string[][string] secretsUsedBy;
     /// The call `notePreRedactions` attributes to, set while it runs.
     private string preRedactCall;
     /// Per call id, secrets its tool masked itself; taken by `finishCall`,

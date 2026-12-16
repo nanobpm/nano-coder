@@ -610,6 +610,9 @@ struct Config
     string[] secretsFiles;
     /// `[secrets] fragments`: also mask each half of a long known value.
     bool secretsFragments;
+    /// `[secrets.<name>]`: secrets the agent may use by name with `bash`
+    /// `secrets`, never seeing their values (issue #491).
+    imported!"nano.named_secrets".SecretSpec[] secretSpecs;
     /// `[web]`: the web_search backend and web_fetch's limits (issue #386).
     imported!"nano.tools.web".WebConfig web;
     string memoryDir;
@@ -756,6 +759,10 @@ struct Config
             if (auto x = "allow" in *v) c.secretsAllow = strs(*x);
             if (auto x = "files" in *v) c.secretsFiles = strs(*x);
             if (auto x = "fragments" in *v) c.secretsFragments = x.boolean;
+            {
+                import nano.result : orThrow;
+                c.secretSpecs = imported!"nano.named_secrets".parseSecretSpecs(*v).orThrow!(e => new Exception(e));
+            }
         }
         if (auto v = "web" in doc) c.web = imported!"nano.tools.web".WebConfig.fromJSON(*v);
         if (auto v = "memory" in doc) c.memory = parseMemoryMode(v.str);
@@ -1112,8 +1119,16 @@ unittest // [secrets]: mask on by default; mask_keys and allow (issue #463)
     auto c = Config.load(path);
     assert(!c.secretsMask && c.secretsMaskKeys == ["webhook_sig"] && c.secretsAllow == ["demo-token-123"]);
     assert(c.secretsFiles == ["~/creds.json"] && c.secretsFragments);
+    assert(!c.secretSpecs.length);
     auto o = c.maskOptions(["WEBHOOK_SIG": "a1b2c3d4e5f6", "HOME": "/home/me"]);
     assert(!o.enabled && o.known.length == 1 && o.known[0].name == "WEBHOOK_SIG");
+    // issue #491: [secrets.<name>] tables sit next to the masking keys
+    write(path, "[secrets]\nmask = true\n[secrets.gw]\nfile = \"~/pw\"\nallow = [\"curl *\"]\n");
+    auto d = Config.load(path);
+    assert(d.secretsMask && d.secretSpecs.length == 1 && d.secretSpecs[0].name == "gw" && d.secretSpecs[0].allow == ["curl *"]);
+    write(path, "[secrets.gw]\npurpose = \"no source\"\n");
+    import std.exception : assertThrown;
+    assertThrown(Config.load(path));
 }
 
 // The session, verification and idle-compaction keys: defaults and parsing.

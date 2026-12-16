@@ -189,6 +189,11 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `secrets.allow` | array | `[]` | Values never masked (known-safe values that look like secrets) |
 | `secrets.files` | array | `[]` | More credential files (JSON, YAML, TOML, INI, .env, netrc) whose secret values are masked wherever they appear |
 | `secrets.fragments` | boolean | `false` | Also mask each half of a known value of 24 or more characters (a value split across a cut) |
+| `secrets.<name>.command` | string |  | A secret the agent uses by name (bash `secrets`), read from this command's stdout; nano-coder runs it outside the sandbox |
+| `secrets.<name>.file` | string |  | A secret read from this file, which the agent's reads are then denied |
+| `secrets.<name>.env` | string |  | A secret read from this variable of nano-coder's environment |
+| `secrets.<name>.allow` | array | `[]` | Command globs that may receive the secret (empty: any command) |
+| `secrets.<name>.purpose` | string |  | One line telling the agent what the secret is for (never its value) |
 | `sandbox.mode` | string |  | off \| workspace \| read-only (or `--sandbox`); unset: workspace headless, off interactive |
 | `sandbox.writable` | array | `[]` | Extra writable paths |
 | `sandbox.network` | boolean | `true` | false blocks outbound connections |

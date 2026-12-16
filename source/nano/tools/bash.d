@@ -64,20 +64,29 @@ string heartbeatText(string command, Duration elapsed)
     return format("… still running (%sm%02ss, %s)", total / 60, total % 60, head);
 }
 
-ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs) pure
+/// The bash tool's definition. `secretsNote` (from
+/// `nano.named_secrets.discoveryNote`) lists the declared secrets' names, so
+/// the agent knows what it may ask for; the `secrets` argument is offered
+/// only when there are some (issue #491).
+ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs, string secretsNote = null) pure
 {
+    auto secretsArg = secretsNote.length
+        ? `,
+                "secrets": { "type": "array", "items": { "type": "string" }, "description": "Names of declared secrets to export to this command only, as SECRET_<NAME> environment variables (use \"$SECRET_<NAME>\"; never print it)" }`
+        : "";
     return ToolDefinition("bash",
         "Run a shell command with `bash -c` and return its stdout, stderr and exit code. "
-        ~ "Long output is truncated to its head and tail; the complete output is saved to a file whose path is included.",
+        ~ "Long output is truncated to its head and tail; the complete output is saved to a file whose path is included."
+        ~ secretsNote,
         parseJSON(format(`{
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Command to run" },
                 "timeout_seconds": { "type": "integer", "description": "Kill the command after this many seconds (default %s)" },
-                "max_output_length": { "type": "integer", "description": "Maximum characters of stdout and of stderr to return (default %s, max %s)" }
+                "max_output_length": { "type": "integer", "description": "Maximum characters of stdout and of stderr to return (default %s, max %s)" }%s
             },
             "required": ["command"]
-        }`, defaultTimeout, defaultMaxOutput, maxOutputLimit)));
+        }`, defaultTimeout, defaultMaxOutput, maxOutputLimit, secretsArg)));
 }
 
 extern (C) private int setsid() nothrow @nogc;
@@ -233,7 +242,7 @@ unittest
 }
 
 private RunStatus runToFiles(string command, Duration timeout, string outPath, string errPath,
-    string cwd = null, const SandboxConfig sandbox = SandboxConfig.init)
+    string cwd = null, const SandboxConfig sandbox = SandboxConfig.init, const string[string] extraEnv = null)
 {
     auto outF = File(outPath, "w"), errF = File(errPath, "w"), inF = File("/dev/null", "r");
     Config cfg;
@@ -249,6 +258,8 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
         catch (Exception e) throw new ToolError(e.msg);
     }
+    // Declared secrets go to this command's environment only (issue #491).
+    foreach (k, v; extraEnv) env[k] = v;
     Pid pid;
     try pid = spawnProcess(argv, inF, outF, errF, env, cfg, cwd);
     catch (ProcessException e)
@@ -349,7 +360,52 @@ BashResult run(string command, Duration timeout, string cwd = null, const Sandbo
     return r;
 }
 
-string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init)
+/// What the bash tool needs to pass declared secrets to a command (issue #491).
+struct SecretUse
+{
+    /// The `[secrets.<name>]` tables of the config.
+    const(imported!"nano.named_secrets".SecretSpec)[] specs;
+    /// Told each resolved secret before the command runs, so the masker
+    /// knows its value (the agent also records the name for the tool
+    /// result). It must never log or show the value.
+    void delegate(string name, string value) @safe onResolved;
+}
+
+/// The names in a call's `secrets` argument.
+private string[] secretNames(JSONValue args)
+{
+    auto v = "secrets" in args;
+    if (v is null || v.type == JSONType.null_) return null;
+    if (v.type != JSONType.array) throw new ToolError(`bash argument "secrets" must be an array of secret names`);
+    string[] r;
+    foreach (e; v.arrayNoRef)
+    {
+        if (e.type != JSONType.string) throw new ToolError(`bash argument "secrets" must be an array of secret names`);
+        r ~= e.str;
+    }
+    return r;
+}
+
+/// Resolve the secrets a call names into the environment for its command.
+private string[string] secretEnv(JSONValue args, string command, const ref SecretUse secrets)
+{
+    import nano.named_secrets : envName, resolve, select;
+    string[string] env;
+    auto names = secretNames(args);
+    if (!names.length) return env;
+    import nano.result : orThrow;
+    auto picked = select(secrets.specs, names, command).orThrow!(e => new ToolError(e));
+    foreach (ref s; picked)
+    {
+        auto value = resolve(s).orThrow!(e => new ToolError(e));
+        if (secrets.onResolved !is null) secrets.onResolved(s.name, value);
+        env[envName(s.name)] = value;
+    }
+    return env;
+}
+
+string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init,
+    const SecretUse secrets = SecretUse.init)
 {
     if (args.type != JSONType.object) throw new ToolError("bash arguments must be a JSON object");
     auto command = requireString(args, "command", "bash");
@@ -363,6 +419,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     auto limit = optInt(args, "max_output_length", defaultMaxOutput);
     if (limit <= 0 || limit > maxOutputLimit)
         throw new ToolError(format(`bash argument "max_output_length" must be between 1 and %s`, maxOutputLimit));
+    auto extraEnv = secretEnv(args, command, secrets);
     auto stem = tempStem();
     auto outPath = stem ~ ".out", errPath = stem ~ ".err";
     scope (exit)
@@ -370,7 +427,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         if (outPath.exists) remove(outPath);
         if (errPath.exists) remove(errPath);
     }
-    auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox);
+    auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv);
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
     bool checkDenied = sandbox.active && !r.cancelled && !r.timedOut && r.exitCode != 0;
@@ -584,4 +641,36 @@ unittest
     heartbeatInterval = 10.msecs;
     auto r = run("sleep 0.03", 5.seconds);
     assert(r.exitCode == 0); // no crash, no output, no heartbeat
+}
+
+// issue #491: a named secret reaches its command's environment only, the
+// sink learns the value, and refusals and failures never show it
+unittest
+{
+    import std.algorithm : canFind;
+    import std.process : environment;
+    import nano.toml : parseToml;
+    import nano.named_secrets : parseSecretSpecs;
+    import nano.result : unwrap;
+    environment["NANO_BASH_SECRET_TEST"] = "s3cr3t-value-491";
+    scope (exit) environment.remove("NANO_BASH_SECRET_TEST");
+    auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_BASH_SECRET_TEST\"\nallow = [\"printf *\", \"echo *\"]\n"
+        ~ "[secrets.bad]\ncommand = \"echo s3cr3t-value-491; exit 2\"\n").unwrap("valid TOML")["secrets"]).unwrap("valid");
+    string[] seen;
+    SecretUse use = { specs: specs, onResolved: (string n, string v) { seen ~= n ~ "=" ~ v; } };
+    auto out_ = execute(parseJSON(`{"command":"printf %s \"$SECRET_GW\"","secrets":["gw"]}`), 5, SandboxConfig.init, use);
+    assert(out_ == "s3cr3t-value-491", out_);
+    assert(seen == ["gw=s3cr3t-value-491"]);
+    // another command without `secrets` doesn't see it
+    auto other = execute(parseJSON(`{"command":"echo \"[${SECRET_GW-}]\""}`), 5, SandboxConfig.init, use);
+    assert(other == "[]\n", other);
+    // outside `allow`: refused before anything runs
+    try { execute(parseJSON(`{"command":"cat /etc/hosts","secrets":["gw"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("allow globs") && !e.msg.canFind("s3cr3t"), e.msg);
+    try { execute(parseJSON(`{"command":"echo x","secrets":["bad"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("secret bad") && !e.msg.canFind("s3cr3t"), e.msg);
+    try { execute(parseJSON(`{"command":"echo x","secrets":["nope"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("unknown secret nope"), e.msg);
+    assert(("secrets" in definition().parameters["properties"]) is null);
+    assert(("secrets" in definition(30, " Declared secrets: gw.").parameters["properties"]) !is null);
 }

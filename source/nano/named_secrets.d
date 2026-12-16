@@ -1,0 +1,343 @@
+/// Secrets by name, never by value (issue #491).
+///
+/// The user declares a secret in the config (`[secrets.<name>]`, with a
+/// `command`, `file` or `env` source and optional `allow` command globs);
+/// the agent asks for it by name with the `bash` tool's `secrets` argument.
+/// nano-coder resolves it when the command runs, exports it to that one
+/// command as `SECRET_<NAME>`, and adds its value to the masker, so the value
+/// never enters the agent's context, the session log or the frame.
+///
+/// The parsing and checks are pure; `resolve` is the I/O edge: it runs a
+/// `command` source itself (outside the agent's sandbox), reads a `file`
+/// source or looks up an `env` one. Its errors name the secret and the step
+/// that failed, never the value or the source's output.
+module nano.named_secrets;
+
+@safe:
+
+import std.algorithm : all, canFind, map;
+import std.array : array, join;
+import std.format : format;
+import std.json : JSONType, JSONValue;
+import nano.result : Result, orElse, unwrap, unwrapErr;
+
+/// Where a declared secret's value comes from.
+enum SourceKind
+{
+    command, /// the standard output of a shell command nano-coder runs
+    file, /// a file's contents (`~/` allowed)
+    env, /// a variable of nano-coder's own environment
+}
+
+/// A declared secret's source: its kind and the command, path or variable
+/// name (a plain struct, so a `Config` holding it deep-copies to a thread).
+struct SecretSource
+{
+    SourceKind kind; /// which key gave it
+    string spec; /// the key's value
+}
+
+/// One `[secrets.<name>]` table: what the agent may ask for by name.
+struct SecretSpec
+{
+    string name; /// the table's name, what the agent passes in `secrets`
+    SecretSource source; /// exactly one of `command`, `file`, `env`
+    /// `allow`: command globs that may receive it (`*` matches anything);
+    /// empty means any command.
+    string[] allow;
+    string purpose; /// `purpose`: one line shown to the agent
+}
+
+/// The `[secrets]` keys that are masking settings, not secret tables.
+private immutable maskingKeys = ["mask", "mask_keys", "allow", "files", "fragments"];
+
+/// The secrets declared in a parsed `[secrets]` table: every sub-table is
+/// one. An error names the table and what is wrong with it.
+Result!(SecretSpec[], string) parseSecretSpecs(JSONValue table) pure
+{
+    alias R = Result!(SecretSpec[], string);
+    SecretSpec[] specs;
+    if (table.type != JSONType.object) return R.ok(specs);
+    foreach (name, v; table.objectNoRef)
+    {
+        if (maskingKeys.canFind(name) || v.type != JSONType.object) continue;
+        if (!validName(name))
+            return R.err(format("[secrets.%s]: a secret name has only letters, digits and _", name));
+        SecretSpec s;
+        s.name = name;
+        int sources;
+        foreach (k, x; v.objectNoRef)
+        {
+            if (k == "allow")
+            {
+                if (x.type != JSONType.array || !x.arrayNoRef.all!(e => e.type == JSONType.string))
+                    return R.err(format("[secrets.%s] allow must be an array of strings", name));
+                s.allow = x.arrayNoRef.map!(e => e.str).array;
+                continue;
+            }
+            if (x.type != JSONType.string)
+                return R.err(format("[secrets.%s] %s must be a string", name, k));
+            switch (k)
+            {
+                case "command": s.source = SecretSource(SourceKind.command, x.str); ++sources; break;
+                case "file": s.source = SecretSource(SourceKind.file, x.str); ++sources; break;
+                case "env": s.source = SecretSource(SourceKind.env, x.str); ++sources; break;
+                case "purpose": s.purpose = x.str; break;
+                default: return R.err(format("[secrets.%s]: unknown key %s", name, k));
+            }
+        }
+        if (sources != 1)
+            return R.err(format("[secrets.%s] needs exactly one of command, file or env", name));
+        specs ~= s;
+    }
+    import std.algorithm : sort;
+    specs.sort!((a, b) => a.name < b.name);
+    return R.ok(specs);
+}
+
+private bool validName(string n) pure nothrow
+{
+    import std.string : representation;
+    return n.length && n.representation.all!(c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+}
+
+/// The environment variable a secret is exported as: `SECRET_` and its
+/// name in upper case (`nwf_gateway` → `SECRET_NWF_GATEWAY`).
+string envName(string name) pure
+{
+    import std.uni : toUpper;
+    return "SECRET_" ~ name.toUpper;
+}
+
+/// Whether `command` may receive `s`: it matches one of the `allow` globs,
+/// or there are none. The glob matches the whole command line.
+bool allows(const ref SecretSpec s, string command)
+{
+    import std.regex : matchFirst, regex;
+    import nano.permissions : commandGlob;
+    if (!s.allow.length) return true;
+    foreach (g; s.allow)
+        if (!matchFirst(command, regex(commandGlob(g), "s")).empty) return true;
+    return false;
+}
+
+/// The absolute paths of the `file` sources, which the agent must not read
+/// directly: added to `[sandbox] deny_read`, so `read_confine` refuses them
+/// to `read_file`, the search tools and sandboxed commands alike.
+string[] deniedPaths(const SecretSpec[] specs)
+{
+    import std.path : absolutePath;
+    import nano.paths : expandTilde;
+    string[] r;
+    foreach (ref s; specs)
+        if (s.source.kind == SourceKind.file) r ~= absolutePath(expandTilde(s.source.spec));
+    return r;
+}
+
+/// The line added to the `bash` tool's description when secrets are
+/// declared: their names and purposes, never their values.
+string discoveryNote(const SecretSpec[] specs) pure
+{
+    if (!specs.length) return null;
+    string[] items;
+    foreach (ref s; specs)
+        items ~= s.purpose.length ? format("%s (%s)", s.name, s.purpose) : s.name;
+    return " Declared secrets, usable by name with `secrets` (each is exported to that command only as "
+        ~ "SECRET_<NAME>; its value is never shown): " ~ items.join(", ") ~ ".";
+}
+
+/// The secrets named by a `bash` call's `secrets` argument, checked against
+/// the declared ones and their `allow` globs. An error is the message the
+/// agent sees.
+Result!(const(SecretSpec)[], string) select(const SecretSpec[] specs, const string[] names, string command)
+{
+    alias R = Result!(const(SecretSpec)[], string);
+    const(SecretSpec)[] picked;
+    foreach (n; names)
+    {
+        import std.algorithm : countUntil;
+        auto i = specs.countUntil!(s => s.name == n);
+        if (i < 0)
+            return R.err(specs.length
+                ? format("unknown secret %s; declared: %s", n, specs.map!(s => s.name).join(", "))
+                : format("unknown secret %s; no secrets are declared (the user adds them as [secrets.<name>] in the config)", n));
+        if (!allows(specs[i], command))
+            return R.err(format("secret %s may not be passed to this command: it matches none of its allow globs (%s)",
+                n, specs[i].allow.join(", ")));
+        if (!picked.canFind!(p => p.name == n)) picked ~= specs[i];
+    }
+    return R.ok(picked);
+}
+
+/// The longest value `resolve` accepts from a source.
+enum size_t maxSecretBytes = 64 * 1024;
+
+/// How long a `command` source may run.
+enum long resolveTimeoutSecs = 30;
+
+/// Resolve `s` to its value. A `command` runs with `bash -c` outside the
+/// sandbox, its stderr discarded; one trailing newline is dropped from any
+/// source. An error names the secret and the failing step only.
+Result!(string, string) resolve(const ref SecretSpec s)
+{
+    alias R = Result!(string, string);
+    string name = s.name;
+    Result!(string, string) r;
+    final switch (s.source.kind)
+    {
+        case SourceKind.command: r = runSource(name, s.source.spec); break;
+        case SourceKind.file: r = readSource(name, s.source.spec); break;
+        case SourceKind.env: r = envSource(name, s.source.spec); break;
+    }
+    if (r.isErr) return r;
+    auto v = r.unwrap("isOk");
+    if (v.length && v[$ - 1] == '\n') v = v[0 .. $ - 1];
+    if (v.length && v[$ - 1] == '\r') v = v[0 .. $ - 1];
+    if (!v.length) return R.err(format("secret %s: its source gave an empty value", name));
+    return R.ok(v);
+}
+
+private Result!(string, string) envSource(string name, string var)
+{
+    import std.process : environment;
+    alias R = Result!(string, string);
+    auto v = environment.get(var);
+    if (v is null) return R.err(format("secret %s: environment variable %s is not set", name, var));
+    return R.ok(v);
+}
+
+private Result!(string, string) readSource(string name, string path)
+{
+    import std.encoding : isValid;
+    import std.file : exists, getSize;
+    import std.string : assumeUTF;
+    import nano.paths : expandTilde;
+    import nano.safeio : readBytes;
+    alias R = Result!(string, string);
+    auto p = expandTilde(path);
+    if (!p.exists) return R.err(format("secret %s: file %s does not exist", name, path));
+    // getSize and readBytes throw a FileException naming the path and the
+    // errno only, never the content.
+    if (p.getSize > maxSecretBytes) return R.err(format("secret %s: file %s is larger than %s bytes", name, path, maxSecretBytes));
+    auto v = readBytes(p).assumeUTF.idup;
+    if (!isValid(v)) return R.err(format("secret %s: file %s is not UTF-8 text", name, path));
+    return R.ok(v);
+}
+
+private Result!(string, string) runSource(string name, string command)
+{
+    import core.time : seconds, msecs;
+    import std.process : Pid, pipe, spawnProcess, wait, Config;
+    import std.stdio : File;
+    import nano.clock : monoNow, sleepFor;
+    import nano.safeio : exitedUnreaped, killPid;
+    alias R = Result!(string, string);
+    Pid pid;
+    auto p = pipe();
+    // A failure to start throws a ProcessException naming bash, not the value.
+    pid = spawnProcess(["bash", "-c", command], File("/dev/null", "r"), p.writeEnd, File("/dev/null", "w"),
+        null, Config.none);
+    p.writeEnd.close();
+    // A source writes far less than a pipe buffer; one that fills it or hangs
+    // (an ssh prompt) is killed at the deadline.
+    auto deadline = monoNow + resolveTimeoutSecs.seconds;
+    bool timedOut;
+    while (!exitedUnreaped(pid.processID))
+    {
+        if (monoNow >= deadline) { killPid(pid.processID, 9); timedOut = true; break; }
+        sleepFor(5.msecs);
+    }
+    auto status = wait(pid);
+    if (timedOut) return R.err(format("secret %s: its command timed out after %s s", name, resolveTimeoutSecs));
+    import nano.safeio : readFd;
+    ubyte[] buf;
+    ubyte[4096] chunk;
+    for (;;)
+    {
+        auto n = readFd(p.readEnd.fileno, chunk[]);
+        if (n <= 0) break;
+        buf ~= chunk[0 .. n];
+        if (buf.length > maxSecretBytes) return R.err(format("secret %s: its command printed more than %s bytes", name, maxSecretBytes));
+    }
+    p.readEnd.close();
+    if (status != 0) return R.err(format("secret %s: its command exited with status %s", name, status));
+    import std.encoding : isValid;
+    import std.string : assumeUTF;
+    auto v = buf.assumeUTF.idup;
+    if (!isValid(v)) return R.err(format("secret %s: its command printed invalid UTF-8", name));
+    return R.ok(v);
+}
+
+version (unittest) private SecretSpec[] parsed(string toml)
+{
+    import nano.toml : parseToml;
+    auto r = parseSecretSpecs(parseToml(toml).unwrap("valid TOML")["secrets"]);
+    assert(r.isOk);
+    return r.unwrap("asserted");
+}
+
+unittest // [secrets.<name>] tables parse; the masking keys are not secrets
+{
+    auto s = parsed("[secrets]\nmask = true\nallow = [\"x\"]\n[secrets.nwf_gateway]\ncommand = \"echo hi\"\n"
+        ~ "allow = [\"curl *agents-vm*\"]\npurpose = \"the gateway password\"\n[secrets.b]\nenv = \"B\"\n");
+    assert(s.length == 2 && s[0].name == "b" && s[1].name == "nwf_gateway");
+    assert(s[1].allow == ["curl *agents-vm*"] && s[1].purpose == "the gateway password");
+    assert(s[1].source == SecretSource(SourceKind.command, "echo hi"));
+    assert(envName("nwf_gateway") == "SECRET_NWF_GATEWAY");
+}
+
+unittest // a table with no source, two sources or an unknown key is an error
+{
+    import nano.toml : parseToml;
+    foreach (t; ["[secrets.a]\npurpose = \"x\"\n", "[secrets.a]\nenv = \"A\"\nfile = \"f\"\n", "[secrets.a]\nenv = \"A\"\nvalue = \"v\"\n"])
+        assert(parseSecretSpecs(parseToml(t).unwrap("valid TOML")["secrets"]).isErr, t);
+}
+
+unittest // select: an unknown name and a command outside `allow` are refused
+{
+    auto s = parsed("[secrets.gw]\nenv = \"X\"\nallow = [\"curl *agents-vm*\", \"d8ctl *\"]\n");
+    assert(select(s, ["gw"], "curl -u me https://agents-vm/x").isOk);
+    assert(select(s, ["gw"], "d8ctl get").isOk);
+    auto bad = select(s, ["gw"], "cat ~/.ssh/id_rsa").unwrapErr("refused");
+    assert(bad.canFind("allow globs"), bad);
+    assert(select(s, ["nope"], "curl x").unwrapErr("unknown").canFind("declared: gw"));
+}
+
+unittest // file sources are denied to the agent's reads; the note shows names, not values
+{
+    import nano.paths : homeDir;
+    import nano.sandbox : SandboxConfig, SandboxMode;
+    auto s = parsed("[secrets.f]\nfile = \"~/pw\"\npurpose = \"login\"\n[secrets.e]\nenv = \"E\"\n");
+    auto pw = homeDir() ~ "/pw";
+    assert(deniedPaths(s) == [pw]);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    assert(c.readRefusal(pw, "/") is null);
+    c.denyRead ~= deniedPaths(s);
+    assert(c.readRefusal(pw, "/") !is null);
+    auto n = discoveryNote(s);
+    assert(n.canFind("e, f (login)") && n.canFind("SECRET_<NAME>"), n);
+    assert(discoveryNote(null) is null);
+}
+
+unittest // resolve: each source, and failures that never show the value
+{
+    import std.file : remove, tempDir, write;
+    import std.path : buildPath;
+    import std.process : environment, thisProcessID;
+    import std.conv : to;
+    auto path = buildPath(tempDir, "nano-named-secret-" ~ thisProcessID.to!string);
+    write(path, "file-value-123\n");
+    scope (exit) remove(path);
+    environment["NANO_NS_TEST"] = "env-value-123";
+    scope (exit) environment.remove("NANO_NS_TEST");
+    auto s = parsed("[secrets.c]\ncommand = \"printf 'cmd-value-123\\\\n'; echo noise >&2\"\n[secrets.e]\nenv = \"NANO_NS_TEST\"\n"
+        ~ "[secrets.f]\nfile = \"" ~ path ~ "\"\n[secrets.x]\ncommand = \"echo leaked-value-999; exit 3\"\n"
+        ~ "[secrets.m]\nenv = \"NANO_NS_UNSET_VAR\"\n");
+    assert(resolve(s[0]).orElse("") == "cmd-value-123");
+    assert(resolve(s[1]).orElse("") == "env-value-123");
+    assert(resolve(s[2]).orElse("") == "file-value-123");
+    auto m = resolve(s[3]).unwrapErr("unset");
+    assert(m.canFind("secret m") && m.canFind("not set"), m);
+    auto x = resolve(s[4]).unwrapErr("exit 3");
+    assert(x.canFind("status 3") && !x.canFind("leaked"), x);
+}
