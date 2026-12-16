@@ -36,6 +36,9 @@ struct Redaction
 {
     string detector; /// `known_value`, `token_shape` or `key_name`
     string kind; /// what was masked, e.g. `github_token` or the key's name
+    /// How many copies this record stands for: a tool that masks a noisy
+    /// output itself aggregates per secret so the records stay bounded.
+    size_t count = 1;
 
     /// `detector/kind`, the form logged in a session record.
     string tag() const pure nothrow { return detector ~ "/" ~ kind; }
@@ -267,12 +270,13 @@ string redactionNote(const Redaction[] rs) pure
     import std.format : format;
     if (!rs.length) return null;
     string[] kinds;
-    foreach (r; rs) kinds ~= r.kind;
+    size_t n;
+    foreach (r; rs) { kinds ~= r.kind; n += r.count; }
     kinds = kinds.sort.uniq.array;
     import std.array : join;
     return format("\n\n[nano-coder: %s value%s redacted from this output as likely secrets (%s). "
         ~ "This is deliberate: don't try to read them another way. If one is not a secret, "
-        ~ "the user can list it in [secrets] allow.]", rs.length, rs.length == 1 ? "" : "s", kinds.join(", "));
+        ~ "the user can list it in [secrets] allow.]", n, n == 1 ? "" : "s", kinds.join(", "));
 }
 
 /// The secrets nano-coder can see in `env`: variables whose name names a

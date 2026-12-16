@@ -1637,6 +1637,13 @@ class Agent
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
+        size_t declaredHits; // copies of declared secret values masked (issue #491)
+        void noteRedaction(const imported!"nano.secretmask".Redaction r)
+        {
+            redactions ~= r.tag;
+            if (r.detector == "known_value" && imported!"std.algorithm".startsWith(r.kind, declaredSecretPrefix))
+                declaredHits += r.count;
+        }
         // Secrets the tool masked itself before cutting its output.
         imported!"nano.secretmask".Redaction[] pre;
         if (auto p = call.id in preRedactions)
@@ -1652,7 +1659,7 @@ class Agent
             import nano.secretmask : maskSecrets;
             auto m = maskSecrets(extra, secretMask);
             secretMask.learn(m.learned);
-            foreach (r; m.redactions) redactions ~= r.tag;
+            foreach (r; m.redactions) noteRedaction(r);
             return m.text;
         }
         if (c.ran)
@@ -1675,7 +1682,7 @@ class Agent
                 if (masked.redactions.length)
                 {
                     result = masked.text ~ redactionNote(masked.redactions);
-                    foreach (r; masked.redactions) redactions ~= r.tag;
+                    foreach (r; masked.redactions) noteRedaction(r);
                 }
                 // A tool that spilled its full output (bash) wrote it before
                 // this mask ran: mask the spill file too, so the secret is
@@ -1761,8 +1768,7 @@ class Agent
             string id = call.id;
             secretsUsedBy.remove(id);
         }
-        foreach (r; redactions)
-            if (imported!"std.algorithm".startsWith(r, "known_value/" ~ declaredSecretPrefix)) ++msg.declaredSecretMasked;
+        msg.declaredSecretMasked = declaredHits;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result
@@ -5016,9 +5022,12 @@ class Agent
     /// be (the budget is full), or null. The value is never logged.
     string registerDeclaredSecret(string name, string value)
     {
-        import std.algorithm : canFind;
+        import std.algorithm : canFind, startsWith;
         import std.format : format;
-        if (!secretMask.known.canFind!(k => k.value == value))
+        // Charged on first promotion to a declared entry: a value already
+        // known from a seed file or a past output is kept for the session
+        // once relabelled, so it counts toward the budget too.
+        if (!secretMask.known.canFind!(k => k.value == value && k.name.startsWith(declaredSecretPrefix)))
         {
             if (declaredBytes + value.length > maxDeclaredBytes)
                 return format("secret %s: too many distinct secret values this session (%s bytes); restart nano-coder",

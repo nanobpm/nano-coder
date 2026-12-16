@@ -219,3 +219,25 @@ unittest // issue #491: a declared secret reaches its command by name; echoing i
     foreach (ref m; mock.seen[$ - 1]) assert(!m.content.canFind(value));
     assert(!ev.frame.canFind(value) && ev.frame.canFind("redacted:declared:gw"), ev.frame);
 }
+
+unittest // issue #491: promoting a value already known from a seed file is charged to the declared budget
+{
+    Agent agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.enabled = true;
+    import std.format : format;
+    import std.array : replicate;
+    // Values known under another label, each relabelled as declared.
+    string why;
+    foreach (i; 0 .. 40)
+    {
+        auto v = format("%02d", i) ~ "x".replicate(32 * 1024);
+        agent.secretMask.addKnown("file:cred", v);
+        why = agent.registerDeclaredSecret("gw", v);
+        if (why !is null) break;
+    }
+    assert(why !is null, "relabelled values bypassed the declared budget");
+    // Re-registering a value already declared is free.
+    auto again = "keep-" ~ "y".replicate(16);
+    auto fresh = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    assert(fresh.registerDeclaredSecret("a", again) is null && fresh.registerDeclaredSecret("a", again) is null);
+}

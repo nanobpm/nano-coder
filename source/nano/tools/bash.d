@@ -432,27 +432,49 @@ private Resolved[] resolveSecrets(JSONValue args, string command, const ref Secr
     return r;
 }
 
-/// Replace every copy of a resolved value in the file at `path` by its
+/// Replace every copy of a resolved value in the file at `path` by a
 /// marker, streaming with an overlap of the longest value so a copy that
-/// spans two chunks is caught and memory stays bounded. Run before the
-/// output is cut, so a cut can't leave part of a value unmasked.
+/// spans two chunks is caught and memory stays bounded. Overlapping copies
+/// (one value a prefix of, or overlapping, another) are merged into one
+/// marker, whatever order the values were requested in, so no fragment of
+/// either is left. Run before the output is cut, so a cut can't leave part
+/// of a value unmasked. Returns one record per secret, with its count.
 private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resolved[] values)
 {
     import std.algorithm : maxElement;
     import std.array : Appender;
     import std.file : exists, rename;
     import std.stdio : File;
-    import std.string : assumeUTF, representation;
+    import std.string : representation;
     import nano.named_secrets : declaredPrefix;
     import nano.secretmask : Redaction;
     Redaction[] rs;
     if (!values.length || !path.exists) return rs;
+    auto counts = new size_t[values.length];
     immutable keep = values.map!(v => v.value.length).maxElement - 1;
+    enum chunkBytes = 64 * 1024;
     auto tmp = path ~ ".masked";
     auto inF = File(path, "rb"), outF = File(tmp, "wb");
     ubyte[] pending;
-    auto chunk = new ubyte[64 * 1024 + keep];
-    // Mask `pending` and write all but its last `keep` bytes (or all at EOF).
+    auto chunk = new ubyte[chunkBytes];
+    // The end of the longest value matching at `at`, and its index; 0 if none.
+    size_t matchEnd(size_t at, out size_t which)
+    {
+        size_t best;
+        foreach (i, ref v; values)
+        {
+            auto b = v.value.representation;
+            if (pending.length - at >= b.length && pending[at .. at + b.length] == b && at + b.length > best)
+            {
+                best = at + b.length;
+                which = i;
+            }
+        }
+        return best;
+    }
+    // Mask `pending` and write what can no longer be part of a match (all
+    // of it at EOF); a merged range still growing waits for more input,
+    // unless the buffer is already large (a self-overlapping run).
     void flush(bool eof)
     {
         Appender!(ubyte[]) o;
@@ -460,27 +482,27 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
         immutable limit = eof ? pending.length : saturatingSub(pending.length, keep);
         while (pos < limit)
         {
-            bool hit;
-            foreach (ref v; values)
+            size_t which;
+            auto end = matchEnd(pos, which);
+            if (!end) { o ~= pending[pos++]; continue; }
+            // Merge every match starting inside the range.
+            for (size_t q = pos + 1; q < end; ++q)
             {
-                auto b = v.value.representation;
-                if (pending.length - pos >= b.length && pending[pos .. pos + b.length] == b)
-                {
-                    o ~= ("[redacted:" ~ declaredPrefix ~ v.name ~ "]").representation;
-                    rs ~= Redaction("known_value", declaredPrefix ~ v.name);
-                    pos += b.length;
-                    hit = true;
-                    break;
-                }
+                size_t w;
+                auto e = matchEnd(q, w);
+                if (e > end) end = e;
             }
-            if (!hit) o ~= pending[pos++];
+            if (!eof && end + keep > pending.length && pending.length < 16 * chunkBytes) break;
+            o ~= ("[redacted:" ~ declaredPrefix ~ values[which].name ~ "]").representation;
+            ++counts[which];
+            pos = end;
         }
         outF.rawWrite(o.data);
         pending = pending[pos .. $].dup;
     }
     for (;;)
     {
-        auto got = inF.rawRead(chunk[0 .. 64 * 1024]);
+        auto got = inF.rawRead(chunk);
         if (!got.length) break;
         pending ~= got;
         flush(false);
@@ -489,6 +511,8 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resol
     inF.close();
     outF.close();
     rename(tmp, path);
+    foreach (i, n; counts)
+        if (n) rs ~= Redaction("known_value", declaredPrefix ~ values[i].name, n);
     return rs;
 }
 
@@ -792,4 +816,40 @@ unittest
     catch (ToolError e) assert(e.msg.canFind("unknown secret nope"), e.msg);
     assert(("secrets" in definition().parameters["properties"]) is null);
     assert(("secrets" in definition(30, " Declared secrets: gw.").parameters["properties"]) !is null);
+}
+
+unittest // issue #491: maskFile merges overlapping values in either order, across chunks, and counts per secret
+{
+    import std.file : readText, write, remove, tempDir;
+    import std.path : buildPath;
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    auto p = buildPath(tempDir, "nano-maskfile-test.out");
+    scope (exit) if (p.exists) remove(p);
+    string run(string text, const Resolved[] vs, out imported!"nano.secretmask".Redaction[] rs)
+    {
+        write(p, text);
+        rs = maskFile(p, vs);
+        return readText(p);
+    }
+    imported!"nano.secretmask".Redaction[] rs;
+    // A prefix requested first must not leave the longer value's suffix.
+    foreach (vs; [[Resolved("a", "tok-12345678"), Resolved("b", "tok-12345678-SUFFIX")],
+                  [Resolved("b", "tok-12345678-SUFFIX"), Resolved("a", "tok-12345678")]])
+    {
+        auto o = run("x tok-12345678-SUFFIX y", vs, rs);
+        assert(!o.canFind("SUFFIX") && !o.canFind("12345678"), o);
+    }
+    // Overlapping values (suffix of one is prefix of the other), both orders.
+    foreach (vs; [[Resolved("a", "AAAA-BBBB"), Resolved("b", "BBBB-CCCC")],
+                  [Resolved("b", "BBBB-CCCC"), Resolved("a", "AAAA-BBBB")]])
+    {
+        auto o = run("<AAAA-BBBB-CCCC>", vs, rs);
+        assert(o.canFind("<[redacted:") && !o.canFind("BBBB") && !o.canFind("CCCC"), o);
+    }
+    // A copy across the 64 KiB chunk boundary, and many copies give one record.
+    auto pad = "z".replicate(64 * 1024 - 4);
+    auto o = run(pad ~ "secret-value-1" ~ " secret-value-1".replicate(1000), [Resolved("s", "secret-value-1")], rs);
+    assert(!o.canFind("secret-value"), "boundary copy left");
+    assert(rs.length == 1 && rs[0].count == 1001, "aggregated");
 }

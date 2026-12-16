@@ -235,20 +235,38 @@ private Result!(string, string) envSource(string name, string var)
     return R.ok(v);
 }
 
+/// At most `n` bytes from the start of the file at `path`.
+private ubyte[] readAtMost(string path, size_t n)
+{
+    import std.stdio : File;
+    auto f = File(path, "rb");
+    auto buf = new ubyte[n];
+    size_t got;
+    while (got < n)
+    {
+        auto r = f.rawRead(buf[got .. $]);
+        if (!r.length) break;
+        got += r.length;
+    }
+    return buf[0 .. got];
+}
+
 private Result!(string, string) readSource(string name, string path)
 {
     import std.encoding : isValid;
     import std.file : exists, getSize;
     import std.string : assumeUTF;
     import nano.paths : expandTilde;
-    import nano.safeio : readBytes;
     alias R = Result!(string, string);
     auto p = expandTilde(path);
     if (!p.exists) return R.err(format("secret %s: file %s does not exist", name, path));
-    // getSize and readBytes throw a FileException naming the path and the
+    // getSize and File throw a FileException naming the path and the
     // errno only, never the content.
     if (p.getSize > maxSecretBytes) return R.err(format("secret %s: file %s is larger than %s bytes", name, path, maxSecretBytes));
-    auto v = readBytes(p).assumeUTF.idup;
+    // The file can grow between the size check and the read: read at most
+    // one byte past the limit and judge by what was actually read.
+    auto v = readAtMost(p, maxSecretBytes + 1).assumeUTF.idup;
+    if (v.length > maxSecretBytes) return R.err(format("secret %s: file %s is larger than %s bytes", name, path, maxSecretBytes));
     if (!isValid(v)) return R.err(format("secret %s: file %s is not UTF-8 text", name, path));
     return R.ok(v);
 }
@@ -459,4 +477,15 @@ unittest // resolve: each source, and failures that never show the value
     assert(m.canFind("secret m") && m.canFind("not set"), m);
     auto x = resolve(s[4]).unwrapErr("exit 3");
     assert(x.canFind("status 3") && !x.canFind("leaked"), x);
+}
+
+unittest // issue #491: a credential file is read with a bound, judged by the bytes read
+{
+    import std.file : write, remove, tempDir;
+    import std.path : buildPath;
+    import std.array : replicate;
+    auto p = buildPath(tempDir, "nano-readatmost-test");
+    scope (exit) remove(p);
+    write(p, "a".replicate(100));
+    assert(readAtMost(p, 10).length == 10 && readAtMost(p, 1000).length == 100);
 }
