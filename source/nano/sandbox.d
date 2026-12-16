@@ -1527,11 +1527,41 @@ string setuidHint(string path) pure
         ~ "); this isn't a bug in your code — see docs/permissions-sandbox.md#macos-limits";
 }
 
+/// Where the setuid hint the bash tool generated starts in `result`, or -1.
+/// Only a hint that is the last paragraph, right after the tool's own
+/// `Exit code: N` trailer (and optional sandbox `Note:` line), counts, so
+/// command output that merely quotes the hint is never tagged or cut.
+ptrdiff_t generatedSetuidHintAt(string result) pure
+{
+    import std.string : lastIndexOf, indexOf;
+    auto at = result.lastIndexOf("\n\n" ~ setuidHintPrefix);
+    if (at < 0 || result.indexOf('\n', at + 2) >= 0) return -1;
+    auto ec = result[0 .. at].lastIndexOf("\n\nExit code: ");
+    if (ec < 0) return -1;
+    auto trailer = result[ec + 2 .. at];
+    auto nl = trailer.indexOf('\n');
+    if (nl >= 0 && (!trailer[nl + 1 .. $].startsWith("Note: ") || trailer[nl + 1 .. $].indexOf('\n') >= 0))
+        return -1;
+    return at;
+}
+
+unittest // issue #492: only the generated hint is recognised
+{
+    auto h = setuidHint("/bin/ps");
+    assert(generatedSetuidHintAt("x\n\nExit code: 1\n\n" ~ h) == 13);
+    assert(generatedSetuidHintAt("x\n\nExit code: 1\nNote: sandbox.\n\n" ~ h) > 0);
+    // Quoted in output: not last, or not after the trailer.
+    assert(generatedSetuidHintAt("\n\n" ~ h ~ "\nmore\n\nExit code: 1") == -1);
+    assert(generatedSetuidHintAt("cat log\n\n" ~ h) == -1);
+    assert(generatedSetuidHintAt("x\n\nExit code: 1\nstuff\n\n" ~ h) == -1);
+}
+
 /// The path of a program whose exec `output` reports refused, when
 /// `isSetuid` says it is setuid/setgid; null otherwise. Recognises
 /// `execvp() of '<path>' failed: Operation not permitted` (shells, env),
 /// Node's `spawn[Sync] <path> EPERM` and Python's
-/// `[Errno 1] Operation not permitted: '<path>'`. Only the first and last
+/// `[Errno 1] Operation not permitted: '<path>'` and a shell's
+/// `bash: [line N: ]<path>: Operation not permitted`. Only the first and last
 /// `setuidScanBytes` of `output` are read, so the cost is bounded. Why:
 /// macOS refuses setuid exec under any Seatbelt profile, and an agent that
 /// isn't told so debugs its own code instead.
@@ -1547,6 +1577,7 @@ string setuidBlockedPath(string output, scope bool delegate(string) @safe isSetu
         `execvp\(\) of '([^'\n]+)' failed: Operation not permitted`,
         `spawn(?:Sync)? (\S+) EPERM`,
         `\[Errno 1\] Operation not permitted: '([^'\n]+)'`,
+        `(?:^|\n)\S*(?:ba|z|k|da)?sh: (?:line \d+: )?(/[^:\n]+): Operation not permitted`,
     ];
     static foreach (f; forms)
         foreach (m; matchAll(output, ctRegex!f))
@@ -1580,6 +1611,10 @@ unittest // issue #492: the setuid-exec detector
     assert(setuidBlockedPath("bash: line 1: execvp() of '/bin/ps' failed: Operation not permitted\n", &fake) == "/bin/ps");
     assert(setuidBlockedPath("Error: spawnSync ps EPERM\n    at Object.spawnSync", &fake) == "ps");
     assert(setuidBlockedPath("Error: spawn /usr/bin/sudo EPERM", &fake) == "/usr/bin/sudo");
+    assert(setuidBlockedPath("bash: /bin/ps: Operation not permitted\n", &fake) == "/bin/ps");
+    assert(setuidBlockedPath("out\nbash: line 3: /bin/ps: Operation not permitted", &fake) == "/bin/ps");
+    assert(setuidBlockedPath("/bin/sh: /usr/bin/sudo: Operation not permitted", &fake) == "/usr/bin/sudo");
+    assert(setuidBlockedPath("bash: /usr/bin/id: Operation not permitted", &fake) is null);
     assert(setuidBlockedPath("PermissionError: [Errno 1] Operation not permitted: '/bin/ps'", &fake) == "/bin/ps");
     // Unrelated EPERMs, and refused programs that aren't setuid.
     assert(setuidBlockedPath("rm: /etc/x: Operation not permitted", &fake) is null);

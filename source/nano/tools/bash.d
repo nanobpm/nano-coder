@@ -851,7 +851,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         {
             import nano.sandbox : setuidBlockedPath, setuidHint, isSetuidProgram;
             if (auto p = setuidBlockedPath(text, (string q) => isSetuidProgram(q)))
-                text ~= "\n" ~ setuidHint(p);
+                text ~= "\n\n" ~ setuidHint(p);
         }
     }
     if (!text.length) text = "(no output)";
