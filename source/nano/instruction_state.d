@@ -355,13 +355,22 @@ private bool present(const Read r) { return r.text !is null && r.refused is null
 /// graph and the rules, is one entry.
 private string[string] textsByName(const Startup st, string root, string home)
 {
+    import std.algorithm : sort;
+    // A file read under several keys (an unscoped rule's stripped body and
+    // its full source as an import) keeps every read, joined in key order,
+    // so the comparison is deterministic and sees an edit to either.
+    string[] keys = st.graph.keys;
+    keys.sort();
     string[string] out_;
-    foreach (k, ref r; st.graph)
+    foreach (k; keys)
     {
+        const r = st.graph[k];
         if (!present(r)) continue;
         const path = r.path.length ? r.path : k;
         if (path is null) continue;
-        out_[display(path, root, home)] = r.text;
+        const name = display(path, root, home);
+        if (auto t = name in out_) *t ~= "\0" ~ r.text;
+        else out_[name] = r.text;
     }
     foreach (r; st.rules) out_[display(r.path, root, home)] = r.source;
     return out_;
@@ -398,8 +407,10 @@ string describe(const Change[] list, size_t cap = 3)
 {
     import std.array : join;
     string[] parts;
-    foreach (c; list[0 .. list.length < cap ? list.length : cap])
+    foreach (c0; list[0 .. list.length < cap ? list.length : cap])
     {
+        // Names come from the file system: keep the notice one plain line.
+        auto c = Change(c0.kind, singleLine(c0.name));
         final switch (c.kind)
         {
             case ChangeKind.edited: parts ~= c.name ~ " edited"; break;
@@ -411,6 +422,23 @@ string describe(const Change[] list, size_t cap = 3)
     }
     if (list.length > cap) parts ~= format("+%s more", list.length - cap);
     return "[instructions reloaded: " ~ parts.join(", ") ~ "]";
+}
+
+/// `s` without control characters or line/paragraph separators.
+private string singleLine(string s) pure
+{
+    import std.utf : encode;
+    string out_;
+    foreach (dchar c; s)
+        if (!(c < 0x20 || (c >= 0x7f && c < 0xa0) || c == '\u2028' || c == '\u2029')) { char[4] b; out_ ~= b[0 .. encode(b, c)].idup; }
+    return out_;
+}
+
+unittest
+{
+    assert(describe([Change(ChangeKind.edited, "a\nb\x1b[2Jc")]) == "[instructions reloaded: ab[2Jc edited]");
+    assert(describe([Change(ChangeKind.workingDirectory, "~/x\ry")])
+        == "[instructions reloaded: working directory changed to ~/xy]");
 }
 
 private:
@@ -632,6 +660,15 @@ unittest // changes: importer unchanged, one entry per file, graph/rule moves ar
     g2.rules = [RuleRead("/r/rule.md", "/r/rule.md", "---\npaths: x\n---\nbody", "body", false)];
     assert(changes(g1, g2) == [Change(ChangeKind.edited, "rule.md")]);
     assert(changes(g2, g1) == [Change(ChangeKind.edited, "rule.md")]);
+    // An unscoped rule also imported: its stripped body and full source both
+    // count, so a front-matter-only edit is the rule's edit.
+    Startup h1, h2;
+    h1.root = h2.root = "/r";
+    file(h1.graph, "/r/rule.md", "body", null, Kind.rule);
+    h1.graph["/r/rule.md#i"] = Read("/r/rule.md", "/r/rule.md", "---\na: 1\n---\nbody", Kind.project, false, null, null);
+    h2.graph = h1.graph.dup;
+    h2.graph["/r/rule.md#i"] = Read("/r/rule.md", "/r/rule.md", "---\na: 2\n---\nbody", Kind.project, false, null, null);
+    assert(changes(h1, h2) == [Change(ChangeKind.edited, "rule.md")]);
 }
 
 unittest // describe: working directory and the cap
