@@ -1406,6 +1406,19 @@ class Agent
         return Event(ToolsRan(loopStop !is null, hasReported, reported.response, control.isCancelled));
     }
 
+    /// Generated setuid hints split off by `afterTool`, by call id, until
+    /// `finishCall` (or the sub-agent relay) takes them; at most one per
+    /// in-flight call.
+    private string[string] setuidHints;
+
+    /// Takes the setuid hint `afterTool` split off call `id`, if any.
+    private string takeSetuidHint(string id)
+    {
+        string h;
+        if (auto p = id in setuidHints) { h = *p; setuidHints.remove(id); }
+        return h;
+    }
+
     /// Most worker threads one run of read-only calls uses at a time.
     enum maxConcurrentTools = 8;
 
@@ -1631,6 +1644,8 @@ class Agent
     private void finishCall(const ref ToolCall call, ref CallRun c, AgentEvents ev, ref string loopStop)
     {
         string result = c.result;
+        // A call that did not finish normally never reads its hint back.
+        scope (exit) takeSetuidHint(call.id);
         bool isError = c.isError;
         bool dispatched = c.dispatched;
         auto effectiveArgs = c.effectiveArgs;
@@ -1693,6 +1708,15 @@ class Agent
                     secretMask.learn(maskSpillFiles(unmasked, secretMask));
                 }
             }
+            // The bash tool's setuid hint (#492), split off in `afterTool`:
+            // put back after masking and hook context, tagged, or dropped
+            // when off.
+            if (auto hint = takeSetuidHint(call.id))
+                if (call.name == "bash" && dispatched && reminderOn(ReminderKind.setuidBlocked))
+                {
+                    result ~= hint;
+                    tagReminder(tags, ReminderKind.setuidBlocked);
+                }
             {
                 import nano.tools : truncateOutput;
                 // bash, read_file, history_read and the web tools bound their
@@ -1751,17 +1775,6 @@ class Agent
                 historyHintPending = false;
                 result ~= "\n\n" ~ hist.failedToolHint;
                 tagReminder(tags, ReminderKind.historyHint);
-            }
-            // The bash tool's setuid hint (#492): tagged, or dropped when off.
-            if (call.name == "bash" && dispatched)
-            {
-                import nano.sandbox : generatedSetuidHintAt;
-                auto at = generatedSetuidHintAt(result);
-                if (at >= 0)
-                {
-                    if (reminderOn(ReminderKind.setuidBlocked)) tagReminder(tags, ReminderKind.setuidBlocked);
-                    else result = result[0 .. at];
-                }
             }
             if (isError && call.name == outcomeToolName && imported!"std.algorithm".startsWith(result, verifyReminder))
                 tagReminder(tags, ReminderKind.verifyBeforeComplete);
@@ -3550,6 +3563,19 @@ class Agent
     private string afterTool(const ref ToolCall call, JSONValue args, string out_, string[] context,
         bool isError = true, PatchEdit[] patchInputs = null)
     {
+        // The bash tool's generated setuid hint (#492) is split off while it
+        // is still the last paragraph, before hook context and later
+        // annotations bury it; `finishCall` puts it back (or drops it).
+        if (call.name == "bash")
+        {
+            import nano.sandbox : generatedSetuidHintAt;
+            auto at = generatedSetuidHintAt(out_);
+            if (at >= 0)
+            {
+                setuidHints[call.id] = out_[at .. $];
+                out_ = out_[0 .. at];
+            }
+        }
         foreach (h; hooks)
         {
             auto o = h.runPostToolUse(call.name, args, out_, call.id);
@@ -3984,7 +4010,10 @@ class Agent
                         // The child masks the reply with its own mask;
                         // refresh the parent's too, for its log (issue #467).
                         refreshSecretSeeds();
+                        scope (exit) takeSetuidHint(call.id);
                         rep.text = runTool(call, "tool_use", rep.isError, dispatched, effectiveArgs);
+                        // The child annotates and tags the hint itself.
+                        rep.text ~= takeSetuidHint(call.id);
                         // Tell the child which path it actually read (after
                         // any hook rewrite); only a dispatched, successful
                         // read counts as one.

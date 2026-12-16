@@ -1548,7 +1548,7 @@ ptrdiff_t generatedSetuidHintAt(string result) pure
 unittest // issue #492: only the generated hint is recognised
 {
     auto h = setuidHint("/bin/ps");
-    assert(generatedSetuidHintAt("x\n\nExit code: 1\n\n" ~ h) == 13);
+    assert(generatedSetuidHintAt("x\n\nExit code: 1\n\n" ~ h) == 15);
     assert(generatedSetuidHintAt("x\n\nExit code: 1\nNote: sandbox.\n\n" ~ h) > 0);
     // Quoted in output: not last, or not after the trailer.
     assert(generatedSetuidHintAt("\n\n" ~ h ~ "\nmore\n\nExit code: 1") == -1);
@@ -1577,7 +1577,7 @@ string setuidBlockedPath(string output, scope bool delegate(string) @safe isSetu
         `execvp\(\) of '([^'\n]+)' failed: Operation not permitted`,
         `spawn(?:Sync)? (\S+) EPERM`,
         `\[Errno 1\] Operation not permitted: '([^'\n]+)'`,
-        `(?:^|\n)\S*(?:ba|z|k|da)?sh: (?:line \d+: )?(/[^:\n]+): Operation not permitted`,
+        `(?:^|\n)(?:[^\s:]*/)?(?:ba|z|k|da)?sh: (?:line \d+: )?(/[^:\n]+): Operation not permitted`,
     ];
     static foreach (f; forms)
         foreach (m; matchAll(output, ctRegex!f))

@@ -277,3 +277,34 @@ unittest // review round 6 (#494): a known prefix can't hide a longer token from
     assert(found.canFind(tok), imported!"std.conv".to!string(found));
     assert(!maskSecrets("copy " ~ tok, agent.secretMask).text.canFind("EFGH1234"));
 }
+
+// Issue #492: the bash tool's generated setuid hint is recognised before a
+// redaction note (or other annotation) is appended, so it is still tagged
+// when on and dropped when `reminders.setuid_blocked = false`.
+unittest
+{
+    import nano.reminders : ReminderKind;
+    import nano.sandbox : setuidHint;
+    auto hint = setuidHint("/bin/ps");
+    ToolRegistry bashTools()
+    {
+        auto reg = new ToolRegistry;
+        reg.register(ToolDefinition("bash", "bash", parseJSON(`{"type":"object"}`)),
+            (JSONValue a) => "key=Zk3pQ9vLm2Xw\nbash: /bin/ps: Operation not permitted\n\nExit code: 1\n\n" ~ hint);
+        return reg;
+    }
+    foreach (on; [true, false])
+    {
+        auto mock = new MockClient([call("c1", "bash", `{}`), LLMResponse("done")]);
+        auto agent = new Agent(mock, bashTools, Policy.init, "sys");
+        agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+        agent.reminderKinds.set(ReminderKind.setuidBlocked, on);
+        agent.run("go", new NullEvents);
+        auto res = mock.seen[$ - 1].filter!(m => m.toolName == "bash").array;
+        assert(res.length == 1);
+        auto text = res[0].content;
+        assert(text.canFind("value redacted"), text);
+        assert(text.canFind(hint) == on, text);
+        assert(res[0].reminders.canFind("setuid_blocked") == on, imported!"std.conv".to!string(res[0].reminders));
+    }
+}
