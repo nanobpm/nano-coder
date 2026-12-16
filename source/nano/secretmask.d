@@ -398,6 +398,25 @@ unittest
     assert(multilineForms("4829175036\n1234\n9017264583", null) == ["4829175036", "9017264583"]);
 }
 
+/// Offsets where a tool cut a line: just before ` [line truncated]`, and the
+/// end of the text (a byte-capped read). A known value's prefix ending at one
+/// of these was cut there, so it is masked even when short.
+private size_t[] truncationBoundaries(string text) pure nothrow
+{
+    import std.string : indexOf;
+    enum marker = " [line truncated]";
+    size_t[] r;
+    for (size_t from = 0;;)
+    {
+        const at = text[from .. $].indexOf(marker);
+        if (at < 0) break;
+        r ~= from + at;
+        from += at + 1;
+    }
+    r ~= text.length;
+    return r;
+}
+
 private void maskKnown(ref Masked m, const ref MaskOptions o)
 {
     import std.base64 : Base64;
@@ -439,10 +458,24 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
         // only a prefix of a long value or line, which no full form matches.
         // Find a long prefix and extend the hit as far as the text keeps
         // matching, so the whole visible part is masked (issue #491).
+        // Every whole form counts (Base64 grows a value by 4/3, so its form
+        // passes the line cap first); the half-value fragments do not.
         string[] longParts = [k.value];
+        longParts ~= Base64.encode(k.value.representation).idup;
+        if (url != k.value) longParts ~= url;
         longParts ~= multilineForms(k.value, o.allow);
         foreach (f; longParts)
         {
+            // A value that starts late on a long line is cut after only a
+            // few bytes: a prefix of minKnownLength or more that ends right
+            // at a truncation boundary is masked too.
+            foreach (b; truncationBoundaries(m.text))
+                for (size_t n = f.length < b ? f.length - 1 : b; n >= minKnownLength; --n)
+                    if (m.text[b - 1] == f[n - 1] && m.text[b - n .. b] == f[0 .. n])
+                    {
+                        hits ~= Hit(b - n, b, k.name);
+                        break;
+                    }
             if (f.length <= truncatedPrefixLength) continue;
             const head = f[0 .. truncatedPrefixLength];
             for (size_t from = 0;;)
@@ -1877,4 +1910,26 @@ unittest // review round 7 (#491): a long known value truncated by read_file is 
     o.known = [KnownSecret("ML", "short\n" ~ v)];
     m = maskSecrets("     2\t" ~ v[0 .. 2000] ~ " [line truncated]\n", o);
     assert(m.text.indexOf("Zq9Zq9") < 0, m.text);
+}
+
+unittest // review round 7 (#491): truncated Base64 forms and late-starting values are masked
+{
+    import std.array : replicate;
+    import std.base64 : Base64;
+    import std.string : indexOf, representation;
+    MaskOptions o;
+    o.enabled = true;
+    const v = "Kp7w".replicate(400); // 1,600 bytes: Base64 form passes 2,000
+    o.known = [KnownSecret("B64", v)];
+    const enc = Base64.encode(v.representation).idup;
+    auto m = maskSecrets("     1\t" ~ enc[0 .. 2000] ~ " [line truncated]\n", o);
+    assert(m.text.indexOf(enc[0 .. 64]) < 0, m.text);
+    // A value that starts late on the line: only 40 bytes are shown.
+    const pad = "x".replicate(1960);
+    m = maskSecrets("     1\t" ~ pad ~ v[0 .. 40] ~ " [line truncated]\n", o);
+    assert(m.text.indexOf(v[0 .. 40]) < 0, m.text);
+    assert(m.text.indexOf("[line truncated]") >= 0, m.text);
+    // A short ordinary prefix not at a cut is kept.
+    m = maskSecrets("see " ~ v[0 .. 12] ~ " here\n", o);
+    assert(m.text.indexOf(v[0 .. 12]) >= 0, m.text);
 }
