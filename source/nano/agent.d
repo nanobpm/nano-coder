@@ -5364,8 +5364,13 @@ class Agent
         import nano.option : some;
         return some!(string delegate(string) @safe)((string c) {
             import nano.secretmask : maskSecrets;
+            // Fresh seeds first: the table cuts the command after this, so
+            // a rotated credential missed here can't be found afterwards.
+            refreshSecretSeeds();
             auto m = maskSecrets(c, secretMask);
-            secretMask.learn(m.learned);
+            // Keep the redactions and learned values for the result's note
+            // and stats: finishCall sees only markers in the cut text.
+            notePreRedactions(m.redactions, m.learned);
             return m.text;
         });
     }
