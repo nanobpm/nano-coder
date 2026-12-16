@@ -111,7 +111,8 @@ struct BgProcess
     bool adopted;
     /// An adopted entry's session members, by pid and start time, noted while
     /// its leader lives: once the leader is gone its session id may be reused,
-    /// so the survivors are found from these. Not saved.
+    /// so the survivors are found from these. Saved, and rechecked by start
+    /// time on restore.
     Member[] members;
 }
 
@@ -601,7 +602,14 @@ struct ProcessTable
             {
                 if (reapIfExited(p, ProcState.stopped, by)) return killed;
             }
-            else if (!sameProcess(p))
+            else if (sameProcess(p))
+            {
+                // Children its shutdown handler starts join the session after
+                // the first note: note them while the leader still lives.
+                members = noteMembers(members, p.pid);
+                p.members = members;
+            }
+            else
             {
                 killMembers(members);
                 finish(p, ProcState.stopped, unknownExit, by);
@@ -664,6 +672,13 @@ struct ProcessTable
             j["log"] = p.logPath;
             if (p.exitCode != unknownExit) j["exit_code"] = p.exitCode;
             if (p.stoppedBy.length) j["stopped_by"] = p.stoppedBy;
+            if (p.members.length)
+            {
+                JSONValue[] ms;
+                foreach (m; p.members)
+                    ms ~= JSONValue(["pid": JSONValue(m.pid), "start_time": JSONValue(m.startTime)]);
+                j["members"] = JSONValue(ms);
+            }
             arr ~= j;
         }
         JSONValue o = ["last_id": JSONValue(long(lastId))];
@@ -712,9 +727,14 @@ struct ProcessTable
                 // Note its members before `sameProcess` may reap an exited
                 // leader: its server children must not be left behind. Only
                 // for a verified identity, so a reused pid's session is never noted.
+                // Saved members (noted before an earlier resume reaped the
+                // leader) count only while their start time still matches.
                 import nano.safeio : processExists, processStartTime;
+                auto prior = liveMembers(savedMembers(j));
                 if (p.startTime != 0 && processExists(p.pid) && processStartTime(p.pid) == p.startTime)
-                    p.members = noteMembers(null, p.pid);
+                    p.members = noteMembers(prior, p.pid);
+                else
+                    p.members = prior;
                 // A leader that already exited stays running while members
                 // live, so the next refresh or cleanup kills them.
                 if (p.startTime == 0 || (!sameProcess(p) && !p.members.length))
@@ -760,6 +780,31 @@ private Member[] noteMembers(const Member[] old, int sid)
         foreach (x; m) if (x.pid == o.pid) { seen = true; break; }
         if (!seen && processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
     }
+    return m;
+}
+
+/// The `members` saved with a registry entry; malformed ones are skipped.
+private Member[] savedMembers(JSONValue j)
+{
+    Member[] m;
+    auto a = "members" in j;
+    if (a is null || a.type != JSONType.array) return null;
+    foreach (e; a.arrayNoRef)
+    {
+        if (e.type != JSONType.object) continue;
+        auto pid = clampI(intField(e, "pid"));
+        auto t = intField(e, "start_time");
+        if (pid > 1 && t != 0) m ~= Member(pid, t);
+    }
+    return m;
+}
+
+/// The members that are still the same process.
+private Member[] liveMembers(const Member[] old)
+{
+    import nano.safeio : processExists, processStartTime;
+    Member[] m;
+    foreach (o; old) if (processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
     return m;
 }
 
@@ -1212,4 +1257,23 @@ version (linux) unittest // an already-exited adopted leader with a live session
     foreach (m; members) killPid(m.pid, SIGKILL);
     assert(members.length == 1, "the live sleeper must be noted before the leader is reaped");
     assert(t.items[0].state == ProcState.running, "a leader with live members must stay tracked");
+}
+
+unittest // saved members survive a round trip, and only still-live ones are restored
+{
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    ProcessTable t;
+    BgProcess b;
+    b.id = 1;
+    b.pid = 2;
+    b.state = ProcState.exited;
+    immutable self = thisProcessID;
+    b.members = [Member(self, processStartTime(self)), Member(self, 1)];
+    t.items ~= b;
+    auto j = t.toJSON;
+    auto saved = savedMembers(j["items"].arrayNoRef[0]);
+    assert(saved.length == 2, "members must be saved");
+    auto live = liveMembers(saved);
+    assert(live.length == 1 && live[0].startTime == processStartTime(self), "a stale start time must be dropped");
 }

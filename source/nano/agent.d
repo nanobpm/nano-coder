@@ -5320,7 +5320,7 @@ class Agent
 
     private void processesChanged()
     {
-        auto j = processes.toJSON;
+        auto j = processRegistryJSON();
         log.ifSome((SessionLog l) {
             // Best effort: the registry still stops its processes at the
             // session's end if this record is lost.
@@ -5340,7 +5340,7 @@ class Agent
             // The processes are stopped either way; only the record is lost.
             import std.exception : collectException;
             if (collectException(l.processCleanup(done.stopped, done.kept)) is null)
-                collectException(l.processes(processes.toJSON));
+                collectException(l.processes(processRegistryJSON()));
         });
         if (done.kept > 0)
         {
@@ -5355,6 +5355,17 @@ class Agent
         processes.allowKeep = keepCfg.allowKeep;
         processes.grace = keepCfg.grace;
         processes.maskCommand = keepCfg.maskCommand;
+    }
+
+    /// The registry for the session log: masked and learned, but its
+    /// redactions are not attributed to the running call, whose result
+    /// holds none of the stored commands it masks.
+    private JSONValue processRegistryJSON()
+    {
+        const outer = preRedactCall;
+        preRedactCall = null;
+        scope (exit) preRedactCall = outer;
+        return processes.toJSON;
     }
 
     /// Masks a whole process command with the session's secret mask, so
