@@ -6210,7 +6210,7 @@ int runMain(string[] args)
                     // previous log stays on disk and is still resumable.
                     import nano.session : newSessionId;
                     try agent.restartWith(() => o.noSession ? Option!SessionLog(none)
-                            : some(new SessionLog(sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd)),
+                            : some(new SessionLog(sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd, null, "interactive")),
                         () => systemFor(cwd, false));
                     catch (Exception e) { writeln(console.red("error: " ~ e.msg)); continue; }
                     auto log = agent.log;

@@ -155,13 +155,29 @@ struct Group
 }
 
 /// What the agent did in the step after a refusal.
-private string nextAction(const ToolCall[] calls, string refusedTool) pure nothrow
+private string nextAction(const ToolCall[] calls, string refusedTool) pure
 {
     if (!calls.length) return "stopped"; // ended its turn: asked the user in text, or gave up
     foreach (ref c; calls)
         if (c.name == "question") return "asked";
     foreach (ref c; calls)
-        if (c.name == "report_outcome") return "gave_up";
+        if (c.name == "report_outcome")
+        {
+            import nano.goal : parseStatus, OutcomeStatus;
+            import nano.option : unwrap;
+            string st;
+            if (c.arguments.type == JSONType.object)
+                if (auto v = "status" in c.arguments.objectNoRef)
+                    if (v.type == JSONType.string) st = v.str;
+            auto s = parseStatus(st);
+            if (s.isNone) return "gave_up";
+            final switch (s.unwrap("isSome"))
+            {
+                case OutcomeStatus.needsInput: return "asked";
+                case OutcomeStatus.blocked: return "gave_up";
+                case OutcomeStatus.completed: return "stopped";
+            }
+        }
     foreach (ref c; calls)
         if (c.name == refusedTool) return "retried";
     return "other_tool";
@@ -378,7 +394,7 @@ struct SessionTally
         Kind kind;
         string tool; /// refusal: the refused tool
         string reason; /// refusal: its reason
-        string[] ids; /// recall: the memory ids recalled
+        string id; /// recall: the memory id recalled
         size_t left; /// steps left in the window
     }
     private Await[] awaits;
@@ -391,11 +407,17 @@ struct SessionTally
         bool background; /// bash: starts a process it leaves behind
         size_t done, dropped; /// plan_update: items it marks done / dropped
         long timerId = -1; /// timer_cancel / timer_done: the timer
+        bool outcome; /// report_outcome: the harness echoes its answer as an assistant message
     }
     private Pending[string] pending; // call id -> call, for the latest step only
     private bool compacted, planMade, planUpdated, usedProcess;
     private size_t backgrounded;
-    private bool[long] timersSet, timersFired, timersHandled;
+    // Timers set and not yet fired, done or cancelled; settled ones are
+    // only counted, so the map stays as small as the live timer list.
+    private bool[long] timersLive;
+    private size_t timersFired;
+    private bool timersEverSet;
+    private bool synthetic; // the next text-only assistant message is the outcome echo
 
     private void bump(string section, string key, size_t n = 1) pure
     {
@@ -461,7 +483,8 @@ struct SessionTally
                 if (m.timer && !m.continuation)
                 {
                     // Fired timers, not nudges about pending ones; a firing can carry several.
-                    foreach (id; timerIds(m.content, ", set at")) timersFired[id] = true;
+                    foreach (id; timerIds(m.content, ", set at"))
+                        if (id in timersLive) { timersLive.remove(id); ++timersFired; }
                     // A background sub-agent's report.
                     subagentReport(m.content);
                 }
@@ -473,6 +496,10 @@ struct SessionTally
 
     private void step(const ref Message m) pure
     {
+        // The answer `Agent` appends after a report_outcome is not a model reply.
+        immutable echo = synthetic && !m.toolCalls.length;
+        synthetic = false;
+        if (echo) return;
         ++turns;
         ++modelTurns.require(modelName(model), 0);
         flushPending();
@@ -486,12 +513,8 @@ struct SessionTally
                     ++refusals.require(a.reason, null).require(nextAction(m.toolCalls, a.tool), 0);
                     continue;
                 case Await.Kind.recall:
-                    bool acted;
-                    foreach (id; a.ids)
-                    {
-                        if (m.content.canFind(id)) acted = true;
-                        foreach (ref c; m.toolCalls) if (c.encodedArguments.canFind(id)) acted = true;
-                    }
+                    bool acted = m.content.canFind(a.id);
+                    foreach (ref c; m.toolCalls) if (c.encodedArguments.canFind(a.id)) acted = true;
                     if (acted) { bump("memory", "recalls_acted_on"); continue; }
                     break;
                 case Await.Kind.historyRead:
@@ -526,6 +549,7 @@ struct SessionTally
                 if (d >= 0) hist("timer_set.delay_s", d);
                 break;
             case "timer_cancel", "timer_done": p.timerId = intArg(c, "id"); break;
+            case "report_outcome": p.outcome = true; break;
             case "process":
                 usedProcess = true;
                 auto act = strArg(c, "action");
@@ -541,15 +565,10 @@ struct SessionTally
                 bump("agent", boolArg(c, "background") ? "background" : "foreground");
                 break;
             case "plan_update":
-                void mark(string st) { if (st == "done") ++p.done; else if (st == "dropped") ++p.dropped; }
-                mark(strArg(c, "status"));
-                if (c.arguments.type == JSONType.object)
-                    if (auto u = "updates" in c.arguments.objectNoRef)
-                        if (u.type == JSONType.array)
-                            foreach (e; u.arrayNoRef)
-                                if (e.type == JSONType.object)
-                                    if (auto s = "status" in e.objectNoRef)
-                                        if (s.type == JSONType.string) mark(s.str);
+                import nano.plan : countUpdateStatuses;
+                auto n = countUpdateStatuses(c.arguments);
+                p.done = n.done;
+                p.dropped = n.dropped;
                 break;
             default: break;
         }
@@ -564,7 +583,10 @@ struct SessionTally
     // its run ended at the time limit.
     private void subagentReport(string content) pure
     {
-        if (content.canFind("[truncated: time limit")) bump("agent", "timeouts");
+        // Batched deliveries carry several reports: count each timeout.
+        import std.algorithm : count;
+        auto n = content.count("[truncated: time limit");
+        if (n) bump("agent", "timeouts", n);
     }
 
     /// A `subagent_usage` record: the tokens one finished child used.
@@ -610,9 +632,12 @@ struct SessionTally
         if (m.reminders.canFind("memory_recall") || (!m.remindersTagged && !m.reminders.length
                 && m.content.canFind("note from an earlier session")))
         {
-            bump("memory", "recalls");
+            // One tag per recalled note; each is followed through on its own.
+            import std.algorithm : count;
+            auto tags = m.reminders.count("memory_recall");
             auto ids = memoryIds(m.content);
-            if (ids.length) awaits ~= Await(Await.Kind.recall, null, null, ids, followUpWindow);
+            bump("memory", "recalls", tags ? tags : ids.length ? ids.length : 1);
+            foreach (id; ids) awaits ~= Await(Await.Kind.recall, null, null, id, followUpWindow);
         }
         switch (name)
         {
@@ -646,18 +671,19 @@ struct SessionTally
         switch (call.name)
         {
             case "bash": if (call.background) ++backgrounded; break;
-            case "timer_set": foreach (id; timerIds(content, " set for")) timersSet[id] = true; break;
+            case "timer_set": foreach (id; timerIds(content, " set for")) { timersLive[id] = true; timersEverSet = true; } break;
             case "timer_cancel":
                 bump("timer_set", "cancelled");
-                if (call.timerId >= 0) timersHandled[call.timerId] = true;
+                if (call.timerId >= 0) { long id = call.timerId; timersLive.remove(id); }
                 break;
             case "timer_done":
                 bump("timer_set", "done");
-                if (call.timerId >= 0) timersHandled[call.timerId] = true;
+                if (call.timerId >= 0) { long id = call.timerId; timersLive.remove(id); }
                 break;
+            case "report_outcome": synthetic = true; break;
             case "plan_add":
                 // The first plan, or a fresh one after a finished plan (not a goal edit).
-                if (!planMade || content.canFind("started a new plan")) bump("plan", "plans_created");
+                if (!planMade || (content.canFind("started a new plan") || content.canFind("Started a new plan"))) bump("plan", "plans_created");
                 planMade = true;
                 break;
             case "plan_update":
@@ -678,11 +704,10 @@ struct SessionTally
             if (a.kind == Await.Kind.refusal) ++refusals.require(a.reason, null).require("session_ended", 0);
         awaits = null;
         // Each timer once: fired, marked done or cancelled; the rest were never handled.
-        if (timersFired.length) bump("timer_set", "fired", timersFired.length);
-        size_t never;
-        foreach (id, _; timersSet)
-            if (id !in timersFired && id !in timersHandled) ++never;
-        if (timersSet.length) bump("timer_set", "never_handled", never);
+        if (timersFired) bump("timer_set", "fired", timersFired);
+        if (timersEverSet)
+            bump("timer_set", "never_handled", timersLive.length);
+        timersLive = null;
         if (planMade && !planUpdated) bump("plan", "sessions_never_updated");
         if (backgrounded)
         {
@@ -875,7 +900,11 @@ SessionTally logTally(string path, string origin = null)
     import nano.session : streamLogLinesUntil, messageFromRecord, recordType;
     SessionTally t;
     t.origin = origin;
+    // A fork's first `inherited` lines copy its source (forked_from.at):
+    // they are the source's activity, counted there, not the fork's.
+    ulong index, inherited;
     streamLogLinesUntil(path, (const(char)[] line) {
+        immutable copied = index++ < inherited;
         auto type = recordType(line);
         // A replace record can be megabytes: its type is all we need.
         if (type == "replace") { t.compaction(); return true; }
@@ -883,8 +912,20 @@ SessionTally logTally(string path, string origin = null)
         auto j = parseJSON(line);
         auto d = "data" in j;
         if (d is null) return true;
-        if (type == "session") t.header(*d);
+        if (type == "session")
+        {
+            t.header(*d);
+            if (d.type == JSONType.object)
+                if (auto ff = "forked_from" in d.objectNoRef)
+                    if (ff.type == JSONType.object)
+                        if (auto at = "at" in ff.objectNoRef)
+                        {
+                            if (at.type == JSONType.integer && at.integer > 0) inherited = at.integer;
+                            else if (at.type == JSONType.uinteger) inherited = at.uinteger;
+                        }
+        }
         else if (type == "settings") t.settings(*d);
+        else if (copied) return true; // inherited usage; the model switch above still applies
         else if (type == "subagent_usage") t.subagentUsage(*d);
         else
         {
@@ -1088,6 +1129,66 @@ unittest // collect streams logs from several dirs, honours --since, reads origi
     assert(since.all.sessions == 2 && since.filtered == 1);
 }
 
+unittest // review round 3: outcome status, the outcome echo, batched reports, several recalls
+{
+    enum blocked = "Blocked by nano-coder permissions: a here-doc. Ask…";
+    ToolStats st;
+    st.addSession([calls(tc("1", "bash")), res("1", "bash", blocked),
+        calls(tc("2", "report_outcome", `{"status":"needs_input","summary":"which?"}`)), res("2", "report_outcome", "ok"),
+        Message.assistant("which?", null)]);
+    st.addSession([calls(tc("1", "bash")), res("1", "bash", blocked),
+        calls(tc("2", "report_outcome", `{"status":"completed","summary":"done"}`)), res("2", "report_outcome", "ok"),
+        Message.assistant("done", null)]);
+    st.addSession([calls(tc("1", "bash")), res("1", "bash", blocked),
+        calls(tc("2", "report_outcome", `{"status":"blocked","summary":"no"}`)), res("2", "report_outcome", "ok")]);
+    auto r = st.refusals["a here-doc"];
+    assert(r["asked"] == 1 && r["stopped"] == 1 && r["gave_up"] == 1);
+    assert(st.all.turns == 6); // the echoed answers are not model replies
+    ToolStats b;
+    auto rec = res("1", "agent_wait", "sub-1: [truncated: time limit 10s]\n\nsub-2: [truncated: time limit 10s]"
+        ~ "\n\nnote [mem-0123456789abcdef] and [mem-fedcba9876543210]");
+    rec.reminders = ["memory_recall", "memory_recall"];
+    b.addSession([calls(tc("1", "agent_wait")), rec, Message.assistant("per mem-fedcba9876543210", null)]);
+    assert(b.outcomes["agent"]["timeouts"] == 2 && b.outcomes["memory"]["recalls"] == 2);
+    assert(b.outcomes["memory"]["recalls_acted_on"] == 1);
+}
+
+unittest // settled timers leave the live map: many set/fire cycles keep it small
+{
+    SessionTally t;
+    foreach (i; 1 .. 200)
+    {
+        import std.conv : to;
+        auto id = i.to!string;
+        auto c = calls(tc(id, "timer_set", `{"after":"1m"}`));
+        t.add(c);
+        auto r = res(id, "timer_set", "Timer " ~ id ~ " set for 9:01 (in 1m).");
+        t.add(r);
+        auto f = Message.user("Timer " ~ id ~ ", set at 9:00, fired: x");
+        f.timer = true;
+        t.add(f);
+        assert(t.timersLive.length == 0);
+    }
+    t.end();
+    assert(t.outcomes["timer_set"]["fired"] == 199 && t.outcomes["timer_set"]["never_handled"] == 0);
+}
+
+unittest // a fork's inherited records are not counted again
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    auto dir = buildPath(tempDir, "nano-d-tool-stats-fork");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    enum call = `{"type":"message","data":{"role":"assistant","content":"","tool_calls":[{"id":"1","name":"read_file","arguments":{}}]}}` ~ "\n";
+    enum result = `{"type":"message","data":{"role":"tool","tool_call_id":"1","name":"read_file","content":"x"}}` ~ "\n";
+    write(buildPath(dir, "f.jsonl"), `{"type":"session","data":{"id":"f","model":"p/m","forked_from":{"id":"s","at":3}}}` ~ "\n"
+        ~ call ~ result ~ call ~ result);
+    auto t = logTally(buildPath(dir, "f.jsonl"));
+    assert(t.turns == 1 && t.tools["read_file"].calls == 1);
+}
+
 unittest // a large log streams: many records, a bounded tally
 {
     import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists;
@@ -1145,7 +1246,7 @@ unittest // outcomes count only calls that ran: refused launches, failed plan up
         calls(tc("2", "plan_add", `{"goal":"g","items":["a"]}`)), res("2", "plan_add", "ok"),
         calls(tc("3", "plan_add", `{"goal":"g2"}`)), res("3", "plan_add", "set the goal"),
         calls(tc("4", "plan_update", `{"id":9,"status":"done"}`)), res("4", "plan_update", "no item 9", true),
-        calls(tc("5", "plan_add", `{"items":["b"]}`)), res("5", "plan_add", "started a new plan (the previous one, 1 items, is finished)"),
+        calls(tc("5", "plan_add", `{"items":["b"]}`)), res("5", "plan_add", "Started a new plan (the previous one, 1 items, is finished).\n- [ ] 1 b"),
     ]);
     assert("process" !in st.outcomes);
     auto p = st.outcomes["plan"];
