@@ -28,6 +28,7 @@ import std.ascii : isAlpha, isAlphaNum, isDigit, isLower, isUpper;
 import std.json : JSONValue, JSONType;
 import std.regex : Captures, matchAll, matchFirst, Regex;
 import std.string : strip, toLower;
+import nano.arith : saturatingSub;
 import nano.memsecret : re, secretShapes, isPlaceholder;
 
 /// One masked value: the detector that found it and the kind of secret
@@ -36,6 +37,9 @@ struct Redaction
 {
     string detector; /// `known_value`, `token_shape` or `key_name`
     string kind; /// what was masked, e.g. `github_token` or the key's name
+    /// How many copies this record stands for: a tool that masks a noisy
+    /// output itself aggregates per secret so the records stay bounded.
+    size_t count = 1;
 
     /// `detector/kind`, the form logged in a session record.
     string tag() const pure nothrow { return detector ~ "/" ~ kind; }
@@ -70,6 +74,17 @@ struct MaskOptions
     void addKnown(string name, string value) pure
     {
         if (value.length < minKnownLength || known.canFind!(k => k.value == value)) return;
+        known ~= KnownSecret(name, value);
+    }
+
+    /// Register `value` under `name` like `addKnown`, but relabel a copy
+    /// already known (from the environment or a provider key) as `name`, so
+    /// a declared secret's hits are attributed to it (issue #491).
+    void addOrRelabel(string name, string value) pure
+    {
+        if (value.length < minKnownLength) return;
+        foreach (ref k; known)
+            if (k.value == value) { k.name = name; return; }
         known ~= KnownSecret(name, value);
     }
 
@@ -138,6 +153,11 @@ enum size_t maxLearnedBytes = 64 * 1024;
 
 /// The name prefix of a value remembered from an earlier redaction.
 enum string learnedPrefix = "seen:";
+
+/// How long a prefix of a known value (or of one of its lines) must be
+/// to be masked as a truncated copy of it: long enough never to match by
+/// chance, shorter than read_file's 2,000-byte line cap.
+enum size_t truncatedPrefixLength = 256;
 
 /// The shortest known value whose halves `[secrets] fragments` masks.
 enum size_t minFragmentSource = 24;
@@ -238,15 +258,24 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     // A known value inside a longer secret was already replaced, so what
     // the detectors captured holds a marker, not the credential. Learn
     // from the original text instead (issue #467); the masking stays.
-    if (knownHit && m.learned.length)
-    {
-        Masked raw;
-        raw.text = text;
-        maskShapes(raw, o);
-        maskKeyNames(raw, o);
-        m.learned = raw.learned;
-    }
+    // Even when the detectors found nothing: a known prefix replaced first
+    // can hide the shape of the longer credential it sits in.
+    if (knownHit) m.learned = detectSecrets(text, o);
     return m;
+}
+
+/// The credentials the shape and key detectors find in `text`, run on the
+/// text as given, with no known-value substitution first: a known value
+/// that prefixes a longer credential would otherwise hide that credential
+/// from detection (issue #491). For learning only; it masks nothing.
+string[] detectSecrets(string text, const ref MaskOptions o)
+{
+    Masked raw;
+    raw.text = text;
+    if (!o.enabled || !text.length) return null;
+    maskShapes(raw, o);
+    maskKeyNames(raw, o);
+    return raw.learned;
 }
 
 /// The note appended to a tool result in which `rs` were masked, telling
@@ -256,12 +285,13 @@ string redactionNote(const Redaction[] rs) pure
     import std.format : format;
     if (!rs.length) return null;
     string[] kinds;
-    foreach (r; rs) kinds ~= r.kind;
+    size_t n;
+    foreach (r; rs) { kinds ~= r.kind; n += r.count; }
     kinds = kinds.sort.uniq.array;
     import std.array : join;
     return format("\n\n[nano-coder: %s value%s redacted from this output as likely secrets (%s). "
         ~ "This is deliberate: don't try to read them another way. If one is not a secret, "
-        ~ "the user can list it in [secrets] allow.]", rs.length, rs.length == 1 ? "" : "s", kinds.join(", "));
+        ~ "the user can list it in [secrets] allow.]", n, n == 1 ? "" : "s", kinds.join(", "));
 }
 
 /// The secrets nano-coder can see in `env`: variables whose name names a
@@ -333,9 +363,128 @@ private string substitute(string text, Regex!char r, scope string delegate(Captu
     return o.data;
 }
 
+/// The lines of a multiline known value that are masked on their own, so
+/// output that prefixes each line (read_file's numbers, grep's
+/// `path:line:`) can't show them (issue #491). Public lines (blank,
+/// indentation, PEM armor, ordinary words, allow-listed text) are skipped:
+/// they would mask unrelated text everywhere. Shared by the session masker
+/// and bash's streaming pass so both see the same forms.
+string[] multilineForms(string value, const(string)[] allow) pure
+{
+    import std.algorithm : splitter;
+    import std.string : indexOf;
+    string[] forms;
+    if (value.indexOf('\n') < 0) return forms;
+    foreach (line; value.splitter('\n'))
+    {
+        import std.ascii : isDigit;
+        line = line.strip;
+        // A digit-only line of a declared secret (a recovery code) is
+        // secret material, though ordinaryValue calls numbers public.
+        immutable numeric = line.all!isDigit;
+        if (line.length < minKnownLength || line.startsWith("-----")
+            || (!numeric && ordinaryValue(line, true)) || allow.canFind(line)) continue;
+        forms ~= line;
+    }
+    return forms;
+}
+
+unittest
+{
+    auto f = multilineForms("-----BEGIN X-----\nQz7vLm2pXw9tR4abc\n\n  \n-----END X-----", null);
+    assert(f == ["Qz7vLm2pXw9tR4abc"]);
+    assert(multilineForms("Qz7vLm2pXw9tR4abc", null).length == 0);
+    assert(multilineForms("a\nQz7vLm2pXw9tR4abc", ["Qz7vLm2pXw9tR4abc"]).length == 0);
+    // Recovery codes: digit-only lines are kept (issue #491).
+    assert(multilineForms("4829175036\n1234\n9017264583", null) == ["4829175036", "9017264583"]);
+}
+
+/// Offsets where a tool cut a line: just before ` [line truncated]`, and the
+/// end of the text (a byte-capped read). A known value's prefix ending at one
+/// of these was cut there, so it is masked even when short.
+private size_t[] truncationBoundaries(string text) pure nothrow
+{
+    import std.string : indexOf;
+    enum marker = " [line truncated]";
+    size_t[] r;
+    for (size_t from = 0;;)
+    {
+        const at = text[from .. $].indexOf(marker);
+        if (at < 0) break;
+        r ~= from + at;
+        from += at + 1;
+    }
+    r ~= text.length;
+    return r;
+}
+
+/// The KMP failure table of `f`, built once per form so every truncation
+/// boundary reuses it instead of allocating its own.
+size_t[] failureTable(const(char)[] f) pure nothrow
+{
+    auto fail = new size_t[f.length];
+    for (size_t i = 1, k = 0; i < f.length; ++i)
+    {
+        while (k && f[i] != f[k]) k = fail[k - 1];
+        if (f[i] == f[k]) ++k;
+        fail[i] = k;
+    }
+    return fail;
+}
+
+/// The length of the longest prefix of `f` that `window` ends with, found
+/// in one linear KMP pass rather than by trying every length.
+size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f) pure nothrow
+{
+    return longestPrefixEndingAt(window, f, failureTable(f));
+}
+
+/// Same, with `fail` = `failureTable(f)` precomputed by the caller.
+size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f, const(size_t)[] fail) pure nothrow
+in (fail.length == f.length)
+{
+    if (!f.length) return 0;
+    size_t k;
+    foreach (c; window)
+    {
+        while (k && (k == f.length || c != f[k])) k = fail[k - 1];
+        if (c == f[k]) ++k;
+    }
+    return k;
+}
+
+/// How far `text` keeps matching `f` from its start, rounded back to a
+/// UTF-8 character boundary so replacing that range never leaves an
+/// orphan continuation byte (a full match is kept whole).
+size_t extendedPrefix(T)(const(T)[] text, const(T)[] f) pure nothrow
+{
+    size_t n;
+    while (n < text.length && n < f.length && text[n] == f[n]) ++n;
+    if (n < f.length)
+        while (n && n < text.length && (text[n] & 0xC0) == 0x80) --n;
+    return n;
+}
+
+unittest
+{
+    assert(longestPrefixEndingAt("xxabcab", "abcabd") == 5);
+    assert(longestPrefixEndingAt("zzz", "abc") == 0);
+    assert(longestPrefixEndingAt("aaaa", "aaab") == 3);
+    // A precomputed table gives the same answer across many windows.
+    const t = failureTable("abcabd");
+    assert(longestPrefixEndingAt("xxabcab", "abcabd", t) == 5);
+    assert(longestPrefixEndingAt("abca", "abcabd", t) == 4);
+    assert(longestPrefixEndingAt("zz", "abcabd", t) == 0);
+    // A shared lead byte of differing multibyte characters is not kept.
+    assert(extendedPrefix("ab\u00EAz", "ab\u00E9") == 2);
+    assert(extendedPrefix("ab\u00E9z", "ab\u00E9") == 4);
+    assert(extendedPrefix("abq", "abc") == 2);
+}
+
 private void maskKnown(ref Masked m, const ref MaskOptions o)
 {
     import std.base64 : Base64;
+    import std.algorithm : splitter;
     import std.string : indexOf, representation;
     import std.uri : encodeComponent;
     // Every occurrence of every form is found in the original text and
@@ -344,6 +493,7 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
     // leaving the rest of it exposed.
     static struct Hit { size_t start, end; string name; }
     Hit[] hits;
+    const boundaries = truncationBoundaries(m.text);
     foreach (ref k; o.known)
     {
         if (k.value.length < minKnownLength || o.allow.canFind(k.value)) continue;
@@ -356,6 +506,11 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
             const half = k.value.length / 2;
             forms ~= [k.value[0 .. half], k.value[half .. $]];
         }
+        // A multiline value is also masked line by line: a tool that
+        // prefixes each line (read_file's numbers, grep's `path:line:`)
+        // breaks the whole value apart, which would leave every line
+        // shown (issue #491).
+        forms ~= multilineForms(k.value, o.allow);
         foreach (f; forms)
             for (size_t from = 0;;)
             {
@@ -364,6 +519,39 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
                 hits ~= Hit(from + at, from + at + f.length, k.name);
                 from += at + 1;
             }
+        // A tool that truncates long lines (read_file at 2,000 bytes) shows
+        // only a prefix of a long value or line, which no full form matches.
+        // Find a long prefix and extend the hit as far as the text keeps
+        // matching, so the whole visible part is masked (issue #491).
+        // Every whole form counts (Base64 grows a value by 4/3, so its form
+        // passes the line cap first); the half-value fragments do not.
+        string[] longParts = [k.value];
+        longParts ~= Base64.encode(k.value.representation).idup;
+        if (url != k.value) longParts ~= url;
+        longParts ~= multilineForms(k.value, o.allow);
+        foreach (f; longParts)
+        {
+            // A value that starts late on a long line is cut after only a
+            // few bytes: a prefix of minKnownLength or more that ends right
+            // at a truncation boundary is masked too.
+            // One failure table per form, shared by every boundary.
+            const fail = boundaries.length ? failureTable(f) : null;
+            foreach (b; boundaries)
+            {
+                const n = longestPrefixEndingAt(m.text[saturatingSub(b, f.length - 1) .. b], f, fail);
+                if (n >= minKnownLength) hits ~= Hit(b - n, b, k.name);
+            }
+            if (f.length <= truncatedPrefixLength) continue;
+            const head = f[0 .. truncatedPrefixLength];
+            for (size_t from = 0;;)
+            {
+                auto at = m.text[from .. $].indexOf(head);
+                if (at < 0) break;
+                const start = from + at;
+                hits ~= Hit(start, start + extendedPrefix(m.text[start .. $], f), k.name);
+                from = start + 1;
+            }
+        }
     }
     if (!hits.length) return;
     hits.sort!((a, b) => a.start < b.start || (a.start == b.start && a.end > b.end));
@@ -1731,4 +1919,80 @@ unittest // review round 3 (#467): learning reads the original text; forgetLearn
     assert(o.learnedBytes > 0 && o.known.length == 2);
     o.forgetLearned();
     assert(o.learnedBytes == 0 && o.known == [KnownSecret("ENV_TOKEN", "Qz7vLm2p")]);
+}
+
+unittest // a declared value already known keeps one entry, relabelled
+{
+    MaskOptions o;
+    o.addKnown("env:API_TOKEN", "tok-0123456789abcdef");
+    o.addOrRelabel("declared:gw", "tok-0123456789abcdef");
+    assert(o.known.length == 1 && o.known[0].name == "declared:gw");
+}
+
+unittest // issue #491: a multiline known value is masked line by line, so a numbered read can't show it
+{
+    import std.string : indexOf;
+    MaskOptions o;
+    o.enabled = true;
+    o.known = [KnownSecret("declared:key", "Line1-q8Zr2LmNpXwV7tY1\r\nLine2-Hk3Jd9Wm4Pz6Rx0B\nok")];
+    auto t = maskSecrets("     1\tLine1-q8Zr2LmNpXwV7tY1\n     2\tLine2-Hk3Jd9Wm4Pz6Rx0B\n     3\tok\n", o).text;
+    assert(t.indexOf("q8Zr2LmNpXwV7tY1") < 0 && t.indexOf("Hk3Jd9Wm4Pz6Rx0B") < 0, t);
+    assert(t.indexOf("3\tok") >= 0, t); // a short line is not masked everywhere
+    // grep-style prefixes too.
+    auto g = maskSecrets("a.pem:2:Line2-Hk3Jd9Wm4Pz6Rx0B\n", o).text;
+    assert(g.indexOf("Hk3Jd9Wm4Pz6Rx0B") < 0, g);
+}
+
+unittest // issue #491: public lines of a multiline known value are not masked everywhere
+{
+    import std.string : indexOf;
+    MaskOptions o;
+    o.enabled = true;
+    o.known = [KnownSecret("declared:key", "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+        ~ "        \nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA\n-----END OPENSSH PRIVATE KEY-----")];
+    const other = "footer: -----END OPENSSH PRIVATE KEY-----\n        indented code\n";
+    auto t = maskSecrets(other, o).text;
+    assert(t == other, "[" ~ t ~ "]");
+    auto b = maskSecrets("  1\tb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA\n", o).text;
+    assert(b.indexOf("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAA") < 0, b);
+}
+
+unittest // review round 7 (#491): a long known value truncated by read_file is masked
+{
+    import std.array : replicate;
+    import std.string : indexOf;
+    MaskOptions o;
+    o.enabled = true;
+    const v = "Zq9".replicate(1000); // 3,000 bytes, one line
+    o.known = [KnownSecret("BIG", v)];
+    const shown = "     1\t" ~ v[0 .. 2000] ~ " [line truncated]\n";
+    auto m = maskSecrets(shown, o);
+    assert(m.text.indexOf("Zq9Zq9") < 0, m.text);
+    assert(m.text.indexOf("[redacted:BIG] [line truncated]") >= 0, m.text);
+    // A long line of a multiline value, truncated the same way.
+    o.known = [KnownSecret("ML", "short\n" ~ v)];
+    m = maskSecrets("     2\t" ~ v[0 .. 2000] ~ " [line truncated]\n", o);
+    assert(m.text.indexOf("Zq9Zq9") < 0, m.text);
+}
+
+unittest // review round 7 (#491): truncated Base64 forms and late-starting values are masked
+{
+    import std.array : replicate;
+    import std.base64 : Base64;
+    import std.string : indexOf, representation;
+    MaskOptions o;
+    o.enabled = true;
+    const v = "Kp7w".replicate(400); // 1,600 bytes: Base64 form passes 2,000
+    o.known = [KnownSecret("B64", v)];
+    const enc = Base64.encode(v.representation).idup;
+    auto m = maskSecrets("     1\t" ~ enc[0 .. 2000] ~ " [line truncated]\n", o);
+    assert(m.text.indexOf(enc[0 .. 64]) < 0, m.text);
+    // A value that starts late on the line: only 40 bytes are shown.
+    const pad = "x".replicate(1960);
+    m = maskSecrets("     1\t" ~ pad ~ v[0 .. 40] ~ " [line truncated]\n", o);
+    assert(m.text.indexOf(v[0 .. 40]) < 0, m.text);
+    assert(m.text.indexOf("[line truncated]") >= 0, m.text);
+    // A short ordinary prefix not at a cut is kept.
+    m = maskSecrets("see " ~ v[0 .. 12] ~ " here\n", o);
+    assert(m.text.indexOf(v[0 .. 12]) >= 0, m.text);
 }

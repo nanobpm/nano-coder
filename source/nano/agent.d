@@ -1637,6 +1637,13 @@ class Agent
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
+        size_t declaredHits; // copies of declared secret values masked (issue #491)
+        void noteRedaction(const imported!"nano.secretmask".Redaction r)
+        {
+            redactions ~= r.tag;
+            if (r.detector == "known_value" && imported!"std.algorithm".startsWith(r.kind, declaredSecretPrefix))
+                declaredHits += r.count;
+        }
         // Secrets the tool masked itself before cutting its output.
         imported!"nano.secretmask".Redaction[] pre;
         if (auto p = call.id in preRedactions)
@@ -1652,7 +1659,7 @@ class Agent
             import nano.secretmask : maskSecrets;
             auto m = maskSecrets(extra, secretMask);
             secretMask.learn(m.learned);
-            foreach (r; m.redactions) redactions ~= r.tag;
+            foreach (r; m.redactions) noteRedaction(r);
             return m.text;
         }
         if (c.ran)
@@ -1675,7 +1682,7 @@ class Agent
                 if (masked.redactions.length)
                 {
                     result = masked.text ~ redactionNote(masked.redactions);
-                    foreach (r; masked.redactions) redactions ~= r.tag;
+                    foreach (r; masked.redactions) noteRedaction(r);
                 }
                 // A tool that spilled its full output (bash) wrote it before
                 // this mask ran: mask the spill file too, so the secret is
@@ -1754,6 +1761,14 @@ class Agent
         msg.reminders = tags;
         msg.remindersTagged = true;
         msg.redactions = redactions;
+        // Declared secrets by name, and masker hits on their values (issue #491).
+        if (auto used = call.id in secretsUsedBy)
+        {
+            msg.secretsUsed = *used;
+            string id = call.id;
+            secretsUsedBy.remove(id);
+        }
+        msg.declaredSecretMasked = declaredHits;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
         // Commit this call's recall changes only once the result
@@ -3927,6 +3942,10 @@ class Agent
                         rep.text = format("%s failed: %s", m.name, e.msg);
                     }
                 }
+                // The child masks the reply with the union of its mask
+                // and the parent's current one: a secret resolved since its
+                // launch must not reach its context unmasked (issue #491).
+                rep.parentKnown = retainedSecrets.idup;
                 // After a dispatch failure the channel is closed and the
                 // child already woke; the put is a harmless no-op then.
                 subSlots[i].down.put(rep);
@@ -4968,6 +4987,8 @@ class Agent
 
     /// What to mask in tool output (`[secrets]`, issue #463).
     imported!"nano.secretmask".MaskOptions secretMask;
+    /// The masker name prefix of a declared secret's value (issue #491).
+    alias declaredSecretPrefix = imported!"nano.named_secrets".declaredPrefix;
 
     /// The credential files whose secret values are masked (issue #467);
     /// re-read by `refreshSecretSeeds` when one changes.
@@ -4995,6 +5016,78 @@ class Agent
         if (!preRedactCall.length || !rs.length) return;
         preRedactions[preRedactCall] ~= rs;
     }
+    /// The most bytes of declared secret values the masker keeps: a
+    /// rotating source adds a value per resolution, and each stays masked
+    /// for the session, so past this a new value is refused (issue #491).
+    enum size_t maxDeclaredBytes = 1024 * 1024;
+    private size_t declaredBytes;
+    /// A declared secret was resolved for the running call (issue #491):
+    /// its value is masked for the rest of the session. Returns why it can't
+    /// be (the budget is full), or null. The value is never logged.
+    string registerDeclaredSecret(string name, string value)
+    {
+        import std.algorithm : canFind, startsWith;
+        import std.format : format;
+        // Charged on first promotion to a declared entry: a value already
+        // known from a seed file or a past output is kept for the session
+        // once relabelled, so it counts toward the budget too.
+        if (!secretMask.known.canFind!(k => k.value == value && k.name.startsWith(declaredSecretPrefix)))
+        {
+            if (declaredBytes + value.length > maxDeclaredBytes)
+                return format("secret %s: too many distinct secret values this session (%s bytes); restart nano-coder",
+                    name, maxDeclaredBytes);
+            declaredBytes += value.length;
+        }
+        secretMask.addOrRelabel(declaredSecretPrefix ~ name, value);
+        return null;
+    }
+    /// The values the masker holds, for a tool that masks before cutting
+    /// its output (bash masks them all, issue #491).
+    /// Only what the session masker would mask: none with `[secrets]
+    /// mask = false`, and no `allow`ed or too-short value.
+    const(imported!"nano.secretmask".KnownSecret)[] retainedSecrets() const
+    {
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        import nano.secretmask : minKnownLength;
+        if (!secretMask.enabled) return null;
+        return secretMask.known.filter!(k => k.value.length >= minKnownLength
+            && !secretMask.allow.canFind(k.value)).array;
+    }
+    /// Learn the credentials that `text` shows (a value detected by its
+    /// key or shape), without masking it: for a tool that rewrites known
+    /// values in its output before the session masker sees it, which would
+    /// otherwise hide a longer credential's full value (issue #491).
+    /// Detection runs on `text` as given, with no known-value substitution,
+    /// so a known prefix can't hide the credential it sits in. Returns what
+    /// it detected (without allowed or too-short values) for the caller to
+    /// mask in this output even once the session's learning budget is full.
+    string[] learnSecretsFrom(string text)
+    {
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        import nano.secretmask : detectSecrets, minKnownLength;
+        auto found = detectSecrets(text, secretMask);
+        secretMask.learn(found);
+        return found.filter!(v => v.length >= minKnownLength && !secretMask.allow.canFind(v)).array;
+    }
+    /// The running call's command started with these declared secrets:
+    /// their names go on its result (`secrets_used`), and what the tool
+    /// masked itself counts toward its redactions.
+    void noteSecretsUsed(const string[] names, const imported!"nano.secretmask".Redaction[] masked)
+    {
+        import std.algorithm : canFind;
+        notePreRedactions(masked);
+        if (!preRedactCall.length) return;
+        foreach (name; names)
+        {
+            auto used = preRedactCall in secretsUsedBy;
+            if (used is null) secretsUsedBy[preRedactCall] = [name];
+            else if (!(*used).canFind(name)) *used ~= name;
+        }
+    }
+    /// Per call id, the declared secrets its command received; taken by `finishCall`.
+    private string[][string] secretsUsedBy;
     /// The call `notePreRedactions` attributes to, set while it runs.
     private string preRedactCall;
     /// Per call id, secrets its tool masked itself; taken by `finishCall`,

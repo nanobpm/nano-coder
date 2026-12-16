@@ -355,3 +355,61 @@ https://github.com/nanobpm/nano-coder/issues/476:
   paged or filtered read starts inside;
 - a known secret value that itself spans lines, split by bash's head/tail cut of long output
   (the spill file is still masked in full).
+
+### Using secrets without seeing them
+
+Masking cleans up after a secret reaches tool output. When the agent **needs** a credential
+to do its job (call an API, log in, rotate a key), give it the secret by name instead, so
+its value never enters the context. Declare each one in your user config (a project can't
+declare secrets):
+
+```toml
+[secrets.nwf_gateway]
+command = "ssh agents-vm cat ~/.config/nano-gateway/basic-auth.password"  # or file = "…", or env = "…"
+allow = ["curl *agents-vm*", "d8ctl *"]   # command globs that may receive it (optional)
+purpose = "the nwf gateway's basic-auth password"  # shown to the agent (optional)
+```
+
+Each `[secrets.<name>]` table has exactly one source:
+
+- `command`: nano-coder runs it with `bash -c` itself, outside the sandbox and the agent's
+  bash, and takes its stdout (stderr is discarded; it must finish within 30 s, and
+  cancelling the turn stops it; any process it starts is killed when it ends);
+- `file`: the file's contents. The path must be absolute or start with `~/`. It is added to `[sandbox] deny_read`, so with
+  `read_confine` on, `read_file`, the search tools and sandboxed commands (`cat`) can't read it;
+- `env`: a variable of nano-coder's environment. It is removed from the environment of every
+  `bash` command, so a command gets it only as `SECRET_<NAME>`, through `allow`.
+
+One trailing newline is dropped; a value may be at most 64 KiB.
+
+The `bash` tool description lists the declared names and purposes (never values), and
+`bash` gains a `secrets` argument. A call such as
+`{"command": "curl -u me:\"$SECRET_NWF_GATEWAY\" https://agents-vm/…", "secrets": ["nwf_gateway"]}`
+gets the value as `SECRET_NWF_GATEWAY` (`SECRET_` and the name in upper case) in that
+command's environment only; the agent's other commands never see it. The secret is resolved
+on every use and isn't cached by the tool. Its value becomes a known value of the masker for
+the rest of the session, so if the command prints it, it shows as
+`[redacted:declared:nwf_gateway]` in the result, the screen and the session log (values
+shorter than 8 characters can't be masked, and with `[secrets] mask = false` nothing is).
+The command's output is masked before `max_output_length` cuts it, so a cut can't leave part
+of a value. A session keeps at most 1 MiB of distinct declared values; past that a call naming
+a secret with a new value (a rotating credential) fails until nano-coder restarts. The
+result names its secrets (`secrets_used`) only when its command started.
+
+- When `allow` is set, the whole command line must match one of its globs (`*` matches
+  anything, including spaces); any other command naming the secret is refused before it
+  runs. `allow` is a guard against mistakes, not a sandbox: `d8ctl *` also matches
+  `d8ctl x; env`.
+- An unknown name is refused with the list of declared ones.
+- When a secret can't be resolved (the command fails or times out, the file or variable is
+  missing), the call fails with the secret's name and the failing step, never the value or
+  the source's output.
+
+The session log records the names a call used on its tool result
+(`"secrets_used": ["nwf_gateway"]`), and how many masked values on it were a declared
+secret's (`"declared_secret_masked": 1`): each one is a leak this feature should have
+prevented, so stats count them apart from other masker hits.
+
+Headless and ACP workers read the same config. Passing secrets this way from the nwf plugin
+(jwulf/c8ctl-plugin-nano), so workers stop needing credentials in prompts or readable files,
+is a follow-up there.

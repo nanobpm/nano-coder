@@ -4,7 +4,9 @@ module nano.tools.bash;
 
 @safe:
 
-import nano.arith : toSize;
+import nano.arith : saturatingSub, toSize;
+import std.algorithm : map;
+import std.array : array;
 import nano.clock : monoNow, sleepFor, stdTimeNow;
 
 import nano.safeio : killPid, readBytes;
@@ -64,20 +66,29 @@ string heartbeatText(string command, Duration elapsed)
     return format("… still running (%sm%02ss, %s)", total / 60, total % 60, head);
 }
 
-ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs) pure
+/// The bash tool's definition. `secretsNote` (from
+/// `nano.named_secrets.discoveryNote`) lists the declared secrets' names, so
+/// the agent knows what it may ask for; the `secrets` argument is offered
+/// only when there are some (issue #491).
+ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs, string secretsNote = null) pure
 {
+    auto secretsArg = secretsNote.length
+        ? `,
+                "secrets": { "type": "array", "items": { "type": "string" }, "description": "Names of declared secrets to export to this command only, as SECRET_<NAME> environment variables (use \"$SECRET_<NAME>\"; never print it)" }`
+        : "";
     return ToolDefinition("bash",
         "Run a shell command with `bash -c` and return its stdout, stderr and exit code. "
-        ~ "Long output is truncated to its head and tail; the complete output is saved to a file whose path is included.",
+        ~ "Long output is truncated to its head and tail; the complete output is saved to a file whose path is included."
+        ~ secretsNote,
         parseJSON(format(`{
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "Command to run" },
                 "timeout_seconds": { "type": "integer", "description": "Kill the command after this many seconds (default %s)" },
-                "max_output_length": { "type": "integer", "description": "Maximum characters of stdout and of stderr to return (default %s, max %s)" }
+                "max_output_length": { "type": "integer", "description": "Maximum characters of stdout and of stderr to return (default %s, max %s)" }%s
             },
             "required": ["command"]
-        }`, defaultTimeout, defaultMaxOutput, maxOutputLimit)));
+        }`, defaultTimeout, defaultMaxOutput, maxOutputLimit, secretsArg)));
 }
 
 extern (C) private int setsid() nothrow @nogc;
@@ -232,9 +243,41 @@ unittest
     assert(j["summary"].str == "bash tool unavailable: restart nano-coder");
 }
 
-private RunStatus runToFiles(string command, Duration timeout, string outPath, string errPath,
-    string cwd = null, const SandboxConfig sandbox = SandboxConfig.init)
+/// Create `path` empty and owner-only (0600), exclusively and without
+/// following a symlink, so the raw (unmasked) output written to it is never
+/// readable by another local user, even under a 022 umask in a shared /tmp.
+private void createPrivate(string path)
 {
+    import core.sys.posix.fcntl : O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
+    import core.sys.posix.unistd : close;
+    import std.conv : octal;
+    import nano.safeio : openPath;
+    immutable fd = openPath(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal!600);
+    if (fd < 0) throw new ToolError("cannot create output file " ~ path);
+    close(fd);
+}
+
+unittest
+{
+    import std.file : getAttributes, exists, remove, tempDir;
+    import std.path : buildPath;
+    import std.conv : octal;
+    auto p = buildPath(tempDir, "nano-coder-createprivate-test");
+    if (p.exists) remove(p);
+    scope (exit) if (p.exists) remove(p);
+    createPrivate(p);
+    assert((getAttributes(p) & octal!777) == octal!600);
+    bool threw;
+    try createPrivate(p); catch (ToolError) threw = true;
+    assert(threw, "an existing path is refused");
+}
+
+private RunStatus runToFiles(string command, Duration timeout, string outPath, string errPath,
+    string cwd = null, const SandboxConfig sandbox = SandboxConfig.init, const string[string] extraEnv = null,
+    const string[] stripEnv = null)
+{
+    createPrivate(outPath);
+    createPrivate(errPath);
     auto outF = File(outPath, "w"), errF = File(errPath, "w"), inF = File("/dev/null", "r");
     Config cfg;
     cfg.preExecFunction = () nothrow @nogc { newSession(); return true; };
@@ -248,6 +291,19 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         import std.file : getcwd;
         try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
         catch (Exception e) throw new ToolError(e.msg);
+    }
+    // Declared secrets go to this command's environment only (issue #491).
+    foreach (k, v; extraEnv) env[k] = v;
+    // The variables of `env` sources are not inherited: a command sees such
+    // a value only as SECRET_<NAME>, after its `allow` check.
+    if (stripEnv.length)
+    {
+        import std.process : environment;
+        auto full = environment.toAA;
+        foreach (string k; stripEnv) full.remove(k);
+        foreach (k, v; env) full[k] = v;
+        env = full;
+        cfg.flags |= Config.Flags.newEnv;
     }
     Pid pid;
     try pid = spawnProcess(argv, inF, outF, errF, env, cfg, cwd);
@@ -349,7 +405,364 @@ BashResult run(string command, Duration timeout, string cwd = null, const Sandbo
     return r;
 }
 
-string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init)
+/// What the bash tool needs to pass declared secrets to a command (issue #491).
+struct SecretUse
+{
+    /// The `[secrets.<name>]` tables of the config.
+    const(imported!"nano.named_secrets".SecretSpec)[] specs;
+    /// Told each resolved secret before the command runs, so the masker
+    /// knows its value. Returns an error message (the secret is then not
+    /// exported) or null. It must never log or show the value.
+    string delegate(string name, string value) @safe onResolved;
+    /// Told, once the command has started, which secrets it received and
+    /// what the tool masked in its output itself (before cutting it).
+    void delegate(const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe onUsed;
+    /// The values the masker already holds (named with their masker
+    /// prefix); the declared ones are masked in the output before it is cut
+    /// too, so a later call that prints an earlier secret without asking
+    /// for it can't have a cut leave a fragment the session masker misses.
+    const(imported!"nano.secretmask".KnownSecret)[] delegate() @safe retained;
+    /// `[secrets] fragments`: the merged pass also masks each half of a
+    /// long value, as the session masker would, so a shorter overlapping
+    /// value can't mask part of a half first and leave the rest exposed.
+    bool fragments;
+    /// Told the unmodified output before the tool rewrites known values in
+    /// it, in bounded chunks, so the masker learns the full credentials it
+    /// shows; the rewrite would leave only markers to learn from. Returns
+    /// the credentials it detected, which this call masks whether or not
+    /// the session had room to keep them.
+    string[] delegate(string text) @safe learnFrom;
+    /// `[secrets] allow`: values never masked. The per-line forms of a
+    /// multiline value skip an allowed line, as the session masker does.
+    const(string)[] allow;
+}
+
+/// The names in a call's `secrets` argument.
+private string[] secretNames(JSONValue args)
+{
+    auto v = "secrets" in args;
+    if (v is null || v.type == JSONType.null_) return null;
+    if (v.type != JSONType.array) throw new ToolError(`bash argument "secrets" must be an array of secret names`);
+    string[] r;
+    foreach (e; v.arrayNoRef)
+    {
+        if (e.type != JSONType.string) throw new ToolError(`bash argument "secrets" must be an array of secret names`);
+        r ~= e.str;
+    }
+    return r;
+}
+
+/// A secret resolved for one command: its name and value.
+private struct Resolved
+{
+    string name;
+    string value;
+}
+
+/// Resolve the secrets a call names. Each is registered with the masker
+/// as soon as it resolves; a cancel stops before the next one.
+private Resolved[] resolveSecrets(JSONValue args, string command, const ref SecretUse secrets)
+{
+    import nano.named_secrets : resolve, select;
+    import nano.control : cancelRequested;
+    Resolved[] r;
+    auto names = secretNames(args);
+    if (!names.length) return r;
+    import nano.result : orThrow;
+    auto picked = select(secrets.specs, names, command).orThrow!(e => new ToolError(e));
+    foreach (ref s; picked)
+    {
+        if (cancelRequested()) throw new ToolError("the turn was cancelled while resolving secrets");
+        auto value = resolve(s).orThrow!(e => new ToolError(e));
+        if (secrets.onResolved !is null)
+            if (auto why = secrets.onResolved(s.name, value)) throw new ToolError(why);
+        r ~= Resolved(s.name, value);
+    }
+    return r;
+}
+
+/// Replace every copy of a resolved value in the file at `path` by a
+/// marker, streaming with an overlap of the longest value so a copy that
+/// spans two chunks is caught and memory stays bounded. Overlapping copies
+/// (one value a prefix of, or overlapping, another) are merged into one
+/// marker, whatever order the values were requested in, so no fragment of
+/// either is left. Run before the output is cut, so a cut can't leave part
+/// of a value unmasked. Returns one record per secret, with its count.
+private imported!"nano.secretmask".Redaction[] maskFile(string path, const Resolved[] resolved)
+{
+    import nano.named_secrets : declaredPrefix;
+    import nano.secretmask : KnownSecret;
+    return maskFile(path, resolved.map!(x => KnownSecret(declaredPrefix ~ x.name, x.value)).array);
+}
+
+/// Most bytes of detected credentials one call masks itself: past this the
+/// output is withheld rather than shown partly protected (issue #491).
+enum size_t maxCallDetectedBytes = 1024 * 1024;
+
+/// Pass `path` to `learn` in chunks of at most `chunkBytes`, each
+/// overlapping the previous by `overlapBytes` so a value split by a chunk
+/// edge is still seen whole: memory stays bounded however long the output.
+/// A detected value that reaches into the overlap may be cut by the edge,
+/// so the next window starts `keyContext` bytes before it instead, so its
+/// key and whole value are seen again (fail closed: a value longer than a
+/// chunk can't be seen whole, and the output is withheld). Returns the
+/// distinct values detected, at most `maxCallDetectedBytes` of them.
+private string[] learnFromFile(string path, scope string[] delegate(string) @safe learn,
+    size_t chunkBytes = 1024 * 1024, size_t overlapBytes = 8 * 1024, size_t keyContext = 256)
+{
+    import std.algorithm : canFind, min;
+    import std.file : exists;
+    import std.stdio : File;
+    import std.string : lastIndexOf, representation;
+    string[] found;
+    size_t foundBytes;
+    if (!path.exists) return found;
+    auto f = File(path, "rb");
+    auto buf = new char[chunkBytes];
+    char[] carry;
+    for (;;)
+    {
+        if (cancelRequested()) throw new ToolError("the turn was cancelled while scanning the output for secrets");
+        auto got = f.rawRead(buf);
+        if (!got.length) break;
+        auto window = carry ~ got;
+        // Raw bytes may be binary or end mid code point: decode lossily so
+        // the masker never sees invalid UTF-8. A code point cut at the edge
+        // is seen whole in the next window, which overlaps this one.
+        auto text = imported!"nano.tools".lossyUtf8(window.representation);
+        auto start = saturatingSub(window.length, overlapBytes);
+        foreach (v; learn(text))
+        {
+            if (!found.canFind(v))
+            {
+                foundBytes += v.length;
+                if (foundBytes > maxCallDetectedBytes)
+                    throw new ToolError("the output shows more credentials than can be masked; it was withheld");
+                found ~= v;
+            }
+            // Where the value sits in the raw window (the lossy text can
+            // differ in length); a value not found raw is left to the overlap.
+            auto at = window.lastIndexOf(v);
+            if (at >= 0 && at + v.length > start)
+                start = min(start, saturatingSub(at, keyContext));
+        }
+        if (got.length < buf.length) break;
+        if (window.length - start > chunkBytes)
+            throw new ToolError("the output has a credential too long to scan whole; it was withheld");
+        carry = window[start .. $].dup;
+    }
+    return found;
+}
+
+/// The same, for values already labelled with their masker name (e.g.
+/// `declared:gw`, `env:TOKEN`, `provider:openai`): every value the masker
+/// knows is merged in one pass, so a declared value that is a prefix of a
+/// provider or env credential can't leave that credential's suffix behind.
+private imported!"nano.secretmask".Redaction[] maskFile(string path,
+    const(imported!"nano.secretmask".KnownSecret)[] values)
+{
+    import std.algorithm : maxElement;
+    import std.array : Appender;
+    import std.file : exists, rename;
+    import std.stdio : File;
+    import std.string : representation;
+    import nano.secretmask : Redaction;
+    Redaction[] rs;
+    if (!values.length || !path.exists) return rs;
+    auto counts = new size_t[values.length];
+    // A boundary prefix (below) is only known once the bytes after it, up
+    // to a whole truncation marker, are read: keep that many as well.
+    enum truncMarker = " [line truncated]";
+    immutable keep = values.map!(v => v.value.length).maxElement - 1 + truncMarker.length;
+    enum chunkBytes = 64 * 1024;
+    // The scratch file sits in a directory the sandboxed command can write
+    // to, so it is made exclusively under an unpredictable name: a planted
+    // symlink can't redirect this unsandboxed write.
+    import std.path : baseName, dirName;
+    string tmp;
+    auto inF = File(path, "rb");
+    auto outF = imported!"nano.safeio".createScratch(path.dirName, path.baseName ~ ".masked", tmp);
+    ubyte[] pending;
+    auto chunk = new ubyte[chunkBytes];
+    // Index the values by first byte, longest first, so a byte no value
+    // starts with costs one lookup however many values there are, and the
+    // first match found is the longest.
+    size_t[][256] byFirst;
+    foreach (i, ref v; values)
+        if (v.value.length) byFirst[v.value.representation[0]] ~= i;
+    foreach (ref bucket; byFirst)
+    {
+        import std.algorithm : sort;
+        bucket.sort!((a, b) => values[a].value.length > values[b].value.length);
+    }
+    // The end of the longest value matching at `at`, and its index; 0 if none.
+    // `eof`: `pending` ends at the end of the output, a truncation
+    // boundary like a line-truncation marker; an intermediate chunk edge
+    // never counts as one.
+    bool atEof;
+    size_t matchEnd(size_t at, out size_t which)
+    {
+        import nano.secretmask : extendedPrefix, minKnownLength, truncatedPrefixLength;
+        size_t best;
+        foreach (i; byFirst[pending[at]])
+        {
+            auto b = values[i].value.representation;
+            if (pending.length - at >= b.length && pending[at .. at + b.length] == b)
+            {
+                if (at + b.length > best) { which = i; best = at + b.length; }
+                break;
+            }
+            // A long value's truncated copy (a 256-byte or longer prefix)
+            // is matched too, as the session masker does, so a shorter
+            // value overlapping its start can't hide it from that masker.
+            if (b.length > truncatedPrefixLength && pending.length - at >= truncatedPrefixLength
+                && pending[at .. at + truncatedPrefixLength] == b[0 .. truncatedPrefixLength])
+            {
+                const n = extendedPrefix!ubyte(pending[at .. $], b);
+                if (at + n > best) { which = i; best = at + n; }
+            }
+            // A prefix of minKnownLength or more cut off by the end of
+            // the output or a truncation marker is masked too, as the
+            // session masker does: a shorter value replaced first would
+            // otherwise hide it from that masker.
+            size_t n;
+            while (n < b.length && at + n < pending.length && pending[at + n] == b[n]) ++n;
+            size_t cut;
+            if (atEof && at + n == pending.length) cut = n;
+            if (n >= minKnownLength)
+            {
+                import std.algorithm : find;
+                import std.algorithm.comparison : min;
+                // The marker can't match `b` byte for byte past its own
+                // first byte, so the first marker found ends the prefix.
+                const win = pending[at + minKnownLength .. min(pending.length, at + n + truncMarker.length)];
+                const rest = win.find(truncMarker.representation);
+                if (rest.length) cut = cut > win.length - rest.length + minKnownLength ? cut : win.length - rest.length + minKnownLength;
+            }
+            if (cut >= minKnownLength && at + cut > best) { which = i; best = at + cut; }
+        }
+        return best;
+    }
+    // Leading bytes of `pending` already replaced by a marker, kept only so
+    // a match starting inside them that runs on is still caught (after a
+    // forced flush of a self-overlapping run); they are never written.
+    size_t covered;
+    // Mask `pending` and write what can no longer be part of a match (all
+    // of it at EOF); a merged range still growing waits for more input,
+    // unless the buffer is already large (a self-overlapping run).
+    void flush(bool eof)
+    {
+        atEof = eof;
+        Appender!(ubyte[]) o;
+        size_t pos;
+        immutable limit = eof ? pending.length : saturatingSub(pending.length, keep);
+        while (pos < limit)
+        {
+            size_t which;
+            auto end = matchEnd(pos, which);
+            immutable continuation = pos < covered;
+            if (continuation && end <= covered) { ++pos; continue; }
+            if (!end) { o ~= pending[pos++]; continue; }
+            // Merge every match starting inside the range.
+            for (size_t q = pos + 1; q < end; ++q)
+            {
+                size_t w;
+                auto e = matchEnd(q, w);
+                if (e > end) end = e;
+            }
+            if (!eof && end + keep > pending.length && pending.length < 16 * chunkBytes) break;
+            // A run continuing masked context already has its marker.
+            if (!continuation)
+            {
+                o ~= ("[redacted:" ~ values[which].name ~ "]").representation;
+                ++counts[which];
+            }
+            pos = end;
+            if (end > covered) covered = end;
+        }
+        outF.rawWrite(o.data);
+        // Right after a marker, keep up to `keep` of its masked bytes as
+        // context; bytes already written can't be taken back, so never
+        // keep those.
+        immutable from = pos <= covered ? (pos < covered ? pos : saturatingSub(pos, keep)) : pos;
+        covered = saturatingSub(covered, from);
+        pending = pending[from .. $].dup;
+    }
+    scope (failure)
+    {
+        outF.close();
+        if (tmp.exists) imported!"std.file".remove(tmp);
+    }
+    for (;;)
+    {
+        // Masking runs after the command ended, on output that may be
+        // large: a cancel stops it rather than waiting it out. The output
+        // is then not shown at all, so nothing unmasked escapes.
+        if (cancelRequested()) throw new ToolError("the turn was cancelled while masking secrets in the output");
+        auto got = inF.rawRead(chunk);
+        if (!got.length) break;
+        pending ~= got;
+        flush(false);
+    }
+    flush(true);
+    inF.close();
+    outF.close();
+    rename(tmp, path);
+    foreach (i, n; counts)
+        if (n) rs ~= Redaction("known_value", values[i].name, n);
+    return rs;
+}
+
+/// The values bash masks in its output before the cut: the declared
+/// values it resolved and every value the masker holds, each with its
+/// base64 and URL-encoded forms under the same label, so the one merged
+/// pass can't leave a suffix of a raw or encoded credential behind. With a
+/// masker policy (`policed`), `retained` is what that policy masks
+/// (`[secrets] mask` and `allow` already applied): a resolved value it
+/// doesn't hold isn't masked either, as the session masker wouldn't.
+private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] resolved,
+    const(imported!"nano.secretmask".KnownSecret)[] retained, bool policed, bool fragments = false,
+    const(string)[] allow = null)
+{
+    import std.algorithm : canFind;
+    import std.base64 : Base64;
+    import std.string : representation;
+    import std.uri : encodeComponent;
+    import nano.named_secrets : declaredPrefix;
+    import nano.secretmask : KnownSecret, minFragmentSource, multilineForms;
+    KnownSecret[] raw;
+    foreach (ref x; resolved)
+        if (x.value.length && (!policed || retained.canFind!(k => k.value == x.value)))
+            raw ~= KnownSecret(declaredPrefix ~ x.name, x.value);
+    foreach (ref k; retained)
+        if (k.value.length && !raw.canFind!(x => x.value == k.value)) raw ~= k;
+    KnownSecret[] r;
+    void add(string name, string v)
+    {
+        if (v.length && !r.canFind!(x => x.value == v)) r ~= KnownSecret(name, v);
+    }
+    foreach (ref k; raw) add(k.name, k.value);
+    foreach (ref k; raw)
+    {
+        add(k.name, Base64.encode(k.value.representation).idup);
+        add(k.name, encodeComponent(k.value));
+        if (fragments && k.value.length >= minFragmentSource)
+        {
+            const half = k.value.length / 2;
+            add(k.name, k.value[0 .. half]);
+            add(k.name, k.value[half .. $]);
+        }
+        // The same per-line forms the session masker uses: without them a
+        // shorter value that overlaps one line of a multiline value would
+        // mask only a prefix, and the later masker could no longer find
+        // the whole line, leaving its rest shown.
+        foreach (line; multilineForms(k.value, allow)) add(k.name, line);
+    }
+    return r;
+}
+
+string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init,
+    const SecretUse secrets = SecretUse.init)
 {
     if (args.type != JSONType.object) throw new ToolError("bash arguments must be a JSON object");
     auto command = requireString(args, "command", "bash");
@@ -363,6 +776,12 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     auto limit = optInt(args, "max_output_length", defaultMaxOutput);
     if (limit <= 0 || limit > maxOutputLimit)
         throw new ToolError(format(`bash argument "max_output_length" must be between 1 and %s`, maxOutputLimit));
+    auto resolved = resolveSecrets(args, command, secrets);
+    string[string] extraEnv;
+    {
+        import nano.named_secrets : envName, envSourceVars;
+        foreach (ref x; resolved) extraEnv[envName(x.name)] = x.value;
+    }
     auto stem = tempStem();
     auto outPath = stem ~ ".out", errPath = stem ~ ".err";
     scope (exit)
@@ -370,7 +789,44 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         if (outPath.exists) remove(outPath);
         if (errPath.exists) remove(errPath);
     }
-    auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox);
+    auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv,
+        imported!"nano.named_secrets".envSourceVars(secrets.specs));
+    // The command ran: mask its output before cutting it, then record which
+    // secrets it received (a failure to resolve or start records none).
+    // Recorded on every way out, so a cancel during masking still counts
+    // a command that did receive secrets.
+    import nano.secretmask : KnownSecret, Redaction;
+    Redaction[] masked;
+    scope (exit)
+        if (secrets.onUsed !is null && (resolved.length || masked.length))
+            secrets.onUsed(resolved.map!(x => x.name).array, masked);
+    auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments, secrets.allow);
+    if (r.cancelled && toMask.length)
+    {
+        // The command was killed by the cancel, which is still set, so
+        // masking would stop at once: drop its partial output instead, so
+        // nothing unmasked is shown and the cancel message survives.
+        import std.file : write;
+        if (outPath.exists) write(outPath, "");
+        if (errPath.exists) write(errPath, "");
+    }
+    else if (toMask.length)
+    {
+        if (secrets.learnFrom !is null)
+        {
+            // What learning detected is masked in this output whatever the
+            // session kept (its budget may be full), so a known prefix of it
+            // can't be rewritten alone and leave its suffix shown.
+            KnownSecret[] detected;
+            foreach (v; learnFromFile(outPath, secrets.learnFrom) ~ learnFromFile(errPath, secrets.learnFrom))
+                detected ~= KnownSecret(imported!"nano.secretmask".learnedPrefix ~ "secret", v);
+            // Learning may add a credential that extends a known value:
+            // rebuild the list so the rewrite masks it whole.
+            auto kept = secrets.retained is null ? null : secrets.retained();
+            toMask = maskValues(resolved, kept ~ detected, secrets.retained !is null, secrets.fragments, secrets.allow);
+        }
+        masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
+    }
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
     bool checkDenied = sandbox.active && !r.cancelled && !r.timedOut && r.exitCode != 0;
@@ -584,4 +1040,352 @@ unittest
     heartbeatInterval = 10.msecs;
     auto r = run("sleep 0.03", 5.seconds);
     assert(r.exitCode == 0); // no crash, no output, no heartbeat
+}
+
+// issue #491: a named secret reaches its command's environment only, the
+// sink learns the value, and refusals and failures never show it
+unittest
+{
+    import std.algorithm : canFind;
+    import std.process : environment;
+    import nano.toml : parseToml;
+    import nano.named_secrets : parseSecretSpecs;
+    import nano.result : unwrap;
+    environment["NANO_BASH_SECRET_TEST"] = "s3cr3t-value-491";
+    scope (exit) environment.remove("NANO_BASH_SECRET_TEST");
+    auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_BASH_SECRET_TEST\"\nallow = [\"printf *\", \"echo *\"]\n"
+        ~ "[secrets.bad]\ncommand = \"echo s3cr3t-value-491; exit 2\"\n").unwrap("valid TOML")["secrets"]).unwrap("valid");
+    string[] seen, used;
+    size_t maskedN;
+    SecretUse use = { specs: specs, onResolved: (string n, string v) { seen ~= n ~ "=" ~ v; return string.init; },
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; maskedN += rs.length; } };
+    // the command gets the value; its output is masked before it is cut
+    auto out_ = execute(parseJSON(`{"command":"printf %s \"$SECRET_GW\"","secrets":["gw"]}`),
+        5, SandboxConfig.init, use);
+    assert(out_ == "[redacted:declared:gw]", out_);
+    assert(seen == ["gw=s3cr3t-value-491"] && used == ["gw"] && maskedN == 1);
+    // another command without `secrets` doesn't see it, nor the env source's variable
+    auto other = execute(parseJSON(`{"command":"echo \"[${SECRET_GW-}${NANO_BASH_SECRET_TEST-}]\""}`), 5, SandboxConfig.init, use);
+    assert(other == "[]\n", other);
+    // a multiline value cut by max_output_length leaves none of its lines
+    environment["NANO_BASH_SECRET_TEST"] = "line-one-aaaa\nline-two-bbbb\nline-three-cc\nline-four-ddd";
+    auto cut = execute(parseJSON(`{"command":"printf '%s\\n' \"$SECRET_GW\" \"$SECRET_GW\"","secrets":["gw"],"max_output_length":30}`),
+        5, SandboxConfig.init, use);
+    assert(!cut.canFind("line-"), cut);
+    // a secret that fails to resolve records none as used, even one resolved before it
+    used = null;
+    try { execute(parseJSON(`{"command":"echo x","secrets":["gw","bad"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(!e.msg.canFind("s3cr3t"), e.msg);
+    assert(!used.length);
+    // a refusal from the masker (its budget is full) stops the command
+    SecretUse full = { specs: specs, onResolved: (string n, string v) => "declared secrets budget is full" };
+    try { execute(parseJSON(`{"command":"echo x","secrets":["gw"]}`), 5, SandboxConfig.init, full); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("budget"), e.msg);
+    // outside `allow`: refused before anything runs
+    try { execute(parseJSON(`{"command":"cat /etc/hosts","secrets":["gw"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("allow globs") && !e.msg.canFind("s3cr3t"), e.msg);
+    try { execute(parseJSON(`{"command":"echo x","secrets":["bad"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("secret bad") && !e.msg.canFind("s3cr3t"), e.msg);
+    try { execute(parseJSON(`{"command":"echo x","secrets":["nope"]}`), 5, SandboxConfig.init, use); assert(false); }
+    catch (ToolError e) assert(e.msg.canFind("unknown secret nope"), e.msg);
+    assert(("secrets" in definition().parameters["properties"]) is null);
+    assert(("secrets" in definition(30, " Declared secrets: gw.").parameters["properties"]) !is null);
+}
+
+unittest // issue #491: maskFile merges overlapping values in either order, across chunks, and counts per secret
+{
+    import std.file : readText, write, remove, tempDir;
+    import std.path : buildPath;
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    auto p = buildPath(tempDir, "nano-maskfile-test.out");
+    scope (exit) if (p.exists) remove(p);
+    string run(string text, const Resolved[] vs, out imported!"nano.secretmask".Redaction[] rs)
+    {
+        write(p, text);
+        rs = maskFile(p, vs);
+        return readText(p);
+    }
+    imported!"nano.secretmask".Redaction[] rs;
+    // A prefix requested first must not leave the longer value's suffix.
+    foreach (vs; [[Resolved("a", "tok-12345678"), Resolved("b", "tok-12345678-SUFFIX")],
+                  [Resolved("b", "tok-12345678-SUFFIX"), Resolved("a", "tok-12345678")]])
+    {
+        auto o = run("x tok-12345678-SUFFIX y", vs, rs);
+        assert(!o.canFind("SUFFIX") && !o.canFind("12345678"), o);
+    }
+    // Overlapping values (suffix of one is prefix of the other), both orders.
+    foreach (vs; [[Resolved("a", "AAAA-BBBB"), Resolved("b", "BBBB-CCCC")],
+                  [Resolved("b", "BBBB-CCCC"), Resolved("a", "AAAA-BBBB")]])
+    {
+        auto o = run("<AAAA-BBBB-CCCC>", vs, rs);
+        assert(o.canFind("<[redacted:") && !o.canFind("BBBB") && !o.canFind("CCCC"), o);
+    }
+    // A copy across the 64 KiB chunk boundary, and many copies give one record.
+    auto pad = "z".replicate(64 * 1024 - 4);
+    auto o = run(pad ~ "secret-value-1" ~ " secret-value-1".replicate(1000), [Resolved("s", "secret-value-1")], rs);
+    assert(!o.canFind("secret-value"), "boundary copy left");
+    assert(rs.length == 1 && rs[0].count == 1001, "aggregated");
+    // A self-overlapping run past the forced-flush size leaves no fragment:
+    // the 8-byte periodic value over 1 MiB + 4 bytes, and + 1..7 bytes.
+    import std.algorithm : startsWith, endsWith;
+    foreach (extra; 1 .. 8)
+    {
+        auto run_ = "abcdabcd".replicate(16 * 64 * 1024 / 8) ~ "abcdabcd"[0 .. extra] ~ "abcd";
+        auto f = run(run_ ~ "!", [Resolved("p", "abcdabcd")], rs);
+        // Only the tail no copy covers (e.g. `aabcd` for extra 1) is left.
+        assert(f.startsWith("[redacted:declared:p]") && f.endsWith("!") && !f.canFind("abcdabcd")
+            && f.length < "[redacted:declared:p]".length + 8 + 1, f.length > 40 ? f[$ - 40 .. $] : f);
+        assert(rs.length == 1 && rs[0].count == 1);
+    }
+}
+
+unittest // issue #491: a later call printing an earlier declared value is masked before the cut
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto known = [KnownSecret("declared:gw", "line-one-aaaa\nline-two-bbbb\nline-three-cc\nline-four-ddd"),
+        KnownSecret("env:OTHER", "not-declared-value")];
+    size_t maskedN;
+    string[] used;
+    SecretUse use = { retained: () => known,
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; maskedN += rs.length; } };
+    auto cut = execute(parseJSON(`{"command":"printf 'line-one-aaaa\\nline-two-bbbb\\nline-three-cc\\nline-four-ddd\\n'; printf not-declared-value","max_output_length":60}`),
+        5, SandboxConfig.init, use);
+    assert(!cut.canFind("line-") && cut.canFind("[redacted:declared:gw]"), cut);
+    assert(!cut.canFind("not-declared"), cut);
+    assert(used.length == 0 && maskedN == 2, "counted without naming it used");
+}
+
+unittest // review round 8 (#491): the unmodified output reaches learnFrom before known values are rewritten
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto known = [KnownSecret("declared:gw", "Qz7vLm2p")];
+    string seen;
+    SecretUse use = { retained: () => known, learnFrom: (string t) { seen ~= t; return (string[]).init; } };
+    auto out_ = execute(parseJSON(`{"command":"printf '{\"password\":\"Qz7vLm2pXw9tR4\"}'; printf Qz7vLm2pErr >&2"}`),
+        5, SandboxConfig.init, use);
+    assert(seen.canFind(`"Qz7vLm2pXw9tR4"`) && seen.canFind("Qz7vLm2pErr"), seen);
+    assert(!out_.canFind("Qz7vLm2p"), out_);
+}
+
+unittest // review round 9 (#491): learnFromFile hands only valid UTF-8 to the learner
+{
+    import std.file : write, remove;
+    import std.utf : validate;
+    auto p = tempStem() ~ ".bin";
+    scope (exit) remove(p);
+    const ubyte[] raw = [0x61, 0xff, 0xfe, 0xe2, 0x82, 0xac, 0x62];
+    write(p, raw);
+    string[] chunks;
+    learnFromFile(p, (string t) { chunks ~= t; return (string[]).init; }, 4, 2);
+    assert(chunks.length);
+    foreach (c; chunks) validate(c);
+}
+
+unittest // review round 8 (#491): learnFromFile overlaps chunks so a value across an edge is seen whole
+{
+    import std.algorithm : canFind;
+    import std.file : write, remove;
+    auto p = tempStem() ~ ".learn";
+    scope (exit) remove(p);
+    write(p, "aaaaaaaaaa" ~ "SECRETVALUE" ~ "bbbbbbbbbb");
+    string[] chunks;
+    learnFromFile(p, (string t) { chunks ~= t; return (string[]).init; }, 16, 12);
+    assert(chunks.canFind!(c => c.canFind("SECRETVALUE")), imported!"std.conv".to!string(chunks));
+    assert(chunks.length >= 2);
+}
+
+unittest // issue #491: with `fragments`, each half of a long value joins the merged pass
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    enum v = "AAAAAAAAAAAAHALFONE-BBBBBBBBBBBBHALFTWO-";
+    auto r = maskValues(null, [KnownSecret("declared:x", v)], true, true);
+    assert(r.canFind!(k => k.value == v[0 .. $ / 2]) && r.canFind!(k => k.value == v[$ / 2 .. $]));
+    assert(!maskValues(null, [KnownSecret("declared:x", v)], true, false).canFind!(k => k.value == v[0 .. $ / 2]));
+}
+
+unittest // issue #491: encoded forms join the merged pass under their raw value's label
+{
+    import std.algorithm : canFind;
+    import std.base64 : Base64;
+    import std.file : remove, write;
+    import std.string : representation;
+    import nano.secretmask : KnownSecret;
+    auto enc = Base64.encode("provider-long-secret".representation).idup; // cHJvdmlkZXIt...
+    auto vs = maskValues([Resolved("short", "cHJvdmlk")],
+        [KnownSecret("declared:short", "cHJvdmlk"), KnownSecret("provider:p", "provider-long-secret")], true);
+    assert(vs.canFind!(k => k.value == enc && k.name == "provider:p"));
+    auto p = tempStem() ~ ".enc";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "x " ~ enc ~ " y");
+    auto rs = maskFile(p, vs);
+    auto got = readText(p);
+    assert(got == "x [redacted:provider:p] y", got);
+    assert(rs.length == 1 && rs[0].kind == "provider:p");
+}
+
+unittest // issue #491: a long value's prefix cut by EOF or a truncation marker is merged with an overlapping short value
+{
+    import std.file : exists, readText, remove, write;
+    import nano.secretmask : KnownSecret;
+    auto vs = [KnownSecret("declared:short", "abcdefgh"), KnownSecret("provider:p", "cdefghijklmnop-long-credential")];
+    auto p = tempStem() ~ ".edge";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "x abcdefghijkl");
+    maskFile(p, vs);
+    assert(readText(p) == "x [redacted:declared:short]", readText(p));
+    write(p, "x abcdefghijkl [line truncated]\nmore");
+    maskFile(p, vs);
+    assert(readText(p) == "x [redacted:declared:short] [line truncated]\nmore", readText(p));
+    // A prefix not at a boundary stays a partial: only the short value goes.
+    write(p, "x abcdefghijkl tail");
+    maskFile(p, vs);
+    assert(readText(p) == "x [redacted:declared:short]ijkl tail", readText(p));
+}
+
+unittest // issue #491: with a masker policy, only what it masks is rewritten
+{
+    import nano.secretmask : KnownSecret;
+    // `[secrets] mask = false` or an allowed value: the policy holds nothing.
+    assert(maskValues([Resolved("gw", "gw-value-123")], null, true).length == 0);
+    // No policy (a bare caller): the resolved values are masked.
+    assert(maskValues([Resolved("gw", "gw-value-123")], null, false).length >= 1);
+}
+
+unittest // issue #491: masking polls cancellation, and many values don't cost a scan each per byte
+{
+    import std.file : exists, readText, remove, write;
+    import std.array : replicate;
+    import std.conv : to;
+    import nano.control : pushCancelScope, popCancelScope;
+    import nano.secretmask : KnownSecret;
+    auto p = tempStem() ~ ".cancel";
+    scope (exit) if (p.exists) remove(p);
+    KnownSecret[] vs;
+    foreach (i; 0 .. 1024) vs ~= KnownSecret("declared:s" ~ i.to!string, "zz-secret-" ~ i.to!string ~ "-value");
+    // 1 MiB of output none of the values starts in: one lookup per byte.
+    write(p, "a".replicate(1024 * 1024) ~ " zz-secret-7-value");
+    auto rs = maskFile(p, vs);
+    assert(readText(p).length < 1024 * 1024 + 40 && rs.length == 1 && rs[0].kind == "declared:s7");
+    // A cancel stops masking with an error, and leaves no scratch file.
+    auto flag = new shared(bool);
+    imported!"core.atomic".atomicStore(*flag, true);
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    write(p, "x zz-secret-1-value");
+    bool threw;
+    try maskFile(p, vs);
+    catch (ToolError) threw = true;
+    assert(threw && !(p ~ ".masked").exists);
+}
+
+unittest // issue #491: a command killed by a cancel keeps its cancel message and still records its secrets
+{
+    import std.algorithm : canFind;
+    import std.process : environment;
+    import nano.toml : parseToml;
+    import nano.named_secrets : parseSecretSpecs;
+    import nano.result : unwrap;
+    import nano.control : pushCancelScope, popCancelScope;
+    environment["NANO_BASH_SECRET_CANCEL"] = "s3cr3t-cancel-491";
+    scope (exit) environment.remove("NANO_BASH_SECRET_CANCEL");
+    auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_BASH_SECRET_CANCEL\"\nallow = [\"printf *\"]\n")
+        .unwrap("valid TOML")["secrets"]).unwrap("valid");
+    auto flag = new shared(bool);
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    string[] used;
+    // Cancel once the secret is resolved: the command starts, then is killed.
+    SecretUse use = { specs: specs,
+        onResolved: (string n, string v) { imported!"core.atomic".atomicStore(*flag, true); return string.init; },
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { used ~= ns; } };
+    auto out_ = execute(parseJSON(`{"command":"printf %s \"$SECRET_GW\"; sleep 5","secrets":["gw"]}`),
+        5, SandboxConfig.init, use);
+    assert(out_.canFind("the turn was cancelled; the command was killed"), out_);
+    assert(!out_.canFind("s3cr3t"), out_);
+    assert(used == ["gw"]);
+}
+
+unittest // issue #491: a shorter value overlapping one line of a multiline value masks the whole line
+{
+    import std.file : remove, write;
+    import nano.secretmask : KnownSecret;
+    auto vs = maskValues(null, [KnownSecret("declared:prefix", "Qz7vLm2p"),
+        KnownSecret("declared:multi", "-----BEGIN X-----\nQz7vLm2pXw9tR4\n-----END X-----")], true);
+    auto p = tempStem() ~ ".ml";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "Qz7vLm2pXw9tR4\n");
+    maskFile(p, vs);
+    auto got = readText(p);
+    assert(got == "[redacted:declared:multi]\n", got);
+}
+
+unittest // issue #491: an allow-listed line of a multiline value stays shown, as in the session masker
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto v = "-----BEGIN X-----\nQz7vLm2pXw9tR4abc\nPublicLine9876543\n-----END X-----";
+    auto vs = maskValues(null, [KnownSecret("declared:multi", v)], true, false, ["PublicLine9876543"]);
+    assert(vs.canFind!(k => k.value == "Qz7vLm2pXw9tR4abc"));
+    assert(!vs.canFind!(k => k.value == "PublicLine9876543"));
+}
+
+unittest // review round 6 (#494): a detected value cut by a chunk edge is seen whole, key included, in the next window
+{
+    import std.algorithm : canFind;
+    import std.file : write, remove;
+    import std.string : indexOf;
+    auto p = tempStem() ~ ".edge";
+    scope (exit) remove(p);
+    write(p, "aaaaaaaa KEY=SECRETVALUELONGER bbbbbbbbbbbbbbbbbb");
+    // A detector that takes what follows `KEY=` up to a space or the end,
+    // as a keyed detector does with an unterminated value.
+    string[] detect(string t)
+    {
+        auto i = t.indexOf("KEY=");
+        if (i < 0) return null;
+        auto rest = t[i + 4 .. $];
+        auto e = rest.indexOf(' ');
+        return [e < 0 ? rest : rest[0 .. e]];
+    }
+    auto found = learnFromFile(p, &detect, 16, 2, 5);
+    assert(found.canFind("SECRETVALUELONGER"), imported!"std.conv".to!string(found));
+}
+
+unittest // review round 6 (#494): a detected value the session didn't keep (budget full) is still masked whole
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : KnownSecret;
+    auto known = [KnownSecret("declared:gw", "Qz7vLm2p")];
+    SecretUse use = { retained: () => known, learnFrom: (string t) => ["Qz7vLm2pXw9tR4kept"] };
+    auto out_ = execute(parseJSON(`{"command":"printf 'copy: Qz7vLm2pXw9tR4kept\\n'"}`), 5, SandboxConfig.init, use);
+    assert(!out_.canFind("Xw9tR4"), out_);
+}
+
+unittest // review round 8 (#491): a truncated copy of a long value is merged with a shorter value overlapping its start
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    import std.file : remove, write;
+    import nano.secretmask : KnownSecret;
+    auto longV = "Zq9" ~ "x7Kp".replicate(100); // 403 bytes
+    auto partial = longV[0 .. 300];
+    auto vs = [KnownSecret("a", "Zq9x7Kpx7Kp"), KnownSecret("b", longV)];
+    auto p = tempStem() ~ ".part";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "x " ~ partial ~ "\n");
+    maskFile(p, vs);
+    auto got = readText(p);
+    assert(!got.canFind("x7Kp"), got);
+    // A shared lead byte of differing UTF-8 characters is not swallowed.
+    auto uv = "Zq9" ~ "x7Kp".replicate(70) ~ "\u00E9tail";
+    write(p, "x " ~ uv[0 .. $ - 6] ~ "\u00EA y");
+    maskFile(p, [KnownSecret("u", uv)]);
+    got = readText(p);
+    import std.utf : validate;
+    validate(got);
+    assert(got.canFind("\u00EA y") && !got.canFind("x7Kp"), got);
 }

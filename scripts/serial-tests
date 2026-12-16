@@ -29,3 +29,5 @@ nano.agent_name_test environment variables (NANO_CODER_PEERS); flock probes
 nano.handle flock probes: another module's fork briefly shares the log's locked description until exec
 nano.progstatus the process-wide reporter (clear() test)
 nano.http_ca_test environment variables (the CA bundle variables)
+nano.named_secrets environment variables (env-sourced secrets)
+nano.agent_secrets_test environment variables (env-sourced secrets)

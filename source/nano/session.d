@@ -806,6 +806,8 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.pinText.length) j["pin_text"] = m.pinText;
     if (m.subLog.length) j["sub_log"] = m.subLog;
     if (m.redactions.length) j["redactions"] = JSONValue(m.redactions);
+    if (m.secretsUsed.length) j["secrets_used"] = JSONValue(m.secretsUsed);
+    if (m.declaredSecretMasked) j["declared_secret_masked"] = m.declaredSecretMasked;
     if (m.reminders.length || m.remindersTagged) j["reminders"] = m.reminders.length ? JSONValue(m.reminders) : JSONValue(JSONValue[].init);
     return j;
 }
@@ -883,6 +885,14 @@ Message messageFromRecord(JSONValue j) pure
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.redactions ~= r.str;
             break;
+        case "secrets_used":
+            if (v.type == JSONType.array)
+                foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.secretsUsed ~= r.str;
+            break;
+        case "declared_secret_masked":
+            if (v.type == JSONType.uinteger) m.declaredSecretMasked = v.uinteger.to!size_t;
+            else if (v.type == JSONType.integer && v.integer > 0) m.declaredSecretMasked = v.integer.to!size_t;
+            break;
         // Sub-kinds of an automatic turn.
         case "continuation": m.continuation = v.type == JSONType.true_; break;
         case "timer": m.timer = v.type == JSONType.true_; break;
@@ -891,6 +901,17 @@ Message messageFromRecord(JSONValue j) pure
     }
     if (extra.objectNoRef.length) m.extra = extra;
     return m;
+}
+
+unittest // a tool result's secret names and declared-secret hits round-trip (issue #491)
+{
+    auto m = Message.toolResult("c1", "bash", "ok");
+    m.secretsUsed = ["nwf_gateway"];
+    m.declaredSecretMasked = 2;
+    auto back = messageFromRecord(messageRecord(m));
+    assert(back.secretsUsed == ["nwf_gateway"] && back.declaredSecretMasked == 2);
+    auto plain = Message.toolResult("c2", "bash", "ok");
+    assert(("secrets_used" in messageRecord(plain)) is null);
 }
 
 unittest // a tool result's reminder kinds round-trip through the log record (issue #449)

@@ -174,3 +174,106 @@ unittest // issue #467: a following watch (ACP, app startup) initialises its pat
     assert(agent.secretSeeds.paths == [p]);
     assert(agent.secretMask.frozen.known.canFind!(k => k.value == "Zk4vQm8rTx2pLw9n"));
 }
+
+/// Records what the frame is shown for each tool result.
+class FrameSpy : NullEvents
+{
+    string frame;
+    override void toolEnd(const ref ToolCall c, string res, bool err) pure { frame ~= res; }
+}
+
+unittest // issue #491: a declared secret reaches its command by name; echoing it is masked everywhere
+{
+    import std.process : environment;
+    import nano.named_secrets : parseSecretSpecs;
+    import nano.result : unwrap;
+    import nano.session : messageRecord;
+    import nano.toml : parseToml;
+    import nano.tools.bash : SecretUse, bashDefinition = definition, bashExecute = execute;
+    import nano.sandbox : SandboxConfig;
+    enum value = "gw-pass-4911-zQ8xLm";
+    environment["NANO_AGENT_SECRET_TEST"] = value;
+    scope (exit) environment.remove("NANO_AGENT_SECRET_TEST");
+    auto specs = parseSecretSpecs(parseToml("[secrets.gw]\nenv = \"NANO_AGENT_SECRET_TEST\"\nallow = [\"echo *\"]\n")
+        .unwrap("valid TOML")["secrets"]).unwrap("valid");
+    Agent agent;
+    SecretUse use = { specs: specs, onResolved: (string n, string v) => agent.registerDeclaredSecret(n, v),
+        onUsed: (const string[] ns, const imported!"nano.secretmask".Redaction[] rs) { agent.noteSecretsUsed(ns, rs); } };
+    auto reg = new ToolRegistry;
+    reg.register(bashDefinition(), (JSONValue a) => bashExecute(a, 10, SandboxConfig.init, use));
+    auto mock = new MockClient([
+        call("b1", "bash", `{"command":"echo \"pw=$SECRET_GW\"","secrets":["gw"]}`),
+        call("b2", "bash", `{"command":"echo \"other=[${SECRET_GW-}]\""}`),
+        call("b3", "bash", `{"command":"cat /etc/hosts","secrets":["gw"]}`),
+        LLMResponse("done")]);
+    agent = new Agent(mock, reg, Policy.init, "sys");
+    auto ev = new FrameSpy;
+    agent.run("go", ev);
+    auto res = mock.seen[$ - 1].filter!(m => m.toolName == "bash").array;
+    assert(res.length == 3);
+    assert(res[0].content.canFind("pw=[redacted:declared:gw]"), res[0].content);
+    assert(res[0].secretsUsed == ["gw"] && res[0].declaredSecretMasked == 1);
+    assert(res[1].content.canFind("other=[]") && !res[1].secretsUsed.length, res[1].content);
+    assert(res[2].isError && res[2].content.canFind("allow globs") && !res[2].secretsUsed.length, res[2].content);
+    foreach (ref m; agent.messages) assert(!messageRecord(m).toString.canFind(value));
+    foreach (ref m; mock.seen[$ - 1]) assert(!m.content.canFind(value));
+    assert(!ev.frame.canFind(value) && ev.frame.canFind("redacted:declared:gw"), ev.frame);
+}
+
+unittest // issue #491: promoting a value already known from a seed file is charged to the declared budget
+{
+    Agent agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.enabled = true;
+    import std.format : format;
+    import std.array : replicate;
+    // Values known under another label, each relabelled as declared.
+    string why;
+    foreach (i; 0 .. 40)
+    {
+        auto v = format("%02d", i) ~ "x".replicate(32 * 1024);
+        agent.secretMask.addKnown("file:cred", v);
+        why = agent.registerDeclaredSecret("gw", v);
+        if (why !is null) break;
+    }
+    assert(why !is null, "relabelled values bypassed the declared budget");
+    // Re-registering a value already declared is free.
+    auto again = "keep-" ~ "y".replicate(16);
+    auto fresh = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    assert(fresh.registerDeclaredSecret("a", again) is null);
+    assert(fresh.registerDeclaredSecret("a", again) is null, "re-registering is charged");
+}
+
+unittest // issue #491: retainedSecrets follows `[secrets] mask` and `allow`
+{
+    Agent agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.enabled = true;
+    agent.secretMask.addKnown("env:A", "value-aaaa-1111");
+    agent.secretMask.addKnown("env:B", "value-bbbb-2222");
+    agent.secretMask.allow = ["value-bbbb-2222"];
+    auto r = agent.retainedSecrets();
+    assert(r.length == 1 && r[0].name == "env:A");
+    agent.secretMask.enabled = false;
+    assert(agent.retainedSecrets().length == 0);
+}
+
+unittest // review round 8 (#491): learnSecretsFrom learns a full credential a known prefix sits inside
+{
+    import nano.secretmask : maskSecrets;
+    auto agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("declared:gw", "Qz7vLm2p")];
+    agent.learnSecretsFrom(`{"password":"Qz7vLm2pXw9tR4"}`);
+    auto bare = maskSecrets("copy: Qz7vLm2pXw9tR4", agent.secretMask).text;
+    assert(!bare.canFind("Xw9tR4"), bare);
+}
+
+unittest // review round 6 (#494): a known prefix can't hide a longer token from learning
+{
+    import std.algorithm : canFind;
+    import nano.secretmask : maskSecrets;
+    auto agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("declared:gw", "ghp_abcd")];
+    enum tok = "ghp_abcdEFGH1234ijklMNOP5678qrstUVWX90yz";
+    auto found = agent.learnSecretsFrom("token " ~ tok ~ "\n");
+    assert(found.canFind(tok), imported!"std.conv".to!string(found));
+    assert(!maskSecrets("copy " ~ tok, agent.secretMask).text.canFind("EFGH1234"));
+}

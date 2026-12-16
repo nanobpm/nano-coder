@@ -3040,3 +3040,17 @@ unittest // a page starting at a JSON value whose key ended the line before show
     // A page after the value gets no key line.
     assert(readFile(j("path", p, "offset", 4), st).indexOf("token") < 0);
 }
+
+unittest // issue #491: a declared multiline secret copied into an artifact is masked in a numbered read
+{
+    import nano.secretmask : maskSecrets, MaskOptions, KnownSecret;
+    MaskOptions o;
+    o.enabled = true;
+    immutable secret = "zz-first-Qm8Lr2Xv\nzz-second-Pw4Kt7Nd\n";
+    o.known = [KnownSecret("declared:blob", secret)];
+    auto st = new ReadState;
+    auto p = tmpFile("artifact.txt", "header\n" ~ secret ~ "footer\n");
+    auto m = maskSecrets(readFile(j("path", p), st), o).text;
+    assert(m.indexOf("Qm8Lr2Xv") < 0 && m.indexOf("Pw4Kt7Nd") < 0, m);
+    assert(m.indexOf("header") >= 0 && m.indexOf("footer") >= 0, m);
+}
