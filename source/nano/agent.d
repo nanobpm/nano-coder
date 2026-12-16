@@ -4696,6 +4696,9 @@ class Agent
         try t = Timers.fromJSON(r.timers);
         catch (Exception e) dropped ~= "the saved timers: " ~ e.msg; // malformed timers are dropped, the session resumes
         setTimers(t);
+        // Tool results answering interrupted calls go first: a process
+        // note between a tool call and its result is an invalid order.
+        messages ~= repairs;
         adoptProcesses(r.processes);
         restoreRecall(r.recall);
         reminders = Reminders.init;
@@ -4703,7 +4706,6 @@ class Agent
         compactFloor = 0;
         resetIdleCompaction();
         resetSessionCounters();
-        messages ~= repairs;
         // A fork's model is told, once, that it is a copy (issue #460):
         // logged, so a later resume of the fork does not repeat it.
         if (!r.forkNoted)
@@ -5269,6 +5271,19 @@ class Agent
     /// end, or still alive from a resumed session's previous run. The front
     /// end prints and clears them (`takeProcessNotes`).
     private string[] processNotes;
+    /// The byte cap on `processNotes`: a long-lived ACP server that never
+    /// drains them between sessions keeps only the newest.
+    enum processNotesCap = 64 * 1024;
+
+    private void addProcessNote(string n)
+    {
+        processNotes ~= n;
+        size_t total;
+        foreach (x; processNotes) total += x.length;
+        size_t drop;
+        while (total > processNotesCap && drop < processNotes.length) total -= processNotes[drop++].length;
+        if (drop) processNotes = processNotes[drop .. $].dup;
+    }
 
     /// Offer the `process` tool: commands run under `sandbox`; `allowKeep`
     /// (interactive sessions only) lets one outlive the session.
@@ -5328,11 +5343,11 @@ class Agent
         });
         if (done.kept > 0)
         {
-            processNotes ~= format("Kept %s background process%s running:", done.kept, done.kept == 1 ? "" : "es");
-            foreach (n; done.keptNotes) processNotes ~= "  " ~ n;
+            addProcessNote(format("Kept %s background process%s running:", done.kept, done.kept == 1 ? "" : "es"));
+            foreach (n; done.keptNotes) addProcessNote("  " ~ n);
         }
         if (done.stopped > 0)
-            processNotes ~= format("Stopped %s background process%s.", done.stopped, done.stopped == 1 ? "" : "es");
+            addProcessNote(format("Stopped %s background process%s.", done.stopped, done.stopped == 1 ? "" : "es"));
         auto keepCfg = processes;
         processes = typeof(processes).init;
         processes.sandbox = keepCfg.sandbox;
@@ -5349,10 +5364,10 @@ class Agent
         auto alive = processes.adopt(saved);
         processesChanged();
         if (!alive.length) return;
-        processNotes ~= format("%s background process%s from this session's previous run %s still running "
+        addProcessNote(format("%s background process%s from this session's previous run %s still running "
             ~ "(/processes lists them; /processes stop ID stops one):", alive.length, alive.length == 1 ? "" : "es",
-            alive.length == 1 ? "is" : "are");
-        foreach (l; alive) processNotes ~= "  " ~ l;
+            alive.length == 1 ? "is" : "are"));
+        foreach (l; alive) addProcessNote("  " ~ l);
         if (!tools.has(imported!"nano.bgproc".toolName)) return;
         import std.array : join;
         auto note = Message.user(wrapReminder("Background processes from this session's previous run are still running "

@@ -985,6 +985,18 @@ bool exitedUnreaped(int pid) @trusted nothrow @nogc
     return b.info.si_pid == pid;
 }
 
+/// Reap `pid` if it is an exited child of this process (`waitpid` with
+/// `WNOHANG`): true when it was reaped. A child adopted from a previous
+/// session (after `/resume` or an exec) has no `Pid` handle, so without this
+/// it would stay a zombie that looks alive.
+bool reapExitedChild(int pid) @trusted nothrow @nogc
+{
+    import core.sys.posix.sys.wait : waitpid, WNOHANG;
+    int status;
+    // waitpid writes only into the local `status`.
+    return pid > 0 && waitpid(pid, &status, WNOHANG) == pid;
+}
+
 /// `killpg(2)`.
 int killGroup(int pgrp, int sig) @trusted
 {

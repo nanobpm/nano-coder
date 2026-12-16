@@ -459,7 +459,11 @@ struct ProcessTable
     /// start time matches): false for a dead or reused pid.
     static bool sameProcess(const ref BgProcess p)
     {
-        import nano.safeio : processExists, processStartTime;
+        import nano.safeio : processExists, processStartTime, reapExitedChild;
+        // An adopted entry may still be our child (a kept one after
+        // `/resume` or `/relaunch`): reap it once it exits, or its zombie
+        // would pass for a running process.
+        if (p.adopted && reapExitedChild(p.pid)) return false;
         if (!processExists(p.pid)) return false;
         auto t = processStartTime(p.pid);
         return t != 0 && t == p.startTime;
@@ -497,10 +501,18 @@ struct ProcessTable
     string tail(uint id, size_t bytes)
     {
         auto p = find(id);
-        auto t = readTail(p.logPath, bytes);
+        auto raw = readTail(p.logPath, bytes);
+        string t = lossyUtf8(raw);
+        // A cut tail may start inside a secret's value, keyless: start at a
+        // safe line boundary so the masker still sees the key (tools/package.d).
+        if (raw.length >= bytes)
+        {
+            import nano.tools : lineTail, dropOrphanIndent;
+            t = dropOrphanIndent(lineTail(t)).idup;
+        }
         lastFields["bytes"] = long(t.length);
         auto head = format("[process %s, %s, last %s bytes of %s]\n", id, stateName(p.state), t.length, p.logPath);
-        return head ~ (t.length ? lossyUtf8(t) : "(no output)");
+        return head ~ (t.length ? t : "(no output)");
     }
 
     /// Stop entry `id`: `sig` to its group, SIGKILL after the grace period.
@@ -651,8 +663,8 @@ struct ProcessTable
                 // child of ours), and the signal-time reaper can't recheck
                 // the start time, so it could hit a reused pid. `endSession`
                 // stops it, rechecking the start time.
-                if (p.startTime != 0 && sameProcess(p)) p.adopted = true;
-                else p.state = ProcState.exited;
+                p.adopted = true; // before the check: it reaps an exited former child
+                if (p.startTime == 0 || !sameProcess(p)) { p.adopted = false; p.state = ProcState.exited; }
             }
             if (p.id > lastId) lastId = p.id;
             if (items.length >= maxEntries) continue;
@@ -737,7 +749,11 @@ private string oneLine(string s) pure
 {
     import std.array : replace;
     auto t = s.replace("\n", " ");
-    return t.length > 80 ? t[0 .. 80] ~ "…" : t;
+    if (t.length <= 80) return t;
+    size_t n = 80;
+    // Back up to a code-point boundary: never split a UTF-8 sequence.
+    while (n > 0 && (t[n] & 0xC0) == 0x80) --n;
+    return t[0 .. n] ~ "…";
 }
 
 /// The first `n` bytes of a log, as text.
@@ -945,4 +961,33 @@ unittest // argument validation
     auto d = definition(false);
     assert(("keep" in d.parameters["properties"]) is null);
     assert(("keep" in definition(true).parameters["properties"]) !is null);
+}
+
+unittest // a long command is cut on a code-point boundary
+{
+    import std.utf : validate;
+    auto s = oneLine("a" ~ "é".replicateStr(60));
+    validate(s);
+    assert(s.length <= 80 + "…".length);
+}
+
+private string replicateStr(string s, size_t n) pure
+{
+    import std.array : replicate;
+    return s.replicate(n);
+}
+
+unittest // an exited former child adopted on resume is reaped, not reported running
+{
+    import std.process : spawnProcess, Config;
+    import nano.safeio : processStartTime, exitedUnreaped;
+    auto pid = spawnProcess(["true"]);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    while (!exitedUnreaped(p)) {}
+    BgProcess b;
+    b.pid = p;
+    b.startTime = st;
+    b.adopted = true;
+    assert(!ProcessTable.sameProcess(b), "a zombie former child must not pass for running");
 }

@@ -52,8 +52,8 @@ unittest // start, list, tail and stop an echo loop
     auto l = t.execute(parseJSON(`{"action":"list"}`), dir);
     assert(l.canFind("1 ticker") && l.canFind("running") && l.canFind(pid.to!string), l);
     sleepFor(120.msecs);
-    auto tl = t.execute(parseJSON(`{"action":"tail","id":1,"bytes":10}`), dir);
-    assert(tl.canFind("tick") && tl.canFind("last 10 bytes"), tl);
+    auto tl = t.execute(parseJSON(`{"action":"tail","id":1,"bytes":30}`), dir);
+    assert(tl.canFind("tick") && tl.canFind("last "), tl);
     auto s = t.execute(parseJSON(`{"action":"stop","id":1}`), dir);
     assert(s.canFind("Stopped process 1") && s.canFind("signal 15"), s);
     assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "agent");
