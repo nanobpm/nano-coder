@@ -489,17 +489,45 @@ ReminderStats collect(string dir)
     return st;
 }
 
+/// Counts of what a log walk left out.
+struct WalkErrors
+{
+    size_t unreadable; /// logs that could not be read
+    string lastError; /// why the last of them could not be
+    size_t skipped; /// paths that could not be listed or inspected
+    string lastSkipped; /// why the last of them was skipped
+}
+
 /// `collect` for one directory and, below it, the sub-agent logs a session
 /// owns (a directory named after the log's id, `agent.d` SubSpec.logDir).
-private void collectInto(string dir, ref ReminderStats st, size_t depth = 0)
+private void collectInto(string dir, ref ReminderStats st)
+{
+    WalkErrors w;
+    walkLogs(dir, (string path, size_t depth) {
+        auto t = logTally(path);
+        st.addSession(t);
+    }, w);
+    st.unreadable += w.unreadable;
+    st.skipped += w.skipped;
+    if (w.lastError.length) st.lastError = w.lastError;
+    if (w.lastSkipped.length) st.lastSkipped = w.lastSkipped;
+}
+
+/// Call `onLog` for every session log in `dir` (`.jsonl` and compressed)
+/// and, depth first, the sub-agent logs below it (`depth` > 0). A log whose
+/// `onLog` throws is counted in `errors.unreadable`, a path that can't be
+/// inspected or listed in `errors.skipped`; neither stops the walk. Shared
+/// by `stats reminders` and `stats tools`.
+void walkLogs(string dir, scope void delegate(string path, size_t depth) @safe onLog, ref WalkErrors errors,
+    size_t depth = 0)
 {
     import std.file : dirEntries, SpanMode, exists, isDir, DirEntry;
     import std.path : buildPath;
     import nano.session : isCompressedLog, logIdOf;
     void skip(string path, string why)
     {
-        ++st.skipped;
-        st.lastSkipped = path ~ ": " ~ why;
+        ++errors.skipped;
+        errors.lastSkipped = path ~ ": " ~ why;
     }
     if (depth > 16) return;
     // A path that can't be inspected or listed (permission denied, a broken
@@ -541,16 +569,13 @@ private void collectInto(string dir, ref ReminderStats st, size_t depth = 0)
             continue;
         }
         // Children of this session (once per id, whichever form is counted).
-        collectInto(buildPath(dir, id), st, depth + 1);
-        SessionTally t;
-        try t = logTally(e.name);
+        walkLogs(buildPath(dir, id), onLog, errors, depth + 1);
+        try onLog(e.name, depth);
         catch (Exception ex)
         {
-            ++st.unreadable;
-            st.lastError = e.name ~ ": " ~ ex.msg;
-            continue;
+            ++errors.unreadable;
+            errors.lastError = e.name ~ ": " ~ ex.msg;
         }
-        st.addSession(t);
     }
 }
 
