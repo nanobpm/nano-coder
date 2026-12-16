@@ -257,8 +257,38 @@ private long intArg(const ref ToolCall c, string key) pure
 {
     if (c.arguments.type != JSONType.object) return -1;
     if (auto v = key in c.arguments.objectNoRef)
+    {
         if (v.type == JSONType.integer) return v.integer;
+        // The timer tool also takes a numeric string id ("3", " 3 ").
+        if (v.type == JSONType.string)
+        {
+            import std.string : strip;
+            auto t = v.str.strip;
+            if (t.length == 0 || t.length > 18) return -1;
+            long n;
+            foreach (ch; t)
+            {
+                if (ch < '0' || ch > '9') return -1;
+                n = n * 10 + (ch - '0');
+            }
+            return n;
+        }
+    }
     return -1;
+}
+
+unittest
+{
+    import std.json : parseJSON;
+    ToolCall c;
+    c.arguments = parseJSON(`{"id": "2"}`);
+    assert(intArg(c, "id") == 2);
+    c.arguments = parseJSON(`{"id": " 7 "}`);
+    assert(intArg(c, "id") == 7);
+    c.arguments = parseJSON(`{"id": 4}`);
+    assert(intArg(c, "id") == 4);
+    c.arguments = parseJSON(`{"id": "x"}`);
+    assert(intArg(c, "id") == -1);
 }
 
 /// Whether a bash command starts a process it leaves behind: `nohup`, or a
