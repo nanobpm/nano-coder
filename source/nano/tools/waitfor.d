@@ -185,16 +185,24 @@ string tailBytes(string text, size_t cap) pure
     return ("…" ~ text[from .. $]).idup;
 }
 
-/// The command's head, one line, for the progress row.
+/// Longest command head shown in the progress row: short enough that the
+/// row (with its timing) fits beside the status bar's other segments.
+enum size_t commandHeadCap = 24;
+
+/// The command's head, one line, for the progress row; control characters
+/// (escapes included) are dropped so the command can't drive the terminal.
 string shortCommand(string command)
 {
+    import std.algorithm : map;
     import std.array : array;
     import std.conv : to;
     import std.regex : regex, replaceAll;
     import std.string : strip;
     import std.utf : byDchar;
-    auto chars = command.byDchar.array.to!string.replaceAll(regex(`\s+`), " ").strip.to!dstring;
-    return chars.length > 40 ? (chars[0 .. 40] ~ "…"d).to!string : chars.to!string;
+    // Every control (ESC, CR, BEL, C1 …) becomes a space: no escape survives.
+    command = command.byDchar.map!(c => c < 0x20 || (c >= 0x7f && c < 0xa0) ? dchar(' ') : c).array.to!string;
+    auto chars = command.replaceAll(regex(`\s+`), " ").strip.to!dstring;
+    return chars.length > commandHeadCap ? (chars[0 .. commandHeadCap] ~ "…"d).to!string : chars.to!string;
 }
 
 /// The progress row: `waiting for <cmd> · 3m12s · next check 12s`.
@@ -214,7 +222,7 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
     auto start = monoNow;
     auto deadline = start + s.timeout;
     WaitResult r;
-    string tail;
+    string lastBoth;
     int lastExit;
     bool any;
     WaitEnd end;
@@ -230,9 +238,10 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
         any = true;
         lastExit = c.exitCode;
         auto both = c.stderr_.length ? c.stdout_ ~ (c.stdout_.length ? "\n" : "") ~ c.stderr_ : c.stdout_;
-        // Mask before the cut: a cut through a credential leaves a fragment
-        // no detector recognises (the conditions still see the raw output).
-        tail = tailBytes(outputMask is null ? both : outputMask(both), tailCap);
+        // Keep the last check's raw output (bounded by captureCap per
+        // stream); it is masked once, after the loop, so redactions are
+        // recorded for the reported check only, not for every discarded one.
+        lastBoth = both;
         if (c.cancelled || cancelRequested()) { end = WaitEnd.cancelled; break; }
         if (s.fail.length && !matchFirst(both, regex(s.fail)).empty) { end = WaitEnd.failed; break; }
         bool met = !c.timedOut
@@ -263,6 +272,10 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
             sleepFor(min(cancelSlice, next - t));
         }
     }
+    // Mask before the cut: a cut through a credential leaves a fragment
+    // no detector recognises (the conditions saw the raw output).
+    auto tail = any ? tailBytes(outputMask is null ? lastBoth : outputMask(lastBoth), tailCap) : "";
+    lastBoth = null;
     auto elapsed = monoNow - start;
     r.end = end;
     r.elapsedMs = elapsed.total!"msecs";
@@ -375,6 +388,26 @@ unittest // timeout
     assert(r.checks == 5, r.text); // at 0,1,2,3,4 minutes: none at the deadline
     assert(r.text.startsWith("timed out after 5 checks (5m00s)"), r.text);
     assert(parseJSON(r.logJson)["outcome"].str == "timeout");
+}
+
+unittest // the progress row drops terminal controls and stays short
+{
+    import std.algorithm : canFind;
+    auto c = shortCommand("echo \x1b]0;pwned\x07\x1b[2J\r\u009bdone");
+    assert(!c.canFind('\x1b') && !c.canFind('\x07') && !c.canFind('\r') && !c.canFind('\u009b'), c);
+    import std.range : walkLength;
+    assert(shortCommand("gh pr view 496 --repo nanobpm/nano-coder --json state").walkLength == commandHeadCap + 1);
+}
+
+unittest // redactions are recorded for the reported check only, not every poll
+{
+    auto clock = fakeClock();
+    size_t masked;
+    outputMask = (string s) @safe { masked++; return s; };
+    scope (exit) outputMask = null;
+    Runner run = (string c, Duration t) => Check("OPEN", "", 0);
+    auto r = execute(parseJSON(`{"command":"x","until":"MERGED","interval":"1m","timeout":"5m"}`), run);
+    assert(r.checks == 5 && masked == 1, r.text);
 }
 
 unittest // a long interval never polls past the timeout
