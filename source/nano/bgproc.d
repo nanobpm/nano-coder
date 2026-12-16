@@ -262,7 +262,12 @@ struct ProcessTable
                 auto command = requireString(args, "command", toolName);
                 string name, cwd = sessionCwd;
                 if (auto n = "name" in args) if (n.type == JSONType.string) name = n.str;
-                if (auto c = "cwd" in args) if (c.type == JSONType.string && c.str.length) cwd = c.str;
+                if (auto c = "cwd" in args) if (c.type == JSONType.string && c.str.length)
+                    {
+                        // Relative to the session's directory, as the permission check resolves it.
+                        import std.path : absolutePath, buildNormalizedPath, expandTilde;
+                        cwd = buildNormalizedPath(absolutePath(expandTilde(c.str), sessionCwd));
+                    }
                 bool keep;
                 if (auto k = "keep" in args) keep = k.type == JSONType.true_;
                 return start(command, name, cwd, keep);

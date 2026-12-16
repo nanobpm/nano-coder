@@ -111,7 +111,7 @@ Rule parseRule(string src)
     r.source = source;
     switch (name.toLower)
     {
-    case "bash", "shell": r.tools = ["bash"]; r.subject = Subject.command; break;
+    case "bash", "shell": r.tools = ["bash", "process"]; r.subject = Subject.command; break;
     case "read", "read_file": r.tools = ["read_file", "grep", "glob"]; r.subject = Subject.path; break;
     case "grep": r.tools = ["grep"]; r.subject = Subject.arguments; break;
     case "glob": r.tools = ["glob"]; r.subject = Subject.arguments; break;
@@ -354,9 +354,16 @@ struct Policy
                 if (c !is null) ask = checkCommand(c, cwd);
                 return null;
             case "process":
-                // A start runs a shell command: the same checks as bash.
+                // A start runs a shell command: the same checks (and Bash
+                // rules) as bash, judged in the directory it will run in.
                 if (stringArg(args, "action") == "start")
-                    if (auto c = stringArg(args, "command")) ask = checkCommand(c, cwd);
+                    if (auto c = stringArg(args, "command"))
+                    {
+                        auto runCwd = cwd;
+                        if (auto d = stringArg(args, "cwd"))
+                            if (d.length) runCwd = normalize(joinPath(cwd, expandTilde(d)));
+                        ask = checkCommand(c, runCwd);
+                    }
                 return null;
             case "read_file", "write_file", "edit_file":
                 auto path = stringArg(args, "path");
@@ -699,12 +706,25 @@ unittest
     Policy p;
     JSONValue cmd(string c) { return JSONValue(["command": c]); }
     assert(p.check("bash", cmd("ls -la")) is null);
+    // A background process start gets the same checks, in its own cwd.
+    JSONValue proc(string c, string d = null)
+    {
+        auto j = JSONValue(["action": "start", "command": c]);
+        if (d !is null) j["cwd"] = d;
+        return j;
+    }
+    assert(p.check("process", proc("git push --force origin main")) !is null);
+    assert(p.check("process", proc("rm -rf build")) is null);
+    assert(p.checkIn("process", proc("rm -rf build", "/"), currentDir()) !is null);
     assert(p.check("bash", cmd("cd /tmp && rm -rf /")) !is null);
     assert(p.check("bash", cmd("rm -rf build")) is null);
     assert(p.check("bash", cmd("git push --force origin main")) !is null);
     assert(p.check("bash", cmd("git push origin feature/x")) is null);
     p.deny = [parseRule("Bash(git push:*)"), parseRule("Edit(**/.env)")];
     assert(p.check("bash", cmd("echo hi; git push origin main")) !is null);
+    // A user Bash rule covers a background process start too.
+    assert(p.check("process", proc("git push origin feature/x")) !is null);
+    assert(parseRule("Bash(git push:*)").appliesTo("process"));
     assert(p.check("edit_file", JSONValue(["path": "/x/y/.env"])) !is null);
     assert(p.check("edit_file", JSONValue(["path": "/x/y/env.d"])) is null);
     // A tool-level deny of apply_patch blocks it outright, not only per path.
