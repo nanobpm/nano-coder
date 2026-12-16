@@ -623,7 +623,7 @@ private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] res
     import std.string : representation;
     import std.uri : encodeComponent;
     import nano.named_secrets : declaredPrefix;
-    import nano.secretmask : KnownSecret, minFragmentSource;
+    import nano.secretmask : KnownSecret, minFragmentSource, multilineForms;
     KnownSecret[] raw;
     foreach (ref x; resolved)
         if (x.value.length && (!policed || retained.canFind!(k => k.value == x.value)))
@@ -646,6 +646,11 @@ private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] res
             add(k.name, k.value[0 .. half]);
             add(k.name, k.value[half .. $]);
         }
+        // The same per-line forms the session masker uses: without them a
+        // shorter value that overlaps one line of a multiline value would
+        // mask only a prefix, and the later masker could no longer find
+        // the whole line, leaving its rest shown.
+        foreach (line; multilineForms(k.value, null)) add(k.name, line);
     }
     return r;
 }
@@ -1172,4 +1177,18 @@ unittest // issue #491: a command killed by a cancel keeps its cancel message an
     assert(out_.canFind("the turn was cancelled; the command was killed"), out_);
     assert(!out_.canFind("s3cr3t"), out_);
     assert(used == ["gw"]);
+}
+
+unittest // issue #491: a shorter value overlapping one line of a multiline value masks the whole line
+{
+    import std.file : remove, write;
+    import nano.secretmask : KnownSecret;
+    auto vs = maskValues(null, [KnownSecret("declared:prefix", "Qz7vLm2p"),
+        KnownSecret("declared:multi", "-----BEGIN X-----\nQz7vLm2pXw9tR4\n-----END X-----")], true);
+    auto p = tempStem() ~ ".ml";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "Qz7vLm2pXw9tR4\n");
+    maskFile(p, vs);
+    auto got = readText(p);
+    assert(got == "[redacted:declared:multi]\n", got);
 }

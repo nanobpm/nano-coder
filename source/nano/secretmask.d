@@ -348,6 +348,36 @@ private string substitute(string text, Regex!char r, scope string delegate(Captu
     return o.data;
 }
 
+/// The lines of a multiline known value that are masked on their own, so
+/// output that prefixes each line (read_file's numbers, grep's
+/// `path:line:`) can't show them (issue #491). Public lines (blank,
+/// indentation, PEM armor, ordinary words, allow-listed text) are skipped:
+/// they would mask unrelated text everywhere. Shared by the session masker
+/// and bash's streaming pass so both see the same forms.
+string[] multilineForms(string value, const(string)[] allow) pure
+{
+    import std.algorithm : splitter;
+    import std.string : indexOf;
+    string[] forms;
+    if (value.indexOf('\n') < 0) return forms;
+    foreach (line; value.splitter('\n'))
+    {
+        line = line.strip;
+        if (line.length < minKnownLength || line.startsWith("-----")
+            || ordinaryValue(line, true) || allow.canFind(line)) continue;
+        forms ~= line;
+    }
+    return forms;
+}
+
+unittest
+{
+    auto f = multilineForms("-----BEGIN X-----\nQz7vLm2pXw9tR4abc\n\n  \n-----END X-----", null);
+    assert(f == ["Qz7vLm2pXw9tR4abc"]);
+    assert(multilineForms("Qz7vLm2pXw9tR4abc", null).length == 0);
+    assert(multilineForms("a\nQz7vLm2pXw9tR4abc", ["Qz7vLm2pXw9tR4abc"]).length == 0);
+}
+
 private void maskKnown(ref Masked m, const ref MaskOptions o)
 {
     import std.base64 : Base64;
@@ -376,17 +406,7 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
         // prefixes each line (read_file's numbers, grep's `path:line:`)
         // breaks the whole value apart, which would leave every line
         // shown (issue #491).
-        if (k.value.indexOf('\n') >= 0)
-            foreach (line; k.value.splitter('\n'))
-            {
-                // Public lines (blank, indentation, PEM armor, ordinary
-                // words) would mask unrelated text everywhere: skip them,
-                // as learnPem and learn do.
-                line = line.strip;
-                if (line.length < minKnownLength || line.startsWith("-----")
-                    || ordinaryValue(line, true) || o.allow.canFind(line)) continue;
-                forms ~= line;
-            }
+        forms ~= multilineForms(k.value, o.allow);
         foreach (f; forms)
             for (size_t from = 0;;)
             {
