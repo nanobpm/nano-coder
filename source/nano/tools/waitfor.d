@@ -31,6 +31,9 @@ enum Duration maxTimeout = 60.minutes;
 enum Duration defaultInterval = 30.seconds, defaultTimeout = 20.minutes;
 /// Bytes of the last check's output kept for the result.
 enum size_t tailCap = 4096;
+/// Bytes of each stream kept from one check: `until` and `fail` match
+/// within the last this many bytes, so a noisy command stays bounded.
+enum size_t captureCap = 256 * 1024;
 /// How often the wait loop polls for cancellation while it sleeps.
 enum Duration cancelSlice = 250.msecs;
 
@@ -219,12 +222,17 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
     {
         if (cancelRequested()) { end = WaitEnd.cancelled; break; }
         auto left = deadline - monoNow;
-        auto c = run(s.command, max(left, 1.seconds));
+        // No check starts at or after the deadline: one that met then
+        // would report `met` after the timeout.
+        if (any && left <= Duration.zero) { end = WaitEnd.timeout; break; }
+        auto c = run(s.command, left > Duration.zero ? left : 1.seconds);
         r.checks++;
         any = true;
         lastExit = c.exitCode;
         auto both = c.stderr_.length ? c.stdout_ ~ (c.stdout_.length ? "\n" : "") ~ c.stderr_ : c.stdout_;
-        tail = tailBytes(both, tailCap);
+        // Mask before the cut: a cut through a credential leaves a fragment
+        // no detector recognises (the conditions still see the raw output).
+        tail = tailBytes(outputMask is null ? both : outputMask(both), tailCap);
         if (c.cancelled || cancelRequested()) { end = WaitEnd.cancelled; break; }
         if (s.fail.length && !matchFirst(both, regex(s.fail)).empty) { end = WaitEnd.failed; break; }
         bool met = !c.timedOut
@@ -232,8 +240,21 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
             && (!s.until.length || !matchFirst(c.stdout_, regex(s.until)).empty);
         if (met) { end = WaitEnd.met; break; }
         auto now = monoNow;
-        if (now >= deadline) { end = WaitEnd.timeout; break; }
-        auto next = min(now + s.interval, deadline);
+        if (now + s.interval >= deadline)
+        {
+            // The next check would fall at or past the deadline: sleep out
+            // the rest of the timeout, then give up without polling again.
+            while (monoNow < deadline)
+            {
+                if (cancelRequested()) { end = WaitEnd.cancelled; break outer; }
+                auto t = monoNow;
+                if (progress !is null) progress(progressText(s.command, t - start, deadline - t));
+                sleepFor(min(cancelSlice, deadline - t));
+            }
+            end = WaitEnd.timeout;
+            break;
+        }
+        auto next = now + s.interval;
         while (monoNow < next)
         {
             if (cancelRequested()) { end = WaitEnd.cancelled; break outer; }
@@ -262,11 +283,16 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
 Runner bashRunner(const imported!"nano.sandbox".SandboxConfig sandbox)
 {
     return (string command, Duration timeout) {
-        import nano.tools.bash : run;
-        auto b = run(command, timeout, null, sandbox);
+        import nano.tools.bash : runTail;
+        auto b = runTail(command, timeout, captureCap, sandbox);
         return Check(b.stdout_, b.stderr_, b.exitCode, b.cancelled, b.timedOut);
     };
 }
+
+/// Masks secrets in a check's output before it is cut to the tail (set by
+/// the front-end to the session's mask, which also records the
+/// redactions on the call; null: no masking here).
+string delegate(string) @safe outputMask;
 
 /// Where the progress row goes (set by the front-end; null: nowhere).
 void delegate(string) @safe progressSink;
@@ -346,9 +372,34 @@ unittest // timeout
     Runner run = (string c, Duration t) => Check("OPEN", "", 0);
     auto r = execute(parseJSON(`{"command":"x","until":"MERGED","interval":"1m","timeout":"5m"}`), run);
     assert(r.end == WaitEnd.timeout, r.text);
-    assert(r.checks == 6, r.text); // at 0,1,2,3,4,5 minutes
-    assert(r.text.startsWith("timed out after 6 checks (5m00s)"), r.text);
+    assert(r.checks == 5, r.text); // at 0,1,2,3,4 minutes: none at the deadline
+    assert(r.text.startsWith("timed out after 5 checks (5m00s)"), r.text);
     assert(parseJSON(r.logJson)["outcome"].str == "timeout");
+}
+
+unittest // a long interval never polls past the timeout
+{
+    auto clock = fakeClock();
+    size_t n;
+    Runner late = (string c, Duration t) { n++; return Check(n >= 2 ? "MERGED" : "OPEN", "", 0); };
+    auto r = execute(parseJSON(`{"command":"x","until":"MERGED","interval":"30s","timeout":"5s"}`), late);
+    assert(r.end == WaitEnd.timeout && r.checks == 1, r.text);
+    assert(r.elapsedMs == 5_000, r.text);
+}
+
+unittest // the output is masked before it is cut to the tail
+{
+    import std.algorithm : canFind;
+    import std.array : replicate;
+    auto clock = fakeClock();
+    outputMask = (string s) @safe { import std.array : replace; return s.replace("SECRETVALUE", "[redacted:token]"); };
+    scope (exit) outputMask = null;
+    // The secret straddles the tail cut: without masking first, a fragment survives.
+    auto out_ = "SECRETVALUE" ~ "x".replicate(tailCap - 5);
+    Runner run = (string c, Duration t) => Check(out_ ~ "\nMERGED", "", 0);
+    auto r = execute(parseJSON(`{"command":"x","until":"MERGED"}`), run);
+    assert(r.end == WaitEnd.met);
+    assert(!r.text.canFind("VALUE"), r.text);
 }
 
 unittest // the fail regex ends the wait at once

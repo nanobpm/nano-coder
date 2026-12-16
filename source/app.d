@@ -4834,6 +4834,11 @@ int runMain(string[] args)
             agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
+        {
+            // wait_for masks a check's output before cutting it (issue #489).
+            import nano.tools.waitfor : waitOutputMask = outputMask;
+            waitOutputMask = webMask;
+        }
     }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
@@ -5139,9 +5144,17 @@ int runMain(string[] args)
         // wait_for's progress row replaces the running tool's name in the
         // status bar (`waiting for <cmd> · 3m12s · next check 12s`).
         import nano.tools.waitfor : waitProgressSink = progressSink;
-        waitProgressSink = (string line) => updateStatus((ref Stats s) {
-            if (s.activity == Activity.tool) s.tool = line;
-        });
+        import nano.tools.waitfor : throttled;
+        // Headless (no frame), the status bar is a no-op: send a throttled
+        // note to the console instead, the heartbeat a supervising worker
+        // needs to not idle-kill a long wait.
+        auto waitNote = throttled((string line) => console.note(console.dim(line)), bashHeartbeatInterval);
+        waitProgressSink = (string line) {
+            if (!gFrame) { waitNote(line); return; }
+            updateStatus((ref Stats s) {
+                if (s.activity == Activity.tool) s.tool = line;
+            });
+        };
     }
     setVerbosity(cfg.verbosity);
     atomicStore(gTimestamps, cfg.timestamps);

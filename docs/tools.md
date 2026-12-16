@@ -80,7 +80,10 @@ The agent works through tools. This page describes them; the generated reference
   `CLOSED|FAILURE`), `interval` (default `30s`, at least `5s`) and `timeout` (default `20m`, at
   most `60m`). The command passes the same permission and sandbox checks as `bash`, once, before
   the first check; each check re-runs that approved command. Esc Esc cancels the wait within a
-  second. While it waits, the status bar shows `waiting for <command> · 3m12s · next check 12s`.
+  second. While it waits, the status bar shows `waiting for <command> · 3m12s · next check 12s`
+  (headless, a throttled note on the console instead, at the bash heartbeat interval). No check
+  starts at or after the timeout. `until` and `fail` match within the last 256 KB of each
+  stream of a check; secrets are masked before the output is cut.
   The result is `met after N checks (4m10s)`, `timed out after N checks …`, `failed after …` or
   `cancelled after …`, plus the last check's exit code and output (its last 4 KB). The session
   log records `"wait": {"checks": N, "outcome": "met|timeout|failed|cancelled", "elapsed_ms": …}`
