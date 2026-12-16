@@ -548,6 +548,42 @@ private imported!"nano.secretmask".Redaction[] maskFile(string path,
     return rs;
 }
 
+/// The values bash masks in its output before the cut: the declared
+/// values it resolved and every value the masker holds, each with its
+/// base64 and URL-encoded forms under the same label, so the one merged
+/// pass can't leave a suffix of a raw or encoded credential behind. With a
+/// masker policy (`policed`), `retained` is what that policy masks
+/// (`[secrets] mask` and `allow` already applied): a resolved value it
+/// doesn't hold isn't masked either, as the session masker wouldn't.
+private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] resolved,
+    const(imported!"nano.secretmask".KnownSecret)[] retained, bool policed)
+{
+    import std.algorithm : canFind;
+    import std.base64 : Base64;
+    import std.string : representation;
+    import std.uri : encodeComponent;
+    import nano.named_secrets : declaredPrefix;
+    import nano.secretmask : KnownSecret;
+    KnownSecret[] raw;
+    foreach (ref x; resolved)
+        if (x.value.length && (!policed || retained.canFind!(k => k.value == x.value)))
+            raw ~= KnownSecret(declaredPrefix ~ x.name, x.value);
+    foreach (ref k; retained)
+        if (k.value.length && !raw.canFind!(x => x.value == k.value)) raw ~= k;
+    KnownSecret[] r;
+    void add(string name, string v)
+    {
+        if (v.length && !r.canFind!(x => x.value == v)) r ~= KnownSecret(name, v);
+    }
+    foreach (ref k; raw) add(k.name, k.value);
+    foreach (ref k; raw)
+    {
+        add(k.name, Base64.encode(k.value.representation).idup);
+        add(k.name, encodeComponent(k.value));
+    }
+    return r;
+}
+
 string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init,
     const SecretUse secrets = SecretUse.init)
 {
@@ -581,17 +617,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
     import nano.secretmask : KnownSecret;
-    KnownSecret[] toMask;
-    {
-        import std.algorithm : canFind;
-        import nano.named_secrets : declaredPrefix;
-        foreach (ref x; resolved) toMask ~= KnownSecret(declaredPrefix ~ x.name, x.value);
-        // Every value the masker holds, not only declared ones: merging
-        // them all in one pass leaves no suffix of a longer credential.
-        if (secrets.retained !is null)
-            foreach (ref k; secrets.retained())
-                if (k.value.length && !toMask.canFind!(x => x.value == k.value)) toMask ~= k;
-    }
+    auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null);
     if (toMask.length)
     {
         auto masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
@@ -926,4 +952,33 @@ unittest // issue #491: a later call printing an earlier declared value is maske
     assert(!cut.canFind("line-") && cut.canFind("[redacted:declared:gw]"), cut);
     assert(!cut.canFind("not-declared"), cut);
     assert(used.length == 0 && maskedN == 2, "counted without naming it used");
+}
+
+unittest // issue #491: encoded forms join the merged pass under their raw value's label
+{
+    import std.algorithm : canFind;
+    import std.base64 : Base64;
+    import std.file : remove, write;
+    import std.string : representation;
+    import nano.secretmask : KnownSecret;
+    auto enc = Base64.encode("provider-long-secret".representation).idup; // cHJvdmlkZXIt...
+    auto vs = maskValues([Resolved("short", "cHJvdmlk")],
+        [KnownSecret("declared:short", "cHJvdmlk"), KnownSecret("provider:p", "provider-long-secret")], true);
+    assert(vs.canFind!(k => k.value == enc && k.name == "provider:p"));
+    auto p = tempStem() ~ ".enc";
+    scope (exit) if (p.exists) remove(p);
+    write(p, "x " ~ enc ~ " y");
+    auto rs = maskFile(p, vs);
+    auto got = readText(p);
+    assert(got == "x [redacted:provider:p] y", got);
+    assert(rs.length == 1 && rs[0].kind == "provider:p");
+}
+
+unittest // issue #491: with a masker policy, only what it masks is rewritten
+{
+    import nano.secretmask : KnownSecret;
+    // `[secrets] mask = false` or an allowed value: the policy holds nothing.
+    assert(maskValues([Resolved("gw", "gw-value-123")], null, true).length == 0);
+    // No policy (a bare caller): the resolved values are masked.
+    assert(maskValues([Resolved("gw", "gw-value-123")], null, false).length >= 1);
 }

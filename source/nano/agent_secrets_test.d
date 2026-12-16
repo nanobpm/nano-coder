@@ -242,3 +242,16 @@ unittest // issue #491: promoting a value already known from a seed file is char
     assert(fresh.registerDeclaredSecret("a", again) is null);
     assert(fresh.registerDeclaredSecret("a", again) is null, "re-registering is charged");
 }
+
+unittest // issue #491: retainedSecrets follows `[secrets] mask` and `allow`
+{
+    Agent agent = new Agent(new MockClient([LLMResponse("done")]), new ToolRegistry, Policy.init, "sys");
+    agent.secretMask.enabled = true;
+    agent.secretMask.addKnown("env:A", "value-aaaa-1111");
+    agent.secretMask.addKnown("env:B", "value-bbbb-2222");
+    agent.secretMask.allow = ["value-bbbb-2222"];
+    auto r = agent.retainedSecrets();
+    assert(r.length == 1 && r[0].name == "env:A");
+    agent.secretMask.enabled = false;
+    assert(agent.retainedSecrets().length == 0);
+}

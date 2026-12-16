@@ -3942,6 +3942,13 @@ class Agent
                         rep.text = format("%s failed: %s", m.name, e.msg);
                     }
                 }
+                // Masked with the parent's current mask too: a running
+                // child's mask dates from its launch, so a secret resolved
+                // since would reach its context unmasked (issue #491).
+                {
+                    import nano.secretmask : maskSecrets;
+                    rep.text = maskSecrets(rep.text, secretMask).text;
+                }
                 // After a dispatch failure the channel is closed and the
                 // child already woke; the put is a harmless no-op then.
                 subSlots[i].down.put(rep);
@@ -5039,9 +5046,16 @@ class Agent
     }
     /// The values the masker holds, for a tool that masks before cutting
     /// its output (bash masks them all, issue #491).
+    /// Only what the session masker would mask: none with `[secrets]
+    /// mask = false`, and no `allow`ed or too-short value.
     const(imported!"nano.secretmask".KnownSecret)[] retainedSecrets() const
     {
-        return secretMask.known;
+        import std.algorithm : canFind, filter;
+        import std.array : array;
+        import nano.secretmask : minKnownLength;
+        if (!secretMask.enabled) return null;
+        return secretMask.known.filter!(k => k.value.length >= minKnownLength
+            && !secretMask.allow.canFind(k.value)).array;
     }
     /// The running call's command started with these declared secrets:
     /// their names go on its result (`secrets_used`), and what the tool
