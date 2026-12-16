@@ -1100,6 +1100,15 @@ noreturn exitProcess(int status) @trusted
     exit(status);
 }
 
+/// `_exit(2)`: end the process at once, without atexit handlers or stdio
+/// flushes. For the forced exit, where another thread may hold a stdio lock
+/// while blocked on a full pipe.
+noreturn quickExitProcess(int status) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : _exit;
+    _exit(status);
+}
+
 /// `std.stdio.readln` on stdin (@system only for the `__gshared` stdin).
 string stdinLine() @trusted
 {

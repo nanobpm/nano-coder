@@ -9,7 +9,7 @@ import nano.arith : saturatingSub, toSize;
 import nano.option : Option, some, none, match, ifSome, unwrap, notNull, NotNull, nullable;
 import nano.result : match, unwrap, unwrapErr, orThrow;
 
-import nano.safeio : Chan, Isolated, Join, JoinHandle, Locked, Shared, deepCopy, spawn, spawnDaemon, exitProcess, stdErr, stdinLine, stdOut;
+import nano.safeio : Chan, Isolated, Join, JoinHandle, Locked, Shared, deepCopy, spawn, spawnDaemon, exitProcess, quickExitProcess, stdErr, stdinLine, stdOut;
 
 import std.stdio;
 import std.json;
@@ -1094,7 +1094,8 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                             import nano.procreap : killLive;
                             killLive();
                             if (gFrame) gFrame.releaseForExit();
-                            exitProcess(130); // atexit handlers restore the terminal
+                            else leaveKeyMode();
+                            quickExitProcess(130); // no stdio flush: a stuck writer may hold its lock
                     }
                 }
                 break;

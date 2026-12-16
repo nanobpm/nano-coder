@@ -120,21 +120,21 @@ struct FrameUi
         return lines.dup;
     }
 
-    /// Gives fd 1 and 2 back to the tty and shows the cursor and turns off
-    /// bracketed paste there, without waiting on the frame thread: for a
-    /// forced exit while a turn is stuck, so the atexit handlers' resets
-    /// reach the terminal instead of the capture pipe.
+    /// Gives fd 1 and 2 back to the tty, restores the terminal settings and
+    /// shows the cursor, without waiting on the frame thread: for a forced
+    /// exit while a turn is stuck, followed by `quickExitProcess`.
     ///
-    /// fd 1 and 2 are moved to the tty before anything is flushed: a frame
-    /// thread that stopped draining the capture pipe must not block the exit.
+    /// It never touches stdio: a thread blocked writing to the full capture
+    /// pipe holds its stream lock even after `dup2`, so any flush here (or
+    /// the flush `exit(3)` does) could hang the exit.
     void releaseForExit()
     {
+        import nano.lineedit : leaveKeyMode;
         dup2Fd(tty, 1);
         dup2Fd(tty, 2);
         ttyOut = 1;
+        leaveKeyMode(0);
         writeFd(tty, "\x1b[?25h\x1b[?2004l\r\n");
-        stdOut.flush();
-        stdErr.flush();
     }
 
     /// Writes `line` straight to the saved terminal, bypassing the capture
