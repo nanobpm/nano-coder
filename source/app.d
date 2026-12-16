@@ -4383,7 +4383,13 @@ int runMain(string[] args)
         return built.match!((Agent a) => a.registerDeclaredSecret(name, value), () => string.init);
     }, (const string[] names, const imported!"nano.secretmask".Redaction[] masked) @safe {
         built.ifSome((Agent a) { a.noteSecretsUsed(names, masked); });
-    }, () @safe => built.match!((Agent a) => a.retainedSecrets, () => (const(imported!"nano.secretmask".KnownSecret)[]).init), cfg.secretsFragments,
+    }, () @safe {
+        // Refresh seeds first, as webMask does: a credential rotated since
+        // the last refresh must be known in full before bash masks bare
+        // output with this snapshot, or only a known prefix is replaced.
+        return built.match!((Agent a) { a.refreshSecretSeeds(); return a.retainedSecrets; },
+            () => (const(imported!"nano.secretmask".KnownSecret)[]).init);
+    }, cfg.secretsFragments,
         (string text) @safe { built.ifSome((Agent a) { a.learnSecretsFrom(text); }); }));
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers
