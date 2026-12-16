@@ -418,11 +418,10 @@ private size_t[] truncationBoundaries(string text) pure nothrow
     return r;
 }
 
-/// The length of the longest prefix of `f` that `window` ends with, found
-/// in one linear KMP pass rather than by trying every length.
-size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f) pure nothrow
+/// The KMP failure table of `f`, built once per form so every truncation
+/// boundary reuses it instead of allocating its own.
+size_t[] failureTable(const(char)[] f) pure nothrow
 {
-    if (!f.length) return 0;
     auto fail = new size_t[f.length];
     for (size_t i = 1, k = 0; i < f.length; ++i)
     {
@@ -430,6 +429,21 @@ size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f) pure nothrow
         if (f[i] == f[k]) ++k;
         fail[i] = k;
     }
+    return fail;
+}
+
+/// The length of the longest prefix of `f` that `window` ends with, found
+/// in one linear KMP pass rather than by trying every length.
+size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f) pure nothrow
+{
+    return longestPrefixEndingAt(window, f, failureTable(f));
+}
+
+/// Same, with `fail` = `failureTable(f)` precomputed by the caller.
+size_t longestPrefixEndingAt(const(char)[] window, const(char)[] f, const(size_t)[] fail) pure nothrow
+in (fail.length == f.length)
+{
+    if (!f.length) return 0;
     size_t k;
     foreach (c; window)
     {
@@ -456,6 +470,11 @@ unittest
     assert(longestPrefixEndingAt("xxabcab", "abcabd") == 5);
     assert(longestPrefixEndingAt("zzz", "abc") == 0);
     assert(longestPrefixEndingAt("aaaa", "aaab") == 3);
+    // A precomputed table gives the same answer across many windows.
+    const t = failureTable("abcabd");
+    assert(longestPrefixEndingAt("xxabcab", "abcabd", t) == 5);
+    assert(longestPrefixEndingAt("abca", "abcabd", t) == 4);
+    assert(longestPrefixEndingAt("zz", "abcabd", t) == 0);
     // A shared lead byte of differing multibyte characters is not kept.
     assert(extendedPrefix("ab\u00EAz", "ab\u00E9") == 2);
     assert(extendedPrefix("ab\u00E9z", "ab\u00E9") == 4);
@@ -515,9 +534,11 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
             // A value that starts late on a long line is cut after only a
             // few bytes: a prefix of minKnownLength or more that ends right
             // at a truncation boundary is masked too.
+            // One failure table per form, shared by every boundary.
+            const fail = boundaries.length ? failureTable(f) : null;
             foreach (b; boundaries)
             {
-                const n = longestPrefixEndingAt(m.text[saturatingSub(b, f.length - 1) .. b], f);
+                const n = longestPrefixEndingAt(m.text[saturatingSub(b, f.length - 1) .. b], f, fail);
                 if (n >= minKnownLength) hits ~= Hit(b - n, b, k.name);
             }
             if (f.length <= truncatedPrefixLength) continue;
