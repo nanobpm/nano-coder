@@ -291,7 +291,11 @@ int perform(const ref Request req, out string body_, out ResponseMeta meta,
         {
             http.handle.set(CurlOption.cainfo, b.path);
             void* noDir = null;
-            http.handle.set(CurlOption.capath, noDir);
+            // Secure Transport has no CA directory and rejects the option with
+            // CURLE_NOT_BUILT_IN even for NULL; there is nothing to clear then,
+            // and CAINFO plus verification still apply, so the failure is ignored.
+            try http.handle.set(CurlOption.capath, noDir);
+            catch (imported!"std.net.curl".CurlException) {}
         }
         enum long httpAndHttps = 1 | 2; // CURLPROTO_HTTP | CURLPROTO_HTTPS
         if (req.httpOnly)
