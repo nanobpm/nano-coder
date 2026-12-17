@@ -118,7 +118,10 @@ again, so it never takes more than 1.5 MiB; `tail` reads across both. The log's 
 (startup output such as a bind error) is kept in `<log>.head` on the first rotation (cut at a line end) and `tail` shows it first,
 followed by a `[... log rotated ...]` marker, when the tail is large enough. The registry holds at most 32 entries and
 256 KiB of command text (the oldest finished ones make room; a command over 256 KiB is
-refused: put it in a script).
+refused: put it in a script). The cap is enforced when the registry is refreshed (a `process`
+call, `/processes`, the session's end), so a noisy process can grow past it while the session is
+idle, and a process kept running after the session ends is no longer rotated (a continuously
+rotating collector is tracked in #533).
 
 The session stops every process it owns when it ends: on exit, `/restart`, `/resume` of
 another session, Ctrl-C at the prompt, SIGTERM, and an ACP shutdown. A process started with
@@ -138,7 +141,9 @@ to use the process tool instead (reminder kind `background_hint`, switched off w
 `[reminders] background_hint = false`). Each `process` result is logged with
 `{"process": {"action": …, "id": …}}`, and the session's end logs
 `{"process_cleanup": {"stopped": N, "kept": M}}`. The cleanup summary printed at the end
-(stopped and kept processes) is not shown with `--verbosity quiet`.
+(stopped and kept processes) is not shown with `--verbosity quiet`. Ctrl-C at an idle prompt
+with piped input and SIGTERM end nano-coder immediately: they kill the processes that are not
+kept, but write no `process_cleanup` record and print no kept-process notice (tracked in #531).
 
 ### Web tools
 
