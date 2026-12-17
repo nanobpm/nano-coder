@@ -172,12 +172,15 @@ string shmRefusal(string e) pure
     import std.algorithm.searching : canFind;
     string cause;
     if (e.canFind("unshare") && (e.canFind("No space left") || e.canFind("ENOSPC")))
-        cause = "the user namespace limit is reached (sysctl user.max_user_namespaces), "
-            ~ "e.g. by many parallel commands; retry when fewer commands run, or raise the limit";
+        cause = "a namespace limit is reached (sysctl user.max_user_namespaces or "
+            ~ "user.max_mnt_namespaces), e.g. by many parallel commands; retry when fewer commands "
+            ~ "run, or raise the limit";
     else if (e.canFind("uid_map") || e.canFind("gid_map") || e.canFind("setgroups"))
         cause = "mapping the user namespace IDs failed";
     else if (e.canFind("unshare"))
-        cause = "creating a user namespace failed";
+        cause = "creating the user and mount namespaces failed";
+    else if (e.canFind("make / private"))
+        cause = "making the mount namespace private failed (before the tmpfs mount)";
     else
         cause = "mounting the private tmpfs failed";
     return format("sandbox: command not run (exit 126): %s for this command although the "
@@ -462,6 +465,11 @@ unittest // issue #333: the Landlock rule set grants reads only on the read root
     assert(g[1] == Rule("/w/sub", writeFile | truncate | makeDir | removeDir | removeFile | refer));
 }
 
+unittest // issue #443: shm_size = 0 tells the helper to skip the private /dev/shm
+{
+    assert(helperArgs("/x", false, 0, ["/w"], false, null)[3] == "0");
+}
+
 unittest // issue #443: a setup failure after a passing probe is refused, actionably
 {
     import std.algorithm.searching : canFind;
@@ -474,6 +482,10 @@ unittest // issue #443: a setup failure after a passing probe is refused, action
     e = commandShm(1 << 20, &uidMap);
     assert(e.canFind("uid_map") && e.canFind("mapping") && e.canFind("shm_size = 0"), e);
     assert(shmRefusal("mount: tmpfs on /dev/shm: x").canFind("mounting"));
+    assert(e.canFind("user.max_mnt_namespaces"), e);
+    assert(shmRefusal("unshare: Operation not permitted").canFind("user and mount namespaces"));
+    auto p = shmRefusal("mount: make / private: Invalid argument");
+    assert(p.canFind("making the mount namespace private") && !p.canFind("mounting the private tmpfs"), p);
     // The prefix appears once and an ENOSPC cause never blames AppArmor.
     import std.algorithm.searching : count;
     e = commandShm(1 << 20, &full);
