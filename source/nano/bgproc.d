@@ -75,6 +75,33 @@ string clipUtf8(string s, size_t n) pure nothrow @nogc
     return s[0 .. n];
 }
 
+/// `clipUtf8`, but a shortened result is a fresh copy, so the oversized
+/// original is not kept reachable through the slice.
+string clipCopy(string s, size_t n) pure nothrow
+{
+    const c = clipUtf8(s, n);
+    return c.length == s.length ? s : c.idup;
+}
+
+unittest // clipCopy releases the original when it shortens
+{
+    const s = "abcdef";
+    assert(clipCopy(s, 10) is s);
+    const c = clipCopy(s, 3);
+    assert(c == "abc" && c.ptr !is s.ptr);
+}
+
+unittest // removeLogs ignores an empty base path
+{
+    import std.file : exists, write, remove;
+    // Must not touch ".1"/".head" in the working directory.
+    const had = exists(".head");
+    if (!had) write(".head", "x");
+    scope (exit) if (!had) remove(".head");
+    removeLogs("");
+    assert(exists(".head"));
+}
+
 unittest // clipUtf8 never splits a character
 {
     assert(clipUtf8("abc", 5) == "abc");
@@ -602,8 +629,10 @@ struct ProcessTable
     {
         import std.file : getSize, exists;
         ulong size;
+        // An empty base would name ".1" and ".head" in the working directory.
+        if (p.logPath.length)
         foreach (path; [p.logPath, p.logPath ~ ".1", p.logPath ~ ".head"])
-            if (path.length && exists(path))
+            if (exists(path))
             {
                 try size += getSize(path);
                 catch (FileException) {} // vanished between the checks: count nothing
@@ -827,9 +856,9 @@ struct ProcessTable
             if (!makeRoom(metaBytes(p)))
             {
                 if (p.state != ProcState.running) continue;
-                p.name = clipUtf8(p.name, restoredFieldBytes);
-                p.command = clipUtf8(p.command, restoredFieldBytes);
-                p.cwd = clipUtf8(p.cwd, restoredFieldBytes);
+                p.name = clipCopy(p.name, restoredFieldBytes);
+                p.command = clipCopy(p.command, restoredFieldBytes);
+                p.cwd = clipCopy(p.cwd, restoredFieldBytes);
             }
             items ~= p;
             if (p.state == ProcState.running) alive ~= line(items[$ - 1]);
@@ -1018,7 +1047,7 @@ private ubyte[] keptHead(string path, size_t n)
 {
     import std.file : exists;
     ubyte[] head;
-    if (exists(path ~ ".head"))
+    if (path.length && exists(path ~ ".head"))
     {
         try head = readRange(path ~ ".head", 0, startPeekBytes) ~ imported!"std.string".representation(rotatedMarker);
         catch (ErrnoException) {} // vanished mid-read: the recent output alone
@@ -1061,7 +1090,7 @@ private ubyte[] readRecent(string path, size_t n)
         catch (ErrnoException) {} // ditto, between the size and the read
     }
     if (cur.length > n) cur = cur[$ - n .. $];
-    if (cur.length < n && exists(path ~ ".1"))
+    if (cur.length < n && path.length && exists(path ~ ".1"))
     {
         auto need = n - cur.length;
         try
@@ -1168,8 +1197,10 @@ unittest // logs and their rotated copy are owner-only
 private void removeLogs(string path)
 {
     import std.file : exists, remove;
+    // An empty base would name ".1" and ".head" in the working directory.
+    if (!path.length) return;
     foreach (p; [path, path ~ ".1", path ~ ".head"])
-        if (p.length && exists(p))
+        if (exists(p))
         {
             try remove(p);
             catch (FileException) {} // already gone: nothing to remove
