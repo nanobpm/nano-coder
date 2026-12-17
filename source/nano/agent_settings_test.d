@@ -541,21 +541,44 @@ unittest
     assert(!switched.length);
 }
 
+/// A client without a capability probe whose model list fails (an unreachable endpoint).
+class Unlisted : MockClient
+{
+    this() { super([]); }
+    override string[] listModels() pure { throw new Exception("endpoint unreachable"); }
+}
+
 // A strict switch never skips endpoint verification: a client that can't
-// probe is refused and the old model stays (issue #361 review).
+// probe is checked through its model list, and refused when that fails
+// (issue #361 review).
 unittest
 {
     auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
     auto agent = cheapSwitchAgent("model-no-probe", mock);
-    auto next = new MockClient([]);
+    auto next = new Unlisted;
     agent.onModelRequest = (string spec) {
         try agent.useClient(next, ConfiguredWindow.init);
         catch (Exception e) {} // reported by the tool, as the app's handlers report it
     };
     assert(agent.run("go", new NullEvents) == "ok");
     auto r = settingsResults(mock)[0];
-    assert(r.canFind("the model stays mock/mock") && r.canFind("can't verify its endpoint"), r);
+    assert(r.canFind("the model stays mock/mock") && r.canFind("endpoint unreachable"), r);
     assert(agent.client is mock);
+}
+
+// A client without a capability probe (Anthropic) whose model list answers is
+// accepted by a strict switch.
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-list-ok", mock);
+    auto next = new MockClient([LLMResponse("ok")]);
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    agent.run("go", new NullEvents);
+    assert(agent.client is next);
 }
 
 // The allowlist holds only models the user configured: a preset's built-in

@@ -266,7 +266,9 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
         import nano.vision : Vision;
         import std.uri : encodeComponent;
         Capabilities c;
-        if (!shouldProbe()) return c;
+        // A strict probe (a verified switch) always checks the endpoint; the
+        // skip is a startup optimisation for remote hosted endpoints only.
+        if (!strict && !shouldProbe()) return c;
         auto base = baseUrl;
         auto root = base.length > 3 && base[$ - 3 .. $] == "/v1" ? base[0 .. $ - 3] : base;
         auto entry = modelEntry(probe(base ~ "/models", null, strict), p.model, !copilotLimits);

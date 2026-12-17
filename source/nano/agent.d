@@ -2083,9 +2083,14 @@ class Agent
     {
         Capabilities caps;
         auto p = cast(CapabilityProbe) c;
-        // A strict (verified) switch never skips the endpoint check.
+        // A strict (verified) switch never skips the endpoint check: a client
+        // without a capability probe (Anthropic) proves the endpoint answers
+        // with its authenticated model list, whose failure throws.
         if (p is null && strict)
-            throw new Exception(c.providerName ~ " can't verify its endpoint (no capability probe)");
+        {
+            c.listModels();
+            return caps;
+        }
         if (p is null) return caps;
         if (strict) return p.probeCapabilities(window, true);
         try caps = p.probeCapabilities(window);
