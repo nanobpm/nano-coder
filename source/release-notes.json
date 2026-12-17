@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.60.0", "date": "2026-12-17", "items": [
+      {"type":"feat","scope":"instructions","title":"name the changed files in the reload message","pr":506}
+    ]},
     {"version": "1.59.1", "date": "2026-12-17", "items": [
       {"type":"fix","scope":"sandbox","title":"actionable refusal when a command's private /dev/shm setup fails","pr":511}
     ]},
@@ -301,10 +304,6 @@
     ]},
     {"version": "1.10.1", "date": "2026-11-23", "items": [
       {"type":"fix","scope":"","title":"keep fold texts and folded tool outputs out of memory; Ctrl-O expands in batches","pr":251}
-    ]},
-    {"version": "1.10.0", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"ui","title":"merge reasoning streamed after answer text into one thinking block","pr":262},
-      {"type":"feat","scope":"agent","title":"read-only sub-agents via an agent tool","pr":236}
     ]}
   ]
 }
