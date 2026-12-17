@@ -426,11 +426,36 @@ private const(char)[] stripLine(return scope const(char)[] line) pure nothrow @n
     size_t k;
     while (k < t.length && t[k] >= '0' && t[k] <= '9') ++k;
     if (k && k < t.length && t[k] == '\t') t = t[k + 1 .. $];
+    t = stripGrepPrefix(t);
     // A diff marker, but not PEM armor's own first hyphen: a removed
     // armor line has six (`------END …`), raw armor five.
     if (t.length && (t[0] == '+' || t[0] == '-') && (!startsWith(t, "-----") || startsWith(t, "------")))
         t = t[1 .. $];
     while (t.length && isBlank(t[0])) t = t[1 .. $];
+    return t;
+}
+
+/// `t` without a grep `path:line:` / `path:line-` (or `line:`) decoration:
+/// `grep -Hn . key.pem` output would otherwise hide PEM armor and base64
+/// body lines from the orphan-body check (issue #476). Base64 and armor
+/// never hold a `:`, so a real body line is never cut.
+private const(char)[] stripGrepPrefix(return scope const(char)[] t) pure nothrow @nogc
+{
+    static size_t lineNo(const(char)[] s, size_t at) pure nothrow @nogc
+    {
+        size_t k = at;
+        while (k < s.length && s[k] >= '0' && s[k] <= '9') ++k;
+        return k > at && k < s.length && (s[k] == ':' || s[k] == '-') ? k + 1 : 0;
+    }
+    // `20:…` (grep -n) first, then `path:20:…` / `path-20-…`.
+    if (auto e = lineNo(t, 0)) return t[e .. $];
+    foreach (c; 0 .. t.length)
+    {
+        if (isBlank(t[c])) break;
+        if (t[c] == ':' || t[c] == '-')
+            if (auto e = lineNo(t, c + 1))
+                if (t[e - 1] == t[c]) return t[e .. $];
+    }
     return t;
 }
 
@@ -548,7 +573,10 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
                 }
             if (count(code, d) % 2 == 1)
             {
-                if (opensMultiline(code, d) || !endsWith(stripLine(code), d) || prevEndsColon)
+                // An opener means the block is whole: keep it all, so the
+                // other quote kind inside it can't drop its header.
+                if (opensMultiline(code, d)) return tail;
+                if (!endsWith(stripLine(code), d) || prevEndsColon)
                 {
                     dead[k] = true;
                     continue;
@@ -590,6 +618,13 @@ unittest // a tail never starts inside an unindented TOML or PEM body
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1:\n\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("MIIEvQIBADAN\nBgkqhkiG9w0B\n-----END PRIVATE KEY-----\nok\n") == "ok\n");
     assert(dropOrphanBody("-----END RSA PRIVATE KEY-----\n") == "");
+    // grep `path:line:` / `path-line-` / `line:` decorations are stripped.
+    assert(dropOrphanBody("key.pem:20:MIIEvQIBADAN\nkey.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("key.pem-20-MIIEvQIBADAN\nkey.pem-21------END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("20:MIIEvQIBADAN\n21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    // A whole block's other quote kind doesn't drop its header.
+    assert(dropOrphanBody("api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")
+        == "api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n");
     // Whole blocks and ordinary text are kept.
     assert(dropOrphanBody("a\nkey = \"\"\"\nx\n\"\"\"\n") == "a\nkey = \"\"\"\nx\n\"\"\"\n");
     assert(dropOrphanBody("x = \"\"\"one\"\"\"\ny\n") == "x = \"\"\"one\"\"\"\ny\n");

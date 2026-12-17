@@ -338,7 +338,14 @@ bool looksLikeCall(string v) pure
     // quoted or identifiers, not more random text.
     const callee = c[1];
     if (callee.any!isDigit && !callee.canFind('.') && !callee.canFind("::") && !callee.canFind("->")) return false;
-    return !matchFirst(c[2], ctRegex!(`^[ \t]*(?:(?:"[^"]*"|'[^']*'|[A-Za-z_$](?:[A-Za-z0-9_$.]|\[(?:"[^"]*"|'[^']*'|[A-Za-z0-9_$.]*)\])*(?:\([ \t]*(?:(?:"[^"]*"|'[^']*'|[A-Za-z_$](?:[A-Za-z0-9_$.]|\[(?:"[^"]*"|'[^']*'|[A-Za-z0-9_$.]*)\])*|[0-9]+|None|null)[ \t]*(?:,[ \t]*|=[ \t]*)?)*\))?|[0-9]+|None|null)[ \t]*(?:,[ \t]*|=[ \t]*)?)*$`)).empty;
+    // Arguments are separated by commas, at both nesting levels:
+    // `abc(correct horse battery staple)` is text, not a call.
+    enum ident = `[A-Za-z_$](?:[A-Za-z0-9_$.]|\[(?:"[^"]*"|'[^']*'|[A-Za-z0-9_$.]*)\])*`;
+    enum kw = `(?:[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*)?`;
+    enum leaf = `(?:"[^"]*"|'[^']*'|` ~ ident ~ `|[0-9]+)`;
+    enum list(string a) = `[ \t]*(?:` ~ kw ~ a ~ `[ \t]*(?:,[ \t]*` ~ kw ~ a ~ `[ \t]*)*,?[ \t]*)?`;
+    enum arg = `(?:"[^"]*"|'[^']*'|` ~ ident ~ `(?:\(` ~ list!leaf ~ `\))?|[0-9]+)`;
+    return !matchFirst(c[2], ctRegex!(`^` ~ list!arg ~ `$`)).empty;
 }
 
 unittest
@@ -354,6 +361,12 @@ unittest
     assert(!looksLikeCall("abc[qZr!LmNpXw]()"));
     assert(!looksLikeCall("abc['q8Zr]()"));
     assert(looksLikeCall("cfg['db'].get()"));
+    // Adjacent arguments need a separator, at either nesting level.
+    assert(!looksLikeCall("abc(correct horse battery staple)"));
+    assert(!looksLikeCall("f(g(correct horse battery))"));
+    assert(looksLikeCall("f(a, b=1, \"x\")"));
+    assert(looksLikeCall("f(g(a, key=None), )"));
+    assert(looksLikeCall("getpass()"));
 }
 
 /// Whether every `(` in `v` is closed and no `)` comes unopened.
@@ -1261,7 +1274,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             ? keep(c, slug(c[2]), c[3], c[1], c[4], false, envAssignment(c[1], c[2])) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
-    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]|\)+(?=[^\s;&|)'"]))+)`),
+    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]|\)+(?=[^\s;&|)]))+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "", false, cliFlag(c[1], c[2]) || envAssignment(c[1], c[2])) : null);
     return text;
