@@ -1171,7 +1171,7 @@ enum string rotatedMarker = "\n[... log rotated: startup output above, recent ou
 /// so rotation never hides them nor puts them after newer output.
 void rotate(string path, size_t cap)
 {
-    import std.file : getSize, exists, fwrite = write;
+    import std.file : getSize, exists, FileException;
     if (!path.length || !exists(path)) return;
     try
     {
@@ -1182,15 +1182,23 @@ void rotate(string path, size_t cap)
         if (!exists(path ~ ".head"))
         {
             auto head = wholeLines(readRange(path, 0, rotateHeadBytes(cap) + 1), rotateHeadBytes(cap));
-            ownerOnlyFile(path ~ ".head");
-            fwrite(path ~ ".head", head);
+            writeLogFile(path ~ ".head", head);
         }
-        ownerOnlyFile(path ~ ".1");
-        fwrite(path ~ ".1", keep);
-        fwrite(path, "");
+        writeLogFile(path ~ ".1", keep);
+        if (imported!"nano.safeio".truncateOwnRegularNoFollow(path) != 0)
+            throw new FileException(path, "can't truncate the log");
     }
     catch (FileException) {} // a failed rotation is retried on the next check
     catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
+}
+
+/// Replace `path` with a new owner-only file holding `data`, dropping (never
+/// following) a symlink or hard link planted there (issue #490).
+private void writeLogFile(string path, const(ubyte)[] data)
+{
+    import std.file : FileException;
+    if (imported!"nano.safeio".replaceOwnFileNoFollow(path, data) != 0)
+        throw new FileException(path, "can't write the rotated log");
 }
 
 /// Create `path` empty if absent and make it 0600, so a log never holds
@@ -1342,6 +1350,46 @@ unittest // issue #490: log readers never follow a planted symlink or hard link
             assert(!lossyUtf8(readTail(path, 4096)).canFind("hunter2"), "readTail through a " ~ what);
             assert(!safeTail(path, 4096).canFind("hunter2"), "safeTail through a " ~ what);
             assert(!readHead(path ~ suffix, 4096).canFind("hunter2"), "readHead through a " ~ what);
+        }
+}
+
+unittest // issue #490: rotation never writes through a planted symlink or hard link
+{
+    import std.file : tempDir, fwrite = write, remove, symlink, exists, readText, getAttributes, isSymlink;
+    import std.path : buildPath;
+    import std.process : thisProcessID, execute;
+    import std.array : replicate;
+    auto victim = buildPath(tempDir, format("nano-bgproc-victim-%s", thisProcessID));
+    auto path = buildPath(tempDir, format("nano-bgproc-rlink-%s.log", thisProcessID));
+    scope (exit) { removeLogs(path); if (exists(victim)) remove(victim); }
+    foreach (hard; [false, true])
+        foreach (suffix; ["", ".1", ".head"])
+        {
+            removeLogs(path);
+            fwrite(victim, "precious\n");
+            imported!"nano.safeio".chmodPath(victim, octal!644);
+            fwrite(path, "x".replicate(64));
+            if (suffix.length)
+            {
+                if (hard) assert(execute(["ln", victim, path ~ suffix]).status == 0);
+                else symlink(victim, path ~ suffix);
+            }
+            else
+            {
+                remove(path);
+                if (hard) assert(execute(["ln", victim, path]).status == 0);
+                else symlink(victim, path);
+                fwrite(victim, "x".replicate(64));
+            }
+            rotate(path, 16);
+            auto what = format("%s %s", hard ? "hard link" : "symlink", suffix.length ? suffix : "log");
+            if (suffix.length)
+            {
+                assert(readText(victim) == "precious\n", "rotate wrote through a " ~ what);
+                assert(suffix == ".head" || !isSymlink(path ~ suffix), "rotate kept a " ~ what);
+            }
+            else assert(readText(victim) == "x".replicate(64), "rotate truncated through a " ~ what);
+            assert((getAttributes(victim) & octal!777) == octal!644, "rotate chmodded through a " ~ what);
         }
 }
 

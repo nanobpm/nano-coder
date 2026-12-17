@@ -177,6 +177,59 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
     return fd;
 }
 
+/// Replace `path` with a new 0600 file holding `data`, for a log writer that
+/// runs outside the sandbox (issue #490). The old entry is unlinked (which
+/// never follows a link) and the new one made with `O_CREAT | O_EXCL |
+/// O_NOFOLLOW`, so a symlink or hard link a sandboxed command planted there
+/// is dropped, never written through or chmodded. Returns 0, or -1 with
+/// errno set.
+int replaceOwnFileNoFollow(string path, const(ubyte)[] data) @trusted nothrow
+{
+    import core.sys.posix.fcntl : open, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW, O_CLOEXEC;
+    import core.sys.posix.unistd : close, unlink, write;
+    import core.sys.posix.sys.stat : fchmod;
+    import core.stdc.errno : errno, ENOENT, EINTR;
+    import std.string : toStringz;
+    auto z = path.toStringz;
+    if (unlink(z) != 0 && errno != ENOENT) return -1;
+    immutable fd = open(z, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, octal600);
+    if (fd < 0) return -1;
+    scope (exit) close(fd);
+    if (fchmod(fd, octal600) != 0) return -1;
+    size_t off;
+    while (off < data.length)
+    {
+        immutable n = write(fd, data.ptr + off, data.length - off);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        off += n;
+    }
+    return 0;
+}
+
+/// Truncate the log at `path` to empty in place (the child keeps appending to
+/// it), refusing a symlink, a hard link or a file another user owns, like
+/// `openOwnRegularNoFollow` (issue #490). Returns 0, or -1 with errno set.
+int truncateOwnRegularNoFollow(string path) @trusted nothrow
+{
+    import core.sys.posix.fcntl : open, O_WRONLY, O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC;
+    import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
+    import core.sys.posix.unistd : close, getuid, ftruncate;
+    import core.stdc.errno : errno, EINVAL;
+    import std.string : toStringz;
+    immutable fd = open(path.toStringz, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    scope (exit) close(fd);
+    stat_t st;
+    if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_nlink != 1 || st.st_uid != getuid())
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    return ftruncate(fd, 0);
+}
+
+private enum uint octal600 = 384; // 0600
+
 /// `access(path, W_OK)` (issue #384): whether the real user may write
 /// `path`, so `/update` can refuse an install prefix it can't write before
 /// running the installer.
