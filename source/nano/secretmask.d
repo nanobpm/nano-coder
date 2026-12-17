@@ -279,8 +279,10 @@ private size_t[] cutResumes(string text) pure
         auto s = at + i;
         auto e = text[s .. $].indexOf(close);
         if (e < 0) break;
-        if (text[s .. s + e].canFind(" characters omitted ")) r ~= s + e + close.length;
-        at = s + open.length;
+        // Past the whole marker: a nested `[... ` inside it would otherwise
+        // record the same resume twice (issue #476).
+        if (text[s .. s + e].canFind(" characters omitted ")) { r ~= s + e + close.length; at = s + e + close.length; }
+        else at = s + open.length;
     }
     return r;
 }
@@ -299,7 +301,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     foreach (s; starts)
     {
         auto c = matchFirst(m.text[s .. $], re(`^((?:[^"\\\s]|\\.){6,})"[ \t]*[,}\]]`));
-        if (c.empty) continue;
+        if (s < done || c.empty) continue;
         auto v = c[1];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
         all ~= m.text[done .. s];
@@ -338,6 +340,18 @@ bool looksLikeCall(string v) pure
     return !matchFirst(c[2], ctRegex!(`^[ \t]*(?:(?:"[^"]*"|'[^']*'|[A-Za-z_$][A-Za-z0-9_$.\[\]'"]*(?:\([^()]*\))?|[0-9]+|None|null)[ \t]*(?:,[ \t]*|=[ \t]*)?)*$`)).empty;
 }
 
+/// Whether every `(` in `v` is closed and no `)` comes unopened.
+bool balancedParens(string v) pure nothrow @nogc
+{
+    int depth;
+    foreach (ch; v)
+    {
+        if (ch == '(') ++depth;
+        else if (ch == ')' && --depth < 0) return false;
+    }
+    return depth == 0;
+}
+
 /// The credentials the shape and key detectors find in `text`, run on the
 /// text as given, with no known-value substitution first: a known value
 /// that prefixes a longer credential would otherwise hide that credential
@@ -349,6 +363,7 @@ string[] detectSecrets(string text, const ref MaskOptions o)
     if (!o.enabled || !text.length) return null;
     maskShapes(raw, o);
     maskKeyNames(raw, o);
+    maskOrphanJsonValues(raw, o);
     return raw.learned;
 }
 
@@ -1162,7 +1177,14 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         }
         // A call (`$(cmd)`), only unquoted: a quoted value is a literal.
         const explicitlyQuoted = sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
-        if (shellLike && !explicitlyQuoted && (bare.canFind("$(") || looksLikeCall(bare) || looksLikeCall(bare ~ ")"))) return null;
+        // The assignment regex stops before a `)`; restore it only when it
+        // really follows, so an incomplete `abc(q8Zr` or `x$(q8Zr` is no call.
+        if (shellLike && !explicitlyQuoted)
+        {
+            const after = suffix.length ? suffix : c.post;
+            const full = after.length && after[0] == ')' ? bare ~ ")" : bare;
+            if ((full.canFind("$(") && balancedParens(full)) || looksLikeCall(full)) return null;
+        }
         m.redactions ~= Redaction("key_name", kind);
         {
             // The credential itself, without its scheme (`Bearer x` → `x`).
@@ -1444,7 +1466,7 @@ bool ordinaryValue(string v, bool quoted = false) pure
         return ordinaryValue(v[sp .. $].stripLeft);
     }
     if (!quoted)
-        foreach (p; ["{", "[", "|", ">", "*", "(", "<"])
+        foreach (p; ["{", "[", "|", ">", "*", "<"])
             if (v.startsWith(p)) return true;
     // Numbers and versions (`^4.0.0`, `1.2.3-beta`).
     {
@@ -2107,4 +2129,21 @@ unittest // issue #476: a JSON value whose key a cut dropped is masked at the cu
     // Ordinary text is kept.
     foreach (s; [`He said "hi", then left`, `enabled", "x": 1}`, "plain text\n", `12345678", 1]`])
         assert(maskSecrets(s, o).text == s, maskSecrets(s, o).text);
+}
+
+unittest // issue #476 review: incomplete calls, `(` values, nested markers, learning
+{
+    MaskOptions o;
+    o.enabled = true;
+    assert(maskSecrets("PASSWORD=abc(q8ZrLmNpXwV7\n", o).text != "PASSWORD=abc(q8ZrLmNpXwV7\n");
+    assert(maskSecrets("PASSWORD=q8Zr2$(LmNpXwV7\n", o).text != "PASSWORD=q8Zr2$(LmNpXwV7\n");
+    assert(maskSecrets("PASSWORD=$(cat pw)\n", o).text == "PASSWORD=$(cat pw)\n");
+    assert(maskSecrets("password: (q8Zr2LmNpXwV7tY1\n", o).text != "password: (q8Zr2LmNpXwV7tY1\n");
+    // A nested marker records one resume, not two (no bounds failure).
+    auto n = "[... outer [... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\nq8Zr2LmNpXwV7tY1\"}";
+    assert(!maskSecrets(n, o).text.canFind("q8Zr2LmNpXwV7tY1"));
+    // The orphan fragment is learned even when a known value also hit.
+    o.known = [KnownSecret("K", "zzKnownValue123456")];
+    auto r = maskSecrets("q8Zr2LmNpXwV7tY1\"} zzKnownValue123456", o);
+    assert(r.learned.canFind("q8Zr2LmNpXwV7tY1"));
 }

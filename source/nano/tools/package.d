@@ -405,6 +405,75 @@ const(char)[] dropOrphanIndent(return scope const(char)[] tail) pure nothrow @no
     return dropOrphanBody(tail);
 }
 
+private bool startsWith(const(char)[] s, const(char)[] p) pure nothrow @nogc
+{
+    return s.length >= p.length && s[0 .. p.length] == p;
+}
+
+private bool endsWith(const(char)[] s, const(char)[] p) pure nothrow @nogc
+{
+    return s.length >= p.length && s[$ - p.length .. $] == p;
+}
+
+private bool isBlank(char c) pure nothrow @nogc { return c == ' ' || c == '\t' || c == '\r'; }
+
+/// `line` without a `12\t` line number, a diff marker and surrounding blanks.
+private const(char)[] stripLine(return scope const(char)[] line) pure nothrow @nogc
+{
+    auto t = line;
+    while (t.length && isBlank(t[0])) t = t[1 .. $];
+    while (t.length && isBlank(t[$ - 1])) t = t[0 .. $ - 1];
+    size_t k;
+    while (k < t.length && t[k] >= '0' && t[k] <= '9') ++k;
+    if (k && k < t.length && t[k] == '\t') t = t[k + 1 .. $];
+    if (t.length && (t[0] == '+' || t[0] == '-') && !startsWith(t, "-----")) t = t[1 .. $];
+    while (t.length && isBlank(t[0])) t = t[1 .. $];
+    return t;
+}
+
+/// Whether every line of `s` is blank or base64, as a PEM key body is.
+private bool pemBody(const(char)[] s) pure nothrow @nogc
+{
+    size_t i;
+    while (i < s.length)
+    {
+        size_t e = i;
+        while (e < s.length && s[e] != '\n') ++e;
+        foreach (ch; stripLine(s[i .. e]))
+            if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
+                    && ch != '+' && ch != '/' && ch != '=') return false;
+        i = e + 1;
+    }
+    return true;
+}
+
+/// Whether `line` opens a multi-line string: a key, bare or quoted, then
+/// `=` and the delimiter `d`.
+private bool opensMultiline(const(char)[] line, const(char)[] d) pure nothrow @nogc
+{
+    auto t = stripLine(line);
+    size_t k;
+    if (t.length && (t[0] == '"' || t[0] == '\''))
+    {
+        const q = t[0];
+        k = 1;
+        while (k < t.length && t[k] != q) ++k;
+        if (k >= t.length || k == 1) return false;
+        ++k;
+    }
+    else
+    {
+        while (k < t.length && ((t[k] >= 'A' && t[k] <= 'Z') || (t[k] >= 'a' && t[k] <= 'z')
+                || (t[k] >= '0' && t[k] <= '9') || t[k] == '_' || t[k] == '-' || t[k] == '.')) ++k;
+        if (!k) return false;
+    }
+    while (k < t.length && isBlank(t[k])) ++k;
+    if (k >= t.length || t[k] != '=') return false;
+    ++k;
+    while (k < t.length && isBlank(t[k])) ++k;
+    return startsWith(t[k .. $], d);
+}
+
 /// `tail` without a leading TOML multi-line string body or PEM private key
 /// body whose opening line (`api_key = """`, `-----BEGIN … PRIVATE KEY-----`)
 /// was cut off: unindented, `dropOrphanIndent` keeps it, and the masker
@@ -421,7 +490,6 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
             if (s[i .. i + d.length] == d) { ++n; i += d.length; } else ++i;
         return n;
     }
-    static bool has(const(char)[] s, const(char)[] d) pure nothrow @nogc { return count(s, d) > 0; }
     size_t i;
     while (i < tail.length)
     {
@@ -429,19 +497,19 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
         while (e < tail.length && tail[e] != '\n') ++e;
         auto line = tail[i .. e];
         const next = e < tail.length ? e + 1 : e;
-        // A PEM END line closes an orphaned key body; a BEGIN line means the
-        // block is whole and the masker sees it.
-        if (has(line, "-----BEGIN ")) return tail;
-        if (has(line, "-----END ") && has(line, "PRIVATE KEY-----")) return tail[next .. $];
+        // A standalone PEM END armor line after only base64 body lines
+        // closes an orphaned key body; a BEGIN line means the block is
+        // whole and the masker sees it.
+        auto armor = stripLine(line);
+        if (startsWith(armor, "-----BEGIN ")) return tail;
+        if (startsWith(armor, "-----END ") && endsWith(armor, "PRIVATE KEY-----"))
+            return pemBody(tail[0 .. i]) ? tail[next .. $] : tail;
         // One triple quote on a line opens or closes a multi-line string;
-        // an opener (`key = """`) means nothing before it was orphaned.
+        // an opener (`key = """`, `"api_key" = """`) means nothing before
+        // it was orphaned.
         foreach (d; [`"""`, "'''"])
             if (count(line, d) % 2 == 1)
-            {
-                size_t k;
-                while (k < line.length && line[k] != '=' && line[k] != '"' && line[k] != '\'') ++k;
-                return k < line.length && line[k] == '=' ? tail : tail[next .. $];
-            }
+                return opensMultiline(line, d) ? tail : tail[next .. $];
         i = next;
     }
     return tail;
@@ -459,6 +527,14 @@ unittest // a tail never starts inside an unindented TOML or PEM body
     assert(dropOrphanBody("-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n")
         == "-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n");
     assert(dropOrphanBody("host: x\nport: 1\n") == "host: x\nport: 1\n");
+    // A quoted key opens; an orphaned closer behind `=` text closes.
+    assert(dropOrphanBody("\"api_key\" = \"\"\"\nx\n\"\"\"\n") == "\"api_key\" = \"\"\"\nx\n\"\"\"\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1==\"\"\"\nhost = 1\n") == "host = 1\n");
+    // An END marker in ordinary text, or after non-key text, stays.
+    assert(dropOrphanBody("error: parse failed\nfooter: -----END OPENSSH PRIVATE KEY-----\nnext\n")
+        == "error: parse failed\nfooter: -----END OPENSSH PRIVATE KEY-----\nnext\n");
+    assert(dropOrphanBody("error: parse failed\n-----END PRIVATE KEY-----\nnext\n")
+        == "error: parse failed\n-----END PRIVATE KEY-----\nnext\n");
 }
 
 unittest // a diff's blank marker lines don't end the orphan-indent drop
