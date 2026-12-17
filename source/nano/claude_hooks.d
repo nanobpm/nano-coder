@@ -141,6 +141,21 @@ struct LoadOptions
     string home;
     /// Project hooks run inside this sandbox when it is active.
     SandboxConfig sandbox;
+    /// When set, the project's settings come from `projectFiles` (the
+    /// snapshot their approval was decided on, issue #507) instead of being
+    /// read again, so the hooks that load are exactly the approved ones.
+    bool useProjectFiles;
+    /// The project settings snapshot used when `useProjectFiles` is set.
+    ProjectFile[] projectFiles;
+}
+
+/// One project settings file (`settings.json` or `settings.local.json`) as
+/// read once: its text, or the read error. Absent files are not listed.
+struct ProjectFile
+{
+    string name; /// the file name under `.claude/`
+    string text; /// the file's text (UTF-8 checked) when `error` is empty
+    string error; /// why it could not be read; empty when it was read
 }
 
 enum Decision
@@ -274,7 +289,17 @@ class HookManager
             auto home = opts.home.length ? opts.home : environment.get("HOME", "");
             if (home.length) m.ingestFile(buildPath(home, ".claude", "settings.json"), Source.userClaude);
         }
-        if (!opts.disableProjectHooks)
+        if (!opts.disableProjectHooks && opts.useProjectFiles)
+        {
+            foreach (f; opts.projectFiles)
+            {
+                auto source = f.name == "settings.local.json" ? Source.projectLocal : Source.project;
+                auto path = buildPath(m.projectDir, ".claude", f.name);
+                if (f.error.length) m.skipped ~= Skipped(path, "could not read settings file: " ~ f.error, source);
+                else m.ingestText(path, f.text, source);
+            }
+        }
+        else if (!opts.disableProjectHooks)
         {
             m.ingestFile(buildPath(m.projectDir, ".claude", "settings.json"), Source.project);
             m.ingestFile(buildPath(m.projectDir, ".claude", "settings.local.json"), Source.projectLocal);
@@ -299,6 +324,11 @@ class HookManager
             skipped ~= Skipped(path, "could not read settings file: " ~ e.msg, source);
             return;
         }
+        ingestText(path, text, source);
+    }
+
+    private void ingestText(string path, string text, Source source)
+    {
         auto hash = contentHash(text);
         JSONValue settings;
         try
