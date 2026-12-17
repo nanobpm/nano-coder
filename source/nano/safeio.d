@@ -212,15 +212,43 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
 
 /// The descriptor of `path`'s directory (`openDirChainNoFollow`) and its
 /// last component in `leaf`; -1 with errno set when it can't be reached.
+/// The directory is opened once and every later step is relative to that
+/// fd (`openat`/`unlinkat`), and it must be private to this user (owned by
+/// it, no group or other access, as `makeLogDirNoFollow` leaves it): a
+/// sandboxed command that can write its parent (the temp directory of a
+/// `--no-session` run) and swapped in a directory of its own is refused
+/// (EPERM), never read, rotated or chmodded through (issue #503).
 private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
 {
-    import core.stdc.errno : errno, EINVAL;
+    import core.sys.posix.sys.stat : fstat, stat_t;
+    import core.sys.posix.unistd : close, getuid;
+    import core.stdc.errno : errno, EINVAL, EPERM;
+    import std.conv : octal;
     ptrdiff_t i = -1;
     foreach (j, ch; path) if (ch == '/') i = j;
     if (i < 0 || i + 1 >= path.length) { errno = EINVAL; return -1; }
     leaf = path[i + 1 .. $];
     if (leaf == "." || leaf == "..") { errno = EINVAL; return -1; }
-    return openDirChainNoFollow(i == 0 ? "/" : path[0 .. i], false);
+    immutable fd = openDirChainNoFollow(i == 0 ? "/" : path[0 .. i], false);
+    if (fd < 0) return -1;
+    stat_t st;
+    if (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & octal!77) != 0)
+    {
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    return fd;
+}
+
+/// Remove the log file `path` relative to its private directory's fd
+/// (`parentFdNoFollow`): `unlinkat` never follows the last component, and
+/// a symlink swapped in for the directory is never followed, so nothing
+/// outside the log directory is removed (issue #503). Returns 0, or -1
+/// with errno set (ENOENT when it is already gone).
+int unlinkLogNoFollow(string path) nothrow
+{
+    return replaceOwnFileNoFollow(path, null, true);
 }
 
 /// Make the log directory `dir` (absolute) a private directory of this user,
@@ -282,9 +310,10 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
 /// (`parentFdNoFollow`), the old entry is unlinked (which never follows a
 /// link) and the new one made with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a
 /// symlink or hard link a sandboxed command planted there, or in place of
-/// the directory, is never written through or chmodded. Returns 0, or -1
-/// with errno set.
-int replaceOwnFileNoFollow(string path, const(ubyte)[] data) @trusted nothrow
+/// the directory, is never written through or chmodded. With `removeOnly`
+/// the entry is only unlinked (`unlinkLogNoFollow`). Returns 0, or -1 with
+/// errno set.
+int replaceOwnFileNoFollow(string path, const(ubyte)[] data, bool removeOnly = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
     import core.sys.posix.unistd : close, write;
@@ -296,6 +325,7 @@ int replaceOwnFileNoFollow(string path, const(ubyte)[] data) @trusted nothrow
     if (dfd < 0) return -1;
     scope (exit) close(dfd);
     auto z = leaf.toStringz;
+    if (removeOnly) return unlinkat(dfd, z, 0);
     if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
     immutable fd = openat(dfd, z, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal600);
     if (fd < 0) return -1;

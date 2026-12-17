@@ -496,10 +496,10 @@ struct ProcessTable
             refresh();
             auto cur = find(id);
             if (cur.state != ProcState.running) break;
-            import std.file : getSize;
             ulong size;
-            try size = getSize(logPath);
-            catch (FileException) {} // not there yet: keep waiting
+            // Sized through a no-follow fd, like every other log access (issue #503).
+            immutable lfd = imported!"nano.safeio".openOwnRegularNoFollow(logPath, size);
+            if (lfd >= 0) imported!"nano.safeio".closeFd(lfd);
             if (size > 0) { sleepFor(30.msecs); break; }
             sleepFor(10.msecs);
         }
@@ -1251,7 +1251,7 @@ unittest // each log file keeps under its own limit, independently of the others
     import std.file : tempDir, getSize, fwrite = write;
     import std.path : buildPath;
     import std.array : replicate;
-    auto p = buildPath(tempDir, format("nano-bgproc-sidecap-%s.log", stdTimeNow));
+    auto p = buildPath(privateTestDir, format("nano-bgproc-sidecap-%s.log", stdTimeNow));
     scope (exit) removeLogs(p);
     ownerOnlyFile(p);
     fwrite(p, "small\n"); // the main log is under its cap
@@ -1295,9 +1295,10 @@ unittest // a symlinked log directory is never followed, for writes or chmod (is
     import std.file : tempDir, mkdirRecurse, rmdirRecurse, symlink, exists, readText, getAttributes, FileException, fwrite = write;
     import std.path : buildPath;
     import std.exception : assertThrown;
-    auto root = buildPath(tempDir, format("nano-bgproc-dirswap-%s", stdTimeNow));
+    auto root = buildPath(privateTestDir, format("nano-bgproc-dirswap-%s", stdTimeNow));
     auto outside = buildPath(root, "outside"), logs = buildPath(root, "logs");
     mkdirRecurse(outside);
+    imported!"nano.safeio".chmodPath(root, octal!700);
     scope (exit) rmdirRecurse(root);
     imported!"nano.safeio".chmodPath(outside, octal!755);
     fwrite(buildPath(outside, "1.log"), "precious\n");
@@ -1328,6 +1329,7 @@ unittest // a log open never follows a symlink or hard link swapped in (issue #4
     import std.exception : assertThrown;
     auto dir = buildPath(tempDir, format("nano-bgproc-swap-%s", stdTimeNow));
     imported!"std.file".mkdirRecurse(dir);
+    imported!"nano.safeio".chmodPath(dir, octal!700);
     scope (exit) imported!"std.file".rmdirRecurse(dir);
     auto victim = buildPath(dir, "victim"), log = buildPath(dir, "1.log");
     fwrite(victim, "precious\n");
@@ -1350,7 +1352,7 @@ unittest // logs and their rotated copy are owner-only
 {
     import std.file : tempDir, getAttributes, remove, fwrite = write;
     import std.path : buildPath;
-    auto p = buildPath(tempDir, format("nano-bgproc-perm-%s.log", stdTimeNow));
+    auto p = buildPath(privateTestDir, format("nano-bgproc-perm-%s.log", stdTimeNow));
     scope (exit) removeLogs(p);
     ownerOnlyFile(p);
     assert((getAttributes(p) & octal!777) == octal!600);
@@ -1359,17 +1361,54 @@ unittest // logs and their rotated copy are owner-only
     assert((getAttributes(p ~ ".1") & octal!777) == octal!600);
 }
 
+version (unittest)
+/// A private (0700) directory for this run's log tests: log I/O refuses a
+/// directory others may access (issue #503), like the shared temp directory.
+private string privateTestDir()
+{
+    import std.path : buildPath, absolutePath;
+    import std.process : thisProcessID;
+    auto d = buildPath(imported!"std.file".tempDir, format("nano-bgproc-logs-%s", thisProcessID)).absolutePath;
+    assert(imported!"nano.safeio".makeLogDirNoFollow(d) == 0, "can't make the test log directory");
+    return d;
+}
+
+unittest // a log directory others may access is refused, and removal never follows a swapped directory (issue #503)
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, symlink, exists, fwrite = write, FileException;
+    import std.path : buildPath;
+    import std.exception : assertThrown;
+    import std.conv : octal;
+    auto root = buildPath(privateTestDir, format("open-%s", stdTimeNow));
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    imported!"nano.safeio".chmodPath(root, octal!755);
+    auto log = buildPath(root, "1.log");
+    fwrite(log, "x\n");
+    assertThrown!FileException(openLog(log), "a group/other-accessible directory is refused");
+    ulong size;
+    assert(imported!"nano.safeio".openOwnRegularNoFollow(log, size) < 0);
+    assert(readTail(log, 100).length == 0, "nothing is read from it");
+    removeLogs(log);
+    assert(exists(log), "nothing is removed from it");
+    // A symlink in place of the directory: removal never follows it.
+    imported!"nano.safeio".chmodPath(root, octal!700);
+    auto link = buildPath(privateTestDir, format("link-%s", stdTimeNow));
+    symlink(root, link);
+    scope (exit) imported!"std.file".remove(link);
+    removeLogs(buildPath(link, "1.log"));
+    assert(exists(log), "a swapped-in directory symlink is never followed");
+}
+
 private void removeLogs(string path)
 {
-    import std.file : exists, remove;
     // An empty base would name ".1" and ".head" in the working directory.
     if (!path.length) return;
+    // Relative to the directory's fd, never through a planted symlink
+    // (issue #503); a failure (already gone, or a directory that is not
+    // ours) leaves nothing of ours to remove.
     foreach (p; [path, path ~ ".1", path ~ ".head"])
-        if (exists(p))
-        {
-            try remove(p);
-            catch (FileException) {} // already gone: nothing to remove
-        }
+        imported!"nano.safeio".unlinkLogNoFollow(p);
 }
 
 /// How long `listeningPorts` waits for `lsof` before reporting ports unknown,
@@ -1447,7 +1486,7 @@ unittest // the log keeps under its byte cap, with the rotated half readable by 
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.array : replicate;
-    auto path = buildPath(tempDir, format("nano-bgproc-rot-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-rot-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
     fwrite(path, "S".replicate(250) ~ "a".replicate(650) ~ "b".replicate(200));
     rotate(path, 1000);
@@ -1468,7 +1507,7 @@ unittest // issue #490: log readers never follow a planted symlink or hard link
     import std.algorithm : canFind;
     import std.process : execute;
     auto secret = buildPath(tempDir, format("nano-bgproc-secret-%s", thisProcessID));
-    auto path = buildPath(tempDir, format("nano-bgproc-link-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-link-%s.log", thisProcessID));
     fwrite(secret, "SECRET=hunter2\n");
     scope (exit) { removeLogs(path); if (exists(secret)) remove(secret); }
     foreach (hard; [false, true])
@@ -1495,7 +1534,7 @@ unittest // issue #490: rotation never writes through a planted symlink or hard 
     import std.process : thisProcessID, execute;
     import std.array : replicate;
     auto victim = buildPath(tempDir, format("nano-bgproc-victim-%s", thisProcessID));
-    auto path = buildPath(tempDir, format("nano-bgproc-rlink-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-rlink-%s.log", thisProcessID));
     scope (exit) { removeLogs(path); if (exists(victim)) remove(victim); }
     foreach (hard; [false, true])
         foreach (suffix; ["", ".1", ".head"])
@@ -1535,7 +1574,7 @@ unittest // rotation keeps the startup output at the start of the log, across ro
     import std.process : thisProcessID;
     import std.array : replicate;
     import std.algorithm : startsWith, canFind;
-    auto path = buildPath(tempDir, format("nano-bgproc-rothead-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-rothead-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
     auto startup = "error: bind failed\n";
     fwrite(path, startup ~ "x".replicate(2000));
@@ -1559,7 +1598,7 @@ unittest // a credential crossing the kept startup boundary is dropped, not cut
     import std.process : thisProcessID;
     import std.array : replicate;
     import std.algorithm : canFind;
-    auto path = buildPath(tempDir, format("nano-bgproc-rotsecret-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-rotsecret-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
     auto pad = "p".replicate(rotateHeadBytes(1000) - 10) ~ "\n";
     fwrite(path, pad ~ "TOKEN=abcdefghijklmnop\n" ~ "x".replicate(2000));
@@ -1575,7 +1614,7 @@ unittest // a recent cut inside a credential starts at a safe line, and the star
     import std.process : thisProcessID;
     import std.array : replicate;
     import std.algorithm : canFind, startsWith, endsWith;
-    auto path = buildPath(tempDir, format("nano-bgproc-recentsecret-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-recentsecret-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
     auto startup = "error: bind failed\n";
     fwrite(path, startup ~ "x".replicate(2000));
@@ -1599,7 +1638,7 @@ unittest // a rotated half that starts mid-line never leaks a keyless credential
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.algorithm : canFind, endsWith;
-    auto path = buildPath(tempDir, format("nano-bgproc-cuthalf-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-cuthalf-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
     // A `.1` cut inside a secret's value, as rotate/capSide leave it, and
     // an orphaned block-scalar line after it.
@@ -1714,7 +1753,7 @@ unittest // a restored keep is dropped where keep isn't honoured; reads stay wit
     import std.file : tempDir, fwrite = write;
     import std.path : buildPath;
     import std.array : replicate;
-    auto path = buildPath(tempDir, format("nano-bgproc-range-%s.log", me));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-range-%s.log", me));
     scope (exit) removeLogs(path);
     fwrite(path, "x".replicate(1000));
     assert(readRange(path, 10, 5).length == 5);
@@ -1784,7 +1823,7 @@ unittest // a whole log is never cut as a tail; a cut head or tail stops at a sa
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.algorithm : canFind;
-    auto path = buildPath(tempDir, format("nano-bgproc-cut-%s.log", thisProcessID));
+    auto path = buildPath(privateTestDir, format("nano-bgproc-cut-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
     ProcessTable t;
     BgProcess b;
