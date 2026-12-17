@@ -407,7 +407,7 @@ struct ProcessTable
     /// the requested directory, so choosing a `cwd` can't move the boundary.
     string start(string command, string name, string cwd, bool keep, string sandboxRoot = null)
     {
-        import std.file : mkdirRecurse, exists, isDir;
+        import std.file : exists, isDir;
         import std.path : buildPath, absolutePath;
         import std.string : indexOf;
         if (command.indexOf('\0') >= 0) throw new ToolError(`process argument "command" contains a NUL byte`);
@@ -426,10 +426,12 @@ struct ProcessTable
             note = "\n(keep is ignored in a headless session: it stops when the job ends)";
         }
         auto dir = logDir.length ? logDir : buildPath(imported!"std.file".tempDir, "nano-coder-processes");
-        mkdirRecurse(dir);
+        dir = dir.absolutePath;
         // Raw process output may hold secrets: keep the directory and the
-        // logs owner-only, whatever the umask.
-        if (imported!"nano.safeio".chmodPath(dir, octal!700) != 0)
+        // logs owner-only, whatever the umask. Made and chmodded through
+        // descriptors, never through a symlink a sandboxed command swapped in
+        // for the directory or an ancestor (issue #490).
+        if (imported!"nano.safeio".makeLogDirNoFollow(dir) != 0)
             throw new ToolError(format("process: can't make %s private", dir));
         immutable id = ++lastId;
         lastFields["id"] = long(id);
@@ -1272,6 +1274,36 @@ private File openLog(string path)
     immutable fd = openLogAppendNoFollow(path);
     if (fd < 0) throw new FileException(path, "can't open the log safely");
     return fileFromFd(fd, "a");
+}
+
+unittest // a symlinked log directory is never followed, for writes or chmod (issue #490)
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, symlink, exists, readText, getAttributes, FileException, fwrite = write;
+    import std.path : buildPath;
+    import std.exception : assertThrown;
+    auto root = buildPath(tempDir, format("nano-bgproc-dirswap-%s", stdTimeNow));
+    auto outside = buildPath(root, "outside"), logs = buildPath(root, "logs");
+    mkdirRecurse(outside);
+    scope (exit) rmdirRecurse(root);
+    imported!"nano.safeio".chmodPath(outside, octal!755);
+    fwrite(buildPath(outside, "1.log"), "precious\n");
+    imported!"nano.safeio".chmodPath(buildPath(outside, "1.log"), octal!644);
+    symlink(outside, logs);
+    assert(imported!"nano.safeio".makeLogDirNoFollow(logs) != 0, "a symlinked directory is refused");
+    assert(imported!"nano.safeio".makeLogDirNoFollow(buildPath(logs, "sub")) != 0, "so is one below it");
+    assert((getAttributes(outside) & octal!777) == octal!755, "its target is never chmodded");
+    auto log = buildPath(logs, "1.log");
+    assertThrown!FileException(openLog(log), "an open through it is refused");
+    assertThrown!FileException(openLog(buildPath(logs, "2.log")), "a create through it is refused");
+    assert(!exists(buildPath(outside, "2.log")));
+    writeLogFile(buildPath(root, "real.log"), cast(const(ubyte)[]) "ok"); // the real directory still works
+    assertThrown!FileException(writeLogFile(log, cast(const(ubyte)[]) "x"), "a replace through it is refused");
+    assert(imported!"nano.safeio".truncateOwnRegularNoFollow(log) != 0);
+    ulong size;
+    assert(imported!"nano.safeio".openOwnRegularNoFollow(log, size) < 0);
+    assert(readText(buildPath(outside, "1.log")) == "precious\n");
+    assert(imported!"nano.safeio".makeLogDirNoFollow(buildPath(root, "new", "logs")) == 0);
+    assert((getAttributes(buildPath(root, "new", "logs")) & octal!777) == octal!700);
 }
 
 unittest // a log open never follows a symlink or hard link swapped in (issue #490)

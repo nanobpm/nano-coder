@@ -149,21 +149,119 @@ int openPath(string path, int flags, uint mode = 0) @trusted nothrow
     return open(path.toStringz, flags, cast(mode_t) mode);
 }
 
+extern (C) private int unlinkat(int dirfd, scope const(char)* path, int flags) @system nothrow @nogc;
+
+/// The descriptor of the directory `dir` (absolute), reached one component
+/// at a time from `/` with `O_NOFOLLOW` (issue #490): a symlink a sandboxed
+/// command swapped in for an ancestor is never followed. A symlink is
+/// followed only where its parent is a root-owned directory nobody else may
+/// write (`/var` -> `/private/var` on macOS), which a sandboxed command can't
+/// plant or swap. With `create`, a missing component is made 0700. Returns
+/// the close-on-exec fd, or -1 with errno set.
+private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
+{
+    import core.sys.posix.fcntl : open, openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.sys.stat : mkdirat, fstat, stat_t, S_IFMT, S_IFDIR;
+    import core.sys.posix.unistd : close;
+    import core.stdc.errno : errno, EEXIST, ELOOP, ENOTDIR, EINVAL, ENOENT;
+    import std.string : toStringz;
+    import std.conv : octal;
+    if (dir.length == 0 || dir[0] != '/') { errno = EINVAL; return -1; }
+    enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+    int fd = open("/", flags);
+    if (fd < 0) return -1;
+    size_t from = 0;
+    foreach (j; 0 .. dir.length + 1)
+    {
+        if (j < dir.length && dir[j] != '/') continue;
+        auto c = dir[from .. j];
+        from = j + 1;
+        if (c.length == 0 || c == ".") continue;
+        if (c == "..") { close(fd); errno = EINVAL; return -1; }
+        auto cz = c.toStringz;
+        int next = openat(fd, cz, flags);
+        if (next < 0 && errno == ENOENT && create)
+        {
+            if (mkdirat(fd, cz, octal!700) != 0 && errno != EEXIST) { close(fd); return -1; }
+            next = openat(fd, cz, flags);
+        }
+        if (next < 0 && (errno == ELOOP || errno == ENOTDIR))
+        {
+            // Possibly a symlink: trusted only inside a root-owned directory
+            // only root may write, so nobody but root can have put it there.
+            stat_t pst;
+            if (fstat(fd, &pst) == 0 && pst.st_uid == 0 && (pst.st_mode & octal!22) == 0)
+                next = openat(fd, cz, O_RDONLY | O_NONBLOCK);
+        }
+        close(fd);
+        if (next < 0) return -1;
+        fd = next;
+    }
+    setCloexec(fd);
+    stat_t st;
+    if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR)
+    {
+        close(fd);
+        errno = ENOTDIR;
+        return -1;
+    }
+    return fd;
+}
+
+/// The descriptor of `path`'s directory (`openDirChainNoFollow`) and its
+/// last component in `leaf`; -1 with errno set when it can't be reached.
+private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
+{
+    import core.stdc.errno : errno, EINVAL;
+    ptrdiff_t i = -1;
+    foreach (j, ch; path) if (ch == '/') i = j;
+    if (i < 0 || i + 1 >= path.length) { errno = EINVAL; return -1; }
+    leaf = path[i + 1 .. $];
+    if (leaf == "." || leaf == "..") { errno = EINVAL; return -1; }
+    return openDirChainNoFollow(i == 0 ? "/" : path[0 .. i], false);
+}
+
+/// Make the log directory `dir` (absolute) a private directory of this user,
+/// creating it and its missing ancestors 0700 (issue #490). The chain is
+/// walked as in `openDirChainNoFollow` and the mode is set through the
+/// directory's fd, so a symlink a sandboxed command put in place of the
+/// directory or an ancestor is never followed nor chmodded. Returns 0, or -1
+/// with errno set (also when the directory belongs to someone else).
+int makeLogDirNoFollow(string dir) @trusted nothrow
+{
+    import core.sys.posix.sys.stat : fstat, fchmod, stat_t;
+    import core.sys.posix.unistd : close, getuid;
+    import core.stdc.errno : errno, EPERM;
+    import std.conv : octal;
+    immutable fd = openDirChainNoFollow(dir, true);
+    if (fd < 0) return -1;
+    scope (exit) close(fd);
+    stat_t st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (st.st_uid != getuid()) { errno = EPERM; return -1; }
+    return fchmod(fd, octal!700);
+}
+
 /// Open `path` read-only for a log reader that runs outside the sandbox
-/// (issue #490): the last component must not be a symlink (`O_NOFOLLOW`) and
-/// the file must be a regular file this user owns with a single link, so a
-/// sandboxed command that can write the log directory can't swap in a
-/// symlink or a hard link to a file it may not read itself. The fd is
-/// close-on-exec and non-blocking (a planted FIFO can't hang the open);
+/// (issue #490): its directory is reached without following a planted
+/// symlink (`parentFdNoFollow`), the last component must not be a symlink
+/// (`O_NOFOLLOW`) and the file must be a regular file this user owns with a
+/// single link, so a sandboxed command that can write the log directory can't
+/// swap in a symlink or a hard link to a file it may not read itself. The fd
+/// is close-on-exec and non-blocking (a planted FIFO can't hang the open);
 /// `size` is its size. Returns the fd, or -1 with errno set.
 int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
 {
-    import core.sys.posix.fcntl : open, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.fcntl : openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
     import core.stdc.errno : errno, EINVAL;
     import std.string : toStringz;
-    immutable fd = open(path.toStringz, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    string leaf;
+    immutable dfd = parentFdNoFollow(path, leaf);
+    if (dfd < 0) return -1;
+    immutable fd = openat(dfd, leaf.toStringz, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    close(dfd);
     if (fd < 0) return -1;
     setCloexec(fd);
     stat_t st;
@@ -178,21 +276,26 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
 }
 
 /// Replace `path` with a new 0600 file holding `data`, for a log writer that
-/// runs outside the sandbox (issue #490). The old entry is unlinked (which
-/// never follows a link) and the new one made with `O_CREAT | O_EXCL |
-/// O_NOFOLLOW`, so a symlink or hard link a sandboxed command planted there
-/// is dropped, never written through or chmodded. Returns 0, or -1 with
-/// errno set.
+/// runs outside the sandbox (issue #490). Relative to its directory's fd
+/// (`parentFdNoFollow`), the old entry is unlinked (which never follows a
+/// link) and the new one made with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a
+/// symlink or hard link a sandboxed command planted there, or in place of
+/// the directory, is never written through or chmodded. Returns 0, or -1
+/// with errno set.
 int replaceOwnFileNoFollow(string path, const(ubyte)[] data) @trusted nothrow
 {
-    import core.sys.posix.fcntl : open, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
-    import core.sys.posix.unistd : close, unlink, write;
+    import core.sys.posix.fcntl : openat, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
+    import core.sys.posix.unistd : close, write;
     import core.sys.posix.sys.stat : fchmod;
     import core.stdc.errno : errno, ENOENT, EINTR;
     import std.string : toStringz;
-    auto z = path.toStringz;
-    if (unlink(z) != 0 && errno != ENOENT) return -1;
-    immutable fd = open(z, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal600);
+    string leaf;
+    immutable dfd = parentFdNoFollow(path, leaf);
+    if (dfd < 0) return -1;
+    scope (exit) close(dfd);
+    auto z = leaf.toStringz;
+    if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
+    immutable fd = openat(dfd, z, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal600);
     if (fd < 0) return -1;
     setCloexec(fd);
     scope (exit) close(fd);
@@ -208,16 +311,21 @@ int replaceOwnFileNoFollow(string path, const(ubyte)[] data) @trusted nothrow
 }
 
 /// Truncate the log at `path` to empty in place (the child keeps appending to
-/// it), refusing a symlink, a hard link or a file another user owns, like
-/// `openOwnRegularNoFollow` (issue #490). Returns 0, or -1 with errno set.
+/// it), refusing a symlink (in place of the file or its directory), a hard
+/// link or a file another user owns, like `openOwnRegularNoFollow` (issue
+/// #490). Returns 0, or -1 with errno set.
 int truncateOwnRegularNoFollow(string path) @trusted nothrow
 {
-    import core.sys.posix.fcntl : open, O_WRONLY, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.fcntl : openat, O_WRONLY, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid, ftruncate;
     import core.stdc.errno : errno, EINVAL;
     import std.string : toStringz;
-    immutable fd = open(path.toStringz, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+    string leaf;
+    immutable dfd = parentFdNoFollow(path, leaf);
+    if (dfd < 0) return -1;
+    immutable fd = openat(dfd, leaf.toStringz, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+    close(dfd);
     if (fd < 0) return -1;
     setCloexec(fd);
     scope (exit) close(fd);
@@ -231,19 +339,24 @@ int truncateOwnRegularNoFollow(string path) @trusted nothrow
 }
 
 /// Open the log at `path` for appending by a child that runs in the sandbox
-/// (issue #490), creating it 0600 when absent. The open is `O_NOFOLLOW`, so a
-/// symlink a sandboxed command swapped in is never followed, and the result
-/// must be a regular file this user owns with a single link (no planted hard
-/// link); it is then made 0600 through the fd, never the path. Returns the
-/// close-on-exec fd, or -1 with errno set.
+/// (issue #490), creating it 0600 when absent. Its directory is reached
+/// without following a planted symlink (`parentFdNoFollow`) and the open is
+/// `O_NOFOLLOW`, so a symlink a sandboxed command swapped in is never
+/// followed, and the result must be a regular file this user owns with a
+/// single link (no planted hard link); it is then made 0600 through the fd,
+/// never the path. Returns the close-on-exec fd, or -1 with errno set.
 int openLogAppendNoFollow(string path) @trusted nothrow
 {
-    import core.sys.posix.fcntl : open, O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.fcntl : openat, O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, fchmod, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
     import core.stdc.errno : errno, EINVAL;
     import std.string : toStringz;
-    immutable fd = open(path.toStringz, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, octal600);
+    string leaf;
+    immutable dfd = parentFdNoFollow(path, leaf);
+    if (dfd < 0) return -1;
+    immutable fd = openat(dfd, leaf.toStringz, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, octal600);
+    close(dfd);
     if (fd < 0) return -1;
     setCloexec(fd);
     stat_t st;
