@@ -131,8 +131,10 @@ The `session_settings` tool lets the agent manage its own context (issue
     Lowering it is free; raising it (or any change nano-coder can't rank, such as `default`) asks
     you first, and a headless run, where no one can answer, refuses it.
   - `model` - `provider/model` (or a bare model on the current provider) of a model your config
-    names (`providers.<name>.models.<model>` or a provider's `default_model`). It applies from
-    the agent's next request, like a mid-turn `/model`. Switching to a costlier model asks you
+    names (`providers.<name>.models.<model>` or a provider's `default_model`). The switch is
+    applied before the tool answers, so a success means the new model is active. The new model's
+    capabilities are probed first; if the probe fails (or the client can't be built), the old
+    model stays and the tool returns the error. Switching to a costlier model asks you
     first: a model counts as no dearer only when both it and the current one set
     `providers.<name>.models.<model>.cost` (a relative cost, e.g. a price multiplier) and the new
     cost is not higher. Headless runs refuse model switches unless

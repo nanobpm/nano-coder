@@ -334,12 +334,92 @@ unittest
     auto agent2 = logged("model-allowed", mock2);
     agent2.providerLookup = (string name) => name in providers;
     agent2.headlessModelSwitch = true;
-    agent2.onModelRequest = (string spec) { switched = spec; };
+    auto cheapClient = new Probed("cheap", [LLMResponse("ok")], false);
+    agent2.onModelRequest = (string spec) { switched = spec; agent2.useClient(cheapClient, ConfiguredWindow.init); };
     agent2.run("go", new NullEvents);
-    rs = settingsResults(mock2);
+    rs = settingsResults(cheapClient); // the switched-to model saw the whole history
     assert(rs[0].canFind("may cost more"), rs[0]);
-    assert(rs[1].canFind("mock/mock → mock/cheap"), rs[1]);
+    assert(rs[1].canFind("mock/mock → mock/cheap") && rs[1].canFind("active now"), rs[1]);
     assert(switched == "mock/cheap");
+}
+
+/// A scripted client named `mock/<model>` that probes its capabilities,
+/// failing the probe when `fails` (issue #361 review).
+class Probed : MockClient, CapabilityProbe
+{
+    string model;
+    bool fails;
+    int probes;
+    this(string model, LLMResponse[] script, bool fails) { super(script); this.model = model; this.fails = fails; }
+    override string modelName() pure const { return model; }
+    Capabilities probeCapabilities(bool window = true)
+    {
+        probes++;
+        if (fails) throw new Exception("endpoint unreachable");
+        Capabilities c;
+        c.maxOutput = 4_321;
+        return c;
+    }
+}
+
+/// A headless agent on `mock/mock` allowed to switch to the cheaper `mock/cheap`.
+private Agent cheapSwitchAgent(string name, MockClient mock)
+{
+    import nano.config : ProviderConfig, ModelSettings;
+    ProviderConfig[string] providers;
+    ProviderConfig p;
+    ModelSettings cheap, current;
+    cheap.cost = 0.5;
+    current.cost = 1;
+    p.models = ["cheap": cheap, "mock": current];
+    providers["mock"] = p;
+    auto agent = logged(name, mock);
+    agent.providerLookup = (string n) => n in providers;
+    agent.headlessModelSwitch = true;
+    return agent;
+}
+
+// A model switch is applied before the tool reports it: the new model is
+// active when the result says so, already probed, and the next request
+// goes to it (issue #361 review).
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`)]);
+    auto agent = cheapSwitchAgent("model-active", mock);
+    auto next = new Probed("cheap", [LLMResponse("from cheap")], false);
+    agent.onModelRequest = (string spec) { agent.useClient(next, ConfiguredWindow.init); };
+    assert(agent.run("go", new NullEvents) == "from cheap");
+    auto r = settingsResults(next)[0];
+    assert(r.canFind("active now"), r);
+    assert(agent.client is next && next.probes == 1, "probed once, before use");
+    assert(agent.capabilities.maxOutput == 4_321, "the probe's capabilities are live");
+    assert(agent.control.takeModelRequest() is null, "nothing left queued");
+}
+
+// A switch whose capability probe fails keeps the old model, and the tool
+// says why; a switch whose client can't be built does the same.
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-probe-fails", mock);
+    auto next = new Probed("cheap", [], true);
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    assert(agent.run("go", new NullEvents) == "ok");
+    auto r = settingsResults(mock)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("capability probe failed: endpoint unreachable"), r);
+    assert(agent.client is mock, "the old model stays");
+    assert(next.probes == 1);
+
+    auto mock2 = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent2 = cheapSwitchAgent("model-build-fails", mock2);
+    agent2.onModelRequest = (string spec) {}; // the build failed and was reported
+    assert(agent2.run("go", new NullEvents) == "ok");
+    r = settingsResults(mock2)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("could not be built"), r);
+    assert(agent2.client is mock2);
 }
 
 /// A scripted OpenAI-kinded `gpt-5` double, whose thinking has no `off`.

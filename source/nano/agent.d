@@ -2078,11 +2078,14 @@ class Agent
     }
 
     /// What `c` reports (nothing for a client that can't probe, or on failure).
-    private static Capabilities probeOf(LLMClient c, bool window)
+    /// `strict`: a probe that throws propagates (a verified switch refuses the model).
+    private static Capabilities probeOf(LLMClient c, bool window, bool strict = false)
     {
         Capabilities caps;
-        try
-            if (auto p = cast(CapabilityProbe) c) caps = p.probeCapabilities(window);
+        auto p = cast(CapabilityProbe) c;
+        if (p is null) return caps;
+        if (strict) return p.probeCapabilities(window);
+        try caps = p.probeCapabilities(window);
         catch (Exception) {} // a failed probe means "unknown": the fallbacks stand
         return caps;
     }
@@ -5219,6 +5222,18 @@ class Agent
     /// the old model doesn't.
     void useClient(LLMClient c, ConfiguredWindow window, bool logChange = true)
     {
+        // A `session_settings` switch probes the new model first: a probe
+        // that fails keeps the old model (nothing below has run yet).
+        Capabilities verified;
+        if (verifyingSwitch)
+        {
+            import std.exception : collectException;
+            if (auto e = collectException(verified = probeOf(c, window.tokens == 0, true)))
+            {
+                switchError = "capability probe failed: " ~ e.msg;
+                throw new SettingsError(switchError);
+            }
+        }
         if (logChange)
         {
             // A resume restores the session's last model (issue #297).
@@ -5238,8 +5253,16 @@ class Agent
         setConfiguredWindow(window);
         learnedWindow = 0;
         learnedMaxOutput = 0;
+        if (verifyingSwitch)
+        {
+            // Already probed above: publish that, superseding any background probe.
+            probe.beginDetect();
+            if (probing) pendingProbe.abort.abort();
+            if (configuredWindow) probe.storeWithoutWindow(verified);
+            else probe.store(verified);
+        }
         // A mid-turn switch never waits on the endpoint.
-        if (midTurnSwitch) startBackgroundProbe();
+        else if (midTurnSwitch) startBackgroundProbe();
         else refreshCapabilities();
     }
 
@@ -5428,10 +5451,9 @@ class Agent
                 s.thinking = sessionSettingValue(sessionThinking);
                 break;
             case SetKey.model:
-                // Applied (and logged) before the next request, like a mid-turn /model.
-                control.requestModel(spec);
-                applied = format("model: %s → %s from your next request, for this session (the user's config is "
-                    ~ "unchanged)", old, next);
+                applyVerifiedSwitch(spec, old);
+                applied = format("model: %s → %s, active now for this session (the user's config is unchanged)",
+                    old, next);
                 break;
         }
         settingChangedAt[r.key] = turnSerial;
@@ -5440,6 +5462,28 @@ class Agent
         if (s != none) logSettings(s);
         return applied;
     }
+
+    /// Switch to `spec` now, through `onModelRequest`, so the tool reports
+    /// success only once the new model is active. The new client's
+    /// capabilities are probed before it replaces the old one; a probe that
+    /// fails, or a switch that doesn't take, keeps the old model and throws.
+    private void applyVerifiedSwitch(string spec, string old)
+    {
+        switchError = null;
+        verifyingSwitch = true;
+        scope (exit) verifyingSwitch = false;
+        onModelRequest(spec);
+        const now = client.providerName ~ "/" ~ client.modelName;
+        if (now == spec) return;
+        throw new SettingsError(format("the model stays %s: switching to %s failed (%s)", old, spec,
+            switchError.length ? switchError : "the new client could not be built"));
+    }
+
+    /// Set while `session_settings` switches the model: `useClient` then
+    /// probes the new client before using it and refuses it if the probe fails.
+    private bool verifyingSwitch;
+    /// Why the last verified switch's probe refused the new model.
+    private string switchError;
 
     private enum SetKey { compactionMode, threshold, verbosity, thinking, model }
 
