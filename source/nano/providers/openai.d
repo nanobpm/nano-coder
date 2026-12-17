@@ -221,8 +221,9 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
         r.reasoning ~= parts[1];
     }
 
-    /// GET/POST `url` with a short timeout; null on any failure.
-    private JSONValue probe(string url, string body_ = null)
+    /// GET/POST `url` with a short timeout; null on any failure, or with
+    /// `strict` an `ApiError` (HTTP) or the transport exception propagates.
+    private JSONValue probe(string url, string body_ = null, bool strict = false)
     {
         import core.time : seconds;
         Request req;
@@ -233,6 +234,13 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
         if (body_ !is null) { req.headers["Content-Type"] = "application/json"; req.body_ = body_; }
         req.connectTimeout = 3.seconds;
         req.idleTimeout = 3.seconds;
+        if (strict)
+        {
+            string text;
+            auto status = perform(req, text);
+            if (status < 200 || status >= 300) throw new ApiError(status, text, p.name ~ " capability probe");
+            return parseJSON(text);
+        }
         try
         {
             string text;
@@ -252,7 +260,7 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
 
     /// Thinking levels and vision from `/models`, then (by server) llama.cpp
     /// `/props` or Ollama `/api/show` (port of `detect_capabilities`).
-    Capabilities probeCapabilities(bool window = true)
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
     {
         import nano.thinking : Reported;
         import nano.vision : Vision;
@@ -261,7 +269,7 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
         if (!shouldProbe()) return c;
         auto base = baseUrl;
         auto root = base.length > 3 && base[$ - 3 .. $] == "/v1" ? base[0 .. $ - 3] : base;
-        auto entry = modelEntry(probe(base ~ "/models"), p.model, !copilotLimits);
+        auto entry = modelEntry(probe(base ~ "/models", null, strict), p.model, !copilotLimits);
         if (entry.type == JSONType.object)
         {
             c.thinking = Reported.fromModelEntry(entry);

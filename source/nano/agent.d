@@ -2084,7 +2084,7 @@ class Agent
         Capabilities caps;
         auto p = cast(CapabilityProbe) c;
         if (p is null) return caps;
-        if (strict) return p.probeCapabilities(window);
+        if (strict) return p.probeCapabilities(window, true);
         try caps = p.probeCapabilities(window);
         catch (Exception) {} // a failed probe means "unknown": the fallbacks stand
         return caps;

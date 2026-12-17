@@ -224,7 +224,7 @@ private class Reports : MockClient, CapabilityProbe
     /// Each probe's `window` argument.
     bool[] probes;
     this() { super(null); }
-    Capabilities probeCapabilities(bool window = true)
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
     {
         import nano.thinking : Reported, Format;
         probes ~= window;

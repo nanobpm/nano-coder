@@ -352,7 +352,7 @@ class Probed : MockClient, CapabilityProbe
     int probes;
     this(string model, LLMResponse[] script, bool fails) { super(script); this.model = model; this.fails = fails; }
     override string modelName() pure const { return model; }
-    Capabilities probeCapabilities(bool window = true)
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
     {
         probes++;
         if (fails) throw new Exception("endpoint unreachable");
@@ -363,7 +363,7 @@ class Probed : MockClient, CapabilityProbe
 }
 
 /// A headless agent on `mock/mock` allowed to switch to the cheaper `mock/cheap`.
-private Agent cheapSwitchAgent(string name, MockClient mock)
+Agent cheapSwitchAgent(string name, MockClient mock)
 {
     import nano.config : ProviderConfig, ModelSettings;
     ProviderConfig[string] providers;
