@@ -4524,14 +4524,18 @@ int runMain(string[] args)
     // the key reader. Declared here so a consent question asked mid-session
     // (`/restart`) goes through it, the one reader of stdin (issue #507).
     Option!LineEditor editor;
-    // A question asked on plain stdin, before the line editor exists: the
-    // only reader of stdin then.
+    // Plain-input mode's queue of stdin lines, fed by the background reader
+    // once it is spawned; declared here so a consent question asked then
+    // reads through it instead of racing it (issue #507).
+    Chan!string inbox;
+    // A question asked on plain stdin: read directly before the background
+    // reader exists, through its inbox after, so stdin has one reader.
     string askTerminal(string question)
     {
         stdOut.flush();
         stdErr.write(question);
         stdErr.flush;
-        return stdinLine();
+        return inbox ? takeLine(inbox) : stdinLine();
     }
     // A yes/no question through the line editor's menu, the one reader of
     // stdin once it exists (an interactive `/restart`).
@@ -5118,7 +5122,6 @@ int runMain(string[] args)
 
     gControl = agent.control.nonNull;
     installSigint();
-    Chan!string inbox;
     string[] held; // lines to run before reading the prompt again
     auto queue = MessageQueue.make; // Ctrl-Enter messages: one runs per following turn
 
