@@ -805,6 +805,14 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.hookContext) j["hook_context"] = true;
     if (m.pinText.length) j["pin_text"] = m.pinText;
     if (m.subLog.length) j["sub_log"] = m.subLog;
+    if (m.waitOutcome.length)
+    {
+        JSONValue w;
+        w["checks"] = m.waitChecks;
+        w["outcome"] = m.waitOutcome;
+        w["elapsed_ms"] = m.waitElapsedMs;
+        j["wait"] = w;
+    }
     if (m.redactions.length) j["redactions"] = JSONValue(m.redactions);
     if (m.secretsUsed.length) j["secrets_used"] = JSONValue(m.secretsUsed);
     if (m.declaredSecretMasked) j["declared_secret_masked"] = m.declaredSecretMasked;
@@ -876,6 +884,14 @@ Message messageFromRecord(JSONValue j) pure
         case "hook_context": m.hookContext = v.type == JSONType.true_; break;
         case "pin_text": if (v.type == JSONType.string) m.pinText = v.str; break;
         case "sub_log": if (v.type == JSONType.string) m.subLog = v.str; break;
+        case "wait":
+            if (v.type == JSONType.object)
+            {
+                if (auto o = "outcome" in v.objectNoRef) if (o.type == JSONType.string) m.waitOutcome = o.str;
+                if (auto c = "checks" in v.objectNoRef) { ulong n; if (jsonUnsigned(*c, n)) m.waitChecks = n; }
+                if (auto e = "elapsed_ms" in v.objectNoRef) if (e.type == JSONType.integer) m.waitElapsedMs = e.integer;
+            }
+            break;
         case "reminders":
             m.remindersTagged = v.type == JSONType.array;
             if (v.type == JSONType.array)
@@ -932,6 +948,21 @@ unittest // a tool result's reminder kinds round-trip through the log record (is
     assert("reminders" in rec);
     auto again = messageFromRecord(rec);
     assert(again.remindersTagged && again.reminders.length == 0);
+}
+
+unittest // a wait_for result's figures round-trip as `wait` (issue #489)
+{
+    auto m = Message.toolResult("c1", "wait_for", "met after 3 checks (1m00s)");
+    m.waitOutcome = "met";
+    m.waitChecks = 3;
+    m.waitElapsedMs = 60_000;
+    auto rec = messageRecord(m);
+    assert(rec["wait"]["outcome"].str == "met" && rec["wait"]["checks"].uinteger == 3
+        && rec["wait"]["elapsed_ms"].integer == 60_000);
+    auto back = messageFromRecord(rec);
+    assert(back.waitOutcome == "met" && back.waitChecks == 3 && back.waitElapsedMs == 60_000);
+    auto plain = Message.toolResult("c2", "bash", "ok");
+    assert("wait" !in messageRecord(plain));
 }
 
 /// One log line. `type` comes first and `/` is not escaped, byte-for-byte

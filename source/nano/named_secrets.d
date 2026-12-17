@@ -450,9 +450,16 @@ unittest // a source's descendants are killed when it prints too much; a cancel 
         ~ "; head -c 200000 /dev/zero | tr '\\\\0' a; wait\"\n");
     assert(resolve(s[0]).isErr);
     auto child = mark.readText.strip;
-    // swept before resolve returned: no longer running (at most a zombie of init's)
+    // swept before resolve returned: SIGKILL was sent, but the kernel tears the
+    // process down asynchronously, so allow it a bounded moment to die (at
+    // most a zombie of init's) instead of asserting the instant kill returns.
+    import core.time : msecs;
+    import nano.clock : monoNow, sleepFor;
     auto stat = buildPath("/proc", child, "stat");
-    assert(!stat.exists || readText(stat).canFind(") Z"), child);
+    bool dead() { return !stat.exists || readText(stat).canFind(") Z"); }
+    immutable until = monoNow + 500.msecs;
+    while (!dead() && monoNow < until) sleepFor(1.msecs);
+    assert(dead(), child);
     auto hit = new shared bool;
     atomicStore(*hit, true);
     pushCancelScope(hit);

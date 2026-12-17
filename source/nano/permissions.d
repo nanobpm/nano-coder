@@ -349,6 +349,16 @@ struct Policy
         {
             switch (tool)
             {
+            case "wait_for":
+                // The same checks as `bash` on its command, once, up front
+                // (issue #489): every poll re-runs that approved command.
+                // A tool-level rule (`deny = ["wait_for"]`) applies first.
+                foreach (rule; deny)
+                    if (rule.appliesTo(tool) && rule.matches(args.jsonText))
+                        return format("rule `%s` denies %s", rule.source, tool);
+                auto wc = stringArg(args, "command");
+                if (wc is null) return null;
+                return reasonIn("bash", JSONValue(["command": wc]), cwd, ask);
             case "bash":
                 auto c = stringArg(args, "command");
                 if (c !is null) ask = checkCommand(c, cwd);
@@ -765,6 +775,11 @@ unittest
     assert(p.check("apply_patch", patch) is null);
     p.deny ~= parseRule("apply_patch");
     assert(p.check("apply_patch", patch) !is null);
+    // So does a tool-level deny of wait_for, whose command bash allows.
+    assert(p.check("wait_for", cmd("ls")) is null);
+    p.deny ~= parseRule("wait_for");
+    assert(p.check("wait_for", cmd("ls")) !is null);
+    assert(p.check("bash", cmd("ls")) is null);
 }
 
 unittest

@@ -59,7 +59,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.62.1";
+enum string packageVersion = "1.63.0";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -2063,6 +2063,13 @@ void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState re
     secrets.specs = cfg.secretSpecs;
     tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
         (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
+    {
+        import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, bashRunner, WaitHandler;
+        import nano.named_secrets : envSourceVars;
+        auto runner = bashRunner(sandbox, envSourceVars(cfg.secretSpecs));
+        tools.register(waitDefinition(), (JSONValue a) => waitExecute(a, runner).text);
+        tools.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, runner));
+    }
     registerFiles(tools, readState);
     registerSearch(tools, deny, denyRules);
 }
@@ -4864,6 +4871,11 @@ int runMain(string[] args)
             agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
+        {
+            // wait_for masks a check's output before cutting it (issue #489).
+            import nano.tools.waitfor : waitOutputMask = outputMask;
+            waitOutputMask = webMask;
+        }
     }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
@@ -5023,6 +5035,13 @@ int runMain(string[] args)
         // tool result.
         bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
         bashHeartbeatSink = (string line) => server.heartbeat(line);
+        {
+            // wait_for's polls are short bash runs that never reach the bash
+            // heartbeat, so its progress rows feed the heartbeat instead,
+            // throttled to the same interval.
+            import nano.tools.waitfor : waitProgressSink = progressSink, throttled;
+            waitProgressSink = throttled((string line) => server.heartbeat(line), bashHeartbeatInterval);
+        }
         stdErr.writefln("ACP harness ready (provider: %s, model: %s)", client.providerName, client.modelName);
         if (!server.serveStdio())
         {
@@ -5159,6 +5178,22 @@ int runMain(string[] args)
     // every interval, never in the model's context or the tool result.
     bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
     bashHeartbeatSink = (string line) => console.note(console.dim(line));
+    {
+        // wait_for's progress row replaces the running tool's name in the
+        // status bar (`waiting for <cmd> · 3m12s · next check 12s`).
+        import nano.tools.waitfor : waitProgressSink = progressSink;
+        import nano.tools.waitfor : throttled;
+        // Headless (no frame), the status bar is a no-op: send a throttled
+        // note to the console instead, the heartbeat a supervising worker
+        // needs to not idle-kill a long wait.
+        auto waitNote = throttled((string line) => console.note(console.dim(line)), bashHeartbeatInterval);
+        waitProgressSink = (string line) {
+            if (!gFrame) { waitNote(line); return; }
+            updateStatus((ref Stats s) {
+                if (s.activity == Activity.tool) s.tool = line;
+            });
+        };
+    }
     setVerbosity(cfg.verbosity);
     atomicStore(gTimestamps, cfg.timestamps);
     if (o.verbosity.length)

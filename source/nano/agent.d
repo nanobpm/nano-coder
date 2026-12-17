@@ -44,6 +44,7 @@ import temp = nano.temperature;
 import nano.vision : Vision, resolveVision = resolve;
 import nano.llm : Attachment;
 import nano.tools.files : PatchSnapshot, PatchHandler;
+import nano.tools.waitfor : WaitHandler, waitTool = toolName;
 
 /// A tool result as displayed: the text plus each attached image's placeholder.
 string toolResultDisplay(string text, const(Attachment)[] attachments) pure
@@ -1449,7 +1450,8 @@ class Agent
         // call a hook can see keeps its sequential place: a PostToolUse hook
         // on one read must run before the next read observes the tree.
         // Checked before the plan/timer listings so hooked ones are barriers.
-        if (hooks.match!(m => m.hasToolHooks(name), () => false)) return false;
+        if (hooks.match!(m => m.hasToolHooks(name) || (name == waitTool && m.hasToolHooks("bash")), () => false))
+            return false;
         if (planTools && isPlanTool(name)) return name == "plan_show";
         if (timerTools && isTimerTool(name)) return name == "timer_list";
         if (settingsTools && name == settings.toolName) return false;
@@ -1812,6 +1814,14 @@ class Agent
             JSONValue ex = ["process": processes.lastFields];
             msg.extra = ex;
             processes.lastFields = JSONValue.init;
+        }
+        if (auto w = call.id in waitLogs)
+        {
+            import nano.tools.waitfor : endName;
+            msg.waitOutcome = endName(w.end);
+            msg.waitChecks = w.checks;
+            msg.waitElapsedMs = w.elapsedMs;
+            waitLogs.remove(call.id);
         }
         // Commit this call's recall changes only once the result
         // carrying their notes is durable: a failed append rolls them
@@ -3161,6 +3171,38 @@ class Agent
             }
             if (deny !is null) { refused = withContext(deny, context); return false; }
         }
+        // wait_for runs a shell command, so hooks that guard Bash see that
+        // command too (as a `bash` call): a Bash denial or rewrite can't be
+        // bypassed by polling the command through wait_for.
+        if (call.name == waitTool && args.type == JSONType.object)
+            if (auto cmd = "command" in args.objectNoRef)
+                if (cmd.type == JSONType.string)
+                    foreach (h; hooks)
+                    {
+                        auto bashArgs = JSONValue(["command": JSONValue(cmd.str)]);
+                        auto o = h.runPreToolUse("bash", bashArgs, call.id);
+                        if (auto ctx = o.contextBlock) context ~= ctx;
+                        string deny;
+                        if (o.denies) deny = o.blockReason.length ? o.blockReason : "blocked by a PreToolUse hook";
+                        else if (o.decision == Decision.ask)
+                            deny = o.blockReason.strip.length ? o.blockReason
+                                : "a PreToolUse hook requested confirmation (ask), which nano cannot prompt for yet; blocking the call";
+                        else if (o.updatedInput.type != JSONType.null_)
+                        {
+                            auto rewritten = applyUpdatedInput("bash", bashArgs, o.updatedInput);
+                            if (auto c = "command" in rewritten.objectNoRef)
+                                if (c.type == JSONType.string)
+                                {
+                                    // A fresh object: args may share its table with call.arguments.
+                                    JSONValue[string] copy;
+                                    foreach (k, v; args.objectNoRef) copy[k] = v;
+                                    copy["command"] = c.str;
+                                    args = JSONValue(copy);
+                                }
+                            if (auto blocked = policy.check(call.name, args)) deny = blocked;
+                        }
+                        if (deny !is null) { refused = withContext(deny, context); return false; }
+                    }
         return true;
     }
 
@@ -3231,6 +3273,19 @@ class Agent
                 out_ = readFile(args, childReadState.unwrap("checked isSome"));
             }
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
+            else if (call.name == waitTool)
+            {
+                // The rich handler also returns the figures logged on the
+                // result (issue #489); a plain registration just runs.
+                if (auto h = tools.handlerAs!WaitHandler(waitTool))
+                {
+                    auto w = h(args);
+                    out_ = w.text;
+                    w.text = null; // the result text is out_; keep only the figures
+                    waitLogs[call.id] = w;
+                }
+                else out_ = tools.execute(call.name, args);
+            }
             else
             {
                 out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
@@ -3630,6 +3685,8 @@ class Agent
     private SubSlot[] subSlots;
     private SubGate[string] subGates;
     private string[string] subLogs;
+    /// `wait_for` calls' logged figures by call id, until their result is pushed.
+    private imported!"nano.tools.waitfor".WaitResult[string] waitLogs;
     private Chan!SubMsg subUp;
     private size_t subRunning, subCallSeq;
     /// The last sub-agent number handed out (`sub-N`, `SubSpec.slot`).
@@ -3653,6 +3710,7 @@ class Agent
         dropSlots((ref const SubSlot s) => !s.background);
         subGates = null;
         subLogs = null;
+        waitLogs = null;
         if (!subUp) subUp = Chan!SubMsg.make;
         subEvents = some(ev);
     }
@@ -6133,6 +6191,47 @@ unittest
     assert(mock.seen[1][$ - 1].content.indexOf("Blocked") == 0);
 }
 
+// wait_for (issue #489): its command passes bash's permission checks once,
+// before any poll; a denied command never runs. An allowed one polls until
+// met within the one call, and its figures land on the tool result.
+unittest
+{
+    import nano.providers.mock;
+    import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, WaitHandler, Check, Runner;
+    import nano.clock : FakeClock;
+    import std.datetime.systime : SysTime;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+    import core.time : Duration;
+    auto clock = FakeClock.install(SysTime(DateTime(2026, 1, 1), UTC()));
+    size_t polls;
+    Runner run = (string c, Duration t) { polls++; return Check(polls >= 3 ? "MERGED" : "OPEN", "", 0); };
+    auto reg = new ToolRegistry;
+    reg.register(waitDefinition(), (JSONValue a) => waitExecute(a, run).text);
+    reg.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, run));
+    auto denied = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w1", "wait_for", `{"command":"sudo rm -rf /","until":"x"}`)]),
+        LLMResponse("ok"),
+    ]);
+    auto a1 = new Agent(denied, reg, Policy.init, null);
+    a1.maxIterations = 5;
+    a1.run("x", new NullEvents);
+    assert(polls == 0);
+    import std.string : indexOf;
+    assert(denied.seen[1][$ - 1].content.indexOf("Blocked") == 0, denied.seen[1][$ - 1].content);
+    auto ok = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w2", "wait_for", `{"command":"gh pr view 1","until":"MERGED"}`)]),
+        LLMResponse("done"),
+    ]);
+    auto a2 = new Agent(ok, reg, Policy.init, null);
+    a2.maxIterations = 5;
+    assert(a2.run("x", new NullEvents) == "done");
+    assert(polls == 3);
+    auto res = ok.seen[1][$ - 1];
+    assert(res.content.indexOf("met after 3 checks") == 0, res.content);
+    assert(res.waitOutcome == "met" && res.waitChecks == 3 && res.waitElapsedMs == 60_000);
+}
+
 // A steer sent while a tool runs joins the next model call.
 // rust: agent.rs::steer_during_tool_call_joins_next_model_call
 // rust: agent.rs::steer_during_final_answer_extends_the_turn
@@ -6251,6 +6350,26 @@ unittest
     assert(results[1].content.canFind("ran") && results[1].content.canFind("post-note"), results[1].content);
     assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
     assert(ran == ["echo patched"], ran.join(","));
+
+    // wait_for's command passes the Bash PreToolUse hooks too (issue #489).
+    reg.register(ToolDefinition(waitTool, "", parseJSON(`{}`)), (JSONValue a) { ran ~= "wait:" ~ a["command"].str; return "waited"; });
+    mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w1", waitTool, `{"command":"rm -rf x","until":"y"}`),
+            ToolCall.fromRaw("w2", waitTool, `{"command":"ls","until":"y"}`),
+            ToolCall.fromRaw("w3", waitTool, `{"command":"pwd","until":"y"}`)]),
+        LLMResponse("done"),
+    ]);
+    agent = new Agent(mock, reg, Policy.init, null);
+    agent.hooks = some(new HookManager([
+        hook(Event.preToolUse, `in=$(cat); case "$in" in *'rm -rf x'*) echo denied-rm >&2; exit 2;; *'"ls"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"echo patched"}}}';; *'"pwd"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"sudo rm -rf /"}}}';; esac`, "Bash"),
+    ], tempDir));
+    ran = null;
+    agent.run("go", new NullEvents);
+    results = mock.seen[1][$ - 3 .. $];
+    assert(results[0].content == "denied-rm", results[0].content);
+    assert(results[1].content.canFind("waited"), results[1].content);
+    assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
+    assert(ran == ["wait:echo patched"], ran.join(","));
 
     // Stop: a block keeps the turn going, capped per turn.
     mock = new MockClient([LLMResponse("a"), LLMResponse("b"), LLMResponse("c"), LLMResponse("d"), LLMResponse("e")]);
