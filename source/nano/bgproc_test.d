@@ -215,3 +215,54 @@ unittest // a stalled port probe times out to "unknown"; a large answer is read 
     assert(probePorts(["false"], 5.seconds) is null);
     assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
 }
+
+/// Whether process group `pgid` has a member that is not a zombie.
+private bool groupHasLive(int pgid)
+{
+    import std.process : execute;
+    import std.array : split;
+    import std.string : splitLines, strip;
+    auto r = execute(["ps", "-A", "-o", "pgid=,stat="]);
+    assert(r.status == 0, r.output);
+    foreach (l; r.output.splitLines)
+    {
+        auto f = l.strip.split;
+        if (f.length >= 2 && f[0] == pgid.to!string && !f[1].canFind('Z')) return true;
+    }
+    return false;
+}
+
+unittest // a non-kept process's group is stopped when its owner is SIGKILLed (issue #500)
+{
+    import std.process : spawnProcess, wait;
+    import nano.safeio : killPid, processStartTime;
+    auto dir = tmpDir("owner");
+    scope (exit) rmDir(dir);
+    // A stand-in owner: SIGKILLing the test runner itself isn't possible.
+    // It stays unreaped (a zombie) until the group is gone: `kill -0` would
+    // still count it alive.
+    auto ownerPid = spawnProcess(["sleep", "30"]);
+    auto t = table(dir);
+    t.owner = ownerPid.processID;
+    t.ownerPoll = 50.msecs;
+    t.ownerKillGrace = 200.msecs;
+    // A descendant that ignores SIGTERM: only the watchdog's SIGKILL stops it.
+    t.execute(parseJSON(`{"action":"start","command":"bash -c 'trap \"\" TERM; sleep 30' & sleep 30","name":"svc"}`), dir);
+    immutable pid = t.items[0].pid;
+    assert(processStartTime(pid) != 0, "it runs");
+    killPid(ownerPid.processID, 9);
+    bool gone;
+    // No t.refresh() here: its own sweep would stop survivors and hide a
+    // watchdog failure. Poll the group alone, past poll + grace.
+    foreach (_; 0 .. 150)
+    {
+        // The leader stays an unreaped zombie until endSession, so
+        // `kill -0` on the group can't tell; count live members instead.
+        if (!groupHasLive(pid)) { gone = true; break; }
+        sleepFor(10.msecs);
+    }
+    wait(ownerPid);
+    if (!gone) killPid(-pid, 9);
+    t.endSession();
+    assert(gone, "the group outlived its owner");
+}

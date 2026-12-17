@@ -142,7 +142,9 @@ idle, and a process kept running after the session ends is no longer rotated (a 
 rotating collector is tracked in #533).
 
 The session stops every process it owns when it ends: on exit, `/restart`, `/resume` of
-another session, Ctrl-C at the prompt, SIGTERM, and an ACP shutdown. A process started with
+another session, Ctrl-C at the prompt, SIGTERM, and an ACP shutdown. If nano-coder dies
+without cleaning up (`kill -9`, a crash), a watchdog in each non-kept process's group notices
+within a second and sends the group SIGTERM, then SIGKILL two seconds later. A process started with
 `keep: true` in an interactive session is left running, and nano-coder says which ones it
 kept, with the pid, the listening ports (from `lsof`, when installed) and the log. Headless
 runs (`-p`, ACP, nwf workers) never honour `keep`: everything stops when the job ends.
