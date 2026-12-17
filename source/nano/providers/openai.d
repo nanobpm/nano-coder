@@ -468,6 +468,26 @@ class CopilotClient : OpenAIClient
 
     override protected bool shouldProbe() pure { return true; }
 
+    /// How many times a strict probe (a verified model switch) re-exchanges
+    /// the session token after a 401 before it gives up: bounded, so a
+    /// revoked login fails the switch instead of retrying (issue #361 review).
+    enum maxProbeAuthRetries = 1;
+
+    /// A strict probe that hears 401 refreshes the token, at most
+    /// `maxProbeAuthRetries` times; a lenient one reports "unknown" as before.
+    override Capabilities probeCapabilities(bool window = true, bool strict = false)
+    {
+        for (int attempt = 0;; attempt++)
+        {
+            try return super.probeCapabilities(window, strict);
+            catch (ApiError e)
+            {
+                if (!strict || e.status != 401 || attempt >= maxProbeAuthRetries) throw e;
+                forceRefresh = true;
+            }
+        }
+    }
+
     override protected bool copilotLimits() pure { return true; }
 
     override protected string baseUrl()

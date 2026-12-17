@@ -422,6 +422,55 @@ unittest
     assert(agent2.client is mock2);
 }
 
+/// A client whose capability endpoint never answers: its probe polls the
+/// cancellation (as the HTTP client does) while fake time passes.
+class Hangs : MockClient, CapabilityProbe
+{
+    import core.time : seconds;
+    int polls;
+    this() { super([]); }
+    override string modelName() pure const { return "cheap"; }
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
+    {
+        import nano.control : cancelRequested, Cancelled;
+        import nano.clock : sleepFor;
+        while (!cancelRequested())
+        {
+            assert(++polls < 1_000_000, "the switch verification is unbounded");
+            sleepFor(1.seconds);
+        }
+        throw new Cancelled;
+    }
+}
+
+// A switch to a model whose endpoint never answers times out at the
+// verification deadline (fake time), fails, and keeps the old model
+// (issue #361 review).
+unittest
+{
+    import core.time : seconds;
+    import std.datetime.systime : SysTime;
+    import nano.clock : FakeClock, monoNow;
+    import nano.control : pastCancelDeadline;
+    auto clock = FakeClock.install(SysTime(0));
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-probe-hangs", mock);
+    agent.switchVerifyDeadline = 7.seconds;
+    auto next = new Hangs;
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    const start = monoNow;
+    assert(agent.run("go", new NullEvents) == "ok");
+    auto r = settingsResults(mock)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("timed out"), r);
+    assert(agent.client is mock, "the old model stays");
+    assert(next.polls >= 7 && next.polls <= 8, "stopped at the deadline");
+    assert(monoNow - start < 60.seconds);
+    assert(!pastCancelDeadline, "the deadline is cleared after the switch");
+}
+
 /// A scripted OpenAI-kinded `gpt-5` double, whose thinking has no `off`.
 class Gpt5 : MockClient, imported!"nano.config".KindedClient
 {

@@ -5225,15 +5225,7 @@ class Agent
         // A `session_settings` switch probes the new model first: a probe
         // that fails keeps the old model (nothing below has run yet).
         Capabilities verified;
-        if (verifyingSwitch)
-        {
-            import std.exception : collectException;
-            if (auto e = collectException(verified = probeOf(c, window.tokens == 0, true)))
-            {
-                switchError = "capability probe failed: " ~ e.msg;
-                throw new SettingsError(switchError);
-            }
-        }
+        if (verifyingSwitch) verified = verifySwitchProbe(c, window.tokens == 0);
         if (logChange)
         {
             // A resume restores the session's last model (issue #297).
@@ -5477,6 +5469,36 @@ class Agent
         if (now == spec) return;
         throw new SettingsError(format("the model stays %s: switching to %s failed (%s)", old, spec,
             switchError.length ? switchError : "the new client could not be built"));
+    }
+
+    /// How long a `session_settings` model switch may spend verifying the
+    /// new client (token exchange and capability probe together): past it the
+    /// switch fails and the old model stays, so an endpoint that never
+    /// answers can't hang the turn (issue #361 review).
+    Duration switchVerifyDeadline = 20.seconds;
+
+    /// Probe `c` strictly, bounded by `switchVerifyDeadline` (read through
+    /// `nano.clock`) and the turn's cancellation: the HTTP calls poll both.
+    /// Any failure, timeout or cancel records why and throws, before the
+    /// old client is touched.
+    private Capabilities verifySwitchProbe(LLMClient c, bool window)
+    {
+        import nano.control : setCancelDeadline, pastCancelDeadline, cancelRequested;
+        import std.exception : collectExceptionMsg;
+        setCancelDeadline(monoNow + switchVerifyDeadline);
+        scope (exit) setCancelDeadline(MonoTime.max);
+        Capabilities caps;
+        const failure = collectExceptionMsg(caps = probeOf(c, window, true));
+        // Check the deadline first: a deadline also reads as a cancel.
+        if (pastCancelDeadline())
+            switchError = format("capability probe timed out after %s", switchVerifyDeadline);
+        else if (cancelRequested())
+            switchError = "capability probe cancelled";
+        else if (failure.length)
+            switchError = "capability probe failed: " ~ failure;
+        else
+            return caps;
+        throw new SettingsError(switchError);
     }
 
     /// Set while `session_settings` switches the model: `useClient` then
