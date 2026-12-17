@@ -65,8 +65,11 @@ string computedHint(string fragment) pure
     auto sub = firstSubstitution(fragment);
     // A command that doesn't parse was cut short (a case-pattern `)`):
     // don't ask the model to run it.
-    // Inside `${x:-$(y)}` the command runs only sometimes: don't name it.
-    if (sub.length && sub != "..." && !fragment.canFind("${") && wholeCommand(sub))
+    // Inside `${x:-$(y)}` the command runs only sometimes, and after a `#`
+    // it may be a comment that never runs: give no run-first advice at all.
+    if (fragment.canFind("${") || mayHaveComment(fragment))
+        return format("Use the literal value instead of `%s`", fragment);
+    if (sub.length && sub != "..." && wholeCommand(sub))
         return format("Run `%s` first in its own call, then pass the literal value", sub);
     if (fragment.canFind("$(") || fragment.canFind('`'))
         return format("Run the command inside `%s` first in its own call, then pass the literal value", fragment);
@@ -170,7 +173,7 @@ private bool wholeCommand(string text) pure
 private bool mayHaveComment(string text) pure
 {
     foreach (i, c; text)
-        if (c == '#' && (i == 0 || " \t\n;&|(".canFind(text[i - 1]))) return true;
+        if (c == '#' && (i == 0 || " \t\n;&|()".canFind(text[i - 1]))) return true;
     return false;
 }
 
@@ -310,9 +313,13 @@ unittest
     assert(onlySubstitution(`bash -c "${x#$(cat p)}"`) is null);
     assert(onlySubstitution(`bash -c "$(cat p)" ${y}`) is null);
     assert(computedHint(`$(case x in x)`) == "Run the command inside `$(case x in x)` first in its own call, then pass the literal value");
+    // Never run-first advice for a conditional or possibly commented-out command.
+    assert(computedHint(`${x:-$(id)}`) == "Use the literal value instead of `${x:-$(id)}`");
+    assert(computedHint("echo # $(printf COMMENTED) $(printf LIVE)").startsWith("Use the literal value"));
+    assert(computedHint("(:)# $(cat payload)").startsWith("Use the literal value"));
+    assert(onlySubstitution(`bash -c "$CMD"; (:)# $(cat payload)`) is null);
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
-    assert(computedHint("${x:-$(id)}") == "Run the command inside `${x:-$(id)}` first in its own call, then pass the literal value");
     assert(computedHint("$CMD") == "Use the literal value instead of `$CMD`");
     assert(programHint("$CMD") == "Use the literal path of the program instead of `$CMD`");
     assert(redirectHint("$OUT").canFind("absolute literal path") && redirectHint("$OUT").canFind("`$OUT`"));
