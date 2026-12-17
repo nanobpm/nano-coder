@@ -186,6 +186,17 @@ size_t sweepSession(int sid)
     return n;
 }
 
+/// Whether any process other than its leader is still in session `sid`:
+/// a stop waits for them (up to its grace period) after the leader exits,
+/// so a wrapper's server child can finish shutting down (issue #490).
+bool sessionHasMembers(int sid)
+{
+    import nano.safeio : allPids, sessionOf;
+    if (sid <= 1) return false;
+    foreach (p; allPids()) if (p > 1 && p != sid && sessionOf(p) == sid) return true;
+    return false;
+}
+
 /// Kill the tracked command groups, then die of `sig` as if unhandled.
 private extern (C) void onFatalSignal(int sig) nothrow @nogc @system
 {

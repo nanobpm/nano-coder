@@ -448,7 +448,8 @@ struct ProcessTable
         {
             env = sandboxCacheEnv();
             // Fails closed: an exception when the sandbox can't be applied.
-            argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd);
+            argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd,
+                cwd.length ? imported!"std.path".absolutePath(cwd) : null);
         }
         if (stripEnv.length)
         {
@@ -710,7 +711,14 @@ struct ProcessTable
         {
             if (p.id in children)
             {
-                if (reapIfExited(p, ProcState.stopped, by)) return killed;
+                import nano.procreap : sessionHasMembers;
+                import nano.safeio : exitedUnreaped;
+                // The leader (e.g. a shell wrapper) may exit at once while its
+                // server child is still shutting down: give the session the
+                // whole grace period before the sweep in `finish` kills it.
+                bool membersLeft = !killed && monoNow < deadline && exitedUnreaped(p.pid)
+                    && sessionHasMembers(p.pid);
+                if (!membersLeft && reapIfExited(p, ProcState.stopped, by)) return killed;
             }
             else if (sameProcess(p))
             {

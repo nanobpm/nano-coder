@@ -71,6 +71,22 @@ unittest // a process that ignores SIGTERM is killed after the grace period
     assert(s.canFind("SIGKILL") && s.canFind("signal 9"), s);
 }
 
+unittest // a wrapper that exits on SIGTERM leaves its child the grace period to shut down
+{
+    import std.file : exists;
+    import std.path : buildPath;
+    auto dir = tmpDir("graceful");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.grace = 2.seconds;
+    auto marker = buildPath(dir, "done");
+    t.execute(JSONValue(["action": "start", "command": format(
+        `bash -c 'trap "sleep 0.15; touch %s; exit 0" TERM; echo up; while :; do sleep 0.02; done' & wait`, marker)]), dir);
+    auto s = t.stop(1, "TERM", "agent");
+    assert(!s.canFind("SIGKILL"), s);
+    assert(exists(marker), "the child was killed before its shutdown finished: " ~ s);
+}
+
 unittest // the session's end stops everything; keep is ignored when not allowed
 {
     auto dir = tmpDir("end");
