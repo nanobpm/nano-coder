@@ -153,8 +153,9 @@ string userns(string e) pure
         ~ "kernel.apparmor_restrict_unprivileged_userns): %s", shmUnavailable, e);
 }
 
-/// Set up this command's private `/dev/shm` with `setup` (`privateShm`; tests
-/// pass a fake) after the session's startup probe passed. Returns null, or
+/// Set up this command's private `/dev/shm` with `setup`
+/// (`nano.safeio.enterPrivateShm`, whose raw error is unwrapped; tests pass a
+/// fake) after the session's startup probe passed. Returns null, or
 /// the actionable refusal the agent sees with exit status 126: the command is
 /// not run rather than run in a half-set-up namespace (issue #443).
 string commandShm(ulong bytes, string function(ulong) @safe setup)
@@ -365,7 +366,10 @@ int helperMain(string[] args) @trusted
         // where IDs show as the overflow ID: refuse to run the command.
         if (shmBytes > 0)
         {
-            if (auto e = commandShm(shmBytes, &privateShm)) { fail(e); return 126; }
+            import nano.safeio : enterPrivateShm;
+            // The raw error: privateShm's wording (prefix, AppArmor hint) is
+            // for the startup probe and would contradict the refusal's cause.
+            if (auto e = commandShm(shmBytes, &enterPrivateShm)) { fail(e); return 126; }
             roots ~= "/dev/shm";
         }
         if (auto e = restrict(network, roots, confineReads, reads)) { fail(e); return 126; }
@@ -470,6 +474,10 @@ unittest // issue #443: a setup failure after a passing probe is refused, action
     e = commandShm(1 << 20, &uidMap);
     assert(e.canFind("uid_map") && e.canFind("mapping") && e.canFind("shm_size = 0"), e);
     assert(shmRefusal("mount: tmpfs on /dev/shm: x").canFind("mounting"));
+    // The prefix appears once and an ENOSPC cause never blames AppArmor.
+    import std.algorithm.searching : count;
+    e = commandShm(1 << 20, &full);
+    assert(e.count(shmUnavailable) == 1 && !e.canFind("AppArmor"), e);
 }
 
 unittest // issue #437: the fallback note names the user-namespace restriction
