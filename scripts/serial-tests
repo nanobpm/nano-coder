@@ -33,3 +33,4 @@ nano.named_secrets environment variables (env-sourced secrets)
 nano.agent_secrets_test environment variables (env-sourced secrets)
 nano.bgproc_test environment variables (NANO_BGPROC_STRIP_TEST)
 nano.procreap killLive() signals every tracked process group, including other tests' processes
+nano.peers the orphan-listener test holds a non-close-on-exec listening socket: another module's fork inherits it and keeps the address bound
