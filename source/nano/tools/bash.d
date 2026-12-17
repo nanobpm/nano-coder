@@ -408,7 +408,11 @@ BashResult run(string command, Duration timeout, string cwd = null, const Sandbo
 /// Like `run`, but keeps at most the last `cap` bytes of each stream, so a
 /// noisy command polled by `wait_for` (issue #489) can't load unbounded
 /// output into memory: the output files are read only from `size - cap`.
-BashResult runTail(string command, Duration timeout, size_t cap, const SandboxConfig sandbox = SandboxConfig.init)
+///
+/// `stripEnv` names inherited variables the command must not see (the
+/// sources of env-backed named secrets, as `bash.execute` strips them).
+BashResult runTail(string command, Duration timeout, size_t cap, const SandboxConfig sandbox = SandboxConfig.init,
+    const string[] stripEnv = null)
 {
     import std.file : getSize;
     import nano.safeio : readFrom;
@@ -420,7 +424,7 @@ BashResult runTail(string command, Duration timeout, size_t cap, const SandboxCo
         if (outPath.exists) remove(outPath);
         if (errPath.exists) remove(errPath);
     }
-    auto st = runToFiles(command, timeout, outPath, errPath, null, sandbox);
+    auto st = runToFiles(command, timeout, outPath, errPath, null, sandbox, null, stripEnv);
     string tailOf(string path)
     {
         if (!path.exists) return "";
@@ -438,6 +442,16 @@ BashResult runTail(string command, Duration timeout, size_t cap, const SandboxCo
     r.stdout_ = tailOf(outPath);
     r.stderr_ = tailOf(errPath);
     return r;
+}
+
+unittest // runTail strips the named variables from the inherited environment
+{
+    import std.process : environment;
+    environment["NANO_RUNTAIL_STRIP_TEST"] = "leak";
+    scope (exit) environment.remove("NANO_RUNTAIL_STRIP_TEST");
+    assert(runTail("printf %s \"$NANO_RUNTAIL_STRIP_TEST\"", 10.seconds, 64).stdout_ == "leak");
+    assert(runTail("printf %s \"$NANO_RUNTAIL_STRIP_TEST\"", 10.seconds, 64, SandboxConfig.init,
+        ["NANO_RUNTAIL_STRIP_TEST"]).stdout_ == "");
 }
 
 unittest // runTail keeps only the last cap bytes of each stream

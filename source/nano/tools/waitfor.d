@@ -292,12 +292,14 @@ WaitResult waitFor(const ref WaitSpec s, scope Runner run, scope void delegate(s
     return r;
 }
 
-/// The real runner: `nano.tools.bash.run` under the session's sandbox.
-Runner bashRunner(const imported!"nano.sandbox".SandboxConfig sandbox)
+/// The real runner: `nano.tools.bash.runTail` under the session's sandbox,
+/// with the env-backed named secrets' source variables (`stripEnv`) removed
+/// from every poll, as `bash` does, so a poll can't bypass a secret's `allow`.
+Runner bashRunner(const imported!"nano.sandbox".SandboxConfig sandbox, const string[] stripEnv = null)
 {
     return (string command, Duration timeout) {
         import nano.tools.bash : runTail;
-        auto b = runTail(command, timeout, captureCap, sandbox);
+        auto b = runTail(command, timeout, captureCap, sandbox, stripEnv);
         return Check(b.stdout_, b.stderr_, b.exitCode, b.cancelled, b.timedOut);
     };
 }

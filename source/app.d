@@ -2065,7 +2065,8 @@ void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState re
         (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
     {
         import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, bashRunner, WaitHandler;
-        auto runner = bashRunner(sandbox);
+        import nano.named_secrets : envSourceVars;
+        auto runner = bashRunner(sandbox, envSourceVars(cfg.secretSpecs));
         tools.register(waitDefinition(), (JSONValue a) => waitExecute(a, runner).text);
         tools.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, runner));
     }
