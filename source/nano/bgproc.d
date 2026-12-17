@@ -1,0 +1,1931 @@
+/// Session-owned background processes: the `process` tool (issue #490).
+///
+/// Agents start servers and watchers. A `bash` call kills everything it
+/// started when it returns, and a `nohup … &` that escapes it belongs to
+/// nobody, so it outlives the session. The `process` tool starts a command
+/// in a session of its own (the same permission check and sandbox as
+/// `bash`), sends its output to a byte-capped log file, and records it in a
+/// registry the session owns: the registry is saved in the session log, the
+/// session stops every process it owns when it ends (unless one was started
+/// with `keep` in an interactive session), and a resumed session reports the
+/// ones still alive, matched on pid *and* start time so a reused pid is
+/// never signalled.
+module nano.bgproc;
+
+@safe:
+
+import core.time : Duration, msecs, seconds;
+import std.conv : octal, to;
+import std.format : format;
+import std.json;
+import std.process : Pid, ProcessException, Config, spawnProcess, wait;
+import std.stdio : File;
+
+import nano.clock : monoNow, sleepFor, stdTimeNow;
+import nano.arith : saturatingSub;
+import std.exception : ErrnoException;
+import std.file : FileException;
+import nano.llm : ToolDefinition;
+import nano.sandbox : SandboxConfig, sandboxCacheEnv;
+import nano.tools : ToolError, requireString, optInt, lossyUtf8;
+
+/// The tool's name.
+enum toolName = "process";
+
+/// A process log's byte cap: past it the log keeps its last half in
+/// `<log>.1` and starts again, so one log never takes more than 1.5× this.
+enum size_t defaultLogCap = 1 << 20;
+
+/// The most a `tail` returns, and its default.
+enum size_t maxTailBytes = 64 * 1024, defaultTailBytes = 4096;
+
+/// The first output a `start` returns: what the command printed in its
+/// first moments (a bind error, a "listening on" line).
+enum size_t startPeekBytes = 2048;
+
+/// How long `start` waits for that first output.
+enum Duration startPeekWait = 300.msecs;
+
+/// The registry's bound: at most this many entries, running or finished.
+/// The oldest finished entries make room; a start beyond it with every
+/// entry running is refused.
+enum size_t maxEntries = 32;
+
+/// The registry's byte bound: the text it keeps per entry (command, name,
+/// cwd, log path) totals at most this. A session runs for days and a
+/// command can be megabytes, so the entry count alone doesn't bound it;
+/// the oldest finished entries make room, as for `maxEntries`.
+enum size_t maxMetaBytes = 256 * 1024;
+
+/// The bytes entry `p` keeps alive in the registry.
+size_t metaBytes(const ref BgProcess p) pure nothrow @nogc
+{
+    return p.command.length + p.name.length + p.cwd.length + p.logPath.length + p.stoppedBy.length;
+}
+
+/// The bytes a restored running entry keeps of its name, command and cwd
+/// when the registry is over its caps (see `ProcessTable.adopt`).
+enum size_t restoredFieldBytes = 1024;
+
+/// `s` cut to at most `n` bytes, on a UTF-8 character boundary.
+string clipUtf8(string s, size_t n) pure nothrow @nogc
+{
+    if (s.length <= n) return s;
+    while (n > 0 && (s[n] & 0xC0) == 0x80) --n;
+    return s[0 .. n];
+}
+
+/// `clipUtf8`, but a shortened result is a fresh copy, so the oversized
+/// original is not kept reachable through the slice.
+string clipCopy(string s, size_t n) pure nothrow
+{
+    const c = clipUtf8(s, n);
+    return c.length == s.length ? s : c.idup;
+}
+
+unittest // clipCopy releases the original when it shortens
+{
+    const s = "abcdef";
+    assert(clipCopy(s, 10) is s);
+    const c = clipCopy(s, 3);
+    assert(c == "abc" && c.ptr !is s.ptr);
+}
+
+unittest // removeLogs ignores an empty base path
+{
+    import std.file : exists, write, remove;
+    // Must not touch ".1"/".head" in the working directory.
+    const had = exists(".head");
+    if (!had) write(".head", "x");
+    scope (exit) if (!had) remove(".head");
+    removeLogs("");
+    assert(exists(".head"));
+}
+
+unittest // clipUtf8 never splits a character
+{
+    assert(clipUtf8("abc", 5) == "abc");
+    assert(clipUtf8("abc", 2) == "ab");
+    assert(clipUtf8("a\u00e9", 2) == "a");
+    assert(clipUtf8("", 0) == "");
+}
+
+/// How long `stop` waits after the first signal before SIGKILL.
+enum Duration defaultGrace = 5.seconds;
+
+/// One process's state.
+enum ProcState
+{
+    running, /// alive (as far as the last check saw)
+    exited, /// ended on its own
+    stopped, /// stopped by the agent, the user or the session's end
+}
+
+/// The log name of a state.
+string stateName(ProcState s) pure nothrow @nogc
+{
+    final switch (s)
+    {
+        case ProcState.running: return "running";
+        case ProcState.exited: return "exited";
+        case ProcState.stopped: return "stopped";
+    }
+}
+
+/// The state a log name names; `running` for an unknown one.
+ProcState parseState(string s) pure nothrow
+{
+    switch (s)
+    {
+        case "exited": return ProcState.exited;
+        case "stopped": return ProcState.stopped;
+        default: return ProcState.running;
+    }
+}
+
+/// One registry entry. `pid` leads its own session and process group
+/// (`setsid`), so `pid` is also the group the stop signals go to.
+struct BgProcess
+{
+    uint id;
+    string name;
+    string command;
+    string cwd;
+    /// The output log (stdout and stderr); `<logPath>.1` holds the rotated half.
+    string logPath;
+    int pid;
+    /// `nano.safeio.processStartTime(pid)` when it started: with the pid it
+    /// tells this process from an unrelated one that reused the pid.
+    long startTime;
+    /// When it started, unix seconds.
+    long startedAt;
+    bool keep;
+    ProcState state;
+    /// The exit status once known (-N: killed by signal N); unknown is -1000.
+    int exitCode = unknownExit;
+    /// Who stopped it: `agent`, `user` or `session_end`.
+    string stoppedBy;
+    /// Found alive on resume: not a child of this nano-coder, so it can't be
+    /// reaped, only signalled after its start time is checked again.
+    bool adopted;
+    /// An adopted entry's session members, by pid and start time, noted while
+    /// its leader lives: once the leader is gone its session id may be reused,
+    /// so the survivors are found from these. Saved, and rechecked by start
+    /// time on restore.
+    Member[] members;
+}
+
+/// `BgProcess.exitCode` before the exit is known.
+enum int unknownExit = -1000;
+
+/// What `endSession` did.
+struct Cleanup
+{
+    size_t stopped;
+    size_t kept;
+    /// One line per kept process: id, name, pid and listening ports.
+    string[] keptNotes;
+}
+
+/// The tool definition.
+ToolDefinition definition(bool allowKeep) pure
+{
+    return ToolDefinition(toolName,
+        "Run and manage background processes the session owns (servers, watchers). "
+        ~ "Use this instead of `nohup`/`&` in bash: every process started here is stopped when the session ends"
+        ~ (allowKeep ? " unless started with keep: true" : "")
+        ~ ". Actions: start {command, name?, cwd?" ~ (allowKeep ? ", keep?" : "") ~ "} returns an id, the pid and the first output; "
+        ~ "list; tail {id, bytes?} returns the last bytes of its output log; stop {id, signal?} sends SIGTERM "
+        ~ "(or the signal given) to its process group, then SIGKILL after a grace period.",
+        parseJSON(`{
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["start", "list", "tail", "stop"] },
+                "command": { "type": "string", "description": "start: the shell command (run with bash -c)" },
+                "name": { "type": "string", "description": "start: a short label" },
+                "cwd": { "type": "string", "description": "start: the working directory (default: the session's)" },`
+            ~ (allowKeep ? `
+                "keep": { "type": "boolean", "description": "start: leave it running when the session ends (interactive sessions only)" },` : "")
+            ~ `
+                "id": { "type": "integer", "description": "tail/stop: the process id from start or list" },
+                "bytes": { "type": "integer", "description": "tail: how many bytes (default 4096, max 65536)" },
+                "signal": { "type": "string", "enum": ["TERM", "INT", "HUP", "KILL"], "description": "stop: the first signal (default TERM)" }
+            },
+            "required": ["action"]
+        }`));
+}
+
+/// Whether a bash command backgrounds something the session won't own: a
+/// lone trailing `&` or a `nohup`. Text inside quotes is ignored; `&&` and
+/// redirections (`2>&1`, `&>`) are not backgrounding.
+bool backgrounds(string command) pure nothrow
+{
+    import std.string : strip;
+    char quote = 0;
+    bool trailingAmp;
+    bool lastWasAmp;
+    bool cmdStart = true; // the next word is in command position
+    size_t i;
+    while (i < command.length)
+    {
+        immutable c = command[i];
+        if (quote)
+        {
+            if (c == '\\' && quote == '"' && i + 1 < command.length) { i += 2; continue; }
+            if (c == quote) quote = 0;
+            i++;
+            continue;
+        }
+        if (c == '\\') { i += 2; trailingAmp = false; cmdStart = false; continue; }
+        if (c == '\'' || c == '"') { quote = c; trailingAmp = false; cmdStart = false; i++; continue; }
+        if (c == '#' && (i == 0 || command[i - 1] == ' ' || command[i - 1] == '\t' || command[i - 1] == '\n'))
+        {
+            while (i < command.length && command[i] != '\n') i++;
+            continue;
+        }
+        if (c == 'n' && cmdStart && i + 5 <= command.length && command[i .. i + 5] == "nohup"
+            && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
+            return true;
+        if (c == '&')
+        {
+            bool dbl = i + 1 < command.length && command[i + 1] == '&';
+            bool redirect = (i > 0 && (command[i - 1] == '>' || command[i - 1] == '<'))
+                || (i + 1 < command.length && command[i + 1] == '>');
+            if (dbl) { i += 2; trailingAmp = false; cmdStart = true; continue; }
+            if (!redirect) { trailingAmp = true; lastWasAmp = true; cmdStart = true; i++; continue; }
+        }
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ';')
+            trailingAmp = false;
+        if (c == ';' || c == '|' || c == '(' || c == '\n') cmdStart = true;
+        else if (c != ' ' && c != '\t' && c != '\r') cmdStart = false;
+        i++;
+    }
+    return trailingAmp;
+}
+
+unittest
+{
+    assert(backgrounds("python -m http.server 8000 &"));
+    assert(backgrounds("python -m http.server 8000 &  "));
+    assert(backgrounds("nohup ./server > log 2>&1"));
+    assert(backgrounds("cd x && nohup make serve"));
+    assert(backgrounds("./server &\n"));
+    assert(!backgrounds("make && make test"));
+    assert(!backgrounds("echo nohup x") && !backgrounds("grep nohup script.sh"));
+    assert(backgrounds("a; nohup b") && backgrounds("a | nohup b") && backgrounds("(nohup b)"));
+    assert(!backgrounds("cmd 2>&1"));
+    assert(!backgrounds("cmd &> out"));
+    assert(!backgrounds("echo 'a &'"));
+    assert(!backgrounds(`echo "nohup x &"`));
+    assert(!backgrounds("grep nohupx file"));
+    assert(!backgrounds("ls # run it with &"));
+    assert(!backgrounds("sleep 1 & wait"));
+}
+
+/// The one-line hint added to a bash result that backgrounds something.
+enum backgroundHint = "This command backgrounds a process (`&` or `nohup`) that nothing owns: "
+    ~ "use the process tool so it is stopped when the session ends.";
+
+extern (C) private int setsid() nothrow @nogc;
+
+/// The session's background processes.
+struct ProcessTable
+{
+    BgProcess[] items;
+    uint lastId;
+    /// Where logs go (the session's data dir); created on the first start.
+    string logDir;
+    size_t logCap = defaultLogCap;
+    Duration grace = defaultGrace;
+    /// How long `start` waits for first output (`startPeekWait`).
+    Duration peek = startPeekWait;
+    SandboxConfig sandbox;
+    /// Whether `keep` is honoured: interactive sessions only. Headless and
+    /// ACP workers stop everything when the job ends.
+    bool allowKeep;
+    /// The fields the last call logs with its result (`{action, id}`).
+    JSONValue lastFields;
+    /// Masks a whole command before `line` shortens it for display, so a
+    /// cut can't leave an unmatched prefix of a secret (set by the agent).
+    imported!"nano.option".Option!(string delegate(string) @safe) maskCommand;
+    /// Environment variables a started command must not inherit: those of
+    /// `env` secret sources, which a command sees only through `bash`'s
+    /// `secrets` argument after its `allow` check (as `bash` strips them).
+    string[] stripEnv;
+    /// The child handles of the processes this nano-coder started.
+    private Pid[uint] children;
+
+    /// A table for a new session: no entries, the same configuration
+    /// (sandbox, keep policy, grace, mask, env exclusions). One place
+    /// copies the settings, so a session transition can't drop one.
+    ProcessTable freshSession()
+    {
+        ProcessTable t;
+        t.sandbox = sandbox;
+        t.allowKeep = allowKeep;
+        t.grace = grace;
+        t.maskCommand = maskCommand;
+        t.stripEnv = stripEnv.dup;
+        return t;
+    }
+
+    /// Whether any entry is (as far as known) running.
+    bool anyRunning() const pure nothrow
+    {
+        foreach (ref p; items) if (p.state == ProcState.running) return true;
+        return false;
+    }
+
+    /// Run one tool call. Throws `ToolError` for a bad call.
+    string execute(JSONValue args, string sessionCwd)
+    {
+        if (args.type != JSONType.object) throw new ToolError("process arguments must be a JSON object");
+        auto action = requireString(args, "action", toolName);
+        // Only a known action name reaches the session log: an invalid one
+        // is model text that could hold a secret, so it gets a fixed label.
+        import std.algorithm.searching : canFind;
+        lastFields = JSONValue(["action": ["start", "list", "tail", "stop"].canFind(action) ? action : "invalid"]);
+        refresh();
+        switch (action)
+        {
+            case "start":
+            {
+                auto command = requireString(args, "command", toolName);
+                string name, cwd = sessionCwd;
+                if (auto n = "name" in args) if (n.type == JSONType.string) name = n.str;
+                if (auto c = "cwd" in args) if (c.type == JSONType.string && c.str.length)
+                    {
+                        // Relative to the session's directory, as the permission check resolves it.
+                        import std.path : absolutePath, buildNormalizedPath, expandTilde;
+                        cwd = buildNormalizedPath(absolutePath(expandTilde(c.str), sessionCwd));
+                    }
+                bool keep;
+                if (auto k = "keep" in args) keep = k.type == JSONType.true_;
+                return start(command, name, cwd, keep, sessionCwd);
+            }
+            case "list": return list();
+            case "tail":
+            {
+                auto id = idArg(args);
+                auto bytes = optInt(args, "bytes", defaultTailBytes);
+                if (bytes <= 0 || bytes > maxTailBytes)
+                    throw new ToolError(format(`process argument "bytes" must be between 1 and %s`, maxTailBytes));
+                return tail(id, bytes.to!size_t);
+            }
+            case "stop":
+            {
+                auto id = idArg(args);
+                string sig = "TERM";
+                if (auto s = "signal" in args) if (s.type == JSONType.string) sig = s.str;
+                return stop(id, sig, "agent");
+            }
+            default:
+                throw new ToolError(format(`process: unknown action "%s" (start, list, tail or stop)`, action));
+        }
+    }
+
+    private uint idArg(JSONValue args)
+    {
+        auto v = "id" in args;
+        if (v is null || v.type != JSONType.integer || v.integer <= 0)
+            throw new ToolError(`process: missing required argument "id" (a positive integer)`);
+        auto id = clampU(v.integer);
+        lastFields["id"] = long(id);
+        if (find(id) is null) throw new ToolError(format("process: no process %s (list shows them)", id));
+        return id;
+    }
+
+    /// The entry `id`, or null.
+    BgProcess* find(uint id) return pure nothrow
+    {
+        foreach (ref p; items) if (p.id == id) return &p;
+        return null;
+    }
+
+    /// Start `command` in `cwd`. The sandbox's grants are derived from
+    /// `sandboxRoot` (the session's workspace; `cwd` when null), never from
+    /// the requested directory, so choosing a `cwd` can't move the boundary.
+    string start(string command, string name, string cwd, bool keep, string sandboxRoot = null)
+    {
+        import std.file : exists, isDir;
+        import std.path : buildPath, absolutePath;
+        import std.string : indexOf;
+        if (command.indexOf('\0') >= 0) throw new ToolError(`process argument "command" contains a NUL byte`);
+        if (cwd.length && !(exists(cwd) && isDir(cwd)))
+            throw new ToolError(format("process: the working directory %s does not exist", cwd));
+        if (command.length + name.length + cwd.length > maxMetaBytes)
+            throw new ToolError(format("process: the command is over %s bytes; put it in a script", maxMetaBytes));
+        // The log path is bounded by the session dir; 4 KiB covers it.
+        if (!makeRoom(command.length + name.length + cwd.length + 4096))
+            throw new ToolError(format("process: too many processes are running (%s, or %s bytes of commands); stop one first",
+                maxEntries, maxMetaBytes));
+        string note;
+        if (keep && !allowKeep)
+        {
+            keep = false;
+            note = "\n(keep is ignored in a headless session: it stops when the job ends)";
+        }
+        auto dir = logDir.length ? logDir : buildPath(imported!"std.file".tempDir, "nano-coder-processes");
+        dir = dir.absolutePath;
+        // Raw process output may hold secrets: keep the directory and the
+        // logs owner-only, whatever the umask. Made and chmodded through
+        // descriptors, never through a symlink a sandboxed command swapped in
+        // for the directory or an ancestor (issue #490).
+        if (imported!"nano.safeio".makeLogDirNoFollow(dir) != 0)
+            throw new ToolError(format("process: can't make %s private", dir));
+        immutable id = ++lastId;
+        lastFields["id"] = long(id);
+        auto logPath = buildPath(dir, format("%s-%s.log", id, stdTimeNow)).absolutePath;
+        // Opened O_NOFOLLOW and checked through the fd: a symlink or hard
+        // link a sandboxed command planted at the path is never written
+        // through (issue #490).
+        auto outF = openLog(logPath), inF = File("/dev/null", "r");
+        Config cfg;
+        cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+        string[] argv = ["bash", "-c", command];
+        string[string] env;
+        if (sandbox.active)
+        {
+            env = sandboxCacheEnv();
+            // Fails closed: an exception when the sandbox can't be applied.
+            argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd,
+                cwd.length ? imported!"std.path".absolutePath(cwd) : null);
+        }
+        if (stripEnv.length)
+        {
+            import std.process : environment;
+            auto full = environment.toAA;
+            foreach (string k; stripEnv) full.remove(k);
+            foreach (k, v; env) full[k] = v;
+            env = full;
+            cfg.flags |= Config.Flags.newEnv;
+        }
+        Pid pid;
+        try pid = spawnProcess(argv, inF, outF, outF, env, cfg, cwd);
+        catch (ProcessException e)
+        {
+            import nano.tools.bash : handleSpawnFailure;
+            throw new ToolError(handleSpawnFailure(e.msg));
+        }
+        outF.close();
+        import nano.safeio : processStartTime;
+        immutable p = pid.processID;
+        // A process the session must stop is killed on a fatal signal or an
+        // ACP shutdown too (procreap); a kept one is left alone.
+        if (!keep)
+        {
+            import nano.procreap : track;
+            track(p);
+        }
+        BgProcess e;
+        e.id = id;
+        e.name = name;
+        e.command = command;
+        e.cwd = cwd;
+        e.logPath = logPath;
+        e.pid = p;
+        e.startTime = processStartTime(p);
+        e.startedAt = stdTimeNow / 10_000_000 - 62_135_596_800;
+        e.keep = keep;
+        items ~= e;
+        children[id] = pid;
+        // Its first output: wait briefly for a line or for it to exit.
+        auto deadline = monoNow + peek;
+        while (monoNow < deadline)
+        {
+            refresh();
+            auto cur = find(id);
+            if (cur.state != ProcState.running) break;
+            import std.file : getSize;
+            ulong size;
+            try size = getSize(logPath);
+            catch (FileException) {} // not there yet: keep waiting
+            if (size > 0) { sleepFor(30.msecs); break; }
+            sleepFor(10.msecs);
+        }
+        refresh();
+        auto cur = *find(id);
+        // A rotation moves the startup output to `<log>.head`: read it from there.
+        import std.file : exists;
+        auto head = readHead(exists(cur.logPath ~ ".head") ? cur.logPath ~ ".head" : cur.logPath,
+            startPeekBytes);
+        auto text = format("Started process %s%s: pid %s%s.\nLog: %s", id, labelText(cur, " (", ")"), p,
+            keep ? ", kept when the session ends" : "", logPath);
+        if (cur.state != ProcState.running)
+            text ~= format("\nIt already exited (%s).", exitText(cur.exitCode));
+        text ~= head.length ? "\nFirst output:\n" ~ head : "\n(no output yet)";
+        return text ~ note;
+    }
+
+    /// The bytes all entries keep alive (see `maxMetaBytes`).
+    size_t totalMetaBytes() const pure nothrow @nogc
+    {
+        size_t n;
+        foreach (ref p; items) n += metaBytes(p);
+        return n;
+    }
+
+    /// Drop the oldest finished entries until one more, of `extra` bytes,
+    /// fits under both `maxEntries` and `maxMetaBytes`; false when only
+    /// running entries are left and it still doesn't fit.
+    private bool makeRoom(size_t extra)
+    {
+        while (items.length >= maxEntries || totalMetaBytes + extra > maxMetaBytes)
+        {
+            size_t idx = size_t.max;
+            foreach (i, ref p; items) if (p.state != ProcState.running) { idx = i; break; }
+            if (idx == size_t.max) return false;
+            removeLogs(items[idx].logPath);
+            children.remove(items[idx].id);
+            import std.algorithm : remove;
+            items = items.remove(idx);
+        }
+        return true;
+    }
+
+    /// Reap exited children, check adopted ones and rotate logs over the cap.
+    void refresh()
+    {
+        import nano.safeio : processExists, processStartTime;
+        foreach (ref p; items)
+        {
+            if (p.state != ProcState.running) continue;
+            if (p.id in children) reapIfExited(p, ProcState.exited, null);
+            else if (!sameProcess(p))
+            {
+                // The leader exited on its own: its noted descendants must not outlive it.
+                killMembers(p.members);
+                finish(p, ProcState.exited, unknownExit, null);
+            }
+            else if (p.adopted) p.members = noteMembers(p.members, p.pid);
+        }
+        // Finished entries too: their last output may have crossed the cap.
+        foreach (ref p; items) rotate(p.logPath, logCap);
+    }
+
+    /// If child `p` has exited, sweep its session and untrack it while its
+    /// zombie still reserves the pid, then reap it. True when it had exited.
+    private bool reapIfExited(ref BgProcess p, ProcState state, string by)
+    {
+        import nano.safeio : exitedUnreaped;
+        auto c = p.id in children;
+        if (c is null || !exitedUnreaped(p.pid)) return false;
+        finish(p, state, unknownExit, by);
+        p.exitCode = wait(*c);
+        children.remove(p.id);
+        return true;
+    }
+
+    private static void finish(ref BgProcess p, ProcState state, int code, string by)
+    {
+        import nano.procreap : sweepSession, untrack;
+        p.state = state;
+        p.exitCode = code;
+        p.stoppedBy = by;
+        // Nothing else of its session may outlive it (a background child).
+        if (!p.adopted) sweepSession(p.pid);
+        p.members = null;
+        // An adopted entry was never tracked: its pid may since name a
+        // newly tracked command, whose slot must stay. It sits in the
+        // adopted table instead (keyed with its start time).
+        if (!p.adopted) untrack(p.pid);
+        else imported!"nano.procreap".untrackAdopted(p.pid);
+    }
+
+    /// Whether the entry's pid still names the process it started (its
+    /// start time matches): false for a dead or reused pid.
+    static bool sameProcess(const ref BgProcess p)
+    {
+        import nano.safeio : processExists, processStartTime, reapExitedChild;
+        if (!processExists(p.pid)) return false;
+        auto t = processStartTime(p.pid);
+        // Identity first: a reused pid may be another child of ours, whose
+        // status its owner must still be able to wait for.
+        if (t == 0 || t != p.startTime) return false;
+        // An adopted entry may still be our child (a kept one after
+        // `/resume` or `/relaunch`): reap it once it exits, or its zombie
+        // would pass for a running process.
+        return !(p.adopted && reapExitedChild(p.pid));
+    }
+
+    /// `text` through `maskCommand` when one is set: commands and labels
+    /// both reach user-visible output and may carry a credential.
+    string masked(string text)
+    {
+        return imported!"nano.option".match!((m) => m(text), () => text)(maskCommand);
+    }
+
+    /// The process label as shown: masked, on one line, with `pre`/`post`
+    /// around it; empty when the entry has no label.
+    string labelText(const ref BgProcess p, string pre, string post)
+    {
+        return p.name.length ? pre ~ oneLine(masked(p.name)) ~ post : "";
+    }
+
+    /// The registry, one line per entry.
+    string list()
+    {
+        if (!items.length) return "No background processes.";
+        string s;
+        foreach (ref p; items) s ~= line(p) ~ "\n";
+        return s;
+    }
+
+    /// One entry's line: id, name, pid, state, uptime, exit code, log size.
+    string line(const ref BgProcess p)
+    {
+        import std.file : getSize, exists;
+        ulong size;
+        // An empty base would name ".1" and ".head" in the working directory.
+        if (p.logPath.length)
+        foreach (path; [p.logPath, p.logPath ~ ".1", p.logPath ~ ".head"])
+            if (exists(path))
+            {
+                try size += getSize(path);
+                catch (FileException) {} // vanished between the checks: count nothing
+            }
+        auto now = stdTimeNow / 10_000_000 - 62_135_596_800;
+        auto up = p.state == ProcState.running ? format(", up %s", humanSecs(now - p.startedAt)) : "";
+        auto exit = p.state == ProcState.running ? "" : ", " ~ exitText(p.exitCode)
+            ~ (p.stoppedBy.length ? " (stopped by " ~ p.stoppedBy.replaceUnderscore ~ ")" : "");
+        return format("%s%s  pid %s  %s%s%s  log %s bytes%s  $ %s", p.id, labelText(p, " ", ""), p.pid,
+            stateName(p.state), up, exit, size, p.keep ? "  kept" : "",
+            oneLine(masked(p.command)));
+    }
+
+    /// The last `bytes` bytes of entry `id`'s log.
+    string tail(uint id, size_t bytes)
+    {
+        auto p = find(id);
+        // One byte more than asked tells a cut tail from a whole log.
+        auto t = safeTail(p.logPath, bytes);
+        lastFields["bytes"] = long(t.length);
+        auto head = format("[process %s, %s, last %s bytes of %s]\n", id, stateName(p.state), t.length, p.logPath);
+        return head ~ (t.length ? t : "(no output)");
+    }
+
+    /// Stop entry `id`: `sig` to its group, SIGKILL after the grace period.
+    string stop(uint id, string sig, string by)
+    {
+        import core.sys.posix.signal : SIGTERM, SIGINT, SIGHUP, SIGKILL;
+        int signo;
+        switch (sig)
+        {
+            case "TERM", "SIGTERM": signo = SIGTERM; break;
+            case "INT", "SIGINT": signo = SIGINT; break;
+            case "HUP", "SIGHUP": signo = SIGHUP; break;
+            case "KILL", "SIGKILL": signo = SIGKILL; break;
+            default: throw new ToolError(format(`process: unknown signal "%s" (TERM, INT, HUP or KILL)`, sig));
+        }
+        auto p = find(id);
+        if (p.state != ProcState.running)
+            return format("Process %s already %s (%s).", id, stateName(p.state), exitText(p.exitCode));
+        bool killed = signalAndWait(*p, signo, by);
+        return format("Stopped process %s%s: %s%s.", id, labelText(*p, " (", ")"),
+            exitText(p.exitCode), killed ? format(", SIGKILL after %s s", grace.total!"msecs" / 1000.0) : "");
+    }
+
+    /// Signal the group, wait up to `grace`, then SIGKILL. True when SIGKILL
+    /// was needed.
+    private bool signalAndWait(ref BgProcess p, int signo, string by)
+    {
+        import core.sys.posix.signal : SIGKILL;
+        import nano.safeio : killPid;
+        // An adopted process is signalled only while its start time still
+        // matches: its pid may have been reused since.
+        // Its saved members may outlive it: finish them off first (as refresh does).
+        if (p.adopted && !sameProcess(p))
+        {
+            killMembers(p.members);
+            finish(p, ProcState.exited, unknownExit, null);
+            return false;
+        }
+        // An adopted session can't be swept by id once its leader is gone
+        // (the id may be reused), so note its members now, by pid and start
+        // time, and finish them off once the leader exits.
+        auto members = p.adopted ? noteMembers(p.members, p.pid) : null;
+        killPid(-p.pid, signo);
+        auto deadline = monoNow + grace;
+        bool killed;
+        for (;;)
+        {
+            if (p.id in children)
+            {
+                import nano.procreap : sessionHasMembers;
+                import nano.safeio : exitedUnreaped;
+                // The leader (e.g. a shell wrapper) may exit at once while its
+                // server child is still shutting down: give the session the
+                // whole grace period before the sweep in `finish` kills it.
+                bool membersLeft = !killed && monoNow < deadline && exitedUnreaped(p.pid)
+                    && sessionHasMembers(p.pid);
+                if (!membersLeft && reapIfExited(p, ProcState.stopped, by)) return killed;
+            }
+            else if (sameProcess(p))
+            {
+                // Children its shutdown handler starts join the session after
+                // the first note: note them while the leader still lives.
+                members = noteMembers(members, p.pid);
+                p.members = members;
+            }
+            else
+            {
+                killMembers(members);
+                finish(p, ProcState.stopped, unknownExit, by);
+                return killed;
+            }
+            if (monoNow >= deadline && !killed)
+            {
+                if (!p.adopted || sameProcess(p)) killPid(-p.pid, SIGKILL);
+                killed = true;
+                deadline = monoNow + 2.seconds; // SIGKILL can't be ignored; only reaping remains
+            }
+            else if (monoNow >= deadline)
+            {
+                killMembers(members);
+                finish(p, ProcState.stopped, unknownExit, by);
+                return killed;
+            }
+            sleepFor(10.msecs);
+        }
+    }
+
+    /// The session ends: stop every running process, except a kept one when
+    /// `keep` is honoured. Returns what it did, with a line per kept process.
+    Cleanup endSession()
+    {
+        refresh();
+        Cleanup c;
+        foreach (ref p; items)
+        {
+            if (p.state != ProcState.running) continue;
+            if (p.keep && allowKeep)
+            {
+                c.kept++;
+                auto ports = listeningPorts(p.pid);
+                c.keptNotes ~= format("process %s%s: pid %s%s, log %s", p.id, labelText(p, " (", ")"), p.pid,
+                    ports.length ? ", listening on " ~ ports : "", p.logPath);
+                continue;
+            }
+            signalAndWait(p, imported!"core.sys.posix.signal".SIGTERM, "session_end");
+            c.stopped++;
+            children.remove(p.id);
+        }
+        return c;
+    }
+
+    /// The registry as saved in the session log.
+    /// Command and label are masked here: the session log writer doesn't
+    /// mask, and adoption needs neither for execution.
+    JSONValue toJSON()
+    {
+        JSONValue[] arr;
+        foreach (ref p; items)
+        {
+            JSONValue j = ["id": JSONValue(long(p.id)), "pid": JSONValue(p.pid), "pgid": JSONValue(p.pid),
+                "start_time": JSONValue(p.startTime), "started_at": JSONValue(p.startedAt),
+                "state": JSONValue(stateName(p.state)), "keep": JSONValue(p.keep)];
+            j["name"] = masked(p.name);
+            j["command"] = masked(p.command);
+            j["cwd"] = p.cwd;
+            j["log"] = p.logPath;
+            if (p.exitCode != unknownExit) j["exit_code"] = p.exitCode;
+            if (p.stoppedBy.length) j["stopped_by"] = p.stoppedBy;
+            if (p.members.length)
+            {
+                JSONValue[] ms;
+                foreach (m; p.members)
+                    ms ~= JSONValue(["pid": JSONValue(m.pid), "start_time": JSONValue(m.startTime)]);
+                j["members"] = JSONValue(ms);
+            }
+            arr ~= j;
+        }
+        JSONValue o = ["last_id": JSONValue(long(lastId))];
+        o["items"] = JSONValue(arr);
+        return o;
+    }
+
+    /// Adopt a saved registry (a resume): entries saved as running are
+    /// checked, and kept as running (adopted) only when the pid is alive
+    /// with the saved start time. Returns a line per live one.
+    string[] adopt(JSONValue saved)
+    {
+        items = null;
+        children = null;
+        lastId = 0;
+        string[] alive;
+        if (saved.type != JSONType.object) return null;
+        if (auto l = "last_id" in saved) if (l.type == JSONType.integer && l.integer > 0) lastId = clampU(l.integer);
+        auto arr = "items" in saved;
+        if (arr is null || arr.type != JSONType.array) return null;
+        foreach (j; arr.arrayNoRef)
+        {
+            if (j.type != JSONType.object) continue;
+            BgProcess p;
+            p.id = clampU(intField(j, "id"));
+            p.pid = clampI(intField(j, "pid"));
+            // pid 1 is init: a group kill of -1 would signal everything.
+            if (!p.id || p.pid <= 1) continue;
+            p.startTime = intField(j, "start_time");
+            p.startedAt = intField(j, "started_at");
+            p.name = strField(j, "name");
+            p.command = strField(j, "command");
+            p.cwd = strField(j, "cwd");
+            p.logPath = strField(j, "log");
+            p.state = parseState(strField(j, "state"));
+            p.stoppedBy = strField(j, "stopped_by");
+            // keep is honoured only where this session allows it.
+            if (auto k = "keep" in j) p.keep = allowKeep && k.type == JSONType.true_;
+            if (auto e = "exit_code" in j) if (e.type == JSONType.integer) p.exitCode = clampI(e.integer);
+            if (p.state == ProcState.running)
+            {
+                // Not in procreap's child table (its pid isn't reserved: it is
+                // no child of ours). A live leader goes in the adopted table
+                // below, which the fatal-exit reaper signals only while the
+                // start time still matches; `endSession` stops it too.
+                p.adopted = true; // before the check: it reaps an exited former child
+                // Note its members before `sameProcess` may reap an exited
+                // leader: its server children must not be left behind. Only
+                // for a verified identity, so a reused pid's session is never noted.
+                // Saved members (noted before an earlier resume reaped the
+                // leader) count only while their start time still matches.
+                import nano.safeio : processExists, processStartTime;
+                auto prior = liveMembers(savedMembers(j));
+                if (p.startTime != 0 && processExists(p.pid) && processStartTime(p.pid) == p.startTime)
+                    p.members = noteMembers(prior, p.pid);
+                else
+                    p.members = prior;
+                // A leader that already exited stays running while members
+                // live, so the next refresh or cleanup kills them.
+                if (p.startTime == 0 || (!sameProcess(p) && !p.members.length))
+                {
+                    p.adopted = false;
+                    p.state = ProcState.exited;
+                    p.members = null;
+                }
+                // Killed at a fatal exit too, but only while its start time
+                // still matches (a reused pid is never signalled). A session
+                // whose leader already exited can't be checked that way, so
+                // its surviving members are stopped only by `endSession` and
+                // the next refresh, never at a fatal exit.
+                else if (!p.keep && sameProcess(p)) imported!"nano.procreap".trackAdopted(p.pid, p.startTime);
+            }
+            if (p.id > lastId) lastId = p.id;
+            // A finished entry may be dropped to stay under the caps, but a
+            // running one never: it would escape session cleanup. Masking can
+            // make a saved entry larger than it was in memory, so shrink a
+            // running entry's display fields when it still doesn't fit.
+            if (!makeRoom(metaBytes(p)))
+            {
+                if (p.state != ProcState.running) continue;
+                p.name = clipCopy(p.name, restoredFieldBytes);
+                p.command = clipCopy(p.command, restoredFieldBytes);
+                p.cwd = clipCopy(p.cwd, restoredFieldBytes);
+            }
+            items ~= p;
+            if (p.state == ProcState.running) alive ~= line(items[$ - 1]);
+        }
+        return alive;
+    }
+}
+
+/// A process noted by pid and start time, signalled only while both match.
+private struct Member { int pid; long startTime; }
+
+/// The members of session `sid` other than its leader.
+private Member[] sessionMembers(int sid)
+{
+    import nano.safeio : allPids, sessionOf, processStartTime;
+    Member[] m;
+    if (sid <= 1) return null;
+    foreach (q; allPids())
+        if (q > 1 && q != sid && sessionOf(q) == sid)
+            if (auto t = processStartTime(q)) m ~= Member(q, t);
+    return m;
+}
+
+/// `old`'s members that are still the same process, plus session `sid`'s
+/// current ones, each pid once.
+private Member[] noteMembers(const Member[] old, int sid)
+{
+    import nano.safeio : processExists, processStartTime;
+    Member[] m = sessionMembers(sid);
+    foreach (o; old)
+    {
+        bool seen;
+        foreach (x; m) if (x.pid == o.pid) { seen = true; break; }
+        if (!seen && processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
+    }
+    return m;
+}
+
+/// The `members` saved with a registry entry; malformed ones are skipped.
+private Member[] savedMembers(JSONValue j)
+{
+    Member[] m;
+    auto a = "members" in j;
+    if (a is null || a.type != JSONType.array) return null;
+    foreach (e; a.arrayNoRef)
+    {
+        if (e.type != JSONType.object) continue;
+        auto pid = clampI(intField(e, "pid"));
+        auto t = intField(e, "start_time");
+        if (pid > 1 && t != 0) m ~= Member(pid, t);
+    }
+    return m;
+}
+
+/// The members that are still the same process.
+private Member[] liveMembers(const Member[] old)
+{
+    import nano.safeio : processExists, processStartTime;
+    Member[] m;
+    foreach (o; old) if (processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
+    return m;
+}
+
+/// SIGKILL every noted member that is still the same process.
+private void killMembers(const Member[] members)
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid, processExists, processStartTime;
+    foreach (m; members)
+        if (processExists(m.pid) && processStartTime(m.pid) == m.startTime) killPid(m.pid, SIGKILL);
+}
+
+private uint clampU(long v) pure
+{
+    import std.algorithm : clamp;
+    return clamp(v, 0, uint.max).to!uint;
+}
+
+private int clampI(long v) pure
+{
+    import std.algorithm : clamp;
+    return clamp(v, int.min, int.max).to!int;
+}
+
+private long intField(const ref JSONValue j, string k)
+{
+    if (auto v = k in j) if (v.type == JSONType.integer) return v.integer;
+    return 0;
+}
+
+private string strField(const ref JSONValue j, string k)
+{
+    if (auto v = k in j) if (v.type == JSONType.string) return v.str;
+    return null;
+}
+
+private string replaceUnderscore(string s) pure
+{
+    import std.array : replace;
+    return s.replace("_", " ");
+}
+
+/// An exit status as text.
+string exitText(int code) pure
+{
+    if (code == unknownExit) return "exit code unknown";
+    if (code < 0) return format("killed by signal %s", -code);
+    return format("exit code %s", code);
+}
+
+private string humanSecs(long s) pure
+{
+    if (s < 0) s = 0;
+    if (s < 60) return format("%ss", s);
+    if (s < 3600) return format("%sm%02ss", s / 60, s % 60);
+    return format("%sh%02sm", s / 3600, s % 3600 / 60);
+}
+
+/// `s` on one display line: every C0/C1 control, ESC and DEL becomes a
+/// space (so a model-supplied command or label can't move the cursor, style
+/// the terminal or forge frame output), then it is shortened to 80 bytes.
+private string oneLine(string s) pure
+{
+    import std.utf : byDchar;
+    import std.array : appender;
+    auto a = appender!string;
+    foreach (dchar c; s.byDchar)
+        a.put(c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x2028 && c <= 0x2029) ? dchar(' ') : c);
+    auto t = a[];
+    if (t.length <= 80) return t;
+    size_t n = 80;
+    // Back up to a code-point boundary: never split a UTF-8 sequence.
+    while (n > 0 && (t[n] & 0xC0) == 0x80) --n;
+    return t[0 .. n] ~ "…";
+}
+
+unittest // oneLine drops terminal controls before shortening
+{
+    assert(oneLine("a\x1b[2Jb\nc\rd\x07e\u009bf") == "a [2Jb c d e f");
+    assert(oneLine("ok") == "ok");
+}
+
+/// The first `n` bytes of a log, as text. A cut head ends at a safe line
+/// boundary (`nano.tools.lineHead`), so a secret spanning the cut can't
+/// reach the masker without its tail.
+private string readHead(string path, size_t n)
+{
+    import nano.tools : lineHead;
+    try
+    {
+        // One byte more than shown tells a cut head from a whole log.
+        auto got = readRange(path, 0, n + 1);
+        if (got.length <= n) return lossyUtf8(got);
+        return lineHead(lossyUtf8(got[0 .. n]), got[n] == '\n').idup;
+    }
+    catch (ErrnoException) return null; // missing or unreadable: show no output
+}
+
+/// `path` opened for reading as a log the parent owns: never through a
+/// symlink or a hard link a sandboxed command planted in the log directory
+/// (`openOwnRegularNoFollow`, issue #490). Throws `ErrnoException`.
+private File openLog(string path, out ulong size)
+{
+    import nano.safeio : openOwnRegularNoFollow, closeFd;
+    import std.exception : errnoEnforce;
+    immutable fd = openOwnRegularNoFollow(path, size);
+    errnoEnforce(fd >= 0, "can't open log " ~ path);
+    File f;
+    try f.fdopen(fd, "rb");
+    catch (ErrnoException e)
+    {
+        closeFd(fd);
+        throw e;
+    }
+    return f;
+}
+
+/// At most `n` bytes of `path` from `offset`: a fixed-size read, so output
+/// appended meanwhile can't grow it.
+private ubyte[] readRange(string path, ulong offset, size_t n)
+{
+    ulong size;
+    auto f = openLog(path, size);
+    f.seek(offset);
+    auto buf = new ubyte[n];
+    return f.rawRead(buf);
+}
+
+/// The last `n` bytes of `path`, sized from the same descriptor it reads.
+private ubyte[] readLast(string path, size_t n)
+{
+    ulong size;
+    auto f = openLog(path, size);
+    f.seek(saturatingSub(size, n));
+    auto buf = new ubyte[n];
+    return f.rawRead(buf);
+}
+
+/// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest
+/// first. Once the log has rotated, its kept startup output (`<path>.head`)
+/// and `rotatedMarker` come first, as the oldest part, when `n` leaves room
+/// for them after the recent bytes they precede.
+ubyte[] readTail(string path, size_t n)
+{
+    auto head = keptHead(path, n);
+    return head ~ readRecent(path, n - head.length);
+}
+
+/// The kept startup output plus `rotatedMarker`, or nothing when the log has
+/// not rotated or `n` leaves too little room for the recent bytes after it.
+private ubyte[] keptHead(string path, size_t n)
+{
+    import std.file : exists;
+    ubyte[] head;
+    if (path.length && exists(path ~ ".head"))
+    {
+        try head = readRange(path ~ ".head", 0, startPeekBytes) ~ imported!"std.string".representation(rotatedMarker);
+        catch (ErrnoException) {} // vanished, or not a plain log we own (#490): the recent output alone
+        if (head.length * 2 > n) head = null; // too small a tail: recent output only
+    }
+    return head;
+}
+
+/// The last `bytes` bytes of a log as text, safe to mask: like `readTail`,
+/// but a cut recent part starts at a safe line boundary (`lineTail`,
+/// `dropOrphanIndent`), so it never begins inside a secret's value with its
+/// key cut off. The kept head is already whole lines and is never trimmed.
+string safeTail(string path, size_t bytes)
+{
+    import nano.tools : lineTail, dropOrphanIndent;
+    auto head = keptHead(path, bytes);
+    auto room = bytes - head.length;
+    // One byte more than asked tells a cut tail from a whole log.
+    auto raw = readRecent(path, room + 1);
+    string recent;
+    if (raw.length > room)
+        recent = dropOrphanIndent(lineTail(lossyUtf8(raw[1 .. $]), raw[0] == '\n')).idup;
+    else if (path.length && imported!"std.file".exists(path ~ ".1"))
+        // The whole recent output fits, but it starts at the rotated half,
+        // which `rotate` or `capSide` cut at a byte offset, maybe inside a
+        // secret's line: it is a cut too, of unknown line boundary.
+        recent = dropOrphanIndent(lineTail(lossyUtf8(raw), false)).idup;
+    else recent = lossyUtf8(raw);
+    return lossyUtf8(head) ~ recent;
+}
+
+/// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
+private ubyte[] readRecent(string path, size_t n)
+{
+    import std.file : exists;
+    ubyte[] cur;
+    if (exists(path))
+    {
+        try
+        {
+            cur = readLast(path, n);
+        }
+        catch (ErrnoException) {} // vanished, or not a plain log we own (#490): nothing from it
+    }
+    if (cur.length > n) cur = cur[$ - n .. $];
+    if (cur.length < n && path.length && exists(path ~ ".1"))
+    {
+        auto need = n - cur.length;
+        try
+        {
+            auto prev = readLast(path ~ ".1", need);
+            if (prev.length > need) prev = prev[$ - need .. $];
+            cur = prev ~ cur;
+        }
+        catch (ErrnoException) {} // vanished, or not a plain log we own (#490): the current half alone
+    }
+    return cur;
+}
+
+/// The startup bytes a rotation keeps: at most `startPeekBytes`, and a
+/// quarter of the cap, so head and marker stay well under it.
+size_t rotateHeadBytes(size_t cap) pure nothrow @nogc
+{
+    return cap / 4 < startPeekBytes ? cap / 4 : startPeekBytes;
+}
+
+/// The whole lines among the first `n` bytes of `got` (which holds one byte
+/// more, to tell a line ending exactly at `n`): a line cut at `n` is dropped,
+/// so a credential on it never survives as a prefix the masker can't match.
+ubyte[] wholeLines(ubyte[] got, size_t n) pure nothrow @nogc
+{
+    if (got.length <= n) return got;
+    if (got[n] == '\n') return got[0 .. n];
+    foreach_reverse (i; 0 .. n)
+        if (got[i] == '\n') return got[0 .. i + 1];
+    return got[0 .. 0];
+}
+
+unittest
+{
+    import std.string : representation;
+    auto b = "ab\ncd\nef".dup.representation;
+    assert(wholeLines(b, 4) == "ab\n".representation);
+    assert(wholeLines(b, 5) == "ab\ncd".representation);
+    assert(wholeLines(b, 6) == "ab\ncd\n".representation);
+    assert(wholeLines(b, 1).length == 0);
+    assert(wholeLines(b, 20) == b);
+}
+
+/// Put between the kept startup bytes and the recent output in a tail of a rotated log.
+enum string rotatedMarker = "\n[... log rotated: startup output above, recent output below ...]\n";
+
+/// Keep a log under `cap` bytes: past it, its last half moves to `<path>.1`
+/// and the log starts again (the child appends with O_APPEND, so it carries
+/// on at the new end). Output written between the copy and the truncation is
+/// lost; the cap matters more than those bytes. On the first rotation the
+/// log's startup lines (at most `rotateHeadBytes(cap)` bytes: a bind error,
+/// the config it loaded) go to `<path>.head`, cut back to a whole line by
+/// `wholeLines` so a credential is never split, and `readTail` shows them first,
+/// so rotation never hides them nor puts them after newer output.
+void rotate(string path, size_t cap)
+{
+    import std.file : getSize, exists, FileException;
+    if (!path.length || !exists(path)) return;
+    // Each file has its own limit, checked whatever the others hold: a
+    // sandboxed command that can write the log directory may grow the
+    // rotated half or the kept head directly (issue #490).
+    capSide(path ~ ".1", cap / 2, false);
+    capSide(path ~ ".head", rotateHeadBytes(cap), true);
+    try
+    {
+        auto size = getSize(path);
+        if (size <= cap) return;
+        auto keep = readRange(path, size - cap / 2, cap / 2);
+        if (keep.length > cap / 2) keep = keep[$ - cap / 2 .. $];
+        if (!exists(path ~ ".head"))
+        {
+            auto head = wholeLines(readRange(path, 0, rotateHeadBytes(cap) + 1), rotateHeadBytes(cap));
+            writeLogFile(path ~ ".head", head);
+        }
+        writeLogFile(path ~ ".1", keep);
+        if (imported!"nano.safeio".truncateOwnRegularNoFollow(path) != 0)
+            throw new FileException(path, "can't truncate the log");
+    }
+    catch (FileException) {} // a failed rotation is retried on the next check
+    catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
+}
+
+/// Cut the side file `path` (`.1` or `.head`) back to `limit` bytes when it
+/// is over: its first (`head`) or last bytes, whole lines for the head.
+private void capSide(string path, size_t limit, bool head)
+{
+    import std.file : exists, FileException;
+    try
+    {
+        if (!exists(path)) return;
+        ulong size;
+        immutable fd = imported!"nano.safeio".openOwnRegularNoFollow(path, size);
+        if (fd >= 0) imported!"nano.safeio".closeFd(fd);
+        // A planted link or foreign file is replaced, never kept.
+        if (fd >= 0 && size <= limit) return;
+        const(ubyte)[] data;
+        if (fd >= 0)
+            data = head ? wholeLines(readRange(path, 0, limit + 1), limit)
+                        : readRange(path, size - limit, limit);
+        writeLogFile(path, data);
+    }
+    catch (FileException) {} // retried on the next check
+    catch (ErrnoException) {} // ditto
+}
+
+unittest // each log file keeps under its own limit, independently of the others (issue #490)
+{
+    import std.file : tempDir, getSize, fwrite = write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    auto p = buildPath(tempDir, format("nano-bgproc-sidecap-%s.log", stdTimeNow));
+    scope (exit) removeLogs(p);
+    ownerOnlyFile(p);
+    fwrite(p, "small\n"); // the main log is under its cap
+    writeLogFile(p ~ ".1", cast(const(ubyte)[]) "y".replicate(5000));
+    writeLogFile(p ~ ".head", cast(const(ubyte)[]) "line\n".replicate(1000));
+    rotate(p, 1000);
+    assert(getSize(p ~ ".1") <= 500, "the rotated half keeps its own limit");
+    assert(getSize(p ~ ".head") <= rotateHeadBytes(1000), "the head keeps its own limit");
+    assert(getSize(p) == 6, "a log under its cap is untouched");
+}
+
+/// Replace `path` with a new owner-only file holding `data`, dropping (never
+/// following) a symlink or hard link planted there (issue #490).
+private void writeLogFile(string path, const(ubyte)[] data)
+{
+    import std.file : FileException;
+    if (imported!"nano.safeio".replaceOwnFileNoFollow(path, data) != 0)
+        throw new FileException(path, "can't write the rotated log");
+}
+
+/// Create `path` empty if absent and make it 0600, so a log never holds
+/// output while readable by other users.
+private void ownerOnlyFile(string path)
+{
+    openLog(path).close();
+}
+
+/// Open the log at `path` for appending, owner-only, never following a
+/// symlink nor writing to a planted hard link (`openLogAppendNoFollow`).
+private File openLog(string path)
+{
+    import std.file : FileException;
+    import nano.safeio : openLogAppendNoFollow, fileFromFd;
+    immutable fd = openLogAppendNoFollow(path);
+    if (fd < 0) throw new FileException(path, "can't open the log safely");
+    return fileFromFd(fd, "a");
+}
+
+unittest // a symlinked log directory is never followed, for writes or chmod (issue #490)
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, symlink, exists, readText, getAttributes, FileException, fwrite = write;
+    import std.path : buildPath;
+    import std.exception : assertThrown;
+    auto root = buildPath(tempDir, format("nano-bgproc-dirswap-%s", stdTimeNow));
+    auto outside = buildPath(root, "outside"), logs = buildPath(root, "logs");
+    mkdirRecurse(outside);
+    scope (exit) rmdirRecurse(root);
+    imported!"nano.safeio".chmodPath(outside, octal!755);
+    fwrite(buildPath(outside, "1.log"), "precious\n");
+    imported!"nano.safeio".chmodPath(buildPath(outside, "1.log"), octal!644);
+    symlink(outside, logs);
+    assert(imported!"nano.safeio".makeLogDirNoFollow(logs) != 0, "a symlinked directory is refused");
+    assert(imported!"nano.safeio".makeLogDirNoFollow(buildPath(logs, "sub")) != 0, "so is one below it");
+    assert((getAttributes(outside) & octal!777) == octal!755, "its target is never chmodded");
+    auto log = buildPath(logs, "1.log");
+    assertThrown!FileException(openLog(log), "an open through it is refused");
+    assertThrown!FileException(openLog(buildPath(logs, "2.log")), "a create through it is refused");
+    assert(!exists(buildPath(outside, "2.log")));
+    writeLogFile(buildPath(root, "real.log"), cast(const(ubyte)[]) "ok"); // the real directory still works
+    assertThrown!FileException(writeLogFile(log, cast(const(ubyte)[]) "x"), "a replace through it is refused");
+    assert(imported!"nano.safeio".truncateOwnRegularNoFollow(log) != 0);
+    ulong size;
+    assert(imported!"nano.safeio".openOwnRegularNoFollow(log, size) < 0);
+    assert(readText(buildPath(outside, "1.log")) == "precious\n");
+    assert(imported!"nano.safeio".makeLogDirNoFollow(buildPath(root, "new", "logs")) == 0);
+    assert((getAttributes(buildPath(root, "new", "logs")) & octal!777) == octal!700);
+}
+
+unittest // a log open never follows a symlink or hard link swapped in (issue #490)
+{
+    import std.file : tempDir, readText, remove, symlink, fwrite = write, FileException, getAttributes;
+    import std.path : buildPath;
+    import std.process : execute;
+    import std.exception : assertThrown;
+    auto dir = buildPath(tempDir, format("nano-bgproc-swap-%s", stdTimeNow));
+    imported!"std.file".mkdirRecurse(dir);
+    scope (exit) imported!"std.file".rmdirRecurse(dir);
+    auto victim = buildPath(dir, "victim"), log = buildPath(dir, "1.log");
+    fwrite(victim, "precious\n");
+    imported!"nano.safeio".chmodPath(victim, octal!644);
+    symlink(victim, log);
+    assertThrown!FileException(openLog(log), "a symlink must be refused");
+    remove(log);
+    assert(execute(["ln", victim, log]).status == 0);
+    assertThrown!FileException(openLog(log), "a hard link must be refused");
+    assert(readText(victim) == "precious\n");
+    assert((getAttributes(victim) & octal!777) == octal!644);
+    remove(log);
+    auto f = openLog(log);
+    f.write("ok");
+    f.close();
+    assert(readText(log) == "ok" && (getAttributes(log) & octal!777) == octal!600);
+}
+
+unittest // logs and their rotated copy are owner-only
+{
+    import std.file : tempDir, getAttributes, remove, fwrite = write;
+    import std.path : buildPath;
+    auto p = buildPath(tempDir, format("nano-bgproc-perm-%s.log", stdTimeNow));
+    scope (exit) removeLogs(p);
+    ownerOnlyFile(p);
+    assert((getAttributes(p) & octal!777) == octal!600);
+    fwrite(p, new char[64]);
+    rotate(p, 16);
+    assert((getAttributes(p ~ ".1") & octal!777) == octal!600);
+}
+
+private void removeLogs(string path)
+{
+    import std.file : exists, remove;
+    // An empty base would name ".1" and ".head" in the working directory.
+    if (!path.length) return;
+    foreach (p; [path, path ~ ".1", path ~ ".head"])
+        if (exists(p))
+        {
+            try remove(p);
+            catch (FileException) {} // already gone: nothing to remove
+        }
+}
+
+/// How long `listeningPorts` waits for `lsof` before reporting ports unknown,
+/// so a stalled probe never blocks exit, `/restart` or `/resume`.
+enum portProbeTimeout = 2.seconds;
+
+/// The TCP ports process group `pgid` listens on, best effort (`lsof`), or
+/// null when unknown (no `lsof`, a failure, or no answer within `timeout`).
+string listeningPorts(int pgid, Duration timeout = portProbeTimeout)
+{
+    return probePorts(["lsof", "-a", "-g", pgid.to!string, "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fn"], timeout);
+}
+
+/// Runs the port probe `argv` with a deadline read through `nano.clock`; on
+/// timeout the probe is killed and the ports are unknown (null). Output goes
+/// to a temporary file, not a pipe, so a large answer never blocks the probe
+/// on a full pipe until the deadline.
+package string probePorts(string[] argv, Duration timeout)
+{
+    import std.process : tryWait, Config;
+    import std.utf : UTFException, validate;
+    import std.array : appender;
+    import std.typecons : Yes;
+    import nano.safeio : killPid;
+    import std.string : lineSplitter, lastIndexOf;
+    import std.algorithm : canFind;
+    import std.array : join;
+    string[] ports;
+    try
+    {
+        // An anonymous temp file: no name a sandboxed command could pre-plant
+        // as a symlink for this unsandboxed parent to truncate.
+        auto f = File.tmpfile();
+        // Retained: spawnProcess would otherwise close the copy read back below.
+        auto pid = spawnProcess(argv, File("/dev/null"), f, f, null, Config.retainStdout | Config.retainStderr);
+        immutable deadline = monoNow() + timeout;
+        for (;;)
+        {
+            auto w = tryWait(pid);
+            if (w.terminated)
+            {
+                if (w.status != 0) return null;
+                break;
+            }
+            if (monoNow() >= deadline)
+            {
+                killPid(pid.processID, 9); // a failure means it already exited
+                wait(pid);
+                return null;
+            }
+            sleepFor(10.msecs);
+        }
+        f.rewind();
+        auto buf = appender!string;
+        foreach (line; f.byLine(Yes.keepTerminator)) buf ~= line;
+        auto text = buf[];
+        validate(text);
+        foreach (l; text.lineSplitter)
+            if (l.length > 1 && l[0] == 'n')
+            {
+                auto c = l.lastIndexOf(':');
+                if (c >= 0 && !ports.canFind(l[c + 1 .. $])) ports ~= l[c + 1 .. $].idup;
+            }
+    }
+    catch (ProcessException) return null; // no lsof: ports unknown
+    catch (FileException) return null; // no output file: ports unknown
+    catch (ErrnoException) return null; // output file not creatable: ports unknown
+    catch (UTFException) return null; // garbled output: ports unknown
+    return ports.join(", ");
+}
+
+unittest // the log keeps under its byte cap, with the rotated half readable by tail
+{
+    import std.file : tempDir, exists, remove, fwrite = write, getSize;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    auto path = buildPath(tempDir, format("nano-bgproc-rot-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    fwrite(path, "S".replicate(250) ~ "a".replicate(650) ~ "b".replicate(200));
+    rotate(path, 1000);
+    assert(getSize(path) == 0 && getSize(path ~ ".1") == 500);
+    rotate(path, 1000);
+    assert(getSize(path ~ ".1") == 500);
+    imported!"std.file".append(path, "c".replicate(10));
+    assert(lossyUtf8(readTail(path, 5)) == "ccccc");
+    import std.algorithm : startsWith, endsWith;
+    assert(lossyUtf8(readTail(path, 20)).endsWith("c".replicate(10)));
+}
+
+unittest // issue #490: log readers never follow a planted symlink or hard link
+{
+    import std.file : tempDir, fwrite = write, remove, symlink, exists;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.algorithm : canFind;
+    import std.process : execute;
+    auto secret = buildPath(tempDir, format("nano-bgproc-secret-%s", thisProcessID));
+    auto path = buildPath(tempDir, format("nano-bgproc-link-%s.log", thisProcessID));
+    fwrite(secret, "SECRET=hunter2\n");
+    scope (exit) { removeLogs(path); if (exists(secret)) remove(secret); }
+    foreach (hard; [false, true])
+        foreach (suffix; ["", ".1", ".head"])
+        {
+            removeLogs(path);
+            fwrite(path, "recent\n");
+            if (suffix.length) fwrite(path ~ ".1", "older\n");
+            if (suffix.length) fwrite(path ~ ".head", "start\n");
+            if (exists(path ~ suffix)) remove(path ~ suffix);
+            if (hard) assert(execute(["ln", secret, path ~ suffix]).status == 0);
+            else symlink(secret, path ~ suffix);
+            auto what = format("%s %s", hard ? "hard link" : "symlink", suffix.length ? suffix : "log");
+            assert(!lossyUtf8(readTail(path, 4096)).canFind("hunter2"), "readTail through a " ~ what);
+            assert(!safeTail(path, 4096).canFind("hunter2"), "safeTail through a " ~ what);
+            assert(!readHead(path ~ suffix, 4096).canFind("hunter2"), "readHead through a " ~ what);
+        }
+}
+
+unittest // issue #490: rotation never writes through a planted symlink or hard link
+{
+    import std.file : tempDir, fwrite = write, remove, symlink, exists, readText, getAttributes, isSymlink;
+    import std.path : buildPath;
+    import std.process : thisProcessID, execute;
+    import std.array : replicate;
+    auto victim = buildPath(tempDir, format("nano-bgproc-victim-%s", thisProcessID));
+    auto path = buildPath(tempDir, format("nano-bgproc-rlink-%s.log", thisProcessID));
+    scope (exit) { removeLogs(path); if (exists(victim)) remove(victim); }
+    foreach (hard; [false, true])
+        foreach (suffix; ["", ".1", ".head"])
+        {
+            removeLogs(path);
+            fwrite(victim, "precious\n");
+            imported!"nano.safeio".chmodPath(victim, octal!644);
+            fwrite(path, "x".replicate(64));
+            if (suffix.length)
+            {
+                if (hard) assert(execute(["ln", victim, path ~ suffix]).status == 0);
+                else symlink(victim, path ~ suffix);
+            }
+            else
+            {
+                remove(path);
+                if (hard) assert(execute(["ln", victim, path]).status == 0);
+                else symlink(victim, path);
+                fwrite(victim, "x".replicate(64));
+            }
+            rotate(path, 16);
+            auto what = format("%s %s", hard ? "hard link" : "symlink", suffix.length ? suffix : "log");
+            if (suffix.length)
+            {
+                assert(readText(victim) == "precious\n", "rotate wrote through a " ~ what);
+                assert(suffix == ".head" || !isSymlink(path ~ suffix), "rotate kept a " ~ what);
+            }
+            else assert(readText(victim) == "x".replicate(64), "rotate truncated through a " ~ what);
+            assert((getAttributes(victim) & octal!777) == octal!644, "rotate chmodded through a " ~ what);
+        }
+}
+
+unittest // rotation keeps the startup output at the start of the log, across rotations
+{
+    import std.file : tempDir, fwrite = write, readText, append;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    import std.algorithm : startsWith, canFind;
+    auto path = buildPath(tempDir, format("nano-bgproc-rothead-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    auto startup = "error: bind failed\n";
+    fwrite(path, startup ~ "x".replicate(2000));
+    rotate(path, 1000);
+    assert(lossyUtf8(readTail(path, 600)).startsWith(startup ~ rotatedMarker), "the first rotation keeps the startup lines");
+    append(path, "y".replicate(2000));
+    rotate(path, 1000);
+    append(path, "recent\n");
+    auto t = lossyUtf8(readTail(path, 600));
+    assert(t.startsWith(startup ~ rotatedMarker), "a later rotation keeps them too");
+    import std.algorithm : endsWith;
+    assert(t.endsWith("recent\n"), "the tail still ends with the newest output");
+    assert(lossyUtf8(readTail(path, 10)) == "yyyrecent\n", "a small tail is recent output only");
+    assert(imported!"std.file".getSize(path) < 1000, "the log still stays under its cap");
+}
+
+unittest // a credential crossing the kept startup boundary is dropped, not cut
+{
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    import std.algorithm : canFind;
+    auto path = buildPath(tempDir, format("nano-bgproc-rotsecret-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    auto pad = "p".replicate(rotateHeadBytes(1000) - 10) ~ "\n";
+    fwrite(path, pad ~ "TOKEN=abcdefghijklmnop\n" ~ "x".replicate(2000));
+    rotate(path, 1000);
+    auto t = lossyUtf8(readTail(path, 800));
+    assert(!t.canFind("TOKEN=abc"), "no prefix of the split credential survives");
+}
+
+unittest // a recent cut inside a credential starts at a safe line, and the startup line survives
+{
+    import std.file : tempDir, fwrite = write, append;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    import std.algorithm : canFind, startsWith, endsWith;
+    auto path = buildPath(tempDir, format("nano-bgproc-recentsecret-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    auto startup = "error: bind failed\n";
+    fwrite(path, startup ~ "x".replicate(2000));
+    rotate(path, 1000);
+    auto secret = "TOKEN=abcdefghijklmnopqrstuvwx\n";
+    auto after = "r".replicate(200) ~ "\nrecent\n";
+    append(path, secret ~ after);
+    auto head = startup ~ rotatedMarker;
+    // Room for the head plus the secret line minus its first 10 bytes.
+    auto bytes = head.length + secret.length - 10 + after.length;
+    auto t = safeTail(path, bytes);
+    assert(t.startsWith(head), "the startup line is kept whole");
+    assert(!t.canFind("wx\n") || t.canFind("TOKEN="), "no keyless credential fragment");
+    assert(!t.canFind("ghij"), "the cut credential line is dropped");
+    assert(t.endsWith("recent\n"));
+}
+
+unittest // a rotated half that starts mid-line never leaks a keyless credential fragment (issue #490)
+{
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.algorithm : canFind, endsWith;
+    auto path = buildPath(tempDir, format("nano-bgproc-cuthalf-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    // A `.1` cut inside a secret's value, as rotate/capSide leave it, and
+    // an orphaned block-scalar line after it.
+    fwrite(path ~ ".1", "ghijklmnopqrstuvwx\n  q8Zr2LmNpXwV7tY1\nok line\n");
+    fwrite(path, "recent\n");
+    auto t = safeTail(path, 4096);
+    assert(!t.canFind("ghij"), "the cut first line of the rotated half is dropped");
+    assert(!t.canFind("q8Zr"), "an orphaned indented value is dropped");
+    assert(t.canFind("ok line\n") && t.endsWith("recent\n"));
+}
+
+unittest // the registry's command text is bounded in bytes, evicting the oldest finished entries
+{
+    import std.array : replicate;
+    ProcessTable t;
+    auto big = "x".replicate(maxMetaBytes / 4);
+    foreach (i; 0 .. 8)
+    {
+        BgProcess b;
+        b.id = ++t.lastId;
+        b.command = big;
+        b.state = ProcState.exited;
+        if (t.makeRoom(metaBytes(b))) t.items ~= b;
+        assert(t.totalMetaBytes <= maxMetaBytes);
+    }
+    assert(t.items.length < 8 && t.items[$ - 1].id == 8, "the oldest finished entries went");
+    // Running entries are never evicted: a start that won't fit is refused.
+    foreach (ref p; t.items) p.state = ProcState.running;
+    assert(!t.makeRoom(maxMetaBytes / 2));
+    assert(t.items.length && t.items[0].id != 1);
+}
+
+unittest // a command over the byte cap is refused before anything starts
+{
+    import std.array : replicate;
+    import std.exception : assertThrown;
+    ProcessTable t;
+    assertThrown!ToolError(t.start("x".replicate(maxMetaBytes + 1), "", "", false));
+    assert(!t.items.length);
+}
+
+unittest // a saved entry whose pid is alive with another start time is not adopted (a reused pid)
+{
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    auto me = thisProcessID;
+    JSONValue saved = parseJSON(format(`{"last_id":3,"items":[
+        {"id":1,"pid":%s,"start_time":%s,"state":"running","command":"x"},
+        {"id":2,"pid":%s,"start_time":%s,"state":"running","command":"y"},
+        {"id":3,"pid":%s,"start_time":0,"state":"stopped","command":"z","exit_code":0}]}`,
+        me, processStartTime(me) + 12345, me, processStartTime(me), me));
+    ProcessTable t;
+    auto alive = t.adopt(saved);
+    assert(t.lastId == 3 && t.items.length == 3);
+    assert(t.items[0].state == ProcState.exited, "a reused pid must not be adopted");
+    assert(t.items[1].state == ProcState.running && t.items[1].adopted);
+    assert(alive.length == 1);
+    // Stopping the reused-pid entry never signals it: it is already exited.
+    assert(t.stop(1, "TERM", "agent").canFindText("already exited"));
+    // Don't stop entry 2 (it is this test process): forget it.
+    t.items[1].state = ProcState.exited;
+    imported!"nano.procreap".untrack(me);
+    imported!"nano.procreap".untrackAdopted(me);
+    // The round trip keeps every field the resume needs.
+    auto back = parseJSON(t.toJSON.toString);
+    assert(back["items"].arrayNoRef.length == 3 && back["items"][0]["pgid"].integer == me);
+}
+
+unittest // a restore never drops a running entry, even over the caps
+{
+    import std.array : replicate;
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    auto me = thisProcessID;
+    auto big = "x".replicate(maxMetaBytes);
+    auto saved = parseJSON(format(`{"items":[{"id":1,"pid":1,"start_time":0,"state":"exited","command":"%s"},
+        {"id":2,"pid":%s,"start_time":%s,"state":"running","command":"%s","name":"%s"}]}`,
+        big, me, processStartTime(me), big, big));
+    ProcessTable t;
+    auto alive = t.adopt(saved);
+    assert(alive.length == 1 && t.items.length == 1, "the finished entry makes room");
+    assert(t.items[0].state == ProcState.running && t.items[0].command.length == restoredFieldBytes);
+    assert(t.items[0].name.length == restoredFieldBytes);
+    // Don't stop this test process: forget it.
+    t.items[0].state = ProcState.exited;
+    imported!"nano.procreap".untrack(me);
+    imported!"nano.procreap".untrackAdopted(me);
+}
+
+unittest // a restored keep is dropped where keep isn't honoured; reads stay within their byte bound
+{
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    auto me = thisProcessID;
+    auto saved = parseJSON(format(`{"items":[{"id":1,"pid":%s,"start_time":%s,"state":"running","keep":true}]}`,
+        me, processStartTime(me)));
+    ProcessTable headless;
+    // Never leave this test process in the fatal-exit kill table.
+    scope (exit) imported!"nano.procreap".untrackAdopted(me);
+    headless.adopt(saved);
+    assert(!headless.items[0].keep, "a headless session must not honour a restored keep");
+    ProcessTable interactive;
+    interactive.allowKeep = true;
+    interactive.adopt(saved);
+    assert(interactive.items[0].keep);
+    // An adopted entry is never in the signal-time reaper (its pid isn't reserved).
+    import std.algorithm : canFind;
+    assert(!imported!"nano.procreap".live().canFind(me));
+    // The headless (non-keep) entry is in the start-time-checked adopted table.
+    assert(imported!"nano.procreap".liveAdopted().canFind(me));
+
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    auto path = buildPath(tempDir, format("nano-bgproc-range-%s.log", me));
+    scope (exit) removeLogs(path);
+    fwrite(path, "x".replicate(1000));
+    assert(readRange(path, 10, 5).length == 5);
+    assert(readRange(path, 998, 5).length == 2);
+}
+
+private bool canFindText(string hay, string needle) pure
+{
+    import std.algorithm : canFind;
+    return hay.canFind(needle);
+}
+
+unittest // argument validation
+{
+    import std.exception : collectExceptionMsg;
+    import std.algorithm : canFind;
+    ProcessTable t;
+    assert(collectExceptionMsg(t.execute(parseJSON(`{}`), ".")).canFind(`"action"`));
+    assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"fly"}`), ".")).canFind("unknown action"));
+    assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"stop","id":4}`), ".")).canFind("no process 4"));
+    assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"tail"}`), ".")).canFind(`"id"`));
+    assert(t.execute(parseJSON(`{"action":"list"}`), ".") == "No background processes.");
+    assert(t.lastFields["action"].str == "list");
+    collectExceptionMsg(t.execute(parseJSON(`{"action":"sk-secret"}`), "."));
+    assert(t.lastFields["action"].str == "invalid");
+    t.stripEnv = ["A_SECRET"];
+    t.allowKeep = true;
+    auto f = t.freshSession();
+    assert(f.stripEnv == ["A_SECRET"] && f.allowKeep && f.items.length == 0);
+    auto d = definition(false);
+    assert(("keep" in d.parameters["properties"]) is null);
+    assert(("keep" in definition(true).parameters["properties"]) !is null);
+}
+
+unittest // a long command is cut on a code-point boundary
+{
+    import std.utf : validate;
+    auto s = oneLine("a" ~ "é".replicateStr(60));
+    validate(s);
+    assert(s.length <= 80 + "…".length);
+}
+
+private string replicateStr(string s, size_t n) pure
+{
+    import std.array : replicate;
+    return s.replicate(n);
+}
+
+unittest // an exited former child adopted on resume is reaped, not reported running
+{
+    import std.process : spawnProcess, Config;
+    import nano.safeio : processStartTime, exitedUnreaped;
+    auto pid = spawnProcess(["true"]);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    while (!exitedUnreaped(p)) {}
+    BgProcess b;
+    b.pid = p;
+    b.startTime = st;
+    b.adopted = true;
+    assert(!ProcessTable.sameProcess(b), "a zombie former child must not pass for running");
+}
+
+unittest // a whole log is never cut as a tail; a cut head or tail stops at a safe line boundary
+{
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.algorithm : canFind;
+    auto path = buildPath(tempDir, format("nano-bgproc-cut-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    ProcessTable t;
+    BgProcess b;
+    b.id = 1;
+    b.logPath = path;
+    b.state = ProcState.exited;
+    t.items ~= b;
+    fwrite(path, "ready\n");
+    assert(t.tail(1, 6).canFind("\nready\n"), "a complete log must be shown whole");
+    fwrite(path, "x\nready\n");
+    assert(t.tail(1, 6).canFind("\nready\n"), "a tail starting on a line must keep it");
+    fwrite(path, "TOKEN=abcdefgh\nok\n");
+    assert(!t.tail(1, 10).canFind("efgh"), "a keyless cut value must be dropped");
+    assert(readHead(path, 100) == "TOKEN=abcdefgh\nok\n");
+    assert(readHead(path, 15) == "TOKEN=abcdefgh\n");
+    assert(!readHead(path, 10).canFind("TOKEN=abcd"), "a head cut inside a value must drop it");
+}
+
+unittest // identity is checked before reaping: a reused pid's other child keeps its status
+{
+    import std.process : spawnProcess, wait;
+    import nano.safeio : processStartTime, exitedUnreaped;
+    auto pid = spawnProcess(["true"]);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    while (!exitedUnreaped(p)) {}
+    BgProcess b;
+    b.pid = p;
+    b.startTime = st + 1; // another process's identity at this pid
+    b.adopted = true;
+    assert(!ProcessTable.sameProcess(b));
+    assert(wait(pid) == 0, "the owner must still be able to reap its child");
+}
+
+unittest // the whole command is masked before the display cut, so a secret across byte 80 can't leak a prefix
+{
+    import std.algorithm : canFind;
+    import std.array : replace;
+    import nano.option : some;
+    ProcessTable t;
+    BgProcess p;
+    p.id = 1;
+    p.state = ProcState.exited;
+    immutable secret = "S3CRETVALUE".replicateStr(4);
+    p.command = "x".replicateStr(70) ~ " " ~ secret;
+    t.maskCommand = some!(string delegate(string) @safe)((string c) => c.replace(secret, "[masked]"));
+    auto l = t.line(p);
+    assert(l.canFind("[masked]"));
+    assert(!l.canFind("S3CRET"));
+}
+
+unittest // a label is masked too, in the listing and in a kept-process note
+{
+    import std.algorithm : canFind;
+    import std.array : replace;
+    import nano.option : some;
+    ProcessTable t;
+    BgProcess p;
+    p.id = 1;
+    p.state = ProcState.exited;
+    p.name = "api TOKEN=S3CRETLABEL";
+    p.command = "true";
+    t.maskCommand = some!(string delegate(string) @safe)((string c) => c.replace("S3CRETLABEL", "[masked]"));
+    auto l = t.line(p);
+    assert(l.canFind("[masked]") && !l.canFind("S3CRET"));
+    assert(t.labelText(p, " (", ")") == " (api TOKEN=[masked])");
+}
+
+unittest // the saved registry masks command and label: the session log writer doesn't
+{
+    import std.algorithm : canFind;
+    import std.array : replace;
+    import nano.option : some;
+    ProcessTable t;
+    t.maskCommand = some!(string delegate(string) @safe)((string s) => s.replace("s3cret", "***"));
+    BgProcess b;
+    b.id = 1;
+    b.pid = 2;
+    b.name = "srv s3cret";
+    b.command = "run --token s3cret";
+    b.state = ProcState.exited;
+    t.items ~= b;
+    auto j = t.toJSON.toString;
+    assert(!j.canFind("s3cret"), j);
+    assert(t.items[0].command.canFind("s3cret"), "the entry itself is unchanged");
+}
+
+version (linux) unittest // an already-exited adopted leader with a live session child stays tracked
+{ // setsid(1) is util-linux; macOS has no such binary.
+    import std.conv : text;
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : processStartTime, exitedUnreaped, killPid;
+    // setsid in a non-leader child execs sh in place, so sh's pid is the session.
+    auto pid = spawnProcess(["setsid", "sh", "-c", "sleep 5 & exit 0"]);
+    immutable leader = pid.processID;
+    immutable st = processStartTime(leader);
+    immutable deadline = monoNow + 900.msecs;
+    while (!exitedUnreaped(leader))
+    {
+        assert(monoNow < deadline, "the setsid leader never exited");
+        sleepFor(1.msecs);
+    }
+    ProcessTable t;
+    auto saved = parseJSON(text(`{"last_id":1,"items":[{"id":1,"pid":`, leader, `,"start_time":`, st,
+        `,"state":"running","command":"x"}]}`));
+    t.adopt(saved);
+    auto members = t.items[0].members.dup;
+    foreach (m; members) killPid(m.pid, SIGKILL);
+    assert(members.length == 1, "the live sleeper must be noted before the leader is reaped");
+    assert(t.items[0].state == ProcState.running, "a leader with live members must stay tracked");
+}
+
+unittest // saved members survive a round trip, and only still-live ones are restored
+{
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    ProcessTable t;
+    BgProcess b;
+    b.id = 1;
+    b.pid = 2;
+    b.state = ProcState.exited;
+    immutable self = thisProcessID;
+    b.members = [Member(self, processStartTime(self)), Member(self, 1)];
+    t.items ~= b;
+    auto j = t.toJSON;
+    auto saved = savedMembers(j["items"].arrayNoRef[0]);
+    assert(saved.length == 2, "members must be saved");
+    auto live = liveMembers(saved);
+    assert(live.length == 1 && live[0].startTime == processStartTime(self), "a stale start time must be dropped");
+}
+
+unittest // finishing an adopted entry leaves a tracked slot with its (reused) pid alone
+{
+    import std.algorithm : canFind;
+    import nano.procreap : track, untrack, live;
+    enum fake = 434343;
+    assert(track(fake));
+    scope (exit) untrack(fake);
+    BgProcess p;
+    p.pid = fake;
+    p.adopted = true;
+    ProcessTable.finish(p, ProcState.exited, unknownExit, null);
+    assert(live().canFind(fake));
+}

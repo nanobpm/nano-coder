@@ -51,6 +51,7 @@ enum ReminderKind
     loopWarning, /// the repeated-call warning
     loopHardStop, /// the repeated-call hard stop
     verifyBeforeComplete, /// report_outcome(completed) bounced after unchecked edits
+    backgroundHint, /// a bash command backgrounded something: use the process tool (issue #490)
     setuidBlocked, /// macOS sandbox refused a setuid program (issue #492)
 }
 
@@ -67,6 +68,7 @@ string kindName(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopWarning: return "loop_warning";
         case ReminderKind.loopHardStop: return "loop_hard_stop";
         case ReminderKind.verifyBeforeComplete: return "verify_before_complete";
+        case ReminderKind.backgroundHint: return "background_hint";
         case ReminderKind.setuidBlocked: return "setuid_blocked";
     }
 }

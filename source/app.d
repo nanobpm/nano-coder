@@ -3539,6 +3539,21 @@ bool replayTransparent(const ref Message x) pure nothrow @safe
     return x.role == Role.system || (x.role == Role.user && (x.hookContext || (x.timer && !x.continuation)));
 }
 
+/// The background-process cleanup notes to print when a session ends
+/// (issue #490): none in quiet mode, which shows final answers only.
+string[] cleanupNotesShown(string[] notes, Verbosity v) pure nothrow @nogc
+{
+    return v == Verbosity.quiet ? null : notes;
+}
+
+unittest
+{
+    auto notes = ["Stopped 1 background process."];
+    assert(cleanupNotesShown(notes, Verbosity.quiet) is null, "quiet prints nothing");
+    assert(cleanupNotesShown(notes, Verbosity.normal) == notes);
+    assert(cleanupNotesShown(notes, Verbosity.verbose) == notes);
+}
+
 /// What of an assistant message a quiet replay shows (Rust ui.rs quiet
 /// mode): live, an answer's deltas stream only while nothing supersedes
 /// them — a tool call or a Stop-hook rejection hides them, and an
@@ -4221,7 +4236,8 @@ JSONValue referenceJson()
     registerBuiltinTools(reg, cfg, new ReadState, (string root) @safe => Denied.init);
     auto defs = reg.definitions ~ [searchDefinition(), fetchDefinition(WebConfig.init), skillsDefinition(),
         questionDefinition()] ~ memoryDefinitions(true)
-        ~ Agent.agentToolDefinitions(true, true, true, true, true, true, true, true, true);
+        ~ Agent.agentToolDefinitions(true, true, true, true, true, true, true, true, true)
+        ~ [imported!"nano.bgproc".definition(true)];
     foreach (d; defs)
         toolList ~= JSONValue(["name": JSONValue(d.name), "description": JSONValue(d.description),
             "parameters": d.parameters, "readOnly": JSONValue(planAllows(d.name))]);
@@ -4763,6 +4779,26 @@ int runMain(string[] args)
     // stay. Installed before the `--acp` and `-p` returns: a child thread
     // left waiting on its parent would otherwise hang process exit.
     scope (exit) agent.stopSubagents();
+    // The session's background processes (issue #490): `keep` only in an
+    // interactive session; headless and ACP runs stop everything at the end.
+    agent.enableProcessTool(cfg.sandbox, !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1),
+        imported!"nano.named_secrets".envSourceVars(cfg.secretSpecs));
+    void endOwnedProcesses()
+    {
+        agent.endSessionProcesses();
+        // ACP's stdout is the protocol: its notes go to stderr.
+        foreach (n; cleanupNotesShown(agent.takeProcessNotes, verbosity)) (o.acp ? stdErr : stdOut).writeln(n);
+    }
+    scope (exit) endOwnedProcesses();
+    // `die` exits without unwinding, so the guard above would not run: a
+    // startup failure after this point (e.g. `--resume S --name <taken>`,
+    // which adopts S's processes first) stops them before exiting.
+    noreturn dieOwned(string msg)
+    {
+        endOwnedProcesses();
+        agent.stopSubagents();
+        die(msg);
+    }
     agent.memory = memory;
     agent.memoryRecallMode = parseRecallMode(cfg.memoryRecall);
     // Resolve the repo entity once: a `cwd` never changes during a session,
@@ -4891,7 +4927,7 @@ int runMain(string[] args)
     agent.autoCompactThreshold = cfg.autoCompactThreshold;
     {
         import nano.context : parseCompactionMode;
-        agent.compactionMode = parseCompactionMode(cfg.compactionMode).match!(m => m, () => die(
+        agent.compactionMode = parseCompactionMode(cfg.compactionMode).match!(m => m, () => dieOwned(
             `compaction_mode must be "standard" or "smart", got "` ~ cfg.compactionMode ~ `"`));
     }
     bool compactingByHand;
@@ -5106,6 +5142,7 @@ int runMain(string[] args)
         if (!agent.timers.empty)
             notes ~= format("%s timer%s still set (/timers lists them)", agent.timers.items.length,
                 agent.timers.items.length == 1 ? "" : "s");
+        notes ~= agent.takeProcessNotes;
         notes ~= format("resumed %s (%s messages)", restored.id, agent.messages.length - 1);
         resumedInputs = some(restored.recentInputs);
         if (restored.pendingInput.length)
@@ -5136,14 +5173,14 @@ int runMain(string[] args)
             agent.log = some(log);
         }
     }
-    catch (Exception e) die(e.msg);
+    catch (Exception e) dieOwned(e.msg);
     // `--name` (issue #300) names the new session, or renames the resumed one.
     if (o.name.length)
     {
         string why;
         try why = agent.setName(o.name);
         catch (Exception e) why = e.msg;
-        if (why !is null) die("--name " ~ o.name ~ ": " ~ why);
+        if (why !is null) dieOwned("--name " ~ o.name ~ ": " ~ why);
     }
     scope (exit) agent.releaseName();
     if (agent.name.length) agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
@@ -5176,7 +5213,7 @@ int runMain(string[] args)
     if (o.verbosity.length)
     {
         try setVerbosity(parseVerbosity(o.verbosity));
-        catch (Exception e) die(e.msg);
+        catch (Exception e) dieOwned(e.msg);
     }
     agent.onPlanChanged = () {
         if (console.quiet) return;
@@ -5997,7 +6034,7 @@ int runMain(string[] args)
         if (!gFrame)
         {
             leaveKeyMode();
-            die("could not start the terminal renderer");
+            dieOwned("could not start the terminal renderer");
         }
         startProgramStatus(cfg.programStatus, (string b) { if (auto f = gFrame) f.report(b); });
         editor = some(makeEditor(console.link, agent.control.nonNull));
@@ -6468,6 +6505,7 @@ int runMain(string[] args)
                     nano.progstatus.update((ref ProgSession s) { s = ProgSession.init; });
                     if (gFrame) gFrame.clear();
                     refreshStatus();
+                    foreach (n; cleanupNotesShown(agent.takeProcessNotes, verbosity)) writeln(n);
                     log.match!(l => writefln("Session: %s (resume with nano-coder --resume %s)", l.id, l.id),
                         () => writefln("Session: %s", newSessionId()));
                     continue;
@@ -6655,6 +6693,9 @@ int runMain(string[] args)
                     if (!has) writeln("Tweet mode limits what you type at the interactive prompt; there is none here");
                     continue;
                 }
+                case "/processes":
+                    writeln(agent.processesCommand(arg));
+                    continue;
                 case "/name":
                 {
                     // A backstop: a failed rename is reported, never ends the session.

@@ -1129,16 +1129,19 @@ struct SandboxConfig
 
     /// `readPlan` with the writable roots supplied by `roots`, called only when
     /// the plan needs them, so one command computes them once (issue #410).
-    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots) const
+    ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots, string execCwd = null) const
     {
         import std.process : environment;
-        return readPlanWith(cwd, roots, (k) => environment.get(k));
+        return readPlanWith(cwd, roots, (k) => environment.get(k), execCwd);
     }
 
     /// `readPlanWith` with the environment read through `getEnv`, so tests can
     /// supply relocated credential variables without touching the process.
+    /// `execCwd`, when set, is the directory the command really runs in (a
+    /// background process may run outside `cwd`): its relative credential
+    /// variables resolve there, so they are denied there too (issue #490).
     ReadPlan readPlanWith(string cwd, scope string[] delegate() @safe roots,
-        scope string delegate(string) @safe getEnv) const
+        scope string delegate(string) @safe getEnv, string execCwd = null) const
     {
         ReadPlan p;
         if (!confinesReads) return p;
@@ -1161,7 +1164,9 @@ struct SandboxConfig
         {
             // Children inherit relative credential variables and resolve them
             // against their own cwd, which ACP can move away from the launch dir.
-            foreach (base; [launchCwd, cwd])
+            auto bases = [launchCwd, cwd];
+            if (execCwd.length) bases ~= execCwd;
+            foreach (base; bases)
                 foreach (d; existingPaths(relocatedCredentialPaths(home, base, getEnv)))
                     addTo(p.denied, d, true);
         }
@@ -1272,8 +1277,9 @@ struct SandboxConfig
     }
 
     /// The argv that runs `shell -c script` inside the sandbox; throws when the
-    /// sandbox can't be applied here (fail closed).
-    string[] command(string shell, string script, string cwd) const
+    /// sandbox can't be applied here (fail closed). Grants come from `cwd`;
+    /// `execCwd` (when the command runs elsewhere) adds its credential denials.
+    string[] command(string shell, string script, string cwd, string execCwd = null) const
     {
         version (OSX)
         {
@@ -1281,7 +1287,7 @@ struct SandboxConfig
             import std.file : exists;
             if (!exists(sandboxExec)) throw new Exception("sandbox unavailable: " ~ sandboxExec ~ " not found");
             auto roots = writableRoots(cwd);
-            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots)), shell, "-c", script];
+            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots, execCwd)), shell, "-c", script];
         }
         else version (linux)
         {
@@ -1290,7 +1296,7 @@ struct SandboxConfig
             // Discover the writable roots once per command (issue #410): never
             // cached across commands, so no grant outlives the state it saw.
             auto roots = writableRoots(cwd);
-            auto plan = readPlanWith(cwd, () => roots);
+            auto plan = readPlanWith(cwd, () => roots, execCwd);
             if (auto e = overlapRefusalOf(roots, plan)) throw new Exception(e);
             auto reads = plan.confine == ReadConfine.off ? null
                 : landlockReadRoots(plan, (string d) => listDir(d), (string d) => isDir(d), roots,
@@ -2536,6 +2542,24 @@ unittest
     string getEnv(string k) { return k == "GH_CONFIG_DIR" ? "gh" : null; }
     auto plan = c.readPlanWith(ws, () => c.writableRoots(ws), &getEnv);
     assert(plan.denied.canFind(ws ~ "/gh") || plan.denied.canFind(canonicalize(ws ~ "/gh")), plan.denied.join(" "));
+}
+
+// A command run outside the workspace (a background process's `cwd`) resolves
+// a relative credential variable there: it is denied there too, while the
+// writable roots still come from the workspace (issue #490).
+unittest
+{
+    import std.file : mkdirRecurse;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, readConfine: ReadConfine.secrets };
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    auto ex = outsideDir();
+    scope (exit) rmTree(ex);
+    mkdirRecurse(ex ~ "/auth");
+    string getEnv(string k) { return k == "GH_CONFIG_DIR" ? "auth" : null; }
+    bool deniedIn(const ReadPlan plan) { return plan.denied.canFind(ex ~ "/auth") || plan.denied.canFind(canonicalize(ex ~ "/auth")); }
+    assert(!deniedIn(c.readPlanWith(ws, () => c.writableRoots(ws), &getEnv)), "precondition: not found from ws");
+    assert(deniedIn(c.readPlanWith(ws, () => c.writableRoots(ws), &getEnv, ex)));
 }
 
 // issue #333: system read grants never contain the home, e.g. /var/home/u

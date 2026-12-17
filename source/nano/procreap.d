@@ -23,12 +23,12 @@ private shared int[maxLive] gLive;
 private shared int gReaders;
 
 /// Compare-and-swap slot `i` of the table.
-private bool casSlot(size_t i, int from, int to) nothrow @nogc @trusted
+private bool casSlot(ref shared int[maxLive] table, size_t i, int from, int to) nothrow @nogc @trusted
 {
     // @trusted: `i` is bounds-checked below, and the slot is a static
     // element that lives for the whole process; only atomics touch it.
     assert(i < maxLive);
-    return cas(gLive.ptr + i, from, to);
+    return cas(table.ptr + i, from, to);
 }
 
 /// Record a running command's session id (its leader's pid). Returns false
@@ -36,7 +36,7 @@ private bool casSlot(size_t i, int from, int to) nothrow @nogc @trusted
 bool track(int sid) nothrow @nogc
 {
     foreach (i; 0 .. maxLive)
-        if (casSlot(i, 0, sid)) return true;
+        if (casSlot(gLive, i, 0, sid)) return true;
     return false;
 }
 
@@ -47,7 +47,7 @@ bool track(int sid) nothrow @nogc
 void untrack(int sid) nothrow @nogc
 {
     foreach (i; 0 .. maxLive)
-        if (casSlot(i, sid, 0)) break;
+        if (casSlot(gLive, i, sid, 0)) break;
     // A killer runs only atomics and kill(2), so this spin is short. A
     // handler interrupting this very thread finishes before we resume.
     while (atomicLoad(gReaders) != 0) {}
@@ -71,8 +71,96 @@ void killLive() nothrow @nogc
     atomicOp!"+="(gReaders, 1);
     foreach (i; 0 .. maxLive)
         if (auto s = atomicLoad(gLive[i])) killPid(-s, SIGKILL);
+    killAdopted();
     atomicOp!"-="(gReaders, 1);
 }
+
+/// Adopted background processes (issue #490): sessions a resumed session
+/// took over from an earlier run. They are no children of ours, so their
+/// pid isn't reserved; each is kept with its start time and signalled at a
+/// fatal exit only while that start time still matches, never a reused pid.
+private shared int[maxLive] gAdoptedPid;
+/// ditto
+private shared long[maxLive] gAdoptedStart;
+
+/// Record adopted session `sid` started at `startTime` for fatal-exit
+/// cleanup. False when the table is full or `startTime` is unknown.
+bool trackAdopted(int sid, long startTime) nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    if (sid <= 1 || startTime == 0) return false;
+    foreach (i; 0 .. maxLive)
+        if (casSlot(gAdoptedPid, i, 0, sid))
+        {
+            atomicStore(gAdoptedStart[i], startTime);
+            return true;
+        }
+    return false;
+}
+
+/// Forget adopted session `sid` (it was stopped or exited).
+void untrackAdopted(int sid) nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    foreach (i; 0 .. maxLive)
+        if (atomicLoad(gAdoptedPid[i]) == sid)
+        {
+            atomicStore(gAdoptedStart[i], 0L);
+            if (casSlot(gAdoptedPid, i, sid, 0)) break;
+        }
+    while (atomicLoad(gReaders) != 0) {}
+}
+
+/// The adopted session ids being tracked now.
+int[] liveAdopted() nothrow
+{
+    int[] r;
+    foreach (i; 0 .. maxLive)
+        if (auto s = atomicLoad(gAdoptedPid[i])) r ~= s;
+    return r;
+}
+
+/// SIGKILL the group of every adopted session whose leader still has its
+/// recorded start time. Async-signal-safe.
+private void killAdopted() nothrow @nogc
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid, processStartTimeRaw;
+    foreach (i; 0 .. maxLive)
+    {
+        immutable s = atomicLoad(gAdoptedPid[i]);
+        immutable t = atomicLoad(gAdoptedStart[i]);
+        if (s > 1 && t != 0 && processStartTimeRaw(s) == t) killPid(-s, SIGKILL);
+    }
+}
+
+unittest // an adopted session is killed by killLive only while its start time matches
+{
+    import std.process : spawnProcess, wait, Config;
+    import std.algorithm : canFind;
+    import nano.safeio : processStartTime;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
+    auto pid = spawnProcess(["sleep", "30"], null, cfg);
+    immutable p = pid.processID;
+    immutable t = processStartTime(p);
+    assert(t != 0);
+    // A stale start time (a reused pid) is never signalled.
+    assert(trackAdopted(p, t + 1));
+    killLive();
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid;
+    assert(killPid(p, 0) == 0, "a reused pid must not be killed");
+    untrackAdopted(p);
+    assert(!liveAdopted().canFind(p));
+    assert(trackAdopted(p, t));
+    scope (exit) untrackAdopted(p);
+    killLive();
+    assert(wait(pid) == -SIGKILL, "an adopted session must die at a fatal exit");
+}
+
+extern (C) private int setsid() nothrow @nogc;
+private alias setsidC = setsid;
 
 /// SIGKILL every process in session `sid` (the group first, then any member
 /// in another group), repeating while a sweep still finds one, since a
@@ -96,6 +184,17 @@ size_t sweepSession(int sid)
         if (!found) break;
     }
     return n;
+}
+
+/// Whether any process other than its leader is still in session `sid`:
+/// a stop waits for them (up to its grace period) after the leader exits,
+/// so a wrapper's server child can finish shutting down (issue #490).
+bool sessionHasMembers(int sid)
+{
+    import nano.safeio : allPids, sessionOf;
+    if (sid <= 1) return false;
+    foreach (p; allPids()) if (p > 1 && p != sid && sessionOf(p) == sid) return true;
+    return false;
 }
 
 /// Kill the tracked command groups, then die of `sig` as if unhandled.

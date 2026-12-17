@@ -1487,6 +1487,24 @@ class SessionLog
         write_(record("timers", d));
     }
 
+    /// The background processes after a change (issue #490); the latest
+    /// record wins.
+    void processes(JSONValue processes)
+    {
+        JSONValue d = ["recorded_at": nowStamp()];
+        d["processes"] = processes;
+        write_(record("processes", d));
+    }
+
+    /// What the session's end did to its background processes (issue #490),
+    /// for `nano-coder stats tools`.
+    void processCleanup(size_t stopped, size_t kept)
+    {
+        JSONValue d = ["recorded_at": nowStamp()];
+        d["process_cleanup"] = JSONValue(["stopped": JSONValue(long(stopped)), "kept": JSONValue(long(kept))]);
+        write_(record("process_cleanup", d));
+    }
+
     /// The memory-recall state after a change (`{seen, fired}`); the latest
     /// record wins. A compaction appends an empty one.
     void recall(JSONValue recall)
@@ -1863,6 +1881,8 @@ struct Restored
     JSONValue plan;
     /// The latest timers record (`{last_id, items}`), or null.
     JSONValue timers;
+    /// The latest background-process registry (`{last_id, items}`), or null.
+    JSONValue processes;
     /// The session's handle (issue #300) as of the latest `name` record.
     string name;
     /// The memory-recall state (`{seen, fired}`) as of the latest recall
@@ -2776,6 +2796,11 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
         case "timers":
             r.timers = data["timers"];
             break;
+        case "processes":
+            if (auto p = "processes" in data) r.processes = *p;
+            break;
+        case "process_cleanup":
+            break;
         case "name":
             if (auto n = "name" in data) r.name = n.type == JSONType.string ? n.str : null;
             break;
@@ -3217,9 +3242,9 @@ private struct ForkCopier
             return;
         }
         auto t = skimType(asChars(head));
-        if (t == "timers" || t == "name")
+        if (t == "timers" || t == "name" || t == "processes")
         {
-            emit((t == "timers" ? forkNoTimers ~ "\n" : forkNoName ~ "\n").representation);
+            emit((t == "timers" ? forkNoTimers ~ "\n" : t == "name" ? forkNoName ~ "\n" : forkNoProcesses ~ "\n").representation);
             mode = Mode.drop;
             return;
         }
@@ -3523,12 +3548,51 @@ TidyResult tidySessions(string dir, long compressAfterDays, long retentionDays)
     // Sub-agent logs sit one level down (<session>/sub-<call>.jsonl): the
     // same rules apply to them, except that a named (retained) parent
     // session keeps its children too: compressed, never deleted.
+    // Their process logs sit at <session>/processes/sub-<call>, reclaimed
+    // under the same rule as the top level's.
     foreach (DirEntry e; dirEntries(dir, SpanMode.shallow, false))
-        if (e.isDir && !e.name.baseName.endsWith(".attachments"))
-            tidyDir(e.name, now, compressAfterDays, retentionDays, mayDelete && e.name.baseName !in named, named, result);
+        if (e.isDir && !e.name.baseName.endsWith(".attachments") && e.name.baseName != "processes")
+        {
+            immutable childDelete = mayDelete && e.name.baseName !in named;
+            tidyDir(e.name, now, compressAfterDays, retentionDays, childDelete, named, result);
+            if (childDelete) tidyProcessLogs(e.name, now, retentionDays, result);
+        }
+    if (mayDelete) tidyProcessLogs(dir, now, retentionDays, result);
     try std.file.write(stampPath, "");
     catch (Exception) {} // a stamp that won't write just tidies again next start
     return result;
+}
+
+/// Remove `processes/<id>` log directories whose session log (plain or
+/// compressed) is gone and whose newest file is older than `retentionDays`:
+/// a kept process still writing its log keeps the directory alive.
+private void tidyProcessLogs(string dir, SysTime now, long retentionDays, ref TidyResult result)
+{
+    import std.file : rmdirRecurse;
+    auto root = buildPath(dir, "processes");
+    if (!root.exists) return;
+    import std.exception : collectException;
+    // Best effort: an unlistable processes directory is skipped, and an
+    // unreadable entry is left for the next pass.
+    collectException({ foreach (DirEntry e; dirEntries(root, SpanMode.shallow, false))
+    {
+        if (!e.isDir) continue;
+        auto id = e.name.baseName;
+        if (buildPath(dir, id ~ ".jsonl").exists || buildPath(dir, id ~ compressedExtension).exists)
+            continue;
+        collectException({
+            SysTime newest = e.timeLastModified;
+            ulong bytes;
+            foreach (DirEntry f; dirEntries(e.name, SpanMode.depth, false))
+            {
+                if (f.timeLastModified > newest) newest = f.timeLastModified;
+                if (f.isFile) bytes += f.size;
+            }
+            if (now - newest < dur!"days"(retentionDays)) return;
+            rmdirRecurse(e.name);
+            result.freedBytes += bytes;
+        }());
+    }}());
 }
 
 /// One directory's pass of `tidySessions` (also used for the child-log
@@ -4460,6 +4524,45 @@ unittest
     auto r = tidySessions(dir, 0, 180);
     assert(r.deleted == 0 && t.path.exists, "a titled archive in the index is protected");
     remove(t.path);
+
+    // Process logs of a deleted session go once they are old; a live
+    // session's and a recently written orphan's stay.
+    {
+        auto orphan = buildPath(dir, "processes", "gone");
+        auto fresh = buildPath(dir, "processes", "fresh");
+        auto owned = buildPath(dir, "processes", "owned");
+        foreach (d; [orphan, fresh, owned]) { mkdirRecurse(d); std.file.write(buildPath(d, "1.log"), "out"); }
+        std.file.write(buildPath(dir, "owned.jsonl"), "");
+        foreach (d; [orphan, owned])
+        {
+            setTimes(buildPath(d, "1.log"), wallNow - 200.days, wallNow - 200.days);
+            setTimes(d, wallNow - 200.days, wallNow - 200.days);
+        }
+        setTimes(buildPath(dir, "owned.jsonl"), wallNow - 1.days, wallNow - 1.days);
+        setTimes(buildPath(dir, tidyStampFile), wallNow - 2.days, wallNow - 2.days);
+        tidySessions(dir, 0, 180);
+        assert(!orphan.exists, "an old orphaned process log directory is removed");
+        assert(fresh.exists && owned.exists, "fresh or owned process logs stay");
+        rmdirRecurse(buildPath(dir, "processes"));
+        remove(buildPath(dir, "owned.jsonl"));
+
+        // A sub-agent's process logs, one level down, follow the same rule.
+        auto subOrphan = buildPath(dir, "parent", "processes", "sub-gone");
+        auto subOwned = buildPath(dir, "parent", "processes", "sub-owned");
+        foreach (d; [subOrphan, subOwned])
+        {
+            mkdirRecurse(d);
+            std.file.write(buildPath(d, "1.log"), "out");
+            setTimes(buildPath(d, "1.log"), wallNow - 200.days, wallNow - 200.days);
+            setTimes(d, wallNow - 200.days, wallNow - 200.days);
+        }
+        std.file.write(buildPath(dir, "parent", "sub-owned.jsonl"), "");
+        setTimes(buildPath(dir, tidyStampFile), wallNow - 2.days, wallNow - 2.days);
+        tidySessions(dir, 0, 180);
+        assert(!subOrphan.exists, "an old orphaned sub-agent process log directory is removed");
+        assert(subOwned.exists, "a live sub-agent's process logs stay");
+        rmdirRecurse(buildPath(dir, "parent"));
+    }
 
     // Permissions: logs, archives and decompressed copies are owner-only.
     auto p = new SessionLog(dir, "mock/m", "/w", "private");
@@ -5596,7 +5699,8 @@ enum string forkNoteMarker = "This session is a fork: forked from";
 /// dropping them keeps every copied record on its original line, so `#N`
 /// message IDs mean the same in the fork.
 private enum string forkNoTimers = `{"type":"timers","data":{"timers":null}}`,
-    forkNoName = `{"type":"name","data":{"name":null}}`;
+    forkNoName = `{"type":"name","data":{"name":null}}`,
+    forkNoProcesses = `{"type":"processes","data":{"processes":null}}`;
 
 /// The fork's version of one copied line: the header renamed to `newId` with
 /// `forked_from` and a fresh `created_at`, timers and name records
@@ -5620,6 +5724,7 @@ string forkLine(const(char)[] line, size_t index, string newId, const ForkOrigin
     auto t = skimType(line);
     if (t == "timers") return forkNoTimers ~ "\n";
     if (t == "name") return forkNoName ~ "\n";
+    if (t == "processes") return forkNoProcesses ~ "\n";
     return line.idup ~ "\n";
 }
 

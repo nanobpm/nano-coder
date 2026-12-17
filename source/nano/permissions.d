@@ -111,7 +111,7 @@ Rule parseRule(string src)
     r.source = source;
     switch (name.toLower)
     {
-    case "bash", "shell": r.tools = ["bash"]; r.subject = Subject.command; break;
+    case "bash", "shell": r.tools = ["bash", "process"]; r.subject = Subject.command; break;
     case "read", "read_file": r.tools = ["read_file", "grep", "glob"]; r.subject = Subject.path; break;
     case "grep": r.tools = ["grep"]; r.subject = Subject.arguments; break;
     case "glob": r.tools = ["glob"]; r.subject = Subject.arguments; break;
@@ -363,6 +363,28 @@ struct Policy
                 auto c = stringArg(args, "command");
                 if (c !is null) ask = checkCommand(c, cwd);
                 return null;
+            case "process":
+                // A tool-level or argument rule (`deny = ["process"]`) applies
+                // to every action first.
+                {
+                    auto text = args.jsonText;
+                    foreach (rule; deny)
+                        if (rule.subject == Subject.arguments && rule.appliesTo(tool) && rule.matches(text))
+                            return format("rule `%s` denies %s", rule.source, tool);
+                }
+                // A start runs a shell command: the same checks (and Bash
+                // rules) as bash, judged in the directory it will run in.
+                if (stringArg(args, "action") == "start")
+                    if (auto c = stringArg(args, "command"))
+                    {
+                        auto runCwd = cwd;
+                        if (auto d = stringArg(args, "cwd"))
+                            if (d.length) runCwd = normalize(joinPath(cwd, expandTilde(d)));
+                        // The session workspace stays the protected one; only
+                        // relative paths resolve against the run directory.
+                        ask = checkCommand(c, cwd, runCwd);
+                    }
+                return null;
             case "read_file", "write_file", "edit_file":
                 auto path = stringArg(args, "path");
                 if (path is null) return null;
@@ -512,17 +534,19 @@ struct Policy
     }
 
     /// Throws Blocked with the reason a shell command is refused; returns the
-    /// reason it can't be verified (an unverifiable loop), or null.
-    string checkCommand(string command, string cwd)
+    /// reason it can't be verified (an unverifiable loop), or null. `cwd` is
+    /// the session workspace the guard protects; `base`, when set, is the
+    /// directory the command runs in (relative paths resolve against it).
+    string checkCommand(string command, string cwd, string base = null)
     {
         string ask;
-        try ask = checkCommandIn(command, cwd);
+        try ask = checkCommandIn(command, cwd, base.length ? base : cwd);
         catch (Blocked b) throw namingSubstitution(b, command);
         // The returned loop reason carries the same placeholder.
         return ask is null ? null : namingSubstitution(new Blocked(ask, loopHint), command).reason;
     }
 
-    private string checkCommandIn(string command, string cwd)
+    private string checkCommandIn(string command, string cwd, string base)
     {
         auto denyRules = deny.filter!(r => r.subject == Subject.command).array;
         foreach (r; denyRules)
@@ -531,7 +555,7 @@ struct Policy
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
         catch (Blocked b) throw b;
         catch (Exception ex) throw new Blocked(format("could not inspect this command (%s)", ex.msg), simplifyHint);
-        if (e.loopWrites.length) confineLoopWrites(command, e, cwd);
+        if (e.loopWrites.length) confineLoopWrites(command, e, cwd, base);
         auto commands = e.commands;
         foreach (cmd; commands)
         {
@@ -573,7 +597,7 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
-            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0);
+            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (isWriteRedirect(r.op)) guard.deviceWrite(r.target.text);
@@ -603,8 +627,11 @@ struct Policy
 /// closed when anything before the write could change what it means: a
 /// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(` or
 /// backtick, so `read x <<< "`ln -s ...`"` cannot plant a symlink).
-void confineLoopWrites(string command, const Expansion e, string cwd)
+/// A relative target resolves against `base`, the directory the command
+/// runs in (the working directory when unset), never this process's cwd.
+void confineLoopWrites(string command, const Expansion e, string cwd, string base = null)
 {
+    import std.path : isAbsolute;
     import std.file : tempDir;
     Blocked refuse(string target, string why)
     {
@@ -655,7 +682,7 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
     }
     foreach (t; e.loopWrites)
     {
-        auto real_ = resolveFully(t);
+        auto real_ = resolveFully(t.isAbsolute ? t : joinPath(base.length ? base : cwd, t));
         if (real_ is null) throw refuse(t, "its symlinks loop");
         if (!roots.any!(r => real_.startsWith(r ~ "/")))
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
@@ -704,12 +731,43 @@ unittest
     Policy p;
     JSONValue cmd(string c) { return JSONValue(["command": c]); }
     assert(p.check("bash", cmd("ls -la")) is null);
+    // A background process start gets the same checks, in its own cwd.
+    JSONValue proc(string c, string d = null)
+    {
+        auto j = JSONValue(["action": "start", "command": c]);
+        if (d !is null) j["cwd"] = d;
+        return j;
+    }
+    assert(p.check("process", proc("git push --force origin main")) !is null);
+    assert(p.check("process", proc("rm -rf build")) is null);
+    assert(p.checkIn("process", proc("rm -rf build", "/"), currentDir()) !is null);
+    // A different run directory still protects the session workspace, and
+    // relative paths resolve against the run directory.
+    {
+        auto ws = currentDir();
+        assert(p.checkIn("process", proc("rm -rf " ~ ws, "/tmp"), ws) !is null);
+        assert(p.checkIn("bash", cmd("cd /tmp && rm -rf " ~ ws), ws) !is null);
+        assert(p.checkIn("process", proc("rm -rf ..", "."), ws) !is null);
+        // A relative loop write resolves against the run directory too.
+        assert(p.checkIn("process", proc("for i in 1; do echo x > passwd; done", "/etc"), ws) !is null);
+        assert(!p.checkIn("bash", cmd("for i in 1; do echo x > out.txt; done"), ws).canFind("outside"));
+    }
     assert(p.check("bash", cmd("cd /tmp && rm -rf /")) !is null);
     assert(p.check("bash", cmd("rm -rf build")) is null);
     assert(p.check("bash", cmd("git push --force origin main")) !is null);
     assert(p.check("bash", cmd("git push origin feature/x")) is null);
     p.deny = [parseRule("Bash(git push:*)"), parseRule("Edit(**/.env)")];
     assert(p.check("bash", cmd("echo hi; git push origin main")) !is null);
+    // A user Bash rule covers a background process start too.
+    assert(p.check("process", proc("git push origin feature/x")) !is null);
+    assert(parseRule("Bash(git push:*)").appliesTo("process"));
+    // A tool-level deny disables the process tool, every action.
+    {
+        Policy q;
+        q.deny = [parseRule("process")];
+        assert(q.check("process", proc("ls")) !is null);
+        assert(q.check("process", JSONValue(["action": "list"])) !is null);
+    }
     assert(p.check("edit_file", JSONValue(["path": "/x/y/.env"])) !is null);
     assert(p.check("edit_file", JSONValue(["path": "/x/y/env.d"])) is null);
     // A tool-level deny of apply_patch blocks it outright, not only per path.

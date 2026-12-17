@@ -31,3 +31,5 @@ nano.progstatus the process-wide reporter (clear() test)
 nano.http_ca_test environment variables (the CA bundle variables)
 nano.named_secrets environment variables (env-sourced secrets)
 nano.agent_secrets_test environment variables (env-sourced secrets)
+nano.bgproc_test environment variables (NANO_BGPROC_STRIP_TEST)
+nano.procreap killLive() signals every tracked process group, including other tests' processes

@@ -76,6 +76,8 @@ The agent works through tools. This page describes them; the generated reference
 - `timer_set`, `timer_list`, `timer_cancel`, `timer_done` - Timers the agent sets to come back
   to something later in the session. A fired timer is restated until `timer_done`; at most 10
   wait at once, and older ones are auto-closed (with a notice) beyond that.
+- `process` - Background processes the session owns (servers, watchers); see
+  [Background processes](#background-processes).
 - `wait_for` - Poll a command within the turn until a condition holds (issue #489). Arguments:
   `command`, `until` (a regex on stdout) and/or `exit` (an exit code; with `until`, both must
   hold), optional `fail` (a regex on stdout and stderr that ends the wait as failed at once, e.g.
@@ -113,6 +115,53 @@ and its path in the marker. `read_file` pages instead.
 Relative paths resolve against the working directory (ACP `session/new` `cwd`). Writes are
 atomic (temp file + rename). There is no permission prompt; every call is checked against
 the [permission rules and sandbox](permissions-sandbox.md#permissions-and-sandbox) instead.
+
+### Background processes
+
+A `bash` call kills everything it started when it returns, and a `nohup … &` that escapes it
+belongs to nobody, so it outlives the session. The `process` tool runs a long-lived command
+the session owns instead:
+
+- `start {command, name?, cwd?, keep?}` runs `bash -c command` in a session and process group
+  of its own, under the same permission rules and sandbox as `bash`. Its stdout and stderr go
+  to a log file in the session's data directory (`<session dir>/processes/<session id>/`, or
+  the temp directory for an unsaved session). It returns an id, the pid and the first output.
+- `list` shows each process's id, name, pid, state, uptime, exit code and log size.
+- `tail {id, bytes?}` returns the last bytes of the log (default 4096, at most 65536).
+- `stop {id, signal?}` sends SIGTERM (or `INT`, `HUP`, `KILL`) to the process group, then
+  SIGKILL after 5 seconds, and reports how it exited.
+
+A log has a byte cap of 1 MiB: past it, its last half moves to `<log>.1` and the log starts
+again, so it never takes more than 1.5 MiB; `tail` reads across both. The log's first 2 KiB
+(startup output such as a bind error) is kept in `<log>.head` on the first rotation (cut at a line end) and `tail` shows it first,
+followed by a `[... log rotated ...]` marker, when the tail is large enough. The registry holds at most 32 entries and
+256 KiB of command text (the oldest finished ones make room; a command over 256 KiB is
+refused: put it in a script). The cap is enforced when the registry is refreshed (a `process`
+call, `/processes`, the session's end), so a noisy process can grow past it while the session is
+idle, and a process kept running after the session ends is no longer rotated (a continuously
+rotating collector is tracked in #533).
+
+The session stops every process it owns when it ends: on exit, `/restart`, `/resume` of
+another session, Ctrl-C at the prompt, SIGTERM, and an ACP shutdown. A process started with
+`keep: true` in an interactive session is left running, and nano-coder says which ones it
+kept, with the pid, the listening ports (from `lsof`, when installed) and the log. Headless
+runs (`-p`, ACP, nwf workers) never honour `keep`: everything stops when the job ends.
+
+The registry is saved in the session log (a `processes` record with the pid, process group
+and start time of each). Resuming the session (`--resume`, `/resume`, `/relaunch`) reports
+the processes still alive from its previous run, to you and to the model, matched on pid
+**and** start time so a reused pid is never signalled; they are owned again and stop at the
+session's end like the others. A fork does not inherit them. `/processes` lists them,
+`/processes stop ID` stops one and `/processes stop all` stops every running one.
+
+When a `bash` command ends with a lone `&` or uses `nohup`, its result carries a one-line hint
+to use the process tool instead (reminder kind `background_hint`, switched off with
+`[reminders] background_hint = false`). Each `process` result is logged with
+`{"process": {"action": …, "id": …}}`, and the session's end logs
+`{"process_cleanup": {"stopped": N, "kept": M}}`. The cleanup summary printed at the end
+(stopped and kept processes) is not shown with `--verbosity quiet`. Ctrl-C at an idle prompt
+with piped input and SIGTERM end nano-coder immediately: they kill the processes that are not
+kept, but write no `process_cleanup` record and print no kept-process notice (tracked in #531).
 
 ### Web tools
 
@@ -217,6 +266,7 @@ the prompt and transcript.
 | [agent_read](#agent_read) | yes | Read a sub-agent's log (its messages and tool calls) from line `since`, at most 16 KB; the result ends with the `since` to continue from. |
 | [agent_cancel](#agent_cancel) | yes | Cancel a background sub-agent: it gets one short final step to report what it has (returned here, marked cancelled and partial); if it can't report within a few seconds it is cut off. |
 | [agent_wait](#agent_wait) | yes | Wait until the given background sub-agents finish or timeout_s passes; returns their results (each delivered once), or their status for the ones still running. |
+| [process](#process) | no | Run and manage background processes the session owns (servers, watchers). |
 
 ### apply_patch
 
@@ -663,5 +713,22 @@ Available in plan mode: yes (read-only).
 |---|---|---|---|
 | `ids` | array of string | yes |  |
 | `timeout_s` | integer | yes | Seconds to wait at most. |
+
+### process
+
+Run and manage background processes the session owns (servers, watchers). Use this instead of `nohup`/`&` in bash: every process started here is stopped when the session ends unless started with keep: true. Actions: start {command, name?, cwd?, keep?} returns an id, the pid and the first output; list; tail {id, bytes?} returns the last bytes of its output log; stop {id, signal?} sends SIGTERM (or the signal given) to its process group, then SIGKILL after a grace period.
+
+Available in plan mode: no.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `action` | string: `start`, `list`, `tail`, `stop` | yes |  |
+| `bytes` | integer | no | tail: how many bytes (default 4096, max 65536) |
+| `command` | string | no | start: the shell command (run with bash -c) |
+| `cwd` | string | no | start: the working directory (default: the session's) |
+| `id` | integer | no | tail/stop: the process id from start or list |
+| `keep` | boolean | no | start: leave it running when the session ends (interactive sessions only) |
+| `name` | string | no | start: a short label |
+| `signal` | string: `TERM`, `INT`, `HUP`, `KILL` | no | stop: the first signal (default TERM) |
 
 <!-- END GENERATED -->

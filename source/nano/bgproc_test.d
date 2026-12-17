@@ -1,0 +1,217 @@
+/// Real-process tests of the `process` tool (nano.bgproc, issue #490):
+/// start/list/tail/stop, the session's end, kept processes and the keep
+/// switch of headless sessions. Listed in scripts/slow-tests.
+module nano.bgproc_test;
+
+@safe:
+
+import core.time : msecs, seconds;
+import std.algorithm : canFind;
+import std.conv : to;
+import std.format : format;
+import std.json : parseJSON, JSONValue;
+
+import nano.bgproc;
+import nano.clock : sleepFor;
+
+private ProcessTable table(string dir)
+{
+    ProcessTable t;
+    t.logDir = dir;
+    t.grace = 300.msecs;
+    t.peek = 60.msecs;
+    return t;
+}
+
+private string tmpDir(string tag)
+{
+    import std.file : tempDir, mkdirRecurse;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    auto d = buildPath(tempDir, format("nano-bgproc-%s-%s", tag, thisProcessID));
+    mkdirRecurse(d);
+    return d;
+}
+
+private void rmDir(string d)
+{
+    import std.file : rmdirRecurse, exists;
+    if (exists(d)) rmdirRecurse(d);
+}
+
+unittest // start, list, tail and stop an echo loop
+{
+    auto dir = tmpDir("life");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto out_ = t.execute(parseJSON(`{"action":"start","command":"echo hello; while :; do echo tick; sleep 0.05; done","name":"ticker"}`), dir);
+    assert(out_.canFind("Started process 1 (ticker)") && out_.canFind("hello"), out_);
+    assert(t.lastFields["action"].str == "start" && t.lastFields["id"].integer == 1);
+    auto pid = t.items[0].pid;
+    assert(ProcessTable.sameProcess(t.items[0]));
+    auto l = t.execute(parseJSON(`{"action":"list"}`), dir);
+    assert(l.canFind("1 ticker") && l.canFind("running") && l.canFind(pid.to!string), l);
+    sleepFor(120.msecs);
+    auto tl = t.execute(parseJSON(`{"action":"tail","id":1,"bytes":30}`), dir);
+    assert(tl.canFind("tick") && tl.canFind("last "), tl);
+    auto s = t.execute(parseJSON(`{"action":"stop","id":1}`), dir);
+    assert(s.canFind("Stopped process 1") && s.canFind("signal 15"), s);
+    assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "agent");
+    assert(!ProcessTable.sameProcess(t.items[0]));
+    assert(t.execute(parseJSON(`{"action":"stop","id":1}`), dir).canFind("already stopped"));
+}
+
+unittest // a process that ignores SIGTERM is killed after the grace period
+{
+    auto dir = tmpDir("kill");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.execute(parseJSON(`{"action":"start","command":"trap '' TERM; echo up; while :; do sleep 0.05; done"}`), dir);
+    auto s = t.stop(1, "TERM", "agent");
+    assert(s.canFind("SIGKILL") && s.canFind("signal 9"), s);
+}
+
+unittest // a wrapper that exits on SIGTERM leaves its child the grace period to shut down
+{
+    import std.file : exists;
+    import std.path : buildPath;
+    auto dir = tmpDir("graceful");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.grace = 2.seconds;
+    auto marker = buildPath(dir, "done");
+    t.execute(JSONValue(["action": "start", "command": format(
+        `bash -c 'trap "sleep 0.15; touch %s; exit 0" TERM; echo up; while :; do sleep 0.02; done' & wait`, marker)]), dir);
+    auto s = t.stop(1, "TERM", "agent");
+    assert(!s.canFind("SIGKILL"), s);
+    assert(exists(marker), "the child was killed before its shutdown finished: " ~ s);
+}
+
+unittest // the session's end stops everything; keep is ignored when not allowed
+{
+    auto dir = tmpDir("end");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto o = t.start("sleep 30", "a", dir, true);
+    assert(o.canFind("keep is ignored"), o);
+    t.start("sleep 30", "b", dir, false);
+    auto c = t.endSession();
+    assert(c.stopped == 2 && c.kept == 0);
+    foreach (ref p; t.items) assert(p.state == ProcState.stopped && p.stoppedBy == "session_end");
+}
+
+unittest // a kept process survives the session's end, is reported, and a resume adopts it
+{
+    auto dir = tmpDir("keep");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.allowKeep = true;
+    t.start("sleep 30", "server", dir, true);
+    auto c = t.endSession();
+    assert(c.stopped == 0 && c.kept == 1 && c.keptNotes[0].canFind("server"), c.keptNotes.to!string);
+    assert(ProcessTable.sameProcess(t.items[0]));
+    // Still this nano-coder's child: the agent or user can stop it later.
+    assert(t.stop(1, "KILL", "user").canFind("Stopped process 1"));
+}
+
+unittest // a resume adopts a live process that is no longer its child and can stop it
+{
+    import std.process : execute;
+    import std.string : strip;
+    import nano.safeio : processStartTime;
+    // A session leader whose parent exited: reparented, as a kept process is
+    // once its nano-coder has gone.
+    auto r = execute(["perl", "-e", `use POSIX; if (fork) { exit 0 } POSIX::setsid(); $| = 1; print "$$\n"; `
+        ~ `close STDOUT; close STDERR; exec "sleep", "30"`]);
+    assert(r.status == 0, r.output);
+    auto pid = r.output.strip.to!int;
+    long st;
+    foreach (_; 0 .. 50)
+    {
+        st = processStartTime(pid);
+        if (st) break;
+        sleepFor(5.msecs);
+    }
+    auto saved = parseJSON(format(`{"last_id":1,"items":[{"id":1,"pid":%s,"start_time":%s,"state":"running",`
+        ~ `"name":"server","command":"sleep 30","keep":true}]}`, pid, st));
+    auto dir = tmpDir("adopt");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto alive = t.adopt(saved);
+    assert(alive.length == 1 && t.items[0].adopted && alive[0].canFind("server"), alive.to!string);
+    auto s = t.stop(1, "TERM", "user");
+    assert(s.canFind("Stopped process 1"), s);
+    assert(t.items[0].state == ProcState.stopped);
+}
+
+unittest // an exit is noticed and reported with its code
+{
+    auto dir = tmpDir("exit");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    auto o = t.start("echo bye; exit 3", null, dir, false);
+    foreach (_; 0 .. 50)
+    {
+        t.refresh();
+        if (t.items[0].state != ProcState.running) break;
+        sleepFor(10.msecs);
+    }
+    assert(t.items[0].state == ProcState.exited && t.items[0].exitCode == 3, o);
+    assert(t.list().canFind("exit code 3"));
+}
+
+unittest // a chatty process's log stays under its cap
+{
+    import std.file : getSize;
+    auto dir = tmpDir("cap");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.logCap = 4096;
+    t.start("head -c 20000 /dev/zero | tr '\\0' x; sleep 30", null, dir, false);
+    sleepFor(100.msecs);
+    t.refresh();
+    auto p = t.items[0].logPath;
+    assert(getSize(p) <= 4096 && getSize(p ~ ".1") == 2048);
+    assert(readTail(p, 100).length == 100);
+    t.endSession();
+}
+
+unittest // the start result masks the label too
+{
+    import std.array : replace;
+    import nano.option : some;
+    auto dir = tmpDir("startmask");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.maskCommand = some!(string delegate(string) @safe)((string c) => c.replace("LBLSECRET", "[masked]"));
+    auto out_ = t.execute(parseJSON(`{"action":"start","command":"true","name":"api LBLSECRET"}`), dir);
+    assert(out_.canFind("Started process 1 (api [masked])") && !out_.canFind("LBLSECRET"), out_);
+}
+
+unittest // an `env` secret source variable is not inherited by a started command
+{
+    import std.process : environment;
+    auto dir = tmpDir("strip");
+    scope (exit) rmDir(dir);
+    environment["NANO_BGPROC_STRIP_TEST"] = "inherited-value-490";
+    scope (exit) environment.remove("NANO_BGPROC_STRIP_TEST");
+    auto t = table(dir);
+    t.stripEnv = ["NANO_BGPROC_STRIP_TEST"];
+    t.execute(parseJSON(`{"action":"start","command":"echo \"v=${NANO_BGPROC_STRIP_TEST:-unset}\" ; echo PATH=${PATH:+set}"}`), dir);
+    sleepFor(150.msecs);
+    auto tl = t.execute(parseJSON(`{"action":"tail","id":1}`), dir);
+    assert(tl.canFind("v=unset") && tl.canFind("PATH=set") && !tl.canFind("inherited-value-490"), tl);
+    t.endSession();
+}
+
+unittest // a stalled port probe times out to "unknown"; a large answer is read in full
+{
+    import nano.bgproc : probePorts;
+    assert(probePorts(["sleep", "30"], 50.msecs) is null);
+    assert(probePorts(["sh", "-c", "echo n127.0.0.1:8080; echo n*:8080; echo n*:9"], 5.seconds) == "8080, 9");
+    // ~200 KiB of output: more than a pipe buffer, which once stalled the probe
+    assert(probePorts(["sh", "-c", "i=0; while [ $i -lt 4000 ]; do echo fxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo n*:7"],
+        5.seconds) == "7");
+    assert(probePorts(["false"], 5.seconds) is null);
+    assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
+}

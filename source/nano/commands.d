@@ -30,6 +30,7 @@ immutable Command[] commands = [
     Command("/verbosity", "[quiet|normal|verbose|debug]", "Show or set output detail"),
     Command("/plan", "", "Show the agent's task plan with notes"),
     Command("/timers", "", "List the timers the agent set for itself"),
+    Command("/processes", "[stop ID|all]", "List the session's background processes (the process tool), or stop one or all"),
     Command("/memory", "[forget ID|entities|migrate [--dry-run]]", "List cross-session memories (forget one, view entities, or migrate: tag, merge and supersede with confirmation)"),
     Command("/hooks", "", "List loaded user hooks (.claude/settings.json and friends)"),
     Command("/queue", "[list|add text|remove N...|edit N text|clear]", "Show or edit the queued messages"),

@@ -14,3 +14,5 @@ nano.attachment 2500 macOS re-encodes the EXIF fixtures with real sips processes
 nano.sandbox 2000 real shells under sandbox-exec / the Landlock helper (write and read confinement checks; macOS setuid-exec refusal, #492)
 nano.herdr 2000 real processes (sh, a missing binary) run through capture's poll loop
 nano.http_ca_test 2500 a real openssl s_server and key generation
+nano.bgproc_test 3000 real background processes started, tailed, stopped (one ignores SIGTERM into its grace period) and adopted
+nano.agent_process_test 3000 real background processes started, stopped at a restart and adopted on resume
