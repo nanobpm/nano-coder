@@ -355,23 +355,23 @@ private bool present(const Read r) { return r.text !is null && r.refused is null
 /// graph and the rules, is one entry.
 private string[string] textsByName(const Startup st, string root, string home)
 {
-    import std.algorithm : sort;
+    import std.algorithm : canFind, sort;
+    import std.array : join;
     // A file read under several keys (an unscoped rule's stripped body and
-    // its full source as an import) keeps every read, joined in key order,
-    // so the comparison is deterministic and sees an edit to either.
-    string[] keys = st.graph.keys;
-    keys.sort();
-    string[string] out_;
-    foreach (k; keys)
+    // its full source as an import) keeps each distinct read, sorted and
+    // joined, so the comparison is deterministic, sees an edit to either,
+    // and ignores the same text reached at more or fewer import depths.
+    string[][string] reads;
+    foreach (k, r; st.graph)
     {
-        const r = st.graph[k];
         if (!present(r)) continue;
         const path = r.path.length ? r.path : k;
         if (path is null) continue;
-        const name = display(path, root, home);
-        if (auto t = name in out_) *t ~= "\0" ~ r.text;
-        else out_[name] = r.text;
+        auto t = &reads.require(display(path, root, home), null);
+        if (!(*t).canFind(r.text)) *t ~= r.text;
     }
+    string[string] out_;
+    foreach (name, ts; reads) { ts.sort(); out_[name] = ts.join("\0"); }
     foreach (r; st.rules) out_[display(r.path, root, home)] = r.source;
     return out_;
 }
@@ -653,6 +653,10 @@ unittest // changes: importer unchanged, one entry per file, graph/rule moves ar
     d.graph["/r/extra.md"].text = "ho";
     d.graph["/r/extra.md#2"] = Read("/r/extra.md", "/r/extra.md", "ho", Kind.project, false, null, null);
     assert(changes(c, d) == [Change(ChangeKind.edited, "extra.md")]);
+    // The same text reached at one more (or one fewer) depth is no edit of
+    // that file (only the reshaped graph is reported).
+    assert(changes(b, c) == [Change(ChangeKind.other, "file order")]);
+    assert(changes(c, b) == [Change(ChangeKind.other, "file order")]);
     // An unscoped rule gaining paths: moves from the graph to the rules.
     Startup g1, g2;
     g1.root = g2.root = "/r";
