@@ -984,8 +984,15 @@ bool prepareBoundedWrites(int fd) @trusted nothrow @nogc
     // NUL-terminated before `open` reads it; the fds are plain ints.
     char[256] path = 0;
     bool named;
-    if (isatty(fd) && ttyname_r(fd, path.ptr, path.length - 1) == 0) named = true;
-    else
+    // Only terminals, pipes and sockets can block. A regular file reopened
+    // by name would start at offset 0 without O_APPEND and overwrite what
+    // `2>err.log` / `2>>err.log` already holds, so it keeps its own fd.
+    import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFCHR, S_IFIFO, S_IFSOCK;
+    stat_t st;
+    immutable kind = fstat(fd, &st) == 0 ? (st.st_mode & S_IFMT) : 0;
+    immutable shadowable = kind == S_IFCHR || kind == S_IFIFO || kind == S_IFSOCK;
+    if (shadowable && isatty(fd) && ttyname_r(fd, path.ptr, path.length - 1) == 0) named = true;
+    else if (shadowable)
     {
         version (linux)
             named = snprintf(path.ptr, path.length, "/proc/self/fd/%d", fd) > 0;
@@ -1308,6 +1315,27 @@ unittest
     assert(MonoTime.currTime - t0 < 1000.msecs);
     // fcntl F_GETFL only reads the flags of the test's own pty fd.
     assert(!((() @trusted => fcntl(slave, F_GETFL))() & O_NONBLOCK));
+}
+
+// Issue #499: a regular file (redirected stderr) gets no shadow, so its
+// position and append mode are kept and earlier content is not overwritten.
+unittest
+{
+    import std.file : fwrite = write, readText, remove, tempDir;
+    import std.path : buildPath;
+    import core.sys.posix.fcntl : open, O_WRONLY, O_APPEND;
+    auto p = buildPath(tempDir, "nano-safeio-shadow-test");
+    fwrite(p, "old\n");
+    scope (exit) remove(p);
+    import std.string : toStringz;
+    immutable cp = p.toStringz;
+    // open on a NUL-terminated copy of the test's own path.
+    immutable fd = (() @trusted => open(cp, O_WRONLY | O_APPEND))();
+    assert(fd >= 0);
+    scope (exit) closeFd(fd);
+    assert(!prepareBoundedWrites(fd));
+    assert(writeBoundedFd(fd, "new\n", 20) == 4);
+    assert(readText(p) == "old\nnew\n");
 }
 
 unittest

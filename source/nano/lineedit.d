@@ -1262,13 +1262,16 @@ version (Posix)
         return true;
     }
 
-    void leaveKeyMode(int fd = 0) nothrow
+    /// Restores the terminal settings on `fd` and writes the bracketed-paste
+    /// reset to `outFd` (the forced-exit path passes its prepared tty
+    /// descriptor so the reset cannot block, issue #499).
+    void leaveKeyMode(int fd = 0, int outFd = 1) nothrow
     {
         if (!atomicLoad(keyMode_)) return;
         auto t = saved;
         tcSet(fd, t);
         atomicStore(keyMode_, false);
-        writeFd(1, "\x1b[?2004l");
+        writeFd(outFd, "\x1b[?2004l");
     }
 
     private extern (C) void restoreAtExit() nothrow { leaveKeyMode(0); }

@@ -138,7 +138,9 @@ struct FrameUi
         dup2Fd(tty, 1);
         dup2Fd(tty, 2);
         ttyOut = 1;
-        leaveKeyMode(0);
+        // The reset goes to the saved tty, which has a non-blocking shadow;
+        // fd 1 has none, so a write there could block (issue #499).
+        leaveKeyMode(0, tty);
         writeFd(tty, "\x1b[?25h\x1b[?2004l\r\n");
     }
 
