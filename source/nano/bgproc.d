@@ -827,10 +827,10 @@ struct ProcessTable
             if (auto e = "exit_code" in j) if (e.type == JSONType.integer) p.exitCode = clampI(e.integer);
             if (p.state == ProcState.running)
             {
-                // Not tracked in procreap: its pid isn't reserved (it is no
-                // child of ours), and the signal-time reaper can't recheck
-                // the start time, so it could hit a reused pid. `endSession`
-                // stops it, rechecking the start time.
+                // Not in procreap's child table (its pid isn't reserved: it is
+                // no child of ours). A live leader goes in the adopted table
+                // below, which the fatal-exit reaper signals only while the
+                // start time still matches; `endSession` stops it too.
                 p.adopted = true; // before the check: it reaps an exited former child
                 // Note its members before `sameProcess` may reap an exited
                 // leader: its server children must not be left behind. Only
@@ -852,8 +852,11 @@ struct ProcessTable
                     p.members = null;
                 }
                 // Killed at a fatal exit too, but only while its start time
-                // still matches (a reused pid is never signalled).
-                else if (!p.keep) imported!"nano.procreap".trackAdopted(p.pid, p.startTime);
+                // still matches (a reused pid is never signalled). A session
+                // whose leader already exited can't be checked that way, so
+                // its surviving members are stopped only by `endSession` and
+                // the next refresh, never at a fatal exit.
+                else if (!p.keep && sameProcess(p)) imported!"nano.procreap".trackAdopted(p.pid, p.startTime);
             }
             if (p.id > lastId) lastId = p.id;
             // A finished entry may be dropped to stay under the caps, but a
@@ -1595,6 +1598,7 @@ unittest // a saved entry whose pid is alive with another start time is not adop
     // Don't stop entry 2 (it is this test process): forget it.
     t.items[1].state = ProcState.exited;
     imported!"nano.procreap".untrack(me);
+    imported!"nano.procreap".untrackAdopted(me);
     // The round trip keeps every field the resume needs.
     auto back = parseJSON(t.toJSON.toString);
     assert(back["items"].arrayNoRef.length == 3 && back["items"][0]["pgid"].integer == me);
@@ -1618,6 +1622,7 @@ unittest // a restore never drops a running entry, even over the caps
     // Don't stop this test process: forget it.
     t.items[0].state = ProcState.exited;
     imported!"nano.procreap".untrack(me);
+    imported!"nano.procreap".untrackAdopted(me);
 }
 
 unittest // a restored keep is dropped where keep isn't honoured; reads stay within their byte bound
@@ -1628,6 +1633,8 @@ unittest // a restored keep is dropped where keep isn't honoured; reads stay wit
     auto saved = parseJSON(format(`{"items":[{"id":1,"pid":%s,"start_time":%s,"state":"running","keep":true}]}`,
         me, processStartTime(me)));
     ProcessTable headless;
+    // Never leave this test process in the fatal-exit kill table.
+    scope (exit) imported!"nano.procreap".untrackAdopted(me);
     headless.adopt(saved);
     assert(!headless.items[0].keep, "a headless session must not honour a restored keep");
     ProcessTable interactive;
@@ -1637,6 +1644,8 @@ unittest // a restored keep is dropped where keep isn't honoured; reads stay wit
     // An adopted entry is never in the signal-time reaper (its pid isn't reserved).
     import std.algorithm : canFind;
     assert(!imported!"nano.procreap".live().canFind(me));
+    // The headless (non-keep) entry is in the start-time-checked adopted table.
+    assert(imported!"nano.procreap".liveAdopted().canFind(me));
 
     import std.file : tempDir, fwrite = write;
     import std.path : buildPath;
