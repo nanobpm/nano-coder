@@ -554,6 +554,78 @@ private string[] learnFromFile(string path, scope string[] delegate(string) @saf
     return found;
 }
 
+/// The setuid hint (#492) for a refused program named near the start or end
+/// of the raw stdout or stderr file, or "" if none. Reads at most
+/// `setuidScanBytes` from each end of each file, so a huge output stays bounded.
+private string setuidNoteFor(string outPath, string errPath)
+{
+    import nano.sandbox : setuidBlockedPath, setuidHint, isSetuidProgram, setuidScanBytes;
+    foreach (path; [errPath, outPath])
+    {
+        auto chunk = headTail(path, setuidScanBytes);
+        if (auto p = setuidBlockedPath(chunk, (string q) => isSetuidProgram(q)))
+            return setuidHint(p);
+    }
+    return "";
+}
+
+/// Up to `n` bytes from the start of `path` and up to `n` from its end
+/// (joined by a newline when the file is longer than `2 * n`), or "".
+private string headTail(string path, size_t n)
+{
+    import std.file : exists, getSize;
+    import std.stdio : File;
+    if (!path.exists) return "";
+    auto size = getSize(path);
+    auto f = File(path, "rb");
+    auto readAt(ulong off, size_t len)
+    {
+        auto buf = new char[len];
+        f.seek(off);
+        return f.rawRead(buf).idup;
+    }
+    import std.conv : to;
+    if (size <= 2 * n) return readAt(0, size.to!size_t);
+    return readAt(0, n) ~ "\n" ~ readAt(size - n, n);
+}
+
+/// `text` masked exactly as `maskFile` masks a file, using a temporary file
+/// next to `stem` that it removes again. The file is created exclusively
+/// under an unpredictable name: its directory is writable by the sandboxed
+/// command, so a planted symlink must not redirect this unsandboxed write.
+private string maskText(string stem, string text,
+    const(imported!"nano.secretmask".KnownSecret)[] values)
+{
+    import std.file : exists, readText, remove;
+    import std.path : baseName, dirName;
+    string scratch;
+    {
+        auto f = imported!"nano.safeio".createScratch(stem.dirName, stem.baseName ~ ".hint", scratch);
+        scope (exit) f.close();
+        f.rawWrite(text);
+    }
+    scope (exit) if (scratch.exists) remove(scratch);
+    maskFile(scratch, values);
+    return readText(scratch);
+}
+
+unittest // #492: the setuid scan reads both ends of a raw file; its hint is masked like the output
+{
+    import std.file : remove, write;
+    import std.string : indexOf;
+    import nano.secretmask : KnownSecret;
+    auto stem = tempStem();
+    auto p = stem ~ ".ht";
+    scope (exit) remove(p);
+    write(p, "abc");
+    assert(headTail(p, 4) == "abc");
+    write(p, "0123456789");
+    assert(headTail(p, 2) == "01\n89");
+    assert(headTail(stem ~ ".missing", 4) == "");
+    auto m = maskText(stem, "see /opt/sekritvalue1/ps", [KnownSecret("declared:k", "sekritvalue1")]);
+    assert(m == "see /opt/[redacted:declared:k]/ps", m);
+}
+
 /// The same, for values already labelled with their masker name (e.g.
 /// `declared:gw`, `env:TOKEN`, `provider:openai`): every value the masker
 /// knows is merged in one pass, so a declared value that is a prefix of a
@@ -801,6 +873,12 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         if (secrets.onUsed !is null && (resolved.length || masked.length))
             secrets.onUsed(resolved.map!(x => x.name).array, masked);
     auto toMask = maskValues(resolved, secrets.retained is null ? null : secrets.retained(), secrets.retained !is null, secrets.fragments, secrets.allow);
+    // macOS refuses setuid exec under any Seatbelt profile (#492). Detect it
+    // on the unmasked output: masking can rewrite the program path, and then
+    // neither the pattern nor the setuid check would match it.
+    string setuidNote;
+    version (OSX) if (sandbox.active && !r.cancelled && !r.timedOut && r.exitCode != 0)
+        setuidNote = setuidNoteFor(outPath, errPath);
     if (r.cancelled && toMask.length)
     {
         // The command was killed by the cancel, which is still set, so
@@ -826,6 +904,8 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
             toMask = maskValues(resolved, kept ~ detected, secrets.retained !is null, secrets.fragments, secrets.allow);
         }
         masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
+        // The hint quotes the path from the unmasked output: mask it the same way.
+        if (setuidNote.length) setuidNote = maskText(stem, setuidNote, toMask);
     }
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
@@ -846,6 +926,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
             import std.file : getcwd;
             text ~= format("\nNote: %s.", sandbox.describe(getcwd()));
         }
+        if (setuidNote.length) text ~= "\n\n" ~ setuidNote;
     }
     if (!text.length) text = "(no output)";
     return text;

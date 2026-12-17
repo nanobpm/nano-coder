@@ -251,6 +251,24 @@ denied, so host-key verification fails unless you also point ssh at a known_host
 outside `~/.ssh` (e.g. `GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/path/known_hosts'`). The harness
 process itself can still read those files.
 
+### macOS limits
+
+Sandboxed commands on macOS can't run setuid or setgid programs (`ps`, `sudo`, `top`,
+`login`, …). macOS refuses to exec them inside `sandbox-exec` whatever the profile says,
+even `(allow default)`, so there is no setting for it. The command fails with
+`execvp() of '/bin/ps' failed: Operation not permitted` (or `spawn ps EPERM` from Node).
+Non-setuid programs (`id`, `sysctl`) and `kill` work. When a failed bash result shows this
+for a setuid program, nano-coder adds a line saying so (`note: macOS sandbox can't run
+setuid programs (/bin/ps); …`), so the agent doesn't debug its own code; `nano-coder stats
+reminders` counts it as `setuid_blocked`, and `[reminders] setuid_blocked = false` turns
+it off. Linux is unaffected: its `ps` isn't setuid and reads `/proc`.
+
+Tools that need process information should read it without `ps`, e.g. with
+`proc_pidinfo` or `sysctl kern.proc.pid.<pid>`, or run outside the sandbox. For a trusted
+interactive session you can turn the sandbox off (`--sandbox off` or
+`NANO_CODER_SANDBOX=off`), at the cost of all its write and read limits: commands can then
+write anywhere and read your credentials.
+
 ## Secrets
 
 Anything a tool prints is sent to the model provider and written to the session log, which
