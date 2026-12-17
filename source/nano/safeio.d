@@ -1277,6 +1277,9 @@ unittest
     big[] = 'x';
     immutable n = writeBoundedFd(p[1], big, 1);
     assert(n > 0 && n < big.length);
+    // The 1 ms deadline may expire before the pipe is full; top it up with
+    // zero-wait writes until one makes no progress.
+    while (writeBoundedFd(p[1], big, 0) > 0) {}
     assert(writeBoundedFd(p[1], "y", 0) == 0);
     // One deadline for the whole write: a full pipe costs about waitMs, not
     // waitMs per retry.
