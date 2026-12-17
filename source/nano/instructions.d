@@ -772,7 +772,9 @@ private string[] dirsDown(string from, string root)
 /// What re-reading the instruction files before a turn means for the
 /// session: whether the read replaces the held one (`swap`), whether the
 /// system prompt is rebuilt (`rebuild`), and the changes to report and log
-/// (empty when no file's normalised text differs). Pure, so a resume or
+/// (empty when no file's normalised text differs, unless the prompt is
+/// rebuilt: then a raw byte-for-byte comparison is used instead, so a
+/// line-ending-only save is still reported). Pure, so a resume or
 /// `/relaunch` (a fresh discovery of unchanged files) is testable: it must
 /// report nothing. `nestedChanged` is the held read's `nestedChanged()`,
 /// `cwdName` how a new working directory is shown.
