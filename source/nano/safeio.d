@@ -960,37 +960,102 @@ void beginForcedExit() nothrow @nogc
     atomicStore(forcedExit_, true);
 }
 
-/// Writes `s` to `fd` without blocking past `waitMs` in total: before each
-/// small chunk it `poll`s for writability against ONE monotonic deadline
-/// (retries, short writes and `EINTR` never restart the budget). The fd's
-/// flags are never changed, so a concurrent writer sharing the descriptor
-/// cannot be switched back to blocking underneath this write. Returns the
+/// Slots for `prepareBoundedWrites`: fd `boundedSrc_[i]` (or -1) writes
+/// through `boundedShadow_[i]`, its own non-blocking open file description.
+private enum boundedSlots = 4;
+private shared int[boundedSlots] boundedSrc_ = [-1, -1, -1, -1];
+private shared int[boundedSlots] boundedShadow_ = [-1, -1, -1, -1];
+
+/// Opens a private non-blocking open file description of what `fd` refers
+/// to (the terminal device by name, or on Linux `/proc/self/fd/N`) and
+/// registers it, so `writeBoundedFd(fd, …)` can write without ever blocking
+/// and without touching the flags of the description other threads share:
+/// `poll` reporting `POLLOUT` reserves no space, so a concurrent writer can
+/// fill the buffer before a blocking `write` (issue #499). Call it outside
+/// signal handlers (`ttyname_r` is not async-signal-safe), again whenever
+/// `fd` is pointed elsewhere. Returns whether a shadow is now registered.
+bool prepareBoundedWrites(int fd) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : isatty, ttyname_r, close;
+    import core.sys.posix.fcntl : open, fcntl, F_SETFD, FD_CLOEXEC, O_WRONLY, O_NONBLOCK, O_NOCTTY;
+    import core.atomic : atomicLoad, atomicStore;
+    import core.stdc.stdio : snprintf;
+    // ttyname_r/snprintf write only into the stack buffer `path`, which is
+    // NUL-terminated before `open` reads it; the fds are plain ints.
+    char[256] path = 0;
+    bool named;
+    if (isatty(fd) && ttyname_r(fd, path.ptr, path.length - 1) == 0) named = true;
+    else
+    {
+        version (linux)
+            named = snprintf(path.ptr, path.length, "/proc/self/fd/%d", fd) > 0;
+    }
+    immutable shadow = named ? open(path.ptr, O_WRONLY | O_NONBLOCK | O_NOCTTY) : -1;
+    if (shadow >= 0) fcntl(shadow, F_SETFD, FD_CLOEXEC);
+    size_t slot = boundedSlots;
+    foreach (i; 0 .. boundedSlots)
+        if (atomicLoad(boundedSrc_[i]) == fd) { slot = i; break; }
+    if (slot == boundedSlots)
+        foreach (i; 0 .. boundedSlots)
+            if (atomicLoad(boundedSrc_[i]) == -1) { slot = i; break; }
+    if (slot == boundedSlots) { if (shadow >= 0) close(shadow); return false; }
+    // A replaced shadow is not closed: a concurrent writer may still hold
+    // it, and a closed number could be reused. One fd per re-point.
+    atomicStore(boundedShadow_[slot], shadow);
+    atomicStore(boundedSrc_[slot], shadow >= 0 ? fd : -1);
+    return shadow >= 0;
+}
+
+/// The registered non-blocking shadow of `fd`, or -1. Async-signal-safe.
+private int boundedShadow(int fd) nothrow @nogc
+{
+    import core.atomic : atomicLoad;
+    foreach (i; 0 .. boundedSlots)
+        if (atomicLoad(boundedSrc_[i]) == fd) return atomicLoad(boundedShadow_[i]);
+    return -1;
+}
+
+/// Writes `s` to `fd` without blocking past `waitMs` in total, against ONE
+/// monotonic deadline (retries, short writes and `EINTR` never restart the
+/// budget). When `prepareBoundedWrites(fd)` registered a shadow, the write
+/// goes through that private non-blocking description, so `EAGAIN` (a
+/// concurrent writer filled the buffer) just waits for the deadline and
+/// nothing can block. Without one, it `poll`s before each small chunk; that
+/// fallback can still block if another writer fills the buffer between the
+/// poll and the write. The fd's own flags are never changed. Returns the
 /// bytes written; fewer than `s.length` means the fd did not drain in time.
 /// Async-signal-safe.
 size_t writeBoundedFd(int fd, scope const(char)[] s, int waitMs) @trusted nothrow @nogc
 {
     import core.sys.posix.unistd : write;
     import core.sys.posix.poll : poll, pollfd, POLLOUT;
-    import core.stdc.errno : errno, EINTR;
+    import core.stdc.errno : errno, EINTR, EAGAIN, EWOULDBLOCK;
     // poll/write/clock_gettime on a caller-owned fd with a pointer into the
     // live slice `s`; no D memory is retained.
-    // A chunk no larger than the smallest PIPE_BUF (512): once poll reports
-    // POLLOUT, a write this small fits without blocking.
-    enum size_t chunk = 256;
+    immutable shadow = boundedShadow(fd);
+    immutable out_ = shadow >= 0 ? shadow : fd;
+    // Without a shadow: a chunk no larger than the smallest PIPE_BUF (512).
+    immutable size_t chunk = shadow >= 0 ? size_t.max : 256;
     immutable deadline = monoMs() + (waitMs > 0 ? waitMs : 0);
     size_t done;
+    bool mustPoll = shadow < 0;
     while (done < s.length)
     {
         immutable now = monoMs();
         immutable left = deadline > now ? cast(int)(deadline - now) : 0;
-        pollfd p = pollfd(fd, POLLOUT, 0);
-        immutable r = poll(&p, 1, left);
-        if (r < 0 && errno == EINTR) { if (left == 0) break; continue; }
-        if (r <= 0 || !(p.revents & POLLOUT)) break;
+        if (mustPoll)
+        {
+            pollfd p = pollfd(out_, POLLOUT, 0);
+            immutable r = poll(&p, 1, left);
+            if (r < 0 && errno == EINTR) { if (left == 0) break; continue; }
+            if (r <= 0 || !(p.revents & POLLOUT)) break;
+        }
         immutable len = s.length - done < chunk ? s.length - done : chunk;
-        auto n = write(fd, s.ptr + done, len);
-        if (n > 0) { done += n; continue; }
+        auto n = write(out_, s.ptr + done, len);
+        if (n > 0) { done += n; mustPoll = shadow < 0; continue; }
         if (n < 0 && errno == EINTR && left > 0) continue;
+        if (n < 0 && shadow >= 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && left > 0)
+        { mustPoll = true; continue; }
         break;
     }
     return done;
@@ -1211,6 +1276,38 @@ unittest
     import core.sys.posix.fcntl : fcntl, F_GETFL, O_NONBLOCK;
     // fcntl F_GETFL only reads the flags of the test's own pipe fd.
     assert(!((() @trusted => fcntl(p[1], F_GETFL))() & O_NONBLOCK));
+}
+
+// Issue #499: with a registered shadow, a writer that fills the buffer
+// (as a concurrent frame writer would, after any POLLOUT) cannot make a
+// bounded write block, and the shared fd stays blocking.
+unittest
+{
+    import core.sys.posix.fcntl : fcntl, F_GETFL, O_NONBLOCK;
+    import core.sys.posix.stdlib : posix_openpt, grantpt, unlockpt, ptsname;
+    import core.sys.posix.fcntl : open, O_RDWR, O_NOCTTY;
+    import core.time : MonoTime, msecs;
+    int[2] pty = [-1, -1];
+    // Opens a pseudo-terminal pair owned by this test; ptsname's static
+    // buffer is read once on this thread before open.
+    (() @trusted {
+        pty[0] = posix_openpt(O_RDWR | O_NOCTTY);
+        if (pty[0] < 0 || grantpt(pty[0]) != 0 || unlockpt(pty[0]) != 0) return;
+        pty[1] = open(ptsname(pty[0]), O_RDWR | O_NOCTTY);
+    })();
+    scope (exit) { if (pty[0] >= 0) closeFd(pty[0]); if (pty[1] >= 0) closeFd(pty[1]); }
+    immutable slave = pty[1];
+    if (slave < 0) return;
+    assert(prepareBoundedWrites(slave));
+    auto big = new char[1 << 16];
+    big[] = 'x';
+    // Fill the terminal buffer (nobody reads the master).
+    while (writeBoundedFd(slave, big, 0) > 0) {}
+    immutable t0 = MonoTime.currTime;
+    assert(writeBoundedFd(slave, "y", 20) == 0);
+    assert(MonoTime.currTime - t0 < 1000.msecs);
+    // fcntl F_GETFL only reads the flags of the test's own pty fd.
+    assert(!((() @trusted => fcntl(slave, F_GETFL))() & O_NONBLOCK));
 }
 
 unittest

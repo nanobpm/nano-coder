@@ -75,6 +75,11 @@ struct FrameUi
         setNonBlocking(f.wakeFd);
         dup2Fd(p[1], 1);
         dup2Fd(p[1], 2);
+        // Emergency notes to the tty and bounded writes to the new fd 2
+        // must never block behind the frame writer (issue #499).
+        import nano.safeio : prepareBoundedWrites;
+        prepareBoundedWrites(tty);
+        prepareBoundedWrites(2);
         ttyOut = f.tty;
         // Line-buffered: a pipe would otherwise hold whole blocks back.
         lineBufferStdout();

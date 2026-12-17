@@ -643,6 +643,9 @@ void installSigint()
     import core.sys.posix.signal : SIGINT;
     import nano.safeio : onSignal;
     onSignal(SIGINT, &onInterrupt);
+    // The handler's bounded stderr write must never block (issue #499).
+    import nano.safeio : prepareBoundedWrites;
+    prepareBoundedWrites(2);
 }
 
 extern (C) void onInterrupt(int) nothrow @nogc @system
