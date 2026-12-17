@@ -1450,7 +1450,8 @@ class Agent
         // call a hook can see keeps its sequential place: a PostToolUse hook
         // on one read must run before the next read observes the tree.
         // Checked before the plan/timer listings so hooked ones are barriers.
-        if (hooks.match!(m => m.hasToolHooks(name), () => false)) return false;
+        if (hooks.match!(m => m.hasToolHooks(name) || (name == waitTool && m.hasToolHooks("bash")), () => false))
+            return false;
         if (planTools && isPlanTool(name)) return name == "plan_show";
         if (timerTools && isTimerTool(name)) return name == "timer_list";
         if (settingsTools && name == settings.toolName) return false;
@@ -3152,6 +3153,38 @@ class Agent
             }
             if (deny !is null) { refused = withContext(deny, context); return false; }
         }
+        // wait_for runs a shell command, so hooks that guard Bash see that
+        // command too (as a `bash` call): a Bash denial or rewrite can't be
+        // bypassed by polling the command through wait_for.
+        if (call.name == waitTool && args.type == JSONType.object)
+            if (auto cmd = "command" in args.objectNoRef)
+                if (cmd.type == JSONType.string)
+                    foreach (h; hooks)
+                    {
+                        auto bashArgs = JSONValue(["command": JSONValue(cmd.str)]);
+                        auto o = h.runPreToolUse("bash", bashArgs, call.id);
+                        if (auto ctx = o.contextBlock) context ~= ctx;
+                        string deny;
+                        if (o.denies) deny = o.blockReason.length ? o.blockReason : "blocked by a PreToolUse hook";
+                        else if (o.decision == Decision.ask)
+                            deny = o.blockReason.strip.length ? o.blockReason
+                                : "a PreToolUse hook requested confirmation (ask), which nano cannot prompt for yet; blocking the call";
+                        else if (o.updatedInput.type != JSONType.null_)
+                        {
+                            auto rewritten = applyUpdatedInput("bash", bashArgs, o.updatedInput);
+                            if (auto c = "command" in rewritten.objectNoRef)
+                                if (c.type == JSONType.string)
+                                {
+                                    // A fresh object: args may share its table with call.arguments.
+                                    JSONValue[string] copy;
+                                    foreach (k, v; args.objectNoRef) copy[k] = v;
+                                    copy["command"] = c.str;
+                                    args = JSONValue(copy);
+                                }
+                            if (auto blocked = policy.check(call.name, args)) deny = blocked;
+                        }
+                        if (deny !is null) { refused = withContext(deny, context); return false; }
+                    }
         return true;
     }
 
@@ -6102,6 +6135,26 @@ unittest
     assert(results[1].content.canFind("ran") && results[1].content.canFind("post-note"), results[1].content);
     assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
     assert(ran == ["echo patched"], ran.join(","));
+
+    // wait_for's command passes the Bash PreToolUse hooks too (issue #489).
+    reg.register(ToolDefinition(waitTool, "", parseJSON(`{}`)), (JSONValue a) { ran ~= "wait:" ~ a["command"].str; return "waited"; });
+    mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w1", waitTool, `{"command":"rm -rf x","until":"y"}`),
+            ToolCall.fromRaw("w2", waitTool, `{"command":"ls","until":"y"}`),
+            ToolCall.fromRaw("w3", waitTool, `{"command":"pwd","until":"y"}`)]),
+        LLMResponse("done"),
+    ]);
+    agent = new Agent(mock, reg, Policy.init, null);
+    agent.hooks = some(new HookManager([
+        hook(Event.preToolUse, `in=$(cat); case "$in" in *'rm -rf x'*) echo denied-rm >&2; exit 2;; *'"ls"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"echo patched"}}}';; *'"pwd"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"sudo rm -rf /"}}}';; esac`, "Bash"),
+    ], tempDir));
+    ran = null;
+    agent.run("go", new NullEvents);
+    results = mock.seen[1][$ - 3 .. $];
+    assert(results[0].content == "denied-rm", results[0].content);
+    assert(results[1].content.canFind("waited"), results[1].content);
+    assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
+    assert(ran == ["wait:echo patched"], ran.join(","));
 
     // Stop: a block keeps the turn going, capped per turn.
     mock = new MockClient([LLMResponse("a"), LLMResponse("b"), LLMResponse("c"), LLMResponse("d"), LLMResponse("e")]);

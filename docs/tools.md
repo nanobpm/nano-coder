@@ -79,7 +79,8 @@ The agent works through tools. This page describes them; the generated reference
   hold), optional `fail` (a regex on stdout and stderr that ends the wait as failed at once, e.g.
   `CLOSED|FAILURE`), `interval` (default `30s`, at least `5s`) and `timeout` (default `20m`, at
   most `60m`). The command passes the same permission and sandbox checks as `bash`, once, before
-  the first check; each check re-runs that approved command. Esc Esc cancels the wait within a
+  the first check; each check re-runs that approved command. `PreToolUse` hooks that match `Bash` also
+  see the command (as a `Bash` call) and can block or rewrite it. Esc Esc cancels the wait within a
   second. While it waits, the status bar shows `waiting for <command head> · 3m12s · next check 12s`
   (headless, a throttled note on the console instead, at the bash heartbeat interval). No check
   starts at or after the timeout. `until` and `fail` match within the last 256 KB of each
