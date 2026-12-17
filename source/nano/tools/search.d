@@ -277,6 +277,10 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         return true;
     }
     visit("");
+    // A cancel that landed after the last poll (during a deny check or a
+    // skipped entry) still marks the walk unfinished: a completed walk is
+    // only reported when no cancel is pending at its end (issue #499).
+    if (end == WalkEnd.done && cancelRequested()) end = WalkEnd.cancelled;
     // On budget, report the listed count: that is what the budget caps.
     visited = budgetHit ? listed : seen;
     // A visitor stop after the budget was hit still reports the budget, so
@@ -443,13 +447,11 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     if (root.isFile)
     {
         import nano.control : cancelRequested;
-        if (cancelRequested()) end = WalkEnd.cancelled;
-        else if (denied is null || !denied(root))
-        {
+        if (!cancelRequested() && (denied is null || !denied(root)))
             searchFile(baseName(root));
-            // A cancel that landed during the scan still marks it unfinished.
-            if (cancelRequested()) end = WalkEnd.cancelled;
-        }
+        // A cancel that landed before, during the deny check or during the
+        // scan marks it unfinished.
+        if (cancelRequested()) end = WalkEnd.cancelled;
     }
     else end = walkFiles(root, denied, &searchFile, visited, maxEntries);
     auto note = walkNote(end, visited);
@@ -1069,6 +1071,34 @@ unittest
     auto one = grep(parseJSON(`{"pattern":"absent","path":` ~ JSONValue(buildPath(root, "f0001.txt")).toString ~ `}`));
     assert(one.canFind("[cancelled") && !one.canFind("(no matches)"), one);
     auto gm = glob(parseJSON(`{"pattern":"*.none","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(gm.canFind("[cancelled") && !gm.canFind("(no matches)"), gm);
+}
+
+// A cancel that lands during the final deny check (after the walk's last
+// poll) still reports cancelled, for grep on a tree, grep on a named file and
+// glob, never "(no matches)" (issue #499 review).
+unittest
+{
+    import std.file : mkdirRecurse, rmdirRecurse, write, tempDir;
+    import core.atomic : atomicStore;
+    import nano.control : pushCancelScope, popCancelScope;
+    auto root = buildPath(tempDir, "nano-d-search-cancel-deny");
+    if (root.exists) rmdirRecurse(root);
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    write(buildPath(root, "only.txt"), "hit\n");
+    auto flag = new shared bool;
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    Denied cancelling = (string p) { atomicStore(*flag, true); return true; };
+    auto rootJ = JSONValue(root).toString;
+    auto g = grep(parseJSON(`{"pattern":"hit","path":` ~ rootJ ~ `}`), cancelling);
+    assert(g.canFind("[cancelled") && !g.canFind("(no matches)"), g);
+    atomicStore(*flag, false);
+    auto one = grep(parseJSON(`{"pattern":"hit","path":` ~ JSONValue(buildPath(root, "only.txt")).toString ~ `}`), cancelling);
+    assert(one.canFind("[cancelled") && !one.canFind("(no matches)"), one);
+    atomicStore(*flag, false);
+    auto gm = glob(parseJSON(`{"pattern":"*.txt","path":` ~ rootJ ~ `}`), cancelling);
     assert(gm.canFind("[cancelled") && !gm.canFind("(no matches)"), gm);
 }
 
