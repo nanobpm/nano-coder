@@ -336,7 +336,7 @@ string[] onDemandPaths(const Startup st, const State s)
 }
 
 /// How one instruction file differs between two reads.
-enum ChangeKind { edited, added, removed, workingDirectory, other }
+enum ChangeKind { edited, added, removed, workingDirectory }
 
 /// One difference between two reads of the instruction files, named for
 /// the user so a reload says what it follows (`display` path, as in
@@ -368,19 +368,34 @@ private string[string] textsByName(const Startup st, string root, string home)
         const path = r.path.length ? r.path : k;
         if (path is null) continue;
         auto t = &reads.require(display(path, root, home), null);
-        if (!(*t).canFind(r.text)) *t ~= r.text;
+        const n = normalised(r.text);
+        if (!(*t).canFind(n)) *t ~= n;
     }
     string[string] out_;
     foreach (name, ts; reads) { ts.sort(); out_[name] = ts.join("\0"); }
-    foreach (r; st.rules) out_[display(r.path, root, home)] = r.source;
+    foreach (r; st.rules) out_[display(r.path, root, home)] = normalised(r.source);
     return out_;
+}
+
+/// `text` as it bears on the rules: line endings unified, trailing
+/// whitespace and blank lines dropped, so a re-save that changes none of
+/// what the model reads is no edit.
+private string normalised(string text)
+{
+    import std.array : join;
+    import std.string : lineSplitter, stripRight;
+    string[] lines;
+    foreach (l; text.lineSplitter) lines ~= l.stripRight;
+    while (lines.length && !lines[$ - 1].length) lines = lines[0 .. $ - 1];
+    return lines.join("\n");
 }
 
 /// What differs between the instructions read at `old`'s start and a fresh
 /// read: each file edited, added or removed (rules by their source too),
 /// once per file. A file counts as edited only when its own text changed:
 /// an import target appearing is that target's addition, not its importer's
-/// edit. Empty when the same files say the same, whatever was attached since.
+/// edit. Empty when the same files say the same (after `normalised`),
+/// whatever was attached since or however the files are ordered.
 Change[] changes(const Startup old, const Startup fresh)
 {
     import std.algorithm : sort;
@@ -398,7 +413,6 @@ Change[] changes(const Startup old, const Startup fresh)
         else if (y !is null) out_ ~= Change(ChangeKind.added, n);
         else out_ ~= Change(ChangeKind.removed, n);
     }
-    if (!out_.length && !sameFiles(old, fresh)) out_ ~= Change(ChangeKind.other, "file order");
     return out_;
 }
 
@@ -417,20 +431,22 @@ string describe(const Change[] list, size_t cap = 3)
             case ChangeKind.added: parts ~= c.name ~ " added"; break;
             case ChangeKind.removed: parts ~= c.name ~ " removed"; break;
             case ChangeKind.workingDirectory: parts ~= "working directory changed to " ~ c.name; break;
-            case ChangeKind.other: parts ~= c.name ~ " changed"; break;
         }
     }
     if (list.length > cap) parts ~= format("+%s more", list.length - cap);
     return "[instructions reloaded: " ~ parts.join(", ") ~ "]";
 }
 
-/// `s` without control characters or line/paragraph separators.
+/// `s` without control characters or line/paragraph separators, and with
+/// private-use characters (the frame renderer's markers, `nano.frame`)
+/// shown as U+FFFD, so a file name renders literally.
 private string singleLine(string s) pure
 {
     import std.utf : encode;
     string out_;
     foreach (dchar c; s)
-        if (!(c < 0x20 || (c >= 0x7f && c < 0xa0) || c == '\u2028' || c == '\u2029')) { char[4] b; out_ ~= b[0 .. encode(b, c)].idup; }
+        if (c >= 0xE000 && c <= 0xF8FF) out_ ~= "\uFFFD";
+        else if (!(c < 0x20 || (c >= 0x7f && c < 0xa0) || c == '\u2028' || c == '\u2029')) { char[4] b; out_ ~= b[0 .. encode(b, c)].idup; }
     return out_;
 }
 
@@ -439,6 +455,9 @@ unittest
     assert(describe([Change(ChangeKind.edited, "a\nb\x1b[2Jc")]) == "[instructions reloaded: ab[2Jc edited]");
     assert(describe([Change(ChangeKind.workingDirectory, "~/x\ry")])
         == "[instructions reloaded: working directory changed to ~/xy]");
+    // Frame markers in a name render literally, not as markup.
+    assert(describe([Change(ChangeKind.added, "a\uE003b\uE002c\uE000d\uE00Ae.md")])
+        == "[instructions reloaded: a\uFFFDb\uFFFDc\uFFFDd\uFFFDe.md added]");
 }
 
 private:
@@ -655,8 +674,16 @@ unittest // changes: importer unchanged, one entry per file, graph/rule moves ar
     assert(changes(c, d) == [Change(ChangeKind.edited, "extra.md")]);
     // The same text reached at one more (or one fewer) depth is no edit of
     // that file (only the reshaped graph is reported).
-    assert(changes(b, c) == [Change(ChangeKind.other, "file order")]);
-    assert(changes(c, b) == [Change(ChangeKind.other, "file order")]);
+    assert(changes(b, c) is null && changes(c, b) is null);
+    // Rules: an unchanged file, a reorder or a whitespace-only re-save is
+    // no change.
+    Startup u1, u2;
+    u1.root = u2.root = "/r";
+    u1.rules = [RuleRead("/r/x.md", "/r/x.md", "s\nt", "t", false), RuleRead("/r/y.md", "/r/y.md", "y", "y", false)];
+    u2.rules = [RuleRead("/r/y.md", "/r/y.md", "y\r\n", "y", false), RuleRead("/r/x.md", "/r/x.md", "s  \r\nt\n\n", "t", false)];
+    assert(changes(u1, u1) is null && changes(u1, u2) is null && changes(u2, u1) is null);
+    u2.rules[1].source = "s\nu";
+    assert(changes(u1, u2) == [Change(ChangeKind.edited, "x.md")]);
     // An unscoped rule gaining paths: moves from the graph to the rules.
     Startup g1, g2;
     g1.root = g2.root = "/r";

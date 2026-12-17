@@ -5514,7 +5514,8 @@ int runMain(string[] args)
         agent.instructions = fresh;
         if (sameText) return null;
         agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-        return describe(changed);
+        // No notice unless a file's content (normalised) actually differs.
+        return changed.length ? describe(changed) : null;
     }
 
     // `h.cfg` points at runMain's `cfg`, which outlives every settings
