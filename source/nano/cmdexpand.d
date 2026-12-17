@@ -65,7 +65,8 @@ string computedHint(string fragment) pure
     auto sub = firstSubstitution(fragment);
     // A command that doesn't parse was cut short (a case-pattern `)`):
     // don't ask the model to run it.
-    if (sub.length && sub != "..." && wholeCommand(sub))
+    // Inside `${x:-$(y)}` the command runs only sometimes: don't name it.
+    if (sub.length && sub != "..." && !fragment.canFind("${") && wholeCommand(sub))
         return format("Run `%s` first in its own call, then pass the literal value", sub);
     if (fragment.canFind("$(") || fragment.canFind('`'))
         return format("Run the command inside `%s` first in its own call, then pass the literal value", fragment);
@@ -149,9 +150,7 @@ private string decodeBacktick(string body) pure
 /// telling keywords and comments from argument text needs full parsing.
 private bool wholeCommand(string text) pure
 {
-    if (!parse(text).isOk) return false;
-    foreach (i, c; text)
-        if (c == '#' && (i == 0 || " \t\n;&|(".canFind(text[i - 1]))) return false;
+    if (!parse(text).isOk || mayHaveComment(text)) return false;
     static bool isWord(dchar c) pure { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
     size_t keyword(string kw)
     {
@@ -163,6 +162,16 @@ private bool wholeCommand(string text) pure
         return n;
     }
     return keyword("case") == 0 && keyword("esac") == 0;
+}
+
+/// Whether `text` has a `#` where it may start a comment (at the start or
+/// after a blank or operator). Quotes are ignored on purpose: telling a
+/// quoted `#` from a comment needs full parsing, so callers fail closed.
+private bool mayHaveComment(string text) pure
+{
+    foreach (i, c; text)
+        if (c == '#' && (i == 0 || " \t\n;&|(".canFind(text[i - 1]))) return true;
+    return false;
 }
 
 /// Index of the backtick closing the one at `open`, or 0 when unterminated.
@@ -236,7 +245,9 @@ string onlySubstitution(string text) pure
     // `$'...'` (ANSI-C quoting, where `\'` does not end the string) and
     // here-documents (whose quoted bodies are literal) need full parsing to
     // map a `$(` to a real substitution: fail closed rather than guess.
-    if (text.canFind("$'") || text.canFind("<<")) return null;
+    // A `${...}` expansion may run a nested substitution conditionally
+    // (`${x:-$(y)}`), and a comment hides any `$(` after it: fail closed.
+    if (text.canFind("$'") || text.canFind("<<") || text.canFind("${") || mayHaveComment(text)) return null;
     auto all = substitutions(text);
     if (all.length != 1) return null;
     size_t dollar, tick;
@@ -283,9 +294,25 @@ unittest
     assert(onlySubstitution(`echo $'it\\'s $(id)'; bash -c "$(cat p)"`) is null);
     assert(onlySubstitution("bash <<'EOF'\necho $(id)\nEOF") is null);
     assert(onlySubstitution("bash -c \"$(cat p)\" <<EOF\nx\nEOF") is null);
+    // Issue #429: hard shell forms give the right hint or none, never a wrong one.
+    // Concatenated quotes: quoting is tracked across the joined parts.
+    assert(onlySubstitution(`bash -c 'a'"$(cat p)"`) == "cat p");
+    assert(onlySubstitution(`bash -c "a"'b'"$(cat p)"'c'`) == "cat p");
+    assert(onlySubstitution(`bash -c 'a'"b'"'$(id)'`) is null);
+    assert(onlySubstitution(`bash -c "a"'$(id)'"$(cat p)"`) is null);
+    assert(onlySubstitution(`bash -c 'it'"'"'s $(id)'`) is null);
+    // Comments: a substitution after `#` never runs, so naming it would mislead.
+    assert(onlySubstitution(`bash -c x # $(cat p)`) is null);
+    assert(onlySubstitution("bash -c \"$(cat p)\" # note") is null);
+    assert(onlySubstitution("#$(cat p)") is null);
+    // Parameter expansions: `${x:-$(y)}` runs `y` only sometimes; no hint.
+    assert(onlySubstitution(`bash -c "${x:-$(cat p)}"`) is null);
+    assert(onlySubstitution(`bash -c "${x#$(cat p)}"`) is null);
+    assert(onlySubstitution(`bash -c "$(cat p)" ${y}`) is null);
     assert(computedHint(`$(case x in x)`) == "Run the command inside `$(case x in x)` first in its own call, then pass the literal value");
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
+    assert(computedHint("${x:-$(id)}") == "Run the command inside `${x:-$(id)}` first in its own call, then pass the literal value");
     assert(computedHint("$CMD") == "Use the literal value instead of `$CMD`");
     assert(programHint("$CMD") == "Use the literal path of the program instead of `$CMD`");
     assert(redirectHint("$OUT").canFind("absolute literal path") && redirectHint("$OUT").canFind("`$OUT`"));
