@@ -2083,6 +2083,9 @@ class Agent
     {
         Capabilities caps;
         auto p = cast(CapabilityProbe) c;
+        // A strict (verified) switch never skips the endpoint check.
+        if (p is null && strict)
+            throw new Exception(c.providerName ~ " can't verify its endpoint (no capability probe)");
         if (p is null) return caps;
         if (strict) return p.probeCapabilities(window, true);
         try caps = p.probeCapabilities(window);
@@ -5541,7 +5544,8 @@ class Agent
         // A disabled provider's model would fail at switch time, after the
         // tool already reported success.
         if (p is null || !model.length || p.disabled) return null;
-        if (!(model in p.models) && p.defaultModel != model) return null;
+        // Only models the user's config names: a preset's built-in default isn't.
+        if (!(model in p.models) && !(p.defaultModelSet && p.defaultModel == model)) return null;
         cost = modelCost(prov, model);
         return prov ~ "/" ~ model;
     }

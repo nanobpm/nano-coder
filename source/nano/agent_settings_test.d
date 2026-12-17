@@ -540,3 +540,45 @@ unittest
     assert(settingsResults(mock)[0].canFind("not a configured model"), settingsResults(mock)[0]);
     assert(!switched.length);
 }
+
+// A strict switch never skips endpoint verification: a client that can't
+// probe is refused and the old model stays (issue #361 review).
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-no-probe", mock);
+    auto next = new MockClient([]);
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    assert(agent.run("go", new NullEvents) == "ok");
+    auto r = settingsResults(mock)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("can't verify its endpoint"), r);
+    assert(agent.client is mock);
+}
+
+// The allowlist holds only models the user configured: a preset's built-in
+// default_model is refused unless the user's config sets it (issue #361 review).
+unittest
+{
+    import nano.config : presets;
+    import std.json : parseJSON;
+    auto providers = presets();
+    auto mock = new MockClient([call("x", `{"action":"set","key":"model","value":"github-copilot/gpt-4.1"}`),
+        LLMResponse("ok")]);
+    auto agent = logged("model-builtin-default", mock);
+    agent.providerLookup = (string name) => name in providers;
+    agent.onModelRequest = (string spec) {};
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("not a configured model"), settingsResults(mock)[0]);
+
+    providers["github-copilot"].merge(parseJSON(`{"default_model":"gpt-4.1"}`));
+    auto mock2 = new MockClient([call("x", `{"action":"set","key":"model","value":"github-copilot/gpt-4.1"}`),
+        LLMResponse("ok")]);
+    auto agent2 = logged("model-configured-default", mock2);
+    agent2.providerLookup = (string name) => name in providers;
+    agent2.onModelRequest = (string spec) {};
+    agent2.run("go", new NullEvents);
+    assert(!settingsResults(mock2)[0].canFind("not a configured model"), settingsResults(mock2)[0]);
+}

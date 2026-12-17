@@ -116,6 +116,8 @@ struct ProviderConfig
     bool apiKeyEnvSet;
     string apiKeyCommand;
     string defaultModel;
+    /// Whether the user's config set `default_model` (not a built-in preset's).
+    bool defaultModelSet;
     string[string] headers;
     JSONValue extraBody;
     string[] dropParams;
@@ -201,7 +203,7 @@ struct ProviderConfig
         if (auto v = "api_key" in o) apiKey = v.str;
         if (auto v = "api_key_env" in o) { apiKeyEnv = v.str; apiKeyEnvSet = true; }
         if (auto v = "api_key_command" in o) apiKeyCommand = v.str;
-        if (auto v = "default_model" in o) defaultModel = v.str;
+        if (auto v = "default_model" in o) { defaultModel = v.str; defaultModelSet = true; }
         if (auto v = "headers" in o) foreach (k, h; v.objectNoRef) headers[k] = h.str;
         if (auto v = "extra_body" in o) extraBody = *v;
         if (auto v = "drop_params" in o) { dropParams = null; foreach (p; v.arrayNoRef) dropParams ~= p.str; }
