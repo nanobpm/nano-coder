@@ -81,7 +81,14 @@ def alive(pid):
         out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     except OSError:
         return True
-    return bool(out) and not out.startswith("Z")
+    if out:
+        return not out.startswith("Z")
+    # ps printed nothing: gone only if kill now confirms it, not if ps failed.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def read_pids(path):
@@ -114,7 +121,8 @@ def run_case(binary, base_url, work, stop, name, command, expect):
     pidfile = os.path.join(work, "pids")
     if os.path.exists(pidfile):
         os.remove(pidfile)
-    command = command.replace("{pidfile}", pidfile)
+    # Both shells run in `work`: a relative name needs no quoting.
+    command = command.replace("{pidfile}", "pids")
     config = os.path.join(work, "config.toml")
     with open(config, "w") as f:
         f.write(f'default_provider = "fake"\npersist_sessions = false\nproject_instructions = false\n'
@@ -169,6 +177,9 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             time.sleep(0.05)
         pids = read_pids(pidfile)
         time.sleep(0.2)  # let the last child exec `sleep`
+        dead = [p for p in pids if not alive(p)]
+        if dead:
+            raise AssertionError(f"exited before {stop}, so cleanup is untested: {dead}")
         if stop == "EOF":
             proc.stdin.close()
         elif stop == "SIGPIPE":

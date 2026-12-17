@@ -2549,8 +2549,10 @@ version (OSX)
     // forEachPidRaw's buffer: preallocated because a signal handler can't
     // allocate, and sized past macOS's kern.maxproc limit (it can't exceed
     // the 99998 pid space), so proc_listallpids never truncates the list.
-    private __gshared int[100_000] gRawPidBuf;
-    private shared bool gRawPidBusy;
+    // Two of them, so a fatal signal arriving while another walk (ACP EOF
+    // cleanup) holds one still lists every pid into the other.
+    private __gshared int[100_000][2] gRawPidBuf;
+    private shared bool[2] gRawPidBusy;
 }
 
 version (linux)
@@ -2564,7 +2566,8 @@ version (linux)
 /// reuse where the OS allows it: on Linux the pid is pinned with a pidfd
 /// before its session is checked, and the signal goes through that pidfd,
 /// so a pid that exited and was reused in between can't be hit (issue #442).
-/// Elsewhere (or on kernels before 5.3) it is check-then-kill. True when
+/// Elsewhere (or on kernels before 5.3, where pidfd_open is ENOSYS) it is
+/// check-then-kill; any other pidfd_open failure skips the pid. True when
 /// the signal was delivered. Async-signal-safe.
 bool killIfInSession(int pid, int sid) @trusted nothrow @nogc
 {
@@ -2581,6 +2584,11 @@ bool killIfInSession(int pid, int sid) @trusted nothrow @nogc
             if (getsid(pid) != sid) return false;
             return syscall(sysPidfdSendSignal, fd, SIGKILL, null, 0) == 0;
         }
+        // Fall back only when the kernel lacks pidfd_open (before 5.3); any
+        // other failure (EMFILE, ESRCH) can't pin the pid, so skip it
+        // rather than signal one that may have been reused.
+        import core.stdc.errno : errno, ENOSYS;
+        if (errno != ENOSYS) return false;
     }
     return getsid(pid) == sid && kill(pid, SIGKILL) == 0;
 }
@@ -2598,14 +2606,15 @@ void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted not
     version (OSX)
     {
         import core.atomic : cas, atomicStore;
-        // One preallocated buffer, larger than macOS's kern.maxproc ceiling,
-        // so a full machine is listed whole; a concurrent walk (two fatal
-        // signals at once) falls back to a stack buffer rather than share it.
-        int[] buf = gRawPidBuf[];
+        // Preallocated buffers, larger than macOS's kern.maxproc ceiling,
+        // so a full machine is listed whole even with two walks at once.
+        // Only a third concurrent walk falls back to a small stack buffer.
         int[1024] fallback;
-        immutable mine = cas(&gRawPidBusy, false, true);
-        if (!mine) buf = fallback[];
-        scope (exit) if (mine) atomicStore(gRawPidBusy, false);
+        int[] buf = fallback[];
+        int mine = -1;
+        foreach (i; 0 .. 2)
+            if (cas(&gRawPidBusy[i], false, true)) { mine = i; buf = gRawPidBuf[i][]; break; }
+        scope (exit) if (mine >= 0) atomicStore(gRawPidBusy[mine], false);
         // proc_listallpids writes at most buffersize bytes into buf.
         immutable n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
         if (n <= 0) return;
