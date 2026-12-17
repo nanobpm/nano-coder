@@ -1,5 +1,9 @@
 {
   "releases": [
+    {"version": "1.58.0", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"reminders","title":"default reminders.history_hint to off","pr":519},
+      {"type":"feat","scope":"session","title":"persist compaction and retry/interruption usage in the session log","pr":508}
+    ]},
     {"version": "1.57.0", "date": "2026-12-17", "items": [
       {"type":"feat","scope":"secrets","title":"use a secret by name without its value entering the context","pr":494}
     ]},
@@ -302,9 +306,6 @@
     {"version": "1.8.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"agent","title":"run a reply's read-only tool calls in parallel","pr":224},
       {"type":"fix","scope":"session","title":"/relaunch log-lock inheritance and silent appends to a replaced log","pr":238}
-    ]},
-    {"version": "1.7.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"plan","title":"show plan item marks as symbols in the terminal","pr":245}
     ]}
   ]
 }
