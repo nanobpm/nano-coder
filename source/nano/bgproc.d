@@ -434,8 +434,10 @@ struct ProcessTable
         immutable id = ++lastId;
         lastFields["id"] = long(id);
         auto logPath = buildPath(dir, format("%s-%s.log", id, stdTimeNow)).absolutePath;
-        ownerOnlyFile(logPath);
-        auto outF = File(logPath, "a"), inF = File("/dev/null", "r");
+        // Opened O_NOFOLLOW and checked through the fd: a symlink or hard
+        // link a sandboxed command planted at the path is never written
+        // through (issue #490).
+        auto outF = openLog(logPath), inF = File("/dev/null", "r");
         Config cfg;
         cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
         string[] argv = ["bash", "-c", command];
@@ -581,8 +583,10 @@ struct ProcessTable
         if (!p.adopted) sweepSession(p.pid);
         p.members = null;
         // An adopted entry was never tracked: its pid may since name a
-        // newly tracked command, whose slot must stay.
+        // newly tracked command, whose slot must stay. It sits in the
+        // adopted table instead (keyed with its start time).
         if (!p.adopted) untrack(p.pid);
+        else imported!"nano.procreap".untrackAdopted(p.pid);
     }
 
     /// Whether the entry's pid still names the process it started (its
@@ -847,6 +851,9 @@ struct ProcessTable
                     p.state = ProcState.exited;
                     p.members = null;
                 }
+                // Killed at a fatal exit too, but only while its start time
+                // still matches (a reused pid is never signalled).
+                else if (!p.keep) imported!"nano.procreap".trackAdopted(p.pid, p.startTime);
             }
             if (p.id > lastId) lastId = p.id;
             // A finished entry may be dropped to stay under the caps, but a
@@ -1173,6 +1180,11 @@ void rotate(string path, size_t cap)
 {
     import std.file : getSize, exists, FileException;
     if (!path.length || !exists(path)) return;
+    // Each file has its own limit, checked whatever the others hold: a
+    // sandboxed command that can write the log directory may grow the
+    // rotated half or the kept head directly (issue #490).
+    capSide(path ~ ".1", cap / 2, false);
+    capSide(path ~ ".head", rotateHeadBytes(cap), true);
     try
     {
         auto size = getSize(path);
@@ -1192,6 +1204,46 @@ void rotate(string path, size_t cap)
     catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
 }
 
+/// Cut the side file `path` (`.1` or `.head`) back to `limit` bytes when it
+/// is over: its first (`head`) or last bytes, whole lines for the head.
+private void capSide(string path, size_t limit, bool head)
+{
+    import std.file : exists, FileException;
+    try
+    {
+        if (!exists(path)) return;
+        ulong size;
+        immutable fd = imported!"nano.safeio".openOwnRegularNoFollow(path, size);
+        if (fd >= 0) imported!"nano.safeio".closeFd(fd);
+        // A planted link or foreign file is replaced, never kept.
+        if (fd >= 0 && size <= limit) return;
+        const(ubyte)[] data;
+        if (fd >= 0)
+            data = head ? wholeLines(readRange(path, 0, limit + 1), limit)
+                        : readRange(path, size - limit, limit);
+        writeLogFile(path, data);
+    }
+    catch (FileException) {} // retried on the next check
+    catch (ErrnoException) {} // ditto
+}
+
+unittest // each log file keeps under its own limit, independently of the others (issue #490)
+{
+    import std.file : tempDir, getSize, fwrite = write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    auto p = buildPath(tempDir, format("nano-bgproc-sidecap-%s.log", stdTimeNow));
+    scope (exit) removeLogs(p);
+    ownerOnlyFile(p);
+    fwrite(p, "small\n"); // the main log is under its cap
+    writeLogFile(p ~ ".1", cast(const(ubyte)[]) "y".replicate(5000));
+    writeLogFile(p ~ ".head", cast(const(ubyte)[]) "line\n".replicate(1000));
+    rotate(p, 1000);
+    assert(getSize(p ~ ".1") <= 500, "the rotated half keeps its own limit");
+    assert(getSize(p ~ ".head") <= rotateHeadBytes(1000), "the head keeps its own limit");
+    assert(getSize(p) == 6, "a log under its cap is untouched");
+}
+
 /// Replace `path` with a new owner-only file holding `data`, dropping (never
 /// following) a symlink or hard link planted there (issue #490).
 private void writeLogFile(string path, const(ubyte)[] data)
@@ -1205,10 +1257,44 @@ private void writeLogFile(string path, const(ubyte)[] data)
 /// output while readable by other users.
 private void ownerOnlyFile(string path)
 {
-    import std.file : exists, fwrite = write, FileException;
-    if (!exists(path)) fwrite(path, "");
-    if (imported!"nano.safeio".chmodPath(path, octal!600) != 0)
-        throw new FileException(path, "can't make the log private");
+    openLog(path).close();
+}
+
+/// Open the log at `path` for appending, owner-only, never following a
+/// symlink nor writing to a planted hard link (`openLogAppendNoFollow`).
+private File openLog(string path)
+{
+    import std.file : FileException;
+    import nano.safeio : openLogAppendNoFollow, fileFromFd;
+    immutable fd = openLogAppendNoFollow(path);
+    if (fd < 0) throw new FileException(path, "can't open the log safely");
+    return fileFromFd(fd, "a");
+}
+
+unittest // a log open never follows a symlink or hard link swapped in (issue #490)
+{
+    import std.file : tempDir, readText, remove, symlink, fwrite = write, FileException, getAttributes;
+    import std.path : buildPath;
+    import std.process : execute;
+    import std.exception : assertThrown;
+    auto dir = buildPath(tempDir, format("nano-bgproc-swap-%s", stdTimeNow));
+    imported!"std.file".mkdirRecurse(dir);
+    scope (exit) imported!"std.file".rmdirRecurse(dir);
+    auto victim = buildPath(dir, "victim"), log = buildPath(dir, "1.log");
+    fwrite(victim, "precious\n");
+    imported!"nano.safeio".chmodPath(victim, octal!644);
+    symlink(victim, log);
+    assertThrown!FileException(openLog(log), "a symlink must be refused");
+    remove(log);
+    assert(execute(["ln", victim, log]).status == 0);
+    assertThrown!FileException(openLog(log), "a hard link must be refused");
+    assert(readText(victim) == "precious\n");
+    assert((getAttributes(victim) & octal!777) == octal!644);
+    remove(log);
+    auto f = openLog(log);
+    f.write("ok");
+    f.close();
+    assert(readText(log) == "ok" && (getAttributes(log) & octal!777) == octal!600);
 }
 
 unittest // logs and their rotated copy are owner-only
