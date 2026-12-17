@@ -3578,7 +3578,7 @@ private void tidyProcessLogs(string dir, SysTime now, long retentionDays, ref Ti
     {
         if (!e.isDir) continue;
         auto id = e.name.baseName;
-        if (buildPath(dir, id ~ ".jsonl").exists || buildPath(dir, id ~ ".jsonl" ~ compressedExtension).exists)
+        if (buildPath(dir, id ~ ".jsonl").exists || buildPath(dir, id ~ compressedExtension).exists)
             continue;
         collectException({
             SysTime newest = e.timeLastModified;

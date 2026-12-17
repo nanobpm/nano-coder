@@ -189,8 +189,10 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
         {
             // Possibly a symlink: trusted only inside a root-owned directory
             // only root may write, so nobody but root can have put it there.
+            // Not when we run as root: sandboxed children are root too.
+            import core.sys.posix.unistd : geteuid;
             stat_t pst;
-            if (fstat(fd, &pst) == 0 && pst.st_uid == 0 && (pst.st_mode & octal!22) == 0)
+            if (geteuid() != 0 && fstat(fd, &pst) == 0 && pst.st_uid == 0 && (pst.st_mode & octal!22) == 0)
                 next = openat(fd, cz, O_RDONLY | O_NONBLOCK);
         }
         close(fd);

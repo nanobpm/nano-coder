@@ -3173,8 +3173,13 @@ class Agent
         }
         // wait_for runs a shell command, so hooks that guard Bash see that
         // command too (as a `bash` call): a Bash denial or rewrite can't be
-        // bypassed by polling the command through wait_for.
-        if (call.name == waitTool && args.type == JSONType.object)
+        // bypassed by polling the command through wait_for. The same holds
+        // for a `process` start, which runs its command in the background.
+        bool runsShell = call.name == waitTool;
+        if (call.name == "process" && args.type == JSONType.object)
+            if (auto act = "action" in args.objectNoRef)
+                runsShell = act.type == JSONType.string && act.str == "start";
+        if (runsShell && args.type == JSONType.object)
             if (auto cmd = "command" in args.objectNoRef)
                 if (cmd.type == JSONType.string)
                     foreach (h; hooks)
@@ -6370,6 +6375,23 @@ unittest
     assert(results[1].content.canFind("waited"), results[1].content);
     assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
     assert(ran == ["wait:echo patched"], ran.join(","));
+
+    // ... and so does a `process` start's command.
+    reg.register(ToolDefinition("process", "", parseJSON(`{}`)), (JSONValue a) { ran ~= "proc:" ~ a["command"].str; return "started"; });
+    mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("p1", "process", `{"action":"start","command":"rm -rf x"}`),
+            ToolCall.fromRaw("p2", "process", `{"action":"start","command":"ls"}`)]),
+        LLMResponse("done"),
+    ]);
+    agent = new Agent(mock, reg, Policy.init, null);
+    agent.hooks = some(new HookManager([
+        hook(Event.preToolUse, `in=$(cat); case "$in" in *'"process"'*) ;; *'rm -rf x'*) echo denied-rm >&2; exit 2;; *'"ls"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"echo patched"}}}';; esac`, "Bash"),
+    ], tempDir));
+    ran = null;
+    agent.run("go", new NullEvents);
+    results = mock.seen[1][$ - 2 .. $];
+    assert(results[0].content == "denied-rm", results[0].content);
+    assert(ran == ["proc:echo patched"], ran.join(","));
 
     // Stop: a block keeps the turn going, capped per turn.
     mock = new MockClient([LLMResponse("a"), LLMResponse("b"), LLMResponse("c"), LLMResponse("d"), LLMResponse("e")]);

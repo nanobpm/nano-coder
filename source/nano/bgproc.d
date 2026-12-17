@@ -823,7 +823,8 @@ struct ProcessTable
             BgProcess p;
             p.id = clampU(intField(j, "id"));
             p.pid = clampI(intField(j, "pid"));
-            if (!p.id || p.pid <= 0) continue;
+            // pid 1 is init: a group kill of -1 would signal everything.
+            if (!p.id || p.pid <= 1) continue;
             p.startTime = intField(j, "start_time");
             p.startedAt = intField(j, "started_at");
             p.name = strField(j, "name");
