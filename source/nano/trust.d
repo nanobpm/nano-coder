@@ -10,6 +10,7 @@ import nano.safeio : utf8Text;
 
 import std.string : representation;
 import nano.clock : monoNow;
+import nano.claude_hooks : ProjectFile;
 
 import std.algorithm : canFind, any, startsWith, endsWith;
 import std.array : array;
@@ -279,21 +280,40 @@ void remember(string root, string file)
 /// that does not parse, or one that sets `disableAllHooks`, is one line too,
 /// so any change that could alter which hooks run changes the list. Edits to
 /// other settings (permissions, env, ...) leave it unchanged.
-string[] hookItems(string root)
+string[] hookItems(string root) { return hookItems(readProjectFiles(root)); }
+
+/// `hookItems` of a settings snapshot (`readProjectFiles`).
+string[] hookItems(const ProjectFile[] files)
 {
     import std.algorithm : sort;
     string[] items;
+    foreach (f; files)
+    {
+        // Unreadable still counts: it may become readable.
+        if (f.error.length) { items ~= f.name ~ "\t<unreadable>"; continue; }
+        items ~= hookItemsOf(f.name, f.text);
+    }
+    sort(items);
+    return items;
+}
+
+/// The project's `.claude/settings.json` and `settings.local.json`, read
+/// once. Approval is decided on this snapshot and the hooks are loaded from
+/// it (`LoadOptions.projectFiles`), so a file replaced while the user answers
+/// can't slip unreviewed commands in (issue #507).
+ProjectFile[] readProjectFiles(string root)
+{
+    ProjectFile[] files;
     foreach (name; ["settings.json", "settings.local.json"])
     {
         auto path = buildPath(root, ".claude", name);
         if (!isFileAt(path)) continue;
         string text;
-        // Unreadable still counts: it may become readable.
-        if (collectException(text = readText(path)) !is null) { items ~= name ~ "\t<unreadable>"; continue; }
-        items ~= hookItemsOf(name, text);
+        if (auto e = collectException(text = readText(path))) { files ~= ProjectFile(name, null, e.msg.length ? e.msg : "unreadable"); continue; }
+        if (auto e = collectException(validate(text))) { files ~= ProjectFile(name, null, e.msg.length ? e.msg : "not UTF-8"); continue; }
+        files ~= ProjectFile(name, text, null);
     }
-    sort(items);
-    return items;
+    return files;
 }
 
 /// `hookItems` for one settings file's text (`name` labels its lines).
@@ -452,8 +472,17 @@ string hooksQuestion(string root, const HookChanges c) pure
 bool decideHooks(string root, Options opts, string file,
     scope bool delegate(string question) @safe confirm, scope void delegate(string msg) @safe note)
 {
+    return decideHooks(root, readProjectFiles(root), opts, file, confirm, note);
+}
+
+/// `decideHooks` on a settings snapshot (`readProjectFiles`): the caller
+/// loads the hooks from the same snapshot, so the approved set is the one
+/// that runs.
+bool decideHooks(string root, const ProjectFile[] files, Options opts, string file,
+    scope bool delegate(string question) @safe confirm, scope void delegate(string msg) @safe note)
+{
     if (opts.yolo || opts.acp || !opts.hooksEnabled) return true;
-    auto current = hookItems(root);
+    auto current = hookItems(files);
     if (!current.length) return true;
     auto rec = loadHookRecord(root, file);
     string[] approved;
@@ -985,4 +1014,31 @@ unittest // issue #507 review: the approval record is private (0600)
     auto p = hookRecordFile("/some/root", tf);
     assert((getAttributes(p) & octal!777) == octal!600);
     assert(loadHookRecord("/some/root", tf).isSome);
+}
+
+unittest // issue #507 review: approval is decided on the snapshot and the hooks load from that same snapshot
+{
+    import nano.claude_hooks : HookManager, LoadOptions;
+    auto root = freshRoot("hooks-snapshot");
+    setHook(root, "approved");
+    auto file = buildPath(root, "trusted-projects");
+    auto snap = readProjectFiles(root);
+    storeHookRecord(root, file, hookItems(snap));
+    // The file is replaced after the snapshot (while the user answers).
+    setHook(root, "swapped");
+    HookAsker h;
+    assert(decideHooks(root, snap, opts(true, false, false), file, &h.confirm, &h.note) && h.asked is null,
+        "the snapshot is what was approved");
+    LoadOptions lo;
+    lo.claudeUserHooks = false;
+    lo.useProjectFiles = true;
+    lo.projectFiles = snap;
+    auto m = HookManager.load(lo, root);
+    assert(m.files.length == 1, "the snapshot's file loads");
+    assert(m.hooks.any!(x => x.command == "approved") && !m.hooks.any!(x => x.command == "swapped"),
+        "the replaced file is not reread");
+    // An unreadable entry in the snapshot is reported as skipped, not reread.
+    lo.projectFiles = [ProjectFile("settings.json", null, "denied")];
+    auto u = HookManager.load(lo, root);
+    assert(!u.files.length && u.skipped.length == 1);
 }

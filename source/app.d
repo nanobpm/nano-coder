@@ -4520,6 +4520,22 @@ int runMain(string[] args)
         }, null, (string s) @safe => webMask is null ? s : webMask(s));
     }
 
+    // A question asked on the terminal: with the frame up (an interactive
+    // `/restart`), fd 1 is its capture pipe and the keyboard is in key mode,
+    // so hand the terminal back for the answer and take it again after.
+    string askTerminal(string question)
+    {
+        immutable framed = !!gFrame;
+        stdOut.flush();
+        if (framed) { gFrame.suspend(); leaveKeyMode(); }
+        scope (exit) if (framed) { enterKeyMode(0); gFrame.resume(); }
+        stdErr.write(question);
+        stdErr.flush;
+        return stdinLine();
+    }
+    // Interactive when a human is at the keyboard: stdin a terminal, and
+    // stdout one or the frame (which owns the terminal and pipes fd 1).
+    bool interactiveTerminal() { return !o.prompt.length && isTerminal(0) && (!!gFrame || isTerminal(1)); }
     // Repository trust gates the repo's own skills, skill lock and hooks.
     bool trusted(string dir)
     {
@@ -4530,15 +4546,13 @@ int runMain(string[] args)
         TrustOptions to;
         to.yolo = o.yolo;
         to.acp = o.acp;
-        to.interactive = !o.prompt.length && isTerminal(0) && isTerminal(1);
+        to.interactive = interactiveTerminal();
         // A resource that can't load isn't gated (and never drives the question).
         to.hooksEnabled = !(cfg.disableHooks || o.noHooks || cfg.disableProjectHooks);
         to.skillsEnabled = cfg.skills.enabled && environment.get("NANO_CODER_NO_SKILLS") is null;
         bool confirm(string r, Gated g)
         {
-            stdErr.write(trustQuestion(r, g));
-            stdErr.flush;
-            auto line = stdinLine();
+            auto line = askTerminal(trustQuestion(r, g));
             return line.length && isYes(line);
         }
         void note(string msg) { stdErr.writeln("nano-coder: ", msg); }
@@ -4546,30 +4560,29 @@ int runMain(string[] args)
         decided[root] = ok;
         return ok;
     }
-    // A trusted repo's hooks ask again when they changed since approval (issue #507).
-    bool hooksApproved(string dir)
+    // A trusted repo's hooks ask again when they changed since approval
+    // (issue #507). Decided on `files`, the snapshot the hooks then load from.
+    bool hooksApproved(string dir, const imported!"nano.claude_hooks".ProjectFile[] files)
     {
         import nano.trust : trustRoot, decideHooks, TrustOptions = Options, isYes, trustFile, hookItems, hooksHash;
         static bool[string] decided;
         auto root = trustRoot(dir);
-        // Keyed by the current hook fingerprint too: hooks edited before a
+        // Keyed by the snapshot's hook fingerprint too: hooks edited before a
         // `/restart` are asked about again, not served a cached yes.
-        auto key = root ~ "\0" ~ hooksHash(hookItems(root));
+        auto key = root ~ "\0" ~ hooksHash(hookItems(files));
         if (auto d = key in decided) return *d;
         TrustOptions to;
         to.yolo = o.yolo;
         to.acp = o.acp;
-        to.interactive = !o.prompt.length && isTerminal(0) && isTerminal(1);
+        to.interactive = interactiveTerminal();
         to.hooksEnabled = !(cfg.disableHooks || o.noHooks || cfg.disableProjectHooks);
         bool confirm(string question)
         {
-            stdErr.write(question);
-            stdErr.flush;
-            auto line = stdinLine();
+            auto line = askTerminal(question);
             return line.length && isYes(line);
         }
         void note(string msg) { stdErr.write("nano-coder: ", msg); }
-        auto ok = decideHooks(root, to, trustFile, &confirm, &note);
+        auto ok = decideHooks(root, files, to, trustFile, &confirm, &note);
         decided[key] = ok;
         return ok;
     }
@@ -4785,9 +4798,16 @@ int runMain(string[] args)
     HookManager loadHooks(string dir)
     {
         import nano.claude_hooks : LoadOptions;
+        import nano.trust : trustRoot, readProjectFiles;
         LoadOptions lo;
         lo.disableHooks = cfg.disableHooks || o.noHooks;
-        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir) || !hooksApproved(dir);
+        // One read of the project settings: approval is decided on it and the
+        // hooks load from it, so a file replaced while the user answers can't
+        // run unreviewed commands (issue #507).
+        auto files = readProjectFiles(trustRoot(dir));
+        lo.useProjectFiles = true;
+        lo.projectFiles = files;
+        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir) || !hooksApproved(dir, files);
         lo.claudeUserHooks = cfg.claudeUserHooks;
         lo.nanoHooks = cfg.hooks;
         lo.sandbox = cfg.sandbox;
