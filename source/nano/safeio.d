@@ -1308,11 +1308,21 @@ unittest
     assert(prepareBoundedWrites(slave));
     auto big = new char[1 << 16];
     big[] = 'x';
-    // Fill the terminal buffer (nobody reads the master).
+    // Fill the terminal buffer (nobody reads the master). Linux moves pty
+    // output to the master's buffer asynchronously, so a buffer that looked
+    // full can gain room a moment later: keep writing with a bound until a
+    // bounded write finds no room at all. Every attempt must return in time,
+    // and the loop is capped, since the master's buffer is finite.
     while (writeBoundedFd(slave, big, 0) > 0) {}
-    immutable t0 = MonoTime.currTime;
-    assert(writeBoundedFd(slave, "y", 20) == 0);
-    assert(MonoTime.currTime - t0 < 1000.msecs);
+    bool full;
+    foreach (_; 0 .. 10_000)
+    {
+        immutable t0 = MonoTime.currTime;
+        immutable n = writeBoundedFd(slave, big, 20);
+        assert(MonoTime.currTime - t0 < 1000.msecs);
+        if (n == 0) { full = true; break; }
+    }
+    assert(full);
     // fcntl F_GETFL only reads the flags of the test's own pty fd.
     assert(!((() @trusted => fcntl(slave, F_GETFL))() & O_NONBLOCK));
 }
