@@ -267,6 +267,13 @@ a secret in an unusual layout (for example split across lines or encoded) can ge
 Don't rely on it to keep a secret out of a session; known gaps are tracked in
 [issue #473](https://github.com/nanobpm/nano-coder/issues/473).
 
+Where a long output is cut, the kept tail starts after any orphaned value: indented block
+lines (diff `+`/`-` lines included), and an unindented TOML multi-line string or PEM key body
+whose opening line was cut off, are dropped (the full output stays in the spill file). A JSON
+string value whose key was cut off is masked as `[redacted:truncated_value]`. An unquoted
+value containing `(` is treated as code only when it reads as a call (`os.getenv("X")`);
+other values with `(` are masked like any other.
+
 Three detectors find secrets:
 
 | Detector | Masks | Example |

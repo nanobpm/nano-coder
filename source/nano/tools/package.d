@@ -392,15 +392,323 @@ const(char)[] dropOrphanIndent(return scope const(char)[] tail) pure nothrow @no
     {
         size_t j = i;
         if (j < tail.length && (tail[j] == '+' || tail[j] == '-')) ++j;
-        // A blank line may sit between orphaned block lines: skip it too.
-        size_t k = i;
+        // A blank line may sit between orphaned block lines: skip it too,
+        // and so is a diff's blank `+`/`-` line (issue #476).
+        size_t k = j;
         while (k < tail.length && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r')) ++k;
         const blank = k >= tail.length || tail[k] == '\n';
         if (!blank && (j >= tail.length || (tail[j] != ' ' && tail[j] != '\t'))) break;
         while (i < tail.length && tail[i] != '\n') ++i;
         if (i < tail.length) ++i;
     }
-    return tail[i .. $];
+    tail = tail[i .. $];
+    return dropOrphanBody(tail);
+}
+
+private bool startsWith(const(char)[] s, const(char)[] p) pure nothrow @nogc
+{
+    return s.length >= p.length && s[0 .. p.length] == p;
+}
+
+private bool endsWith(const(char)[] s, const(char)[] p) pure nothrow @nogc
+{
+    return s.length >= p.length && s[$ - p.length .. $] == p;
+}
+
+private bool isBlank(char c) pure nothrow @nogc { return c == ' ' || c == '\t' || c == '\r'; }
+
+/// `line` without a `12\t` line number, a diff marker and surrounding blanks.
+private const(char)[] stripLine(return scope const(char)[] line) pure nothrow @nogc
+{
+    auto t = line;
+    while (t.length && isBlank(t[0])) t = t[1 .. $];
+    while (t.length && isBlank(t[$ - 1])) t = t[0 .. $ - 1];
+    size_t k;
+    while (k < t.length && t[k] >= '0' && t[k] <= '9') ++k;
+    if (k && k < t.length && t[k] == '\t') t = t[k + 1 .. $];
+    t = stripGrepPrefix(t);
+    // A diff marker, but not PEM armor's own first hyphen: a removed
+    // armor line has six (`------END …`), raw armor five.
+    if (t.length && (t[0] == '+' || t[0] == '-') && (!startsWith(t, "-----") || startsWith(t, "------")))
+        t = t[1 .. $];
+    while (t.length && isBlank(t[0])) t = t[1 .. $];
+    return t;
+}
+
+/// `t` without a grep `path:line:` / `path:line-` (or `line:`) decoration:
+/// `grep -Hn . key.pem` output would otherwise hide PEM armor and base64
+/// body lines from the orphan-body check (issue #476). Base64 and armor
+/// never hold a `:`, so a real body line is never cut.
+private const(char)[] stripGrepPrefix(return scope const(char)[] t) pure nothrow @nogc
+{
+    static size_t lineNo(const(char)[] s, size_t at) pure nothrow @nogc
+    {
+        size_t k = at;
+        while (k < s.length && s[k] >= '0' && s[k] <= '9') ++k;
+        return k > at && k < s.length && (s[k] == ':' || s[k] == '-') ? k + 1 : 0;
+    }
+    // `path:20:…` / `path-20-…`, else `20:…` (grep -n). A path may
+    // hold spaces and its own `-2026-` segments, so the last separator
+    // pair wins: base64 and armor never hold a `:` or a digit run between
+    // two `-`, so it is grep's own.
+    size_t cut;
+    foreach (c; 0 .. t.length)
+        if (t[c] == ':' || t[c] == '-')
+            if (auto e = lineNo(t, c + 1))
+                if (t[e - 1] == t[c]) cut = e;
+    if (!cut) cut = lineNo(t, 0);
+    return t[cut .. $];
+}
+
+/// Whether every line of `s` is blank or base64, as a PEM key body is.
+private bool pemBody(const(char)[] s) pure nothrow @nogc
+{
+    static bool hasHeader(const(char)[] l) pure nothrow @nogc
+    {
+        foreach (h; ["Proc-Type:", "DEK-Info:"])
+            foreach (p; 0 .. l.length)
+                if (startsWith(l[p .. $], h)) return true;
+        return false;
+    }
+    size_t i;
+    while (i < s.length)
+    {
+        size_t e = i;
+        while (e < s.length && s[e] != '\n') ++e;
+        auto l = stripLine(s[i .. e]);
+        // An encrypted key's RFC 1421 headers precede its base64 data.
+        // Checked on the raw line too: `AES-128-CBC` looks like a grep
+        // `-128-` context prefix.
+        if (hasHeader(l) || hasHeader(s[i .. e])) { i = e + 1; continue; }
+        foreach (ch; l)
+            if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
+                    && ch != '+' && ch != '/' && ch != '=') return false;
+        i = e + 1;
+    }
+    return true;
+}
+
+/// Whether `line` opens a multi-line string: a key, bare or quoted, then
+/// `=` and the delimiter `d`.
+private bool opensMultiline(const(char)[] line, const(char)[] d) pure nothrow @nogc
+{
+    auto t = stripLine(line);
+    size_t k;
+    if (t.length && (t[0] == '"' || t[0] == '\''))
+    {
+        const q = t[0];
+        k = 1;
+        while (k < t.length && t[k] != q) ++k;
+        if (k >= t.length || k == 1) return false;
+        ++k;
+    }
+    else
+    {
+        while (k < t.length && ((t[k] >= 'A' && t[k] <= 'Z') || (t[k] >= 'a' && t[k] <= 'z')
+                || (t[k] >= '0' && t[k] <= '9') || t[k] == '_' || t[k] == '-' || t[k] == '.')) ++k;
+        if (!k) return false;
+    }
+    while (k < t.length && isBlank(t[k])) ++k;
+    if (k >= t.length || t[k] != '=') return false;
+    ++k;
+    while (k < t.length && isBlank(t[k])) ++k;
+    return startsWith(t[k .. $], d);
+}
+
+/// `tail` without a leading TOML multi-line string body or PEM private key
+/// body whose opening line (`api_key = """`, `-----BEGIN … PRIVATE KEY-----`)
+/// was cut off: unindented, `dropOrphanIndent` keeps it, and the masker
+/// can't tell its lines are a secret value (issue #476). Everything up to
+/// and including the closing line (`"""`, `-----END … PRIVATE KEY-----`) is
+/// dropped when no line before it opens one. The full output is in the
+/// spill file.
+const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
+{
+    // Whether an unescaped `d` starts at `p`: `\"""` in a basic string is
+    // content. The match is checked first so a backslash run is only
+    // walked at a delimiter, keeping the scan linear.
+    static bool delimAt(const(char)[] s, size_t p, const(char)[] d) pure nothrow @nogc
+    {
+        if (p + d.length > s.length || s[p .. p + d.length] != d) return false;
+        if (d[0] != '"') return true;
+        size_t bs;
+        while (bs < p && s[p - bs - 1] == '\\') ++bs;
+        return bs % 2 == 0;
+    }
+    static size_t count(const(char)[] s, const(char)[] d) pure nothrow @nogc
+    {
+        size_t n;
+        for (size_t i = 0; i + d.length <= s.length;)
+            if (delimAt(s, i, d)) { ++n; i += d.length; } else ++i;
+        return n;
+    }
+    size_t i;
+    bool prevEndsColon;
+    // Each delimiter is tracked on its own: `'''text` inside an orphaned
+    // `"""` body is content, so ruling out one kind must not stop the
+    // search for the other's closer.
+    bool[2] dead;
+    while (i < tail.length)
+    {
+        size_t skipTo;
+        size_t e = i;
+        while (e < tail.length && tail[e] != '\n') ++e;
+        auto line = tail[i .. e];
+        const next = e < tail.length ? e + 1 : e;
+        // A standalone PEM END armor line after only base64 body lines
+        // closes an orphaned key body; a BEGIN line means the block is
+        // whole and the masker sees it.
+        auto armor = stripLine(line);
+        if (startsWith(armor, "-----BEGIN ")) return tail;
+        if (startsWith(armor, "-----END ") && endsWith(armor, "PRIVATE KEY-----"))
+            return pemBody(tail[0 .. i]) ? tail[next .. $] : tail;
+        // One triple quote on a line opens or closes a multi-line string;
+        // an opener (`key = """`, `"api_key" = """`) means nothing before
+        // it was orphaned.
+        // A `#` comment after the first unescaped delimiter may hold more
+        // of them.
+        // Only a line ending in the delimiter closes (`more"""`, `"""`):
+        // `"""Docstring` opens, and a delimiter after a `def f():` line is
+        // a Python docstring, not an orphaned TOML closer.
+        static immutable string[2] delims = [`"""`, "'''"];
+        foreach (k, d; delims)
+        {
+            if (dead[k]) continue;
+            auto code = line;
+            foreach (p; 0 .. line.length)
+                if (delimAt(line, p, d))
+                {
+                    foreach (h; p + d.length .. line.length)
+                        if (line[h] == '#') { code = line[0 .. h]; break; }
+                    break;
+                }
+            if (count(code, d) % 2 == 1)
+            {
+                // An opener on the first line means the block is whole:
+                // keep it all, so the other quote kind inside it can't
+                // drop its header. A later opener may itself be content
+                // of an orphaned body of the other kind (`notes = '''`
+                // inside a cut `api_key = """` value), so only this kind
+                // stops searching.
+                if (opensMultiline(code, d))
+                {
+                    if (!i) return tail;
+                    // A later block that closes is whole: everything after
+                    // its opener, on the opener line too, up to the first
+                    // delimiter of its kind is content (a `#` in it is no
+                    // comment), so skip past it (`api_key = """` holding
+                    // `first'''`) and keep scanning both kinds after it.
+                    size_t op;
+                    foreach (p; 0 .. code.length) if (delimAt(code, p, d)) op = p;
+                    size_t close = size_t.max;
+                    for (size_t j = i + op + d.length; j + d.length <= tail.length; ++j)
+                        if (delimAt(tail, j, d)) { close = j; break; }
+                    if (close == size_t.max)
+                    {
+                        // Unclosed: it may be content of an orphaned body
+                        // of the other kind, so only this kind stops.
+                        dead[k] = true;
+                        continue;
+                    }
+                    size_t f = close;
+                    while (f < tail.length && tail[f] != '\n') ++f;
+                    skipTo = f < tail.length ? f + 1 : f;
+                    break;
+                }
+                if (!endsWith(stripLine(code), d) || prevEndsColon)
+                {
+                    dead[k] = true;
+                    continue;
+                }
+                return tail[next .. $];
+            }
+        }
+        if (dead[0] && dead[1]) return tail;
+        if (skipTo) { prevEndsColon = false; i = skipTo; continue; }
+        {
+            const sl = stripLine(line);
+            // Only a Python block header (`def f():`, `class C:`) opens a
+            // docstring; any other line ending in `:` may be secret text.
+            if (sl.length) prevEndsColon = sl[$ - 1] == ':'
+                && (startsWith(sl, "def ") || startsWith(sl, "class ")
+                    || startsWith(sl, "async def "));
+        }
+        i = next;
+    }
+    return tail;
+}
+
+unittest // a tail never starts inside an unindented TOML or PEM body
+{
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n'''\nhost = 1\n") == "host = 1\n");
+    // An escaped delimiter is content; the real closer ends the body.
+    assert(dropOrphanBody("q8Zr\n\\\"\"\"\nsecretAfterXy7pQ9\n\"\"\"\nhost = 1\n") == "host = 1\n");
+    // A secret tail ending in `:` is not a Python header.
+    // An escaped delimiter before a `#` doesn't start the comment.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\\\"\"\"#tail\"\"\"\nhost = 1\n") == "host = 1\n");
+    // `'''` inside an orphaned `"""` body doesn't hide its closer.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n'''embedded text\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
+    // A long backslash run is scanned in linear time.
+    {
+        auto bs = new char[200_000];
+        bs[] = '\\';
+        assert(dropOrphanBody(bs.idup ~ "\n") == bs.idup ~ "\n");
+    }
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1:\n\"\"\"\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("MIIEvQIBADAN\nBgkqhkiG9w0B\n-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("-----END RSA PRIVATE KEY-----\n") == "");
+    // grep `path:line:` / `path-line-` / `line:` decorations are stripped.
+    assert(dropOrphanBody("key.pem:20:MIIEvQIBADAN\nkey.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("key.pem-20-MIIEvQIBADAN\nkey.pem-21------END PRIVATE KEY-----\nok\n") == "ok\n");
+    // Numeric segments and spaces in the path don't hide the line number.
+    assert(dropOrphanBody("key-2026-prod.pem:20:MIIEvQIBADAN\nkey-2026-prod.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("2026-key.pem:20:MIIEvQIBADAN\n2026-key.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("keys/private key.pem:20:MIIEvQIBADAN\nkeys/private key.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    // An opener of the other kind inside an orphaned body is content.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nnotes = '''\nmore\n\"\"\"\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("20:MIIEvQIBADAN\n21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    // A whole block's other quote kind doesn't drop its header.
+    assert(dropOrphanBody("api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")
+        == "api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n");
+    // A whole later block's other quote kind isn't an orphan closer.
+    assert(dropOrphanBody("host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")
+        == "host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n");
+    // A complete later block doesn't stop later openers of its kind; a
+    // `#` after the closer and text on the opener line are handled.
+    foreach (t; ["host = 0\nnotes = \"\"\"\nx\n\"\"\"\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n",
+            "host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\" # end of \"\"\" string\n",
+            "host = 0\napi_key = \"\"\"first'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n"])
+        assert(dropOrphanBody(t) == t, t);
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nnotes = '''\nx\n'''\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
+    // Whole blocks and ordinary text are kept.
+    assert(dropOrphanBody("a\nkey = \"\"\"\nx\n\"\"\"\n") == "a\nkey = \"\"\"\nx\n\"\"\"\n");
+    assert(dropOrphanBody("x = \"\"\"one\"\"\"\ny\n") == "x = \"\"\"one\"\"\"\ny\n");
+    assert(dropOrphanBody("-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n")
+        == "-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n");
+    assert(dropOrphanBody("host: x\nport: 1\n") == "host: x\nport: 1\n");
+    // A quoted key opens; an orphaned closer behind `=` text closes.
+    assert(dropOrphanBody("\"api_key\" = \"\"\"\nx\n\"\"\"\n") == "\"api_key\" = \"\"\"\nx\n\"\"\"\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1==\"\"\"\nhost = 1\n") == "host = 1\n");
+    // An END marker in ordinary text, or after non-key text, stays.
+    assert(dropOrphanBody("error: parse failed\nfooter: -----END OPENSSH PRIVATE KEY-----\nnext\n")
+        == "error: parse failed\nfooter: -----END OPENSSH PRIVATE KEY-----\nnext\n");
+    assert(dropOrphanBody("error: parse failed\n-----END PRIVATE KEY-----\nnext\n")
+        == "error: parse failed\n-----END PRIVATE KEY-----\nnext\n");
+}
+
+unittest // a diff's blank marker lines don't end the orphan-indent drop
+{
+    assert(dropOrphanBody("-MIIEvQIBADAN\n-BgkqhkiG9w0B\n------END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\nMIIEvQIBADAN\n-----END RSA PRIVATE KEY-----\nok\n")
+        == "ok\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n\"\"\" # end of \"\"\" string\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("def f():\n    \"\"\"Docstring\n    \"\"\"\n    return 1\n")
+        == "def f():\n    \"\"\"Docstring\n    \"\"\"\n    return 1\n");
+    assert(dropOrphanBody("def f():\n    \"\"\"\n    Doc\n    \"\"\"\n") == "def f():\n    \"\"\"\n    Doc\n    \"\"\"\n");
+    assert(dropOrphanIndent("+  q8Zr2LmNpXwV7tY1\n+\n+  more2LmNpXwV7\n-\n+host: x\n") == "+host: x\n");
+    assert(dropOrphanIndent("+ \n  q8Zr2LmNpXwV7tY1\nok\n") == "ok\n");
+    assert(dropOrphanIndent("+x\n") == "+x\n");
 }
 
 unittest // a tail never starts inside an indented block
