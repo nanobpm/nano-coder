@@ -278,13 +278,11 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         // and CPU time deducted stay inside the measured interval.
         const statEnd = schedStat();
         const took = since(start).total!"msecs";
-        const waitMs = saturatingSub(statEnd.waitNs, statStart.waitNs) / 1_000_000;
-        const cpuMs = saturatingSub(statEnd.cpuNs, statStart.cpuNs) / 1_000_000;
+        const d = schedDelta(statStart, statEnd, took);
         // Over its plain budget: measure the load now, while whatever slowed
         // it is likely still running.
         const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
-        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, waitMs, cpuMs,
-            statStart.sampled && statEnd.sampled));
+        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, d.waitMs, d.cpuMs, d.sampled));
     }
 }
 
@@ -497,7 +495,9 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
     foreach (ref r; runs)
     {
         const base = limits.get(r.name, defaultBudgetMs) * scale;
-        const own = saturatingSub(r.msecs, r.waitMs);
+        // Fail-safe: a run without a good sample is judged on wall time;
+        // a stray waitMs must not excuse anything (issue #471).
+        const own = r.sampled ? saturatingSub(r.msecs, r.waitMs) : r.msecs;
         if (own <= cast(long) base) continue;
         if (load == 0)
         {
@@ -517,13 +517,20 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
             // maxLoadFactor); blocking time is judged unscaled.
             const cpu = r.cpuMs < own ? r.cpuMs : own;
             const f = calib > host ? calib : host;
-            judged = own - cpu + cast(long)(cpu / f);
+            // Blocking time can be a wait on a worker thread whose own
+            // run-queue wait this thread's counters don't see (issue #471).
+            // A calibration taken right after the module (`loadMs`) saw that
+            // contention, so it scales the blocking part too; the run-start
+            // or end-of-run calibration never excuses a sleep.
+            const blocked = own - cpu;
+            const spike = r.loadMs > 0 ? loadFactor(r.loadMs) : 1.0;
+            judged = cast(long)(blocked / spike) + cast(long)(cpu / f);
             limit = cast(long) base;
         }
         if (judged <= limit) continue;
         r.passed = false;
         import std.format : format;
-        const why = r.waitMs > 0 || judged != r.msecs ? format("time limit %s/%s ms (%s ms wall, %s ms waiting "
+        const why = r.sampled && (r.waitMs > 0 || judged != r.msecs) ? format("time limit %s/%s ms (%s ms wall, %s ms waiting "
             ~ "for a CPU, %s ms on a CPU)", judged, limit, r.msecs, r.waitMs, r.cpuMs) : format("time limit %s/%s ms", r.msecs, limit);
         r.reason = r.reason.length ? r.reason ~ "; " ~ why : why;
         if (report) stdErr.writefln("%s: unit tests took %s ms, over the %s ms limit (%s); shorten the waits "
@@ -628,6 +635,40 @@ SchedStat parseSchedStat(string schedstat) pure
     if (f.length < 2) return SchedStat.init;
     try return SchedStat(f[0].to!ulong, f[1].to!ulong, true);
     catch (ConvException) return SchedStat.init;
+}
+
+/// Run-queue wait and on-CPU msecs between two samples over `wallMs` of wall
+/// time. Not `sampled` (so the caller judges plain wall time, the fail-safe)
+/// when either sample failed, a counter went backwards, or the deltas exceed
+/// the wall time: a bad sample must never excuse work (issue #471).
+ModuleRunDelta schedDelta(SchedStat start, SchedStat end, long wallMs) pure nothrow @nogc
+{
+    if (!start.sampled || !end.sampled || end.waitNs < start.waitNs || end.cpuNs < start.cpuNs)
+        return ModuleRunDelta.init;
+    const waitMs = cast(long)((end.waitNs - start.waitNs) / 1_000_000);
+    const cpuMs = cast(long)((end.cpuNs - start.cpuNs) / 1_000_000);
+    // One thread can't wait and run for longer than the wall time (1 ms of
+    // slack for rounding between the clocks).
+    if (waitMs < 0 || cpuMs < 0 || waitMs + cpuMs > wallMs + 1) return ModuleRunDelta.init;
+    return ModuleRunDelta(waitMs, cpuMs, true);
+}
+
+/// What `schedDelta` found: the `ModuleRun` fields it fills.
+struct ModuleRunDelta
+{
+    long waitMs;
+    long cpuMs;
+    bool sampled;
+}
+
+unittest // a failed or implausible sample falls back to wall time (issue #471)
+{
+    const a = SchedStat(1_000_000_000, 2_000_000_000, true);
+    assert(schedDelta(a, SchedStat(1_500_000_000, 2_200_000_000, true), 1000) == ModuleRunDelta(200, 500, true));
+    assert(schedDelta(SchedStat.init, a, 1000) == ModuleRunDelta.init);
+    assert(schedDelta(a, SchedStat.init, 1000) == ModuleRunDelta.init);
+    assert(schedDelta(a, SchedStat(900_000_000, 2_100_000_000, true), 1000) == ModuleRunDelta.init);
+    assert(schedDelta(a, SchedStat(1_000_000_000, 5_000_000_000, true), 1000) == ModuleRunDelta.init);
 }
 
 unittest
@@ -770,6 +811,20 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     // Even when both deltas truncate to 0 ms: sampled counters, not nonzero deltas, decide.
     runs = [ModuleRun("nano.nonesuch", 1100, true, null, 0, 0, 0, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    assert(!runs[0].passed, runs[0].reason);
+    // A failed sample (issue #471): its stray wait is ignored, wall time is judged.
+    runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 2500, 0, false)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    assert(!runs[0].passed && runs[0].reason == "time limit 3000/1000 ms", runs[0].reason);
+    // A contended worker (issue #471): the module thread blocks on it, so
+    // its own counters show no wait; the calibration taken right after the
+    // module saw the contention and scales the blocked time.
+    runs = [ModuleRun("nano.nonesuch", 2500, true, null, calibrationIdleMs * 3L, 0, 100, true)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    assert(runs[0].passed, runs[0].reason);
+    // ...but the same blocked time on an idle host still fails.
+    runs = [ModuleRun("nano.nonesuch", 2500, true, null, 0, 0, 100, true)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
     assert(!runs[0].passed, runs[0].reason);
     // Without counters (macOS) the calibration still scales the whole time.
     runs = [ModuleRun("nano.nonesuch", 1100, true)];
