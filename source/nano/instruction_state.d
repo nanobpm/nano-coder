@@ -377,16 +377,17 @@ private string[string] textsByName(const Startup st, string root, string home)
     return out_;
 }
 
-/// `text` as it bears on the rules: line endings unified, trailing
-/// whitespace and blank lines dropped, so a re-save that changes none of
-/// what the model reads is no edit.
+/// `text` as it bears on the rules: line endings unified and trailing
+/// blank lines at the end of the file dropped, so a re-save that changes
+/// none of what the model reads is no edit. Whitespace within and at the end
+/// of a line is kept: two trailing spaces are a Markdown hard break.
 private string normalised(string text)
 {
     import std.array : join;
     import std.string : lineSplitter, stripRight;
     string[] lines;
-    foreach (l; text.lineSplitter) lines ~= l.stripRight;
-    while (lines.length && !lines[$ - 1].length) lines = lines[0 .. $ - 1];
+    foreach (l; text.lineSplitter) lines ~= l;
+    while (lines.length && !lines[$ - 1].stripRight.length) lines = lines[0 .. $ - 1];
     return lines.join("\n");
 }
 
@@ -675,13 +676,16 @@ unittest // changes: importer unchanged, one entry per file, graph/rule moves ar
     // The same text reached at one more (or one fewer) depth is no edit of
     // that file (only the reshaped graph is reported).
     assert(changes(b, c) is null && changes(c, b) is null);
-    // Rules: an unchanged file, a reorder or a whitespace-only re-save is
-    // no change.
+    // Rules: an unchanged file, a reorder or a line-ending / trailing-blank
+    // re-save is no change; per-line whitespace (a hard break) is.
     Startup u1, u2;
     u1.root = u2.root = "/r";
     u1.rules = [RuleRead("/r/x.md", "/r/x.md", "s\nt", "t", false), RuleRead("/r/y.md", "/r/y.md", "y", "y", false)];
-    u2.rules = [RuleRead("/r/y.md", "/r/y.md", "y\r\n", "y", false), RuleRead("/r/x.md", "/r/x.md", "s  \r\nt\n\n", "t", false)];
+    u2.rules = [RuleRead("/r/y.md", "/r/y.md", "y\r\n", "y", false), RuleRead("/r/x.md", "/r/x.md", "s\r\nt\n\n", "t", false)];
     assert(changes(u1, u1) is null && changes(u1, u2) is null && changes(u2, u1) is null);
+    u2.rules[1].source = "s  \nt";
+    assert(changes(u1, u2) == [Change(ChangeKind.edited, "x.md")]);
+    assert(changes(u2, u1) == [Change(ChangeKind.edited, "x.md")]);
     u2.rules[1].source = "s\nu";
     assert(changes(u1, u2) == [Change(ChangeKind.edited, "x.md")]);
     // An unscoped rule gaining paths: moves from the graph to the rules.
