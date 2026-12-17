@@ -288,6 +288,31 @@ enum backgroundHint = "This command backgrounds a process (`&` or `nohup`) that 
 
 extern (C) private int setsid() nothrow @nogc;
 
+/// `argv` wrapped so that its process group is stopped when `owner` dies,
+/// even by SIGKILL, which runs no cleanup in the owner (issue #500). A
+/// watchdog in the group (outside any sandbox, which wraps `argv`) polls the
+/// owner every `poll`; once it is gone it sends the group SIGTERM, then
+/// SIGKILL two seconds later. It exits on its own when the command's main
+/// process is gone, so a finished command leaves no watchdog behind.
+string[] ownerWatchArgv(int owner, Duration poll, string[] argv) pure
+{
+    import std.conv : to;
+    immutable ms = poll.total!"msecs";
+    immutable secs = format("%s.%03d", ms / 1000, ms % 1000);
+    enum script = `o=$1; p=$2; shift 2; m=$$; `
+        ~ `( while kill -0 "$o" 2>/dev/null; do kill -0 "$m" 2>/dev/null || exit 0; sleep "$p"; done; `
+        ~ `kill -TERM -- -"$m" 2>/dev/null; sleep 2; kill -KILL -- -"$m" 2>/dev/null ) `
+        ~ `</dev/null >/dev/null 2>&1 & exec "$@"`;
+    return ["bash", "-c", script, "nano-owner-watch", owner.to!string, secs] ~ argv;
+}
+
+unittest
+{
+    import core.time : msecs;
+    auto a = ownerWatchArgv(42, 250.msecs, ["bash", "-c", "x"]);
+    assert(a[3 .. $] == ["nano-owner-watch", "42", "0.250", "bash", "-c", "x"]);
+}
+
 /// The session's background processes.
 struct ProcessTable
 {
@@ -312,6 +337,12 @@ struct ProcessTable
     /// `env` secret sources, which a command sees only through `bash`'s
     /// `secrets` argument after its `allow` check (as `bash` strips them).
     string[] stripEnv;
+    /// The process whose death stops the non-kept processes (issue #500):
+    /// this nano-coder, or 0 for "this process". A test points it at a
+    /// stand-in it can SIGKILL.
+    int owner;
+    /// How often a non-kept process's watchdog checks that its owner lives.
+    Duration ownerPoll = 1.seconds;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
 
@@ -326,6 +357,8 @@ struct ProcessTable
         t.grace = grace;
         t.maskCommand = maskCommand;
         t.stripEnv = stripEnv.dup;
+        t.owner = owner;
+        t.ownerPoll = ownerPoll;
         return t;
     }
 
@@ -459,6 +492,11 @@ struct ProcessTable
             foreach (k, v; env) full[k] = v;
             env = full;
             cfg.flags |= Config.Flags.newEnv;
+        }
+        if (!keep)
+        {
+            import std.process : thisProcessID;
+            argv = ownerWatchArgv(owner ? owner : thisProcessID, ownerPoll, argv);
         }
         Pid pid;
         try pid = spawnProcess(argv, inF, outF, outF, env, cfg, cwd);

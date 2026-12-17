@@ -215,3 +215,30 @@ unittest // a stalled port probe times out to "unknown"; a large answer is read 
     assert(probePorts(["false"], 5.seconds) is null);
     assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
 }
+
+unittest // a non-kept process's group is stopped when its owner is SIGKILLed (issue #500)
+{
+    import std.process : spawnProcess, wait;
+    import nano.safeio : killPid, processStartTime;
+    auto dir = tmpDir("owner");
+    scope (exit) rmDir(dir);
+    // A stand-in owner: SIGKILLing the test runner itself isn't possible.
+    auto ownerPid = spawnProcess(["sleep", "30"]);
+    auto t = table(dir);
+    t.owner = ownerPid.processID;
+    t.ownerPoll = 50.msecs;
+    t.execute(parseJSON(`{"action":"start","command":"sleep 30 & sleep 30","name":"svc"}`), dir);
+    immutable pid = t.items[0].pid;
+    assert(processStartTime(pid) != 0, "it runs");
+    killPid(ownerPid.processID, 9);
+    wait(ownerPid);
+    bool gone;
+    foreach (_; 0 .. 200)
+    {
+        t.refresh();
+        // The whole group, the backgrounded `sleep` too.
+        if (killPid(-pid, 0) != 0) { gone = true; break; }
+        sleepFor(10.msecs);
+    }
+    assert(gone, "the group outlived its owner");
+}
