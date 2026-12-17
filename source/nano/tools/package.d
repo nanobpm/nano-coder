@@ -550,6 +550,7 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
     bool[2] dead;
     while (i < tail.length)
     {
+        size_t skipTo;
         size_t e = i;
         while (e < tail.length && tail[e] != '\n') ++e;
         auto line = tail[i .. e];
@@ -593,6 +594,21 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
                 {
                     if (!i) return tail;
                     dead[k] = true;
+                    // A later block that closes is whole: the other kind's
+                    // delimiters inside it are its content, not an orphan
+                    // closer, so skip past it (`api_key = """` holding
+                    // `first'''`).
+                    for (size_t j = next; j < tail.length;)
+                    {
+                        size_t f = j;
+                        while (f < tail.length && tail[f] != '\n') ++f;
+                        if (count(tail[j .. f], d) % 2 == 1)
+                        {
+                            skipTo = f < tail.length ? f + 1 : f;
+                            break;
+                        }
+                        j = f < tail.length ? f + 1 : f;
+                    }
                     continue;
                 }
                 if (!endsWith(stripLine(code), d) || prevEndsColon)
@@ -604,6 +620,7 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
             }
         }
         if (dead[0] && dead[1]) return tail;
+        if (skipTo) { prevEndsColon = false; i = skipTo; continue; }
         {
             const sl = stripLine(line);
             // Only a Python block header (`def f():`, `class C:`) opens a
@@ -650,6 +667,10 @@ unittest // a tail never starts inside an unindented TOML or PEM body
     // A whole block's other quote kind doesn't drop its header.
     assert(dropOrphanBody("api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")
         == "api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n");
+    // A whole later block's other quote kind isn't an orphan closer.
+    assert(dropOrphanBody("host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")
+        == "host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nnotes = '''\nx\n'''\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
     // Whole blocks and ordinary text are kept.
     assert(dropOrphanBody("a\nkey = \"\"\"\nx\n\"\"\"\n") == "a\nkey = \"\"\"\nx\n\"\"\"\n");
     assert(dropOrphanBody("x = \"\"\"one\"\"\"\ny\n") == "x = \"\"\"one\"\"\"\ny\n");

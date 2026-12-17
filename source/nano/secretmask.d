@@ -300,8 +300,9 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     size_t done;
     foreach (s; starts)
     {
-        // The opening quote may survive the cut (`"q8Zr…",`) or not.
-        auto c = matchFirst(m.text[s .. $], re(`^([+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n[+\-])*[,}\]]`));
+        // The opening quote may survive the cut (`"q8Zr…",`) or not; blank
+        // lines and grep `path:20:` decorations may come first.
+        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*\r?\n)*(?:[^\s"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[^\s"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -2205,6 +2206,14 @@ unittest // issue #476 review: retained opening quotes, full call values
     // A closing delimiter on the next diff line, its marker kept.
     auto nl = maskSecrets("+\"q8Zr2LmNpXwV7tY1\"\n+}\n", o).text;
     assert(!nl.canFind("q8Zr2") && nl.canFind("\"\n+}"), nl);
+    // grep decorations and leading blank lines before the value, and
+    // decorations on the closer's line, are kept.
+    auto gd = maskSecrets("config.json:20:\"q8Zr2LmNpXwV7tY1\",\nconfig.json:21:\"user\":\"bob\"}", o).text;
+    assert(!gd.canFind("q8Zr2") && gd.canFind(`config.json:20:"[redacted:truncated_value]",`), gd);
+    auto bl = maskSecrets("\n\n\"q8Zr2LmNpXwV7tY1\",\n\"user\":\"bob\"}", o).text;
+    assert(!bl.canFind("q8Zr2") && bl.canFind("\n\n\"[redacted"), bl);
+    auto gc = maskSecrets("c.json-20-\"q8Zr2LmNpXwV7tY1\"\nc.json-21-}\n", o).text;
+    assert(!gc.canFind("q8Zr2") && gc.canFind("c.json-21-}"), gc);
     auto dind = maskSecrets("+\t\t\"q8Zr2LmNpXwV7tY1\",\n+\"user\":\"bob\"}", o).text;
     assert(!dind.canFind("q8Zr2"), dind);
     auto ci = maskSecrets("password: abc[qZr!LmNpXw]()\n", o).text;
