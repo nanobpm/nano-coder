@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.58.1", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"stats","title":"reminder stats handle malformed records and turn boundaries","pr":512}
+    ]},
     {"version": "1.58.0", "date": "2026-12-17", "items": [
       {"type":"fix","scope":"reminders","title":"default reminders.history_hint to off","pr":519},
       {"type":"feat","scope":"session","title":"persist compaction and retry/interruption usage in the session log","pr":508}
@@ -302,10 +305,6 @@
     {"version": "1.9.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"tools","title":"apply_patch — atomic multi-file, content-anchored patch tool","pr":235},
       {"type":"perf","scope":"session","title":"skim superseded records on resume; keep the Rust folded stash once","pr":249}
-    ]},
-    {"version": "1.8.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"agent","title":"run a reply's read-only tool calls in parallel","pr":224},
-      {"type":"fix","scope":"session","title":"/relaunch log-lock inheritance and silent appends to a replaced log","pr":238}
     ]}
   ]
 }
