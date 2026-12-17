@@ -301,7 +301,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     foreach (s; starts)
     {
         // The opening quote may survive the cut (`"q8Zr…",`) or not.
-        auto c = matchFirst(m.text[s .. $], re(`^([+\- ]?"?)((?:[^"\\\r\n]|\\.){6,})"[ \t\r\n]*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^([+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"[ \t\r\n]*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -323,7 +323,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
 bool looksLikeCall(string v) pure
 {
     import std.regex : ctRegex;
-    auto c = matchFirst(v, ctRegex!(`^([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|->|::)[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]*\])*)\((.*)\)$`));
+    auto c = matchFirst(v, ctRegex!(`^([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|->|::)[A-Za-z_$][A-Za-z0-9_$]*|\[(?:"[^"]*"|'[^']*'|[A-Za-z0-9_$.]*)\])*)\((.*)\)$`));
     if (c.empty) return false;
     // Parentheses balance and close only at the end.
     int depth = 1;
@@ -350,6 +350,10 @@ unittest
     assert(!looksLikeCall("abc(q8Zr'2LmNpXw)"));
     assert(!looksLikeCall("abc(q8Zr\"2LmNpXw)"));
     assert(looksLikeCall("f(env['X'])"));
+    // Callee indexes follow the same token rules.
+    assert(!looksLikeCall("abc[qZr!LmNpXw]()"));
+    assert(!looksLikeCall("abc['q8Zr]()"));
+    assert(looksLikeCall("cfg['db'].get()"));
 }
 
 /// Whether every `(` in `v` is closed and no `)` comes unopened.
@@ -2182,6 +2186,13 @@ unittest // issue #476 review: retained opening quotes, full call values
     // A diff marker before the orphan value (`+"q8Zr…",`) is kept.
     auto dm = maskSecrets("+\"q8Zr2LmNpXwV7tY1\",\n+\"user\":\"bob\"}", o).text;
     assert(!dm.canFind("q8Zr2") && dm.canFind(`+"[redacted:truncated_value]",`), dm);
+    // Any indentation, with or without a diff marker, before the value.
+    auto ind = maskSecrets("  \"q8Zr2LmNpXwV7tY1\",\n  \"user\":\"bob\"}", o).text;
+    assert(!ind.canFind("q8Zr2") && ind.canFind(`  "[redacted:truncated_value]",`), ind);
+    auto dind = maskSecrets("+\t\t\"q8Zr2LmNpXwV7tY1\",\n+\"user\":\"bob\"}", o).text;
+    assert(!dind.canFind("q8Zr2"), dind);
+    auto ci = maskSecrets("password: abc[qZr!LmNpXw]()\n", o).text;
+    assert(!ci.canFind("qZr!"), ci);
     auto uq = maskSecrets("password: abc(q8Zr'2LmNpXw)\n", o).text;
     assert(!uq.canFind("q8Zr"), uq);
     auto p = maskSecrets("mysql --password=abc(q8Zr2LmNpXwV7)tY1 db\n", o).text;

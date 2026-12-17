@@ -489,20 +489,30 @@ private bool opensMultiline(const(char)[] line, const(char)[] d) pure nothrow @n
 /// spill file.
 const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
 {
+    // Whether an unescaped `d` starts at `p`: `\"""` in a basic string is
+    // content. The match is checked first so a backslash run is only
+    // walked at a delimiter, keeping the scan linear.
+    static bool delimAt(const(char)[] s, size_t p, const(char)[] d) pure nothrow @nogc
+    {
+        if (p + d.length > s.length || s[p .. p + d.length] != d) return false;
+        if (d[0] != '"') return true;
+        size_t bs;
+        while (bs < p && s[p - bs - 1] == '\\') ++bs;
+        return bs % 2 == 0;
+    }
     static size_t count(const(char)[] s, const(char)[] d) pure nothrow @nogc
     {
         size_t n;
         for (size_t i = 0; i + d.length <= s.length;)
-        {
-            // `\"""` in a basic string is escaped content, not a delimiter.
-            size_t bs;
-            while (d[0] == '"' && bs < i && s[i - bs - 1] == '\\') ++bs;
-            if (s[i .. i + d.length] == d && bs % 2 == 0) { ++n; i += d.length; } else ++i;
-        }
+            if (delimAt(s, i, d)) { ++n; i += d.length; } else ++i;
         return n;
     }
     size_t i;
     bool prevEndsColon;
+    // Each delimiter is tracked on its own: `'''text` inside an orphaned
+    // `"""` body is content, so ruling out one kind must not stop the
+    // search for the other's closer.
+    bool[2] dead;
     while (i < tail.length)
     {
         size_t e = i;
@@ -519,15 +529,18 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
         // One triple quote on a line opens or closes a multi-line string;
         // an opener (`key = """`, `"api_key" = """`) means nothing before
         // it was orphaned.
-        // A `#` comment after the first delimiter may hold more of them.
+        // A `#` comment after the first unescaped delimiter may hold more
+        // of them.
         // Only a line ending in the delimiter closes (`more"""`, `"""`):
         // `"""Docstring` opens, and a delimiter after a `def f():` line is
         // a Python docstring, not an orphaned TOML closer.
-        foreach (d; [`"""`, "'''"])
+        static immutable string[2] delims = [`"""`, "'''"];
+        foreach (k, d; delims)
         {
+            if (dead[k]) continue;
             auto code = line;
             foreach (p; 0 .. line.length)
-                if (startsWith(line[p .. $], d))
+                if (delimAt(line, p, d))
                 {
                     foreach (h; p + d.length .. line.length)
                         if (line[h] == '#') { code = line[0 .. h]; break; }
@@ -535,10 +548,15 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
                 }
             if (count(code, d) % 2 == 1)
             {
-                if (opensMultiline(code, d) || !endsWith(stripLine(code), d) || prevEndsColon) return tail;
+                if (opensMultiline(code, d) || !endsWith(stripLine(code), d) || prevEndsColon)
+                {
+                    dead[k] = true;
+                    continue;
+                }
                 return tail[next .. $];
             }
         }
+        if (dead[0] && dead[1]) return tail;
         {
             const sl = stripLine(line);
             // Only a Python block header (`def f():`, `class C:`) opens a
@@ -559,6 +577,16 @@ unittest // a tail never starts inside an unindented TOML or PEM body
     // An escaped delimiter is content; the real closer ends the body.
     assert(dropOrphanBody("q8Zr\n\\\"\"\"\nsecretAfterXy7pQ9\n\"\"\"\nhost = 1\n") == "host = 1\n");
     // A secret tail ending in `:` is not a Python header.
+    // An escaped delimiter before a `#` doesn't start the comment.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\\\"\"\"#tail\"\"\"\nhost = 1\n") == "host = 1\n");
+    // `'''` inside an orphaned `"""` body doesn't hide its closer.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n'''embedded text\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
+    // A long backslash run is scanned in linear time.
+    {
+        auto bs = new char[200_000];
+        bs[] = '\\';
+        assert(dropOrphanBody(bs.idup ~ "\n") == bs.idup ~ "\n");
+    }
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1:\n\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("MIIEvQIBADAN\nBgkqhkiG9w0B\n-----END PRIVATE KEY-----\nok\n") == "ok\n");
     assert(dropOrphanBody("-----END RSA PRIVATE KEY-----\n") == "");
