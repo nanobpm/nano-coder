@@ -187,3 +187,15 @@ unittest // an `env` secret source variable is not inherited by a started comman
     assert(tl.canFind("v=unset") && tl.canFind("PATH=set") && !tl.canFind("inherited-value-490"), tl);
     t.endSession();
 }
+
+unittest // a stalled port probe times out to "unknown"; a large answer is read in full
+{
+    import nano.bgproc : probePorts;
+    assert(probePorts(["sleep", "30"], 50.msecs) is null);
+    assert(probePorts(["sh", "-c", "echo n127.0.0.1:8080; echo n*:8080; echo n*:9"], 5.seconds) == "8080, 9");
+    // ~200 KiB of output: more than a pipe buffer, which once stalled the probe
+    assert(probePorts(["sh", "-c", "i=0; while [ $i -lt 4000 ]; do echo fxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done; echo n*:7"],
+        5.seconds) == "7");
+    assert(probePorts(["false"], 5.seconds) is null);
+    assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
+}

@@ -1158,22 +1158,32 @@ string listeningPorts(int pgid, Duration timeout = portProbeTimeout)
 }
 
 /// Runs the port probe `argv` with a deadline read through `nano.clock`; on
-/// timeout the probe is killed and the ports are unknown (null).
-private string probePorts(string[] argv, Duration timeout)
+/// timeout the probe is killed and the ports are unknown (null). Output goes
+/// to a temporary file, not a pipe, so a large answer never blocks the probe
+/// on a full pipe until the deadline.
+package string probePorts(string[] argv, Duration timeout)
 {
-    import std.process : pipeProcess, Redirect, tryWait;
+    import std.process : tryWait, thisProcessID;
+    import std.utf : UTFException;
+    import std.file : tempDir, readText;
+    import std.path : buildPath;
     import nano.safeio : killPid;
     import std.string : lineSplitter, lastIndexOf;
     import std.algorithm : canFind;
     import std.array : join;
+    static int seq;
+    auto outPath = buildPath(tempDir, format("nano-lsof-%s-%s.out", thisProcessID, ++seq));
+    scope (exit) removeLogs(outPath);
     string[] ports;
     try
     {
-        auto pp = pipeProcess(argv, Redirect.stdout | Redirect.stderrToStdout);
+        auto f = File(outPath, "w");
+        auto pid = spawnProcess(argv, File("/dev/null"), f, f);
+        f.close();
         immutable deadline = monoNow() + timeout;
         for (;;)
         {
-            auto w = tryWait(pp.pid);
+            auto w = tryWait(pid);
             if (w.terminated)
             {
                 if (w.status != 0) return null;
@@ -1181,29 +1191,24 @@ private string probePorts(string[] argv, Duration timeout)
             }
             if (monoNow() >= deadline)
             {
-                killPid(pp.pid.processID, 9); // a failure means it already exited
-                wait(pp.pid);
+                killPid(pid.processID, 9); // a failure means it already exited
+                wait(pid);
                 return null;
             }
             sleepFor(10.msecs);
         }
-        foreach (l; pp.stdout.byLineCopy)
+        foreach (l; readText(outPath).lineSplitter)
             if (l.length > 1 && l[0] == 'n')
             {
                 auto c = l.lastIndexOf(':');
-                if (c >= 0 && !ports.canFind(l[c + 1 .. $])) ports ~= l[c + 1 .. $];
+                if (c >= 0 && !ports.canFind(l[c + 1 .. $])) ports ~= l[c + 1 .. $].idup;
             }
     }
     catch (ProcessException) return null; // no lsof: ports unknown
+    catch (FileException) return null; // no output file: ports unknown
+    catch (ErrnoException) return null; // output file not creatable: ports unknown
+    catch (UTFException) return null; // garbled output: ports unknown
     return ports.join(", ");
-}
-
-unittest // a stalled port probe times out to "unknown" instead of blocking
-{
-    assert(probePorts(["sleep", "30"], 50.msecs) is null);
-    assert(probePorts(["sh", "-c", "echo n127.0.0.1:8080; echo n*:8080; echo n*:9"], 5.seconds) == "8080, 9");
-    assert(probePorts(["false"], 5.seconds) is null);
-    assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
 }
 
 unittest // the log keeps under its byte cap, with the rotated half readable by tail
