@@ -1039,8 +1039,8 @@ unittest
     log.close();
 
     auto m2 = new MockClient([
-        LLMResponse("", "", [ToolCall.fromRaw("s1", hist.searchTool, `{"pattern":"archived needle"}`)]), LLMResponse("a"),
-        LLMResponse("", "", [ToolCall.fromRaw("s2", hist.searchTool, `{"pattern":"archived needle","session":"` ~ id ~ `"}`)]),
+        LLMResponse("", "", [ToolCall.fromRaw("s1", hist.searchTool, `{"pattern":"archived needle","role":"user"}`)]), LLMResponse("a"),
+        LLMResponse("", "", [ToolCall.fromRaw("s2", hist.searchTool, `{"pattern":"archived needle","role":"user","session":"` ~ id ~ `"}`)]),
         LLMResponse("b"),
         LLMResponse("", "", [ToolCall.fromRaw("s3", hist.searchTool, `{"pattern":"archived needle","session":"sess-other"}`)]),
         LLMResponse("c")]);
