@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.61.0", "date": "2026-12-18", "items": [
+      {"type":"feat","scope":"trust","title":"re-prompt for trust when a project's hooks change","pr":518}
+    ]},
     {"version": "1.60.0", "date": "2026-12-17", "items": [
       {"type":"feat","scope":"instructions","title":"name the changed files in the reload message","pr":506}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.11.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"","title":"probe capabilities in the background with generations","pr":260}
-    ]},
-    {"version": "1.10.1", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"","title":"keep fold texts and folded tool outputs out of memory; Ctrl-O expands in batches","pr":251}
     ]}
   ]
 }
