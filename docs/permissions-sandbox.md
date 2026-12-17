@@ -174,7 +174,16 @@ private, writable `/dev/shm`: a fresh tmpfs (at most `shm_size` bytes, default 1
 user and mount namespace, seen only by that command and its children and removed when its last
 process exits, so leaked semaphores are cleaned up too. Your uid and gid are mapped to
 themselves, so file ownership is unchanged. If that setup fails for one command after the
-startup check passed, the command is not run (exit status 126, with the reason). On macOS semaphores aren't files and the Seatbelt
+startup check passed (for example `user.max_user_namespaces` is reached while many commands
+run in parallel, or writing `uid_map` fails), the command is not run rather than run in a
+half-set-up namespace: it exits with status 126 and a message naming the cause and the
+opt-out, `shm_size = 0` under `[sandbox]` (commands then run without a private `/dev/shm`,
+which stays denied).
+
+Inside the namespace, files owned by other users show as owned by 65534 (`nobody`), and your
+supplementary groups show as `nogroup`, because only your own uid and gid are mapped. This is
+display only: the kernel still checks access with your real IDs, so what you can read and
+write is unchanged (verified on Ubuntu 24.04 with an AppArmor `userns` profile). On macOS semaphores aren't files and the Seatbelt
 profile already allows them.
 
 This needs unprivileged user namespaces. Ubuntu 23.10 and later (including GitHub's Ubuntu
