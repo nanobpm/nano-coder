@@ -177,8 +177,9 @@ themselves, so file ownership is unchanged. If that setup fails for one command 
 startup check passed (for example `user.max_user_namespaces` is reached while many commands
 run in parallel, or writing `uid_map` fails), the command is not run rather than run in a
 half-set-up namespace: it exits with status 126 and a message naming the cause and the
-opt-out, `shm_size = 0` under `[sandbox]` (commands then run without a private `/dev/shm`,
-which stays denied).
+opt-out, `shm_size = 0` under `[sandbox]`. That only skips the private mount: commands then
+see the host's `/dev/shm` under the usual sandbox rules (no write access; reads follow your
+read confinement), and startup skips the private `/dev/shm` probe and its note.
 
 Inside the namespace, files owned by other users show as owned by 65534 (`nobody`), and your
 supplementary groups show as `nogroup`, because only your own uid and gid are mapped. This is

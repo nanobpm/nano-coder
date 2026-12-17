@@ -185,7 +185,7 @@ string shmRefusal(string e) pure
         cause = "mounting the private tmpfs failed";
     return format("sandbox: command not run (exit 126): %s for this command although the "
         ~ "startup check passed: %s. Cause: %s. To run commands without a private /dev/shm "
-        ~ "(it stays denied), set `shm_size = 0` under [sandbox] in the config.",
+        ~ "(the usual sandbox rules still apply to it), set `shm_size = 0` under [sandbox] in the config.",
         shmUnavailable, e, cause);
 }
 
@@ -479,10 +479,10 @@ unittest // issue #443: a setup failure after a passing probe is refused, action
     assert(commandShm(1 << 20, &ok) is null);
     auto e = commandShm(1 << 20, &full);
     assert(e.canFind("not run") && e.canFind("user.max_user_namespaces") && e.canFind("shm_size = 0"), e);
+    assert(e.canFind("user.max_mnt_namespaces"), e);
     e = commandShm(1 << 20, &uidMap);
     assert(e.canFind("uid_map") && e.canFind("mapping") && e.canFind("shm_size = 0"), e);
     assert(shmRefusal("mount: tmpfs on /dev/shm: x").canFind("mounting"));
-    assert(e.canFind("user.max_mnt_namespaces"), e);
     assert(shmRefusal("unshare: Operation not permitted").canFind("user and mount namespaces"));
     auto p = shmRefusal("mount: make / private: Invalid argument");
     assert(p.canFind("making the mount namespace private") && !p.canFind("mounting the private tmpfs"), p);
