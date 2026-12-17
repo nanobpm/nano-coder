@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.64.2", "date": "2026-12-18", "items": [
+      {"type":"fix","scope":"process","title":"stop non-kept background commands when the owner is SIGKILLed","pr":539}
+    ]},
     {"version": "1.64.1", "date": "2026-12-18", "items": [
       {"type":"fix","scope":"process","title":"private-directory, fd-anchored log I/O for --no-session logs","pr":538}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.17.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"compaction","title":"add extract mode, a summary built without a model call","pr":292}
-    ]},
-    {"version": "1.16.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"sessions","title":"read another session's history (sessions_list, session argument)","pr":277}
     ]}
   ]
 }
