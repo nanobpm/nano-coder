@@ -447,21 +447,29 @@ private const(char)[] stripGrepPrefix(return scope const(char)[] t) pure nothrow
         while (k < s.length && s[k] >= '0' && s[k] <= '9') ++k;
         return k > at && k < s.length && (s[k] == ':' || s[k] == '-') ? k + 1 : 0;
     }
-    // `20:…` (grep -n) first, then `path:20:…` / `path-20-…`.
-    if (auto e = lineNo(t, 0)) return t[e .. $];
+    // `path:20:…` / `path-20-…`, else `20:…` (grep -n). A path may
+    // hold spaces and its own `-2026-` segments, so the last separator
+    // pair wins: base64 and armor never hold a `:` or a digit run between
+    // two `-`, so it is grep's own.
+    size_t cut;
     foreach (c; 0 .. t.length)
-    {
-        if (isBlank(t[c])) break;
         if (t[c] == ':' || t[c] == '-')
             if (auto e = lineNo(t, c + 1))
-                if (t[e - 1] == t[c]) return t[e .. $];
-    }
-    return t;
+                if (t[e - 1] == t[c]) cut = e;
+    if (!cut) cut = lineNo(t, 0);
+    return t[cut .. $];
 }
 
 /// Whether every line of `s` is blank or base64, as a PEM key body is.
 private bool pemBody(const(char)[] s) pure nothrow @nogc
 {
+    static bool hasHeader(const(char)[] l) pure nothrow @nogc
+    {
+        foreach (h; ["Proc-Type:", "DEK-Info:"])
+            foreach (p; 0 .. l.length)
+                if (startsWith(l[p .. $], h)) return true;
+        return false;
+    }
     size_t i;
     while (i < s.length)
     {
@@ -469,7 +477,9 @@ private bool pemBody(const(char)[] s) pure nothrow @nogc
         while (e < s.length && s[e] != '\n') ++e;
         auto l = stripLine(s[i .. e]);
         // An encrypted key's RFC 1421 headers precede its base64 data.
-        if (startsWith(l, "Proc-Type:") || startsWith(l, "DEK-Info:")) { i = e + 1; continue; }
+        // Checked on the raw line too: `AES-128-CBC` looks like a grep
+        // `-128-` context prefix.
+        if (hasHeader(l) || hasHeader(s[i .. e])) { i = e + 1; continue; }
         foreach (ch; l)
             if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
                     && ch != '+' && ch != '/' && ch != '=') return false;
@@ -573,9 +583,18 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
                 }
             if (count(code, d) % 2 == 1)
             {
-                // An opener means the block is whole: keep it all, so the
-                // other quote kind inside it can't drop its header.
-                if (opensMultiline(code, d)) return tail;
+                // An opener on the first line means the block is whole:
+                // keep it all, so the other quote kind inside it can't
+                // drop its header. A later opener may itself be content
+                // of an orphaned body of the other kind (`notes = '''`
+                // inside a cut `api_key = """` value), so only this kind
+                // stops searching.
+                if (opensMultiline(code, d))
+                {
+                    if (!i) return tail;
+                    dead[k] = true;
+                    continue;
+                }
                 if (!endsWith(stripLine(code), d) || prevEndsColon)
                 {
                     dead[k] = true;
@@ -621,6 +640,12 @@ unittest // a tail never starts inside an unindented TOML or PEM body
     // grep `path:line:` / `path-line-` / `line:` decorations are stripped.
     assert(dropOrphanBody("key.pem:20:MIIEvQIBADAN\nkey.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
     assert(dropOrphanBody("key.pem-20-MIIEvQIBADAN\nkey.pem-21------END PRIVATE KEY-----\nok\n") == "ok\n");
+    // Numeric segments and spaces in the path don't hide the line number.
+    assert(dropOrphanBody("key-2026-prod.pem:20:MIIEvQIBADAN\nkey-2026-prod.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("2026-key.pem:20:MIIEvQIBADAN\n2026-key.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("keys/private key.pem:20:MIIEvQIBADAN\nkeys/private key.pem:21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    // An opener of the other kind inside an orphaned body is content.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nnotes = '''\nmore\n\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("20:MIIEvQIBADAN\n21:-----END PRIVATE KEY-----\nok\n") == "ok\n");
     // A whole block's other quote kind doesn't drop its header.
     assert(dropOrphanBody("api_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")

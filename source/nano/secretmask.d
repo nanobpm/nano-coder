@@ -301,7 +301,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     foreach (s; starts)
     {
         // The opening quote may survive the cut (`"q8Zr…",`) or not.
-        auto c = matchFirst(m.text[s .. $], re(`^([+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"[ \t\r\n]*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^([+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n[+\-])*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -2202,6 +2202,9 @@ unittest // issue #476 review: retained opening quotes, full call values
     // Any indentation, with or without a diff marker, before the value.
     auto ind = maskSecrets("  \"q8Zr2LmNpXwV7tY1\",\n  \"user\":\"bob\"}", o).text;
     assert(!ind.canFind("q8Zr2") && ind.canFind(`  "[redacted:truncated_value]",`), ind);
+    // A closing delimiter on the next diff line, its marker kept.
+    auto nl = maskSecrets("+\"q8Zr2LmNpXwV7tY1\"\n+}\n", o).text;
+    assert(!nl.canFind("q8Zr2") && nl.canFind("\"\n+}"), nl);
     auto dind = maskSecrets("+\t\t\"q8Zr2LmNpXwV7tY1\",\n+\"user\":\"bob\"}", o).text;
     assert(!dind.canFind("q8Zr2"), dind);
     auto ci = maskSecrets("password: abc[qZr!LmNpXw]()\n", o).text;
