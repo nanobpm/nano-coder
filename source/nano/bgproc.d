@@ -453,7 +453,10 @@ struct ProcessTable
         }
         refresh();
         auto cur = *find(id);
-        auto head = readHead(cur.logPath, startPeekBytes);
+        // A rotation moves the startup output to `<log>.head`: read it from there.
+        import std.file : exists;
+        auto head = readHead(exists(cur.logPath ~ ".head") ? cur.logPath ~ ".head" : cur.logPath,
+            startPeekBytes);
         auto text = format("Started process %s%s: pid %s%s.\nLog: %s", id, labelText(cur, " (", ")"), p,
             keep ? ", kept when the session ends" : "", logPath);
         if (cur.state != ProcState.running)
