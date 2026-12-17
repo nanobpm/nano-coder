@@ -573,12 +573,16 @@ unittest
     auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
     auto agent = cheapSwitchAgent("model-list-ok", mock);
     auto next = new MockClient([LLMResponse("ok")]);
+    string switchError = "not attempted";
     agent.onModelRequest = (string spec) {
-        try agent.useClient(next, ConfiguredWindow.init);
-        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+        try { agent.useClient(next, ConfiguredWindow.init); switchError = null; }
+        catch (Exception e) switchError = e.msg; // asserted below
     };
-    agent.run("go", new NullEvents);
-    assert(agent.client is next);
+    assert(agent.run("go", new NullEvents) == "ok");
+    assert(switchError is null, "the switch succeeded: " ~ switchError);
+    auto r = settingsResults(next)[0];
+    assert(r.canFind("active now") && !r.canFind("the model stays"), r);
+    assert(agent.client is next, "the new model is active");
 }
 
 // The allowlist holds only models the user configured: a preset's built-in
