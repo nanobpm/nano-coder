@@ -2297,6 +2297,21 @@ class Agent
         return w.isNull ? null : w.str;
     }
 
+    /// What `session_settings get` reports for thinking: the level sent,
+    /// the model default when none is sent, or why the provider config hides it.
+    private static string thinkingReport(bool suppressed, string shown) pure nothrow
+    {
+        if (suppressed) return "not sent (the provider config drops or overrides it)";
+        return shown.length ? shown : "default (no level sent; the model uses its own default)";
+    }
+
+    unittest
+    {
+        assert(thinkingReport(false, "high") == "high");
+        assert(thinkingReport(false, null) == "default (no level sent; the model uses its own default)");
+        assert(thinkingReport(true, null) == "not sent (the provider config drops or overrides it)");
+    }
+
     /// The temperature the current model is sent, and why.
     temp.Resolved temperatureNow() { return temperatureFor(thinking().anthropicThinkingOn); }
 
@@ -5281,8 +5296,8 @@ class Agent
                 {
                     // What the provider is actually sent: a level dropped by
                     // `drop_params` or overridden by `extra_body` is not active.
-                    auto shown = shownLevel(thinking());
-                    o["thinking"] = shown.length ? shown : "not sent (the provider config drops or overrides it)";
+                    auto th = thinking();
+                    o["thinking"] = thinkingReport(th.overridden || th.dropped, shownLevel(th));
                 }
                 if (verbosityNow !is null) o["verbosity"] = verbosityNow();
                 if (harnessVersion.length) o["nano_coder_version"] = harnessVersion;
