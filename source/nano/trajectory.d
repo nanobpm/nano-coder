@@ -144,6 +144,10 @@ struct Trajectory
     /// Main-agent usage logged outside assistant messages (`usage` records,
     /// issue #378): compactions, retried and interrupted requests.
     UsageSum unattached;
+    /// How many `usage` records were read, so `--json` reports totals even
+    /// when every record carried zero spend (an interruption before usage
+    /// was reported).
+    size_t usageRecords;
 
     /// Rebuild the ledger from a log's committed records (each with its
     /// physical 1-based line number).
@@ -206,6 +210,7 @@ struct Trajectory
                 break;
             case "usage":
                 addUsageRecord(t.unattached, data);
+                t.usageRecords++;
                 break;
             default: // plan, hooks: not ledger rows
             }
@@ -311,7 +316,7 @@ struct Trajectory
         }
         root.add("turns", ts);
         auto tot = totals;
-        if (tot.subagentCount || unattached.inputTokens || unattached.outputTokens || unattached.hasAic)
+        if (tot.subagentCount || usageRecords)
         {
             J tj = J.obj;
             tj.add("main", usageJson(tot.main));
@@ -1347,4 +1352,23 @@ unittest
     assert(t.toPlain.canFind("Total: 515 tok, 0.75 AIC"), t.toPlain);
     auto j = parseJSON(t.toJson);
     assert(j["totals"]["main"]["input_tokens"].integer == 450);
+}
+
+// Issue #378: a zero-spend `usage` record (an interruption before usage was
+// reported) still makes `--json` report totals.
+unittest
+{
+    auto recs = [
+        `{"type":"session","data":{"id":"s1","version":1}}`,
+        `{"type":"input","data":{"id":"i1","text":"go"}}`,
+        `{"type":"usage","data":{"version":1,"source":"interrupted","input_tokens":0,"output_tokens":0,"uncounted":1}}`,
+        `{"type":"turn_end","data":{"input_id":"i1","response":""}}`,
+    ];
+    JSONValue[] parsed;
+    ulong[] lines;
+    foreach (i, l; recs) { parsed ~= parseJSON(l); lines ~= i + 1; }
+    auto t = Trajectory.fromRecords(parsed, lines, recs);
+    auto j = parseJSON(t.toJson);
+    assert("totals" in j, t.toJson);
+    assert(j["totals"]["main"]["input_tokens"].integer == 0);
 }
