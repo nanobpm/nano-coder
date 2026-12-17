@@ -312,28 +312,28 @@ string[] hookItemsOf(string name, string text)
     auto h = "hooks" in s;
     if (h is null) return items;
     if (h.type != JSONType.object) return items ~ (name ~ " hooks\t" ~ h.toString);
+    // Keys are unambiguous: event and matcher are JSON-encoded (so a typed
+    // `null` differs from the string "null", and tabs/newlines are escaped),
+    // and each entry carries its group and entry position (order matters:
+    // the last `updatedInput` wins).
     foreach (string event, groups; h.objectNoRef)
     {
-        if (groups.type != JSONType.array) { items ~= format("%s %s\t%s", name, event, groups.toString); continue; }
-        size_t[string] seen;
-        foreach (g; groups.arrayNoRef)
+        auto ev = JSONValue(event).toString;
+        if (groups.type != JSONType.array) { items ~= format("%s %s\t%s", name, ev, groups.toString); continue; }
+        foreach (gi, g; groups.arrayNoRef)
         {
-            string matcher;
+            string matcher = "-";
             if (g.type == JSONType.object)
                 if (auto m = "matcher" in g)
-                    matcher = m.type == JSONType.string ? m.str : m.toString;
+                    matcher = m.toString;
             auto entries = g.type == JSONType.object ? "hooks" in g : null;
             if (entries is null || entries.type != JSONType.array)
             {
-                items ~= format("%s %s[%s]#%s\t%s", name, event, matcher, seen.get(matcher, 0), g.toString);
-                seen[matcher] = seen.get(matcher, 0) + 1;
+                items ~= format("%s %s[%s]#%s\t%s", name, ev, matcher, gi, g.toString);
                 continue;
             }
-            foreach (e; entries.arrayNoRef)
-            {
-                items ~= format("%s %s[%s]#%s\t%s", name, event, matcher, seen.get(matcher, 0), e.toString);
-                seen[matcher] = seen.get(matcher, 0) + 1;
-            }
+            foreach (ei, e; entries.arrayNoRef)
+                items ~= format("%s %s[%s]#%s.%s\t%s", name, ev, matcher, gi, ei, e.toString);
         }
     }
     return items;
@@ -384,15 +384,20 @@ Option!HookRecord loadHookRecord(string root, string trustFile)
 /// reader never sees half a record). A failure leaves the old record: asked again.
 void storeHookRecord(string root, string trustFile, const string[] items)
 {
-    import std.file : write, rename;
+    import std.file : rename, remove;
     import std.array : join;
     if (trustKey(root) is null || trustFile is null) return;
     auto path = hookRecordFile(root, trustFile);
-    auto tmp = path ~ ".tmp";
+    import std.conv : octal;
+    import nano.safeio : writeTemp;
     auto text = root ~ "\nsha256:" ~ hooksHash(items) ~ "\n" ~ (items.length ? items.join("\n") ~ "\n" : "");
-    // A failure leaves no (or the old) record: the user is asked again next time (fail closed).
-    if (collectException(mkdirRecurse(dirName(path))) is null && collectException(write(tmp, text)) is null)
-        collectException(rename(tmp, path));
+    // The record copies hook commands (which may hold credentials): 0600 from
+    // creation, kept on rename. A failure leaves no (or the old) record: the
+    // user is asked again next time (fail closed).
+    string tmp;
+    if (collectException(mkdirRecurse(dirName(path))) is null
+        && collectException(tmp = writeTemp(dirName(path), baseName(path), text.representation, octal!600)) is null)
+        if (collectException(rename(tmp, path)) !is null) collectException(remove(tmp));
 }
 
 /// How the project hooks changed since approval: added, removed and changed
@@ -891,14 +896,14 @@ unittest
     write(buildPath(root, ".claude/settings.local.json"), `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}`);
     h = HookAsker("y");
     assert(decideH(root, opts(true, false, false), file, h));
-    assert(h.asked.canFind("~ settings.json PreToolUse[Bash]#0") && h.asked.canFind("+ settings.local.json Stop[]#0"), h.asked);
+    assert(h.asked.canFind(`~ settings.json "PreToolUse"["Bash"]#0.0`) && h.asked.canFind(`+ settings.local.json "Stop"[-]#0.0`), h.asked);
     HookAsker again;
     assert(decideH(root, opts(true, false, false), file, again) && again.asked is null, "the yes was remembered");
     import std.file : remove;
     remove(buildPath(root, ".claude/settings.local.json"));
     setHook(root, "echo two");
     auto c = diffHooks(loadHookRecord(root, file).unwrap("stored").items, hookItems(root));
-    assert(c.removed == ["settings.local.json Stop[]#0"] && c.changed.length == 1 && !c.added.length);
+    assert(c.removed == [`settings.local.json "Stop"[-]#0.0`] && c.changed.length == 1 && !c.added.length);
 }
 
 // A declined re-prompt disables project hooks and keeps the old record.
@@ -927,7 +932,7 @@ unittest
     setHook(root, "echo one");
     HookAsker h;
     assert(decideH(root, opts(false, false, false), file, h) && h.asked is null);
-    assert(h.noted.canFind("changed since you trusted it") && h.noted.canFind("+ settings.json PreToolUse[Bash]#0"), h.noted);
+    assert(h.noted.canFind("changed since you trusted it") && h.noted.canFind(`+ settings.json "PreToolUse"["Bash"]#0.0`), h.noted);
     foreach (o; [opts(true, true, false), opts(true, false, true)])
     {
         HookAsker y = HookAsker("n");
@@ -953,4 +958,31 @@ unittest
     write(hookRecordFile(root, file), root ~ "\nsha256:00\nsettings.json x\ty\n");
     assert(!loadHookRecord(root, file).isSome);
     assert(hookItemsOf("s", "{not json").length == 1 && hookItemsOf("s", `{"disableAllHooks":true}`).length == 1);
+}
+
+unittest // issue #507 review: typed matchers, escaped delimiters and group order all change the fingerprint
+{
+    auto a = hookItemsOf("s", `{"hooks":{"P":[{"matcher":"null","hooks":[{"command":"x"}]}]}}`);
+    auto b = hookItemsOf("s", `{"hooks":{"P":[{"matcher":null,"hooks":[{"command":"x"}]}]}}`);
+    assert(hooksHash(a) != hooksHash(b));
+    auto t = hookItemsOf("s", `{"hooks":{"P":[{"matcher":"a\tb\nc","hooks":[{"command":"x"}]}]}}`);
+    assert(t.length == 1 && !t[0].canFind("\n"));
+    import std.string : indexOf;
+    assert(t[0][0 .. t[0].indexOf('\t')].indexOf('\t') < 0);
+    auto o1 = hookItemsOf("s", `{"hooks":{"P":[{"matcher":"Bash","hooks":[{"command":"1"}]},{"matcher":".*","hooks":[{"command":"2"}]}]}}`);
+    auto o2 = hookItemsOf("s", `{"hooks":{"P":[{"matcher":".*","hooks":[{"command":"2"}]},{"matcher":"Bash","hooks":[{"command":"1"}]}]}}`);
+    assert(hooksHash(o1) != hooksHash(o2));
+}
+
+unittest // issue #507 review: the approval record is private (0600)
+{
+    import std.conv : octal;
+    import std.file : getAttributes, tempDir, rmdirRecurse;
+    auto dir = buildPath(tempDir, "nano-trust-rec-mode");
+    scope (exit) collectException(rmdirRecurse(dir));
+    auto tf = buildPath(dir, "trusted");
+    storeHookRecord("/some/root", tf, ["s x\ty"]);
+    auto p = hookRecordFile("/some/root", tf);
+    assert((getAttributes(p) & octal!777) == octal!600);
+    assert(loadHookRecord("/some/root", tf).isSome);
 }

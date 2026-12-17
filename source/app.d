@@ -4549,10 +4549,13 @@ int runMain(string[] args)
     // A trusted repo's hooks ask again when they changed since approval (issue #507).
     bool hooksApproved(string dir)
     {
-        import nano.trust : trustRoot, decideHooks, TrustOptions = Options, isYes, trustFile;
+        import nano.trust : trustRoot, decideHooks, TrustOptions = Options, isYes, trustFile, hookItems, hooksHash;
         static bool[string] decided;
         auto root = trustRoot(dir);
-        if (auto d = root in decided) return *d;
+        // Keyed by the current hook fingerprint too: hooks edited before a
+        // `/restart` are asked about again, not served a cached yes.
+        auto key = root ~ "\0" ~ hooksHash(hookItems(root));
+        if (auto d = key in decided) return *d;
         TrustOptions to;
         to.yolo = o.yolo;
         to.acp = o.acp;
@@ -4567,7 +4570,7 @@ int runMain(string[] args)
         }
         void note(string msg) { stdErr.write("nano-coder: ", msg); }
         auto ok = decideHooks(root, to, trustFile, &confirm, &note);
-        decided[root] = ok;
+        decided[key] = ok;
         return ok;
     }
     // Skills: the index goes into the system prompt; `load_skill` reads one.
