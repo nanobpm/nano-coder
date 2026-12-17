@@ -5333,7 +5333,20 @@ class Agent
             case SetKey.thinking:
                 old = thinking().effective.toString;
                 next = r.value;
-                needsConfirm = !settings.thinkingLowers(old, next);
+                {
+                    // Rank what the model would actually be sent, not the
+                    // request: an `off` the model can't do resolves to its
+                    // default, which is no lowering (issue #361 review).
+                    import nano.thinking : sessionSetting;
+                    auto saved = sessionThinking;
+                    scope (exit) sessionThinking = saved;
+                    sessionThinking = sessionSetting(next).unwrap("validated by parse");
+                    const resolved = thinking().effective.toString;
+                    if (settings.thinkingRank(next) == 0 && settings.thinkingRank(resolved) != 0)
+                        throw new SettingsError(format("%s can't turn thinking off (it would use %s)",
+                            client.modelName, resolved));
+                    needsConfirm = !settings.thinkingLowers(old, resolved);
+                }
                 break;
             case SetKey.model:
                 if (onModelRequest is null)

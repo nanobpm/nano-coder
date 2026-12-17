@@ -268,15 +268,17 @@ unittest
 // Thinking: lowering is free; raising headless (no one to confirm) is refused.
 unittest
 {
-    auto mock = new MockClient([call("u", `{"action":"set","key":"thinking","value":"high"}`),
-        call("d", `{"action":"set","key":"thinking","value":"off"}`), LLMResponse("ok")]);
+    import nano.thinking : Thinking;
+    auto mock = new Gpt5([call("u", `{"action":"set","key":"thinking","value":"high"}`),
+        call("d", `{"action":"set","key":"thinking","value":"low"}`), LLMResponse("ok")]);
     auto agent = logged("thinking", mock);
+    agent.sessionThinking = Thinking.of("medium");
     agent.run("go", new NullEvents);
     auto rs = settingsResults(mock);
     assert(rs[0].canFind("did not allow"), rs[0]);
-    assert(rs[1].canFind("→ off"), rs[1]);
-    assert(!agent.sessionThinking.isNull && agent.sessionThinking.get.toString == "off");
-    assert(records(agent).any!(r => r["type"].str == "settings" && r["data"]["thinking"].str == "off"));
+    assert(rs[1].canFind("→ low"), rs[1]);
+    assert(!agent.sessionThinking.isNull && agent.sessionThinking.get.toString == "low");
+    assert(records(agent).any!(r => r["type"].str == "settings" && r["data"]["thinking"].str == "low"));
 }
 
 // Raising thinking asks the user; a Yes applies it.
@@ -338,4 +340,28 @@ unittest
     assert(rs[0].canFind("may cost more"), rs[0]);
     assert(rs[1].canFind("mock/mock → mock/cheap"), rs[1]);
     assert(switched == "mock/cheap");
+}
+
+/// A scripted OpenAI-kinded `gpt-5` double, whose thinking has no `off`.
+class Gpt5 : MockClient, imported!"nano.config".KindedClient
+{
+    this(LLMResponse[] script) { super(script); }
+    override string modelName() pure const { return "gpt-5"; }
+    imported!"nano.config".ProviderKind kind() const { return imported!"nano.config".ProviderKind.openai; }
+}
+
+// An `off` (or alias) the model can't do resolves to its default, so it is
+// refused, not taken as a free lowering (issue #361 review).
+unittest
+{
+    import nano.thinking : Thinking;
+    auto mock = new Gpt5([call("o", `{"action":"set","key":"thinking","value":"off"}`),
+        call("n", `{"action":"set","key":"thinking","value":"none"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking-nooff", mock);
+    agent.sessionThinking = Thinking.of("low");
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("can't turn thinking off"), rs[0]);
+    assert(rs[1].canFind("can't turn thinking off"), rs[1]);
+    assert(agent.sessionThinking.get.toString == "low");
 }

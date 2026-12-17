@@ -4662,8 +4662,13 @@ int runMain(string[] args)
     agent.harnessVersion = packageVersion;
     // `session_settings set verbosity` (issue #361): the live verbosity is
     // the UI's; the step sync logs the change.
-    agent.verbosityNow = () => nano.ui.name(verbosity);
-    agent.setVerbosityName = (string v) { setVerbosity(parseVerbosity(v)); };
+    // ACP has no terminal UI, and returns before the step sync that logs
+    // the change: leave the delegates unset there, so it is refused.
+    if (!o.acp)
+    {
+        agent.verbosityNow = () => nano.ui.name(verbosity);
+        agent.setVerbosityName = (string v) { setVerbosity(parseVerbosity(v)); };
+    }
     agent.headlessModelSwitch = cfg.sessionSettingsHeadlessModel;
     built = some(agent);
     mainAgent = some(agent);
@@ -4842,6 +4847,13 @@ int runMain(string[] args)
             auto c = makeClient(rp);
             agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
             return c;
+        };
+        // A `session_settings set model` switch (issue #361), applied before
+        // the next request through `useClient` like ACP's `/model`.
+        agent.onModelRequest = (string spec) {
+            import std.exception : collectException;
+            if (auto e = collectException(agent.useClient(host.makeClient(spec), host.windowFor(spec), true)))
+                stdErr.writeln("nano-coder: model switch to ", spec, " failed: ", e.msg);
         };
         host.plan = plan;
         host.modeSystemPrompt = (string dir, bool p) => systemFor(dir, p);
