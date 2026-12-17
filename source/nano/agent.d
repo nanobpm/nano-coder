@@ -3445,6 +3445,9 @@ class Agent
         import std.file : getcwd;
         auto needle = cross.sessionArg(args);
         if (!needle.length) return null;
+        // A session may always name itself (issue #440): its own log, plan
+        // archives included, stays readable with cross-session history off.
+        if (needle == ownLog.id) return null;
         if (!crossSessionHistory)
             return "the session argument is disabled (cross_session_history = false)";
         auto dir = sessionDirOf(ownLog);

@@ -165,8 +165,10 @@ headless run (no one to ask) refuses it closed. The permission policy still appl
 read of that log, so a `Read(...)` deny rule hides the session from `sessions_list`
 entirely — its title and first request are never shown. With
 `cross_session_history = false` there is no `sessions_list` tool, the history tools are
-advertised without the `session` argument (and refuse it if called with one), and other
-sessions' logs are never opened.
+advertised without the `session` argument (and refuse it if called with another
+session's id), and other sessions' logs are never opened. A session can still always read
+its own log, including the plan notes archived when a plan rolls or is replaced, also
+after a resume and when it names its own id.
 
 To judge whether it helps, the log records each compaction's `mode`, `model` and the
 `summarized` line range (on the `replace` record), and each turn's `history_calls` (on
