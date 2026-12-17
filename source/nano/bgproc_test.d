@@ -223,22 +223,28 @@ unittest // a non-kept process's group is stopped when its owner is SIGKILLed (i
     auto dir = tmpDir("owner");
     scope (exit) rmDir(dir);
     // A stand-in owner: SIGKILLing the test runner itself isn't possible.
+    // It stays unreaped (a zombie) until the group is gone: `kill -0` would
+    // still count it alive.
     auto ownerPid = spawnProcess(["sleep", "30"]);
     auto t = table(dir);
     t.owner = ownerPid.processID;
     t.ownerPoll = 50.msecs;
-    t.execute(parseJSON(`{"action":"start","command":"sleep 30 & sleep 30","name":"svc"}`), dir);
+    t.ownerKillGrace = 200.msecs;
+    // A descendant that ignores SIGTERM: only the watchdog's SIGKILL stops it.
+    t.execute(parseJSON(`{"action":"start","command":"bash -c 'trap \"\" TERM; sleep 30' & sleep 30","name":"svc"}`), dir);
     immutable pid = t.items[0].pid;
     assert(processStartTime(pid) != 0, "it runs");
     killPid(ownerPid.processID, 9);
-    wait(ownerPid);
     bool gone;
-    foreach (_; 0 .. 200)
+    // No t.refresh() here: its own sweep would stop survivors and hide a
+    // watchdog failure. Poll the group alone, past poll + grace.
+    foreach (_; 0 .. 150)
     {
-        t.refresh();
-        // The whole group, the backgrounded `sleep` too.
         if (killPid(-pid, 0) != 0) { gone = true; break; }
         sleepFor(10.msecs);
     }
+    wait(ownerPid);
+    if (!gone) killPid(-pid, 9);
+    t.endSession();
     assert(gone, "the group outlived its owner");
 }

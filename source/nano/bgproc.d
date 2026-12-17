@@ -291,26 +291,33 @@ extern (C) private int setsid() nothrow @nogc;
 /// `argv` wrapped so that its process group is stopped when `owner` dies,
 /// even by SIGKILL, which runs no cleanup in the owner (issue #500). A
 /// watchdog in the group (outside any sandbox, which wraps `argv`) polls the
-/// owner every `poll`; once it is gone it sends the group SIGTERM, then
-/// SIGKILL two seconds later. It exits on its own when the command's main
-/// process is gone, so a finished command leaves no watchdog behind.
-string[] ownerWatchArgv(int owner, Duration poll, string[] argv) pure
+/// owner every `poll`; once it is gone (or a zombie its parent hasn't reaped
+/// yet, which `kill -0` alone would count as alive; where `ps` can't run,
+/// as under a macOS sandbox, it falls back to `kill -0`) it ignores SIGTERM itself,
+/// sends the group SIGTERM, then SIGKILL after `grace`, so a command that
+/// ignores SIGTERM is still stopped. It exits on its own when the command's
+/// main process is gone, so a finished command leaves no watchdog behind.
+string[] ownerWatchArgv(int owner, Duration poll, Duration grace, string[] argv) pure
 {
     import std.conv : to;
-    immutable ms = poll.total!"msecs";
-    immutable secs = format("%s.%03d", ms / 1000, ms % 1000);
-    enum script = `o=$1; p=$2; shift 2; m=$$; `
-        ~ `( while kill -0 "$o" 2>/dev/null; do kill -0 "$m" 2>/dev/null || exit 0; sleep "$p"; done; `
-        ~ `kill -TERM -- -"$m" 2>/dev/null; sleep 2; kill -KILL -- -"$m" 2>/dev/null ) `
+    static string secs(Duration d)
+    {
+        immutable ms = d.total!"msecs";
+        return format("%s.%03d", ms / 1000, ms % 1000);
+    }
+    enum script = `o=$1; p=$2; g=$3; shift 3; m=$$; `
+        ~ `( alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || { kill -0 "$1" 2>/dev/null; return; }; case $s in *Z*) return 1;; esac; }; `
+        ~ `while alive "$o"; do kill -0 "$m" 2>/dev/null || exit 0; sleep "$p"; done; `
+        ~ `trap '' TERM; kill -TERM -- -"$m" 2>/dev/null; sleep "$g"; kill -KILL -- -"$m" 2>/dev/null ) `
         ~ `</dev/null >/dev/null 2>&1 & exec "$@"`;
-    return ["bash", "-c", script, "nano-owner-watch", owner.to!string, secs] ~ argv;
+    return ["bash", "-c", script, "nano-owner-watch", owner.to!string, secs(poll), secs(grace)] ~ argv;
 }
 
 unittest
 {
     import core.time : msecs;
-    auto a = ownerWatchArgv(42, 250.msecs, ["bash", "-c", "x"]);
-    assert(a[3 .. $] == ["nano-owner-watch", "42", "0.250", "bash", "-c", "x"]);
+    auto a = ownerWatchArgv(42, 250.msecs, 2.seconds, ["bash", "-c", "x"]);
+    assert(a[3 .. $] == ["nano-owner-watch", "42", "0.250", "2.000", "bash", "-c", "x"]);
 }
 
 /// The session's background processes.
@@ -343,6 +350,8 @@ struct ProcessTable
     int owner;
     /// How often a non-kept process's watchdog checks that its owner lives.
     Duration ownerPoll = 1.seconds;
+    /// How long a watchdog waits between its SIGTERM and SIGKILL.
+    Duration ownerKillGrace = 2.seconds;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
 
@@ -359,6 +368,7 @@ struct ProcessTable
         t.stripEnv = stripEnv.dup;
         t.owner = owner;
         t.ownerPoll = ownerPoll;
+        t.ownerKillGrace = ownerKillGrace;
         return t;
     }
 
@@ -496,7 +506,7 @@ struct ProcessTable
         if (!keep)
         {
             import std.process : thisProcessID;
-            argv = ownerWatchArgv(owner ? owner : thisProcessID, ownerPoll, argv);
+            argv = ownerWatchArgv(owner ? owner : thisProcessID, ownerPoll, ownerKillGrace, argv);
         }
         Pid pid;
         try pid = spawnProcess(argv, inF, outF, outF, env, cfg, cwd);
