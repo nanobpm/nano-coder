@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.62.0", "date": "2026-12-18", "items": [
+      {"type":"feat","scope":"agent","title":"session_settings phase 2 — auto_compact_threshold, verbosity, thinking, model","pr":516}
+    ]},
     {"version": "1.61.1", "date": "2026-12-18", "items": [
       {"type":"fix","scope":"secrets","title":"close masking gaps after truncation and paging","pr":515}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.12.1", "date": "2026-11-23", "items": [
       {"type":"perf","scope":"session","title":"resume heap no longer scales with the session log size","pr":269}
-    ]},
-    {"version": "1.12.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"subagents","title":"candidate sub-agent models in config, and /subagents on|off at runtime","pr":268}
     ]}
   ]
 }
