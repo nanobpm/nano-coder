@@ -5523,23 +5523,24 @@ int runMain(string[] args)
     // the system prompt rebuilds it (true); a change to on-demand rules (or
     // their imports) only swaps the rules. A change starts attachment over:
     // a rule or nested file may attach once more, but never stays stale.
-    bool reloadInstructions()
+    string reloadInstructions()
     {
-        static string text(Option!ProjectInstructions i) { return i.match!(pi => pi.render, () => string.init); }
+        import nano.instructions : describe, reloadOf;
+        import nano.paths : tildePath;
         auto fresh = discoverInstructions(cfg, cwd);
-        // Same files read (texts, imports, rules), and the nested directories
-        // searched for tool calls still read the same: nothing to do.
-        const sameFiles = instructionsDir == cwd && instructions.match!(
-            old => fresh.match!(f => old.sameFiles(f), () => false),
-            () => fresh.match!(f => false, () => true));
-        if (sameFiles && !instructions.match!(pi => pi.nestedChanged, () => false)) return false;
-        const sameText = instructionsDir == cwd && text(fresh) == text(instructions);
+        auto r = reloadOf(instructions, instructionsDir, fresh, cwd,
+            instructions.match!(pi => pi.nestedChanged, () => false), tildePath(cwd, environment.get("HOME", "")));
+        if (!r.swap) return null;
         instructionsDir = cwd;
         instructions = fresh;
         agent.instructions = fresh;
-        if (sameText) return false;
+        if (!r.rebuild) return null;
         agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-        return true;
+        if (!r.changes.length) return null;
+        // Record the reload (paths and change kinds, no contents) so a
+        // notice can be explained from the session log afterwards.
+        agent.log.ifSome((SessionLog l) { l.instructionsReloaded(r.changes); });
+        return describe(r.changes);
     }
 
     // `h.cfg` points at runMain's `cfg`, which outlives every settings
@@ -5697,8 +5698,8 @@ int runMain(string[] args)
             stdErr.writeln(console.dim("skills: " ~ skillChange));
             agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
         }
-        if (reloadInstructions())
-            stdErr.writeln(console.dim("[instruction files changed: the system prompt now follows them]"));
+        auto reloaded = reloadInstructions();
+        if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);

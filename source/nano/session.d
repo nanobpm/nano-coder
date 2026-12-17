@@ -1335,6 +1335,19 @@ class SessionLog
         write_(record("hooks", JSONValue(["files": JSONValue(list), "recorded_at": JSONValue(nowStamp())])));
     }
 
+    /// An audit record of an instruction reload before a turn: each changed
+    /// file's display path and change kind (`edited`, `added`, `removed`,
+    /// `workingDirectory`), never its contents, so a reload notice can be
+    /// explained afterwards. Replay ignores it.
+    void instructionsReloaded(const imported!"nano.instruction_state".Change[] changes)
+    {
+        import std.conv : to;
+        JSONValue[] list;
+        foreach (c; changes) list ~= JSONValue(["path": c.name, "kind": c.kind.to!string]);
+        write_(record("instructions_reloaded", JSONValue(["changes": JSONValue(list),
+            "recorded_at": JSONValue(nowStamp())])));
+    }
+
     /// The task plan after a change; the latest one wins.
     void plan(JSONValue plan)
     {
