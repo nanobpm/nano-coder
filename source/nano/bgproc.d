@@ -599,16 +599,7 @@ struct ProcessTable
     {
         auto p = find(id);
         // One byte more than asked tells a cut tail from a whole log.
-        auto raw = readTail(p.logPath, bytes + 1);
-        string t;
-        // A cut tail may start inside a secret's value, keyless: start at a
-        // safe line boundary so the masker still sees the key (tools/package.d).
-        if (raw.length > bytes)
-        {
-            import nano.tools : lineTail, dropOrphanIndent;
-            t = dropOrphanIndent(lineTail(lossyUtf8(raw[1 .. $]), raw[0] == '\n')).idup;
-        }
-        else t = lossyUtf8(raw);
+        auto t = safeTail(p.logPath, bytes);
         lastFields["bytes"] = long(t.length);
         auto head = format("[process %s, %s, last %s bytes of %s]\n", id, stateName(p.state), t.length, p.logPath);
         return head ~ (t.length ? t : "(no output)");
@@ -984,6 +975,14 @@ private ubyte[] readRange(string path, ulong offset, size_t n)
 /// for them after the recent bytes they precede.
 ubyte[] readTail(string path, size_t n)
 {
+    auto head = keptHead(path, n);
+    return head ~ readRecent(path, n - head.length);
+}
+
+/// The kept startup output plus `rotatedMarker`, or nothing when the log has
+/// not rotated or `n` leaves too little room for the recent bytes after it.
+private ubyte[] keptHead(string path, size_t n)
+{
     import std.file : exists;
     ubyte[] head;
     if (exists(path ~ ".head"))
@@ -992,7 +991,25 @@ ubyte[] readTail(string path, size_t n)
         catch (ErrnoException) {} // vanished mid-read: the recent output alone
         if (head.length * 2 > n) head = null; // too small a tail: recent output only
     }
-    return head ~ readRecent(path, n - head.length);
+    return head;
+}
+
+/// The last `bytes` bytes of a log as text, safe to mask: like `readTail`,
+/// but a cut recent part starts at a safe line boundary (`lineTail`,
+/// `dropOrphanIndent`), so it never begins inside a secret's value with its
+/// key cut off. The kept head is already whole lines and is never trimmed.
+string safeTail(string path, size_t bytes)
+{
+    import nano.tools : lineTail, dropOrphanIndent;
+    auto head = keptHead(path, bytes);
+    auto room = bytes - head.length;
+    // One byte more than asked tells a cut tail from a whole log.
+    auto raw = readRecent(path, room + 1);
+    string recent;
+    if (raw.length > room)
+        recent = dropOrphanIndent(lineTail(lossyUtf8(raw[1 .. $]), raw[0] == '\n')).idup;
+    else recent = lossyUtf8(raw);
+    return lossyUtf8(head) ~ recent;
 }
 
 /// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
@@ -1207,6 +1224,31 @@ unittest // a credential crossing the kept startup boundary is dropped, not cut
     rotate(path, 1000);
     auto t = lossyUtf8(readTail(path, 800));
     assert(!t.canFind("TOKEN=abc"), "no prefix of the split credential survives");
+}
+
+unittest // a recent cut inside a credential starts at a safe line, and the startup line survives
+{
+    import std.file : tempDir, fwrite = write, append;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    import std.algorithm : canFind, startsWith, endsWith;
+    auto path = buildPath(tempDir, format("nano-bgproc-recentsecret-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    auto startup = "error: bind failed\n";
+    fwrite(path, startup ~ "x".replicate(2000));
+    rotate(path, 1000);
+    auto secret = "TOKEN=abcdefghijklmnopqrstuvwx\n";
+    auto after = "r".replicate(200) ~ "\nrecent\n";
+    append(path, secret ~ after);
+    auto head = startup ~ rotatedMarker;
+    // Room for the head plus the secret line minus its first 10 bytes.
+    auto bytes = head.length + secret.length - 10 + after.length;
+    auto t = safeTail(path, bytes);
+    assert(t.startsWith(head), "the startup line is kept whole");
+    assert(!t.canFind("wx\n") || t.canFind("TOKEN="), "no keyless credential fragment");
+    assert(!t.canFind("ghij"), "the cut credential line is dropped");
+    assert(t.endsWith("recent\n"));
 }
 
 unittest // the registry's command text is bounded in bytes, evicting the oldest finished entries
