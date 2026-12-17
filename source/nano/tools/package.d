@@ -493,7 +493,12 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
     {
         size_t n;
         for (size_t i = 0; i + d.length <= s.length;)
-            if (s[i .. i + d.length] == d) { ++n; i += d.length; } else ++i;
+        {
+            // `\"""` in a basic string is escaped content, not a delimiter.
+            size_t bs;
+            while (d[0] == '"' && bs < i && s[i - bs - 1] == '\\') ++bs;
+            if (s[i .. i + d.length] == d && bs % 2 == 0) { ++n; i += d.length; } else ++i;
+        }
         return n;
     }
     size_t i;
@@ -551,6 +556,8 @@ unittest // a tail never starts inside an unindented TOML or PEM body
 {
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n'''\nhost = 1\n") == "host = 1\n");
+    // An escaped delimiter is content; the real closer ends the body.
+    assert(dropOrphanBody("q8Zr\n\\\"\"\"\nsecretAfterXy7pQ9\n\"\"\"\nhost = 1\n") == "host = 1\n");
     // A secret tail ending in `:` is not a Python header.
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1:\n\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("MIIEvQIBADAN\nBgkqhkiG9w0B\n-----END PRIVATE KEY-----\nok\n") == "ok\n");
