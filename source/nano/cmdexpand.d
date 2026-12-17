@@ -168,12 +168,12 @@ private bool wholeCommand(string text) pure
 }
 
 /// Whether `text` has a `#` where it may start a comment (at the start or
-/// after a blank or operator). Quotes are ignored on purpose: telling a
+/// after a blank or any shell metacharacter, redirects included). Quotes are ignored on purpose: telling a
 /// quoted `#` from a comment needs full parsing, so callers fail closed.
 private bool mayHaveComment(string text) pure
 {
     foreach (i, c; text)
-        if (c == '#' && (i == 0 || " \t\n;&|()".canFind(text[i - 1]))) return true;
+        if (c == '#' && (i == 0 || " \t\n;&|()<>".canFind(text[i - 1]))) return true;
     return false;
 }
 
@@ -317,6 +317,8 @@ unittest
     assert(computedHint(`${x:-$(id)}`) == "Use the literal value instead of `${x:-$(id)}`");
     assert(computedHint("echo # $(printf COMMENTED) $(printf LIVE)").startsWith("Use the literal value"));
     assert(computedHint("(:)# $(cat payload)").startsWith("Use the literal value"));
+    assert(computedHint("echo ># $(printf COMMENTED) $(printf LIVE)").startsWith("Use the literal value"));
+    assert(computedHint("cat <# $(printf COMMENTED) $(printf LIVE)").startsWith("Use the literal value"));
     assert(onlySubstitution(`bash -c "$CMD"; (:)# $(cat payload)`) is null);
     assert(computedHint("$(cat payload)") == "Run `cat payload` first in its own call, then pass the literal value");
     assert(computedHint("$(...)").canFind("Run the command inside `$(...)` first"));
