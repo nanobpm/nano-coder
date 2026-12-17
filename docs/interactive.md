@@ -53,7 +53,9 @@ Slash commands work mid-turn too, where it is safe:
 the running turn, killing any running bash command; a second Ctrl-C at the prompt exits.
 If a cancelled turn does not stop (a tool that ignores the cancel), Ctrl-C again warns and a
 further Ctrl-C quits nano-coder at once (exit code 130), killing running bash commands; the
-session log already holds the turn up to that point, so `--resume` continues it.
+session log already holds the turn up to that point, so `--resume` continues it. The quit
+does not wait on the terminal: if it does not accept output (a full buffer, or output paused
+with Ctrl-S), the final notice and terminal reset are dropped after a fraction of a second.
 At the idle prompt, **Esc Esc** instead clears the input, so a half-typed or pasted prompt
 can be discarded without deleting it character by character; while background sub-agents run,
 it also stops them.

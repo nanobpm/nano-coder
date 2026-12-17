@@ -940,10 +940,70 @@ void lineBufferStdout() @trusted
     stdout.setvbuf(4096, _IOLBF);
 }
 
+/// Set by `beginForcedExit`: from then on `writeAllFd` never blocks for
+/// long, so a forced exit cannot hang on a full PTY buffer or a stopped
+/// reader (issue #499).
+private shared bool forcedExit_;
+/// Set once a bounded write timed out: later writes try once, without waiting.
+private shared bool exitWriteStalled_;
+
+/// How long one bounded write waits for the terminal to accept output
+/// before the exit path gives up on it.
+enum int forcedExitWriteWaitMs = 100;
+
+/// Switches every later `writeAllFd` to bounded mode for the forced-exit
+/// path: writes are non-blocking and wait at most `forcedExitWriteWaitMs`
+/// in total for the fd to drain, then drop the rest. Async-signal-safe.
+void beginForcedExit() nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    atomicStore(forcedExit_, true);
+}
+
+/// Writes `s` to `fd` without blocking past `waitMs`: the fd is switched to
+/// non-blocking for the write (its flags are restored after), and a full
+/// buffer is waited on with `poll` for at most `waitMs`. Returns the bytes
+/// written; fewer than `s.length` means the fd did not drain in time.
+size_t writeBoundedFd(int fd, scope const(char)[] s, int waitMs) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : write;
+    import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
+    import core.sys.posix.poll : poll, pollfd, POLLOUT;
+    import core.stdc.errno : errno, EAGAIN, EWOULDBLOCK, EINTR;
+    // fcntl/write/poll on a caller-owned fd with a pointer into the live
+    // slice `s`; no D memory is retained.
+    immutable flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return 0;
+    if (!(flags & O_NONBLOCK)) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    scope (exit) if (!(flags & O_NONBLOCK)) fcntl(fd, F_SETFL, flags);
+    size_t done;
+    while (done < s.length)
+    {
+        auto n = write(fd, s.ptr + done, s.length - done);
+        if (n > 0) { done += n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && waitMs > 0)
+        {
+            pollfd p = pollfd(fd, POLLOUT, 0);
+            if (poll(&p, 1, waitMs) > 0) continue;
+        }
+        break;
+    }
+    return done;
+}
+
 /// `write(2)` all of `s`, retrying short writes; stops at the first error.
+/// After `beginForcedExit` the write is bounded (see `writeBoundedFd`).
 void writeAllFd(int fd, scope const(char)[] s) @trusted nothrow @nogc
 {
     import core.sys.posix.unistd : write;
+    import core.atomic : atomicLoad, atomicStore;
+    if (atomicLoad(forcedExit_))
+    {
+        immutable wait = atomicLoad(exitWriteStalled_) ? 0 : forcedExitWriteWaitMs;
+        if (writeBoundedFd(fd, s, wait) < s.length) atomicStore(exitWriteStalled_, true);
+        return;
+    }
     while (s.length)
     {
         auto n = write(fd, s.ptr, s.length);
@@ -1114,6 +1174,20 @@ string stdinLine() @trusted
 {
     import std.stdio : readln;
     return readln();
+}
+
+// Issue #499: a bounded write to a full pipe (no reader draining it)
+// returns after the wait instead of blocking.
+unittest
+{
+    int[2] p;
+    assert(pipeFds(p) == 0);
+    scope (exit) { closeFd(p[0]); closeFd(p[1]); }
+    auto big = new char[1 << 20];
+    big[] = 'x';
+    immutable n = writeBoundedFd(p[1], big, 1);
+    assert(n > 0 && n < big.length);
+    assert(writeBoundedFd(p[1], "y", 0) == 0);
 }
 
 unittest

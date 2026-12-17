@@ -440,9 +440,17 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     }
     auto end = WalkEnd.done;
     // A named file is searched even if .gitignore would skip it; deny rules still apply.
-    if (root.isFile) { if (denied is null || !denied(root)) searchFile(baseName(root)); }
+    if (root.isFile)
+    {
+        import nano.control : cancelRequested;
+        if (cancelRequested()) end = WalkEnd.cancelled;
+        else if (denied is null || !denied(root)) searchFile(baseName(root));
+    }
     else end = walkFiles(root, denied, &searchFile, visited, maxEntries);
     auto note = walkNote(end, visited);
+    // A cancelled search is never reported as "(no matches)": it did not
+    // finish, so the absence of hits proves nothing (issue #499).
+    if (end == WalkEnd.cancelled) return note ~ out_.data;
     if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
     // A cancelled search leads with the note, so partial results never read
     // as a completed search.
@@ -487,8 +495,8 @@ string glob(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     }
     if (capped) out_.put(format("[limit of %s reached; narrow the pattern or raise limit]\n", limit));
     auto note = walkNote(end, visited);
-    if (!hits.length) return note.length ? "(no matches)\n" ~ note : "(no matches)";
     if (end == WalkEnd.cancelled) return note ~ out_.data;
+    if (!hits.length) return note.length ? "(no matches)\n" ~ note : "(no matches)";
     out_.put(note);
     return out_.data;
 }
@@ -1051,6 +1059,15 @@ unittest
     // grep with cancel already set reports cancelled and scans nothing.
     auto g = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ JSONValue(root).toString ~ `}`));
     assert(g.canFind("[cancelled after visiting") && !g.canFind("f0000"), g);
+    // Issue #499: a cancelled search with no hits says cancelled, never
+    // "(no matches)", for grep on a tree, grep on one file and glob.
+    assert(!g.canFind("(no matches)"), g);
+    auto miss = grep(parseJSON(`{"pattern":"absent","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(miss.canFind("[cancelled") && !miss.canFind("(no matches)"), miss);
+    auto one = grep(parseJSON(`{"pattern":"absent","path":` ~ JSONValue(buildPath(root, "f0001.txt")).toString ~ `}`));
+    assert(one.canFind("[cancelled") && !one.canFind("(no matches)"), one);
+    auto gm = glob(parseJSON(`{"pattern":"*.none","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(gm.canFind("[cancelled") && !gm.canFind("(no matches)"), gm);
 }
 
 // The lazy walk visits files in full-path byte order, as the tools promise:
