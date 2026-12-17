@@ -1556,6 +1556,12 @@ unittest // issue #492: only the generated hint is recognised
     assert(generatedSetuidHintAt("x\n\nExit code: 1\nstuff\n\n" ~ h) == -1);
 }
 
+unittest // issue #492: invalid UTF-8 (raw output, split slices) doesn't throw
+{
+    auto bad = "\xff\xfe execvp() of '/bin/ps' failed: Operation not permitted \xc3";
+    assert(setuidBlockedPath(bad, (string p) => p == "/bin/ps") == "/bin/ps");
+}
+
 /// The path of a program whose exec `output` reports refused, when
 /// `isSetuid` says it is setuid/setgid; null otherwise. Recognises
 /// `execvp() of '<path>' failed: Operation not permitted` (shells, env),
@@ -1572,6 +1578,10 @@ string setuidBlockedPath(string output, scope bool delegate(string) @safe isSetu
         if (auto p = setuidBlockedPath(output[0 .. setuidScanBytes], isSetuid)) return p;
         return setuidBlockedPath(output[$ - setuidScanBytes .. $], isSetuid);
     }
+    // Raw bytes (and slices that split a character) would make std.regex
+    // throw UTFException; decode lossily so a failure keeps its diagnostic.
+    import std.string : representation;
+    output = imported!"nano.safeio".lossyText(output.representation);
     import std.regex : ctRegex, matchAll;
     static immutable string[] forms = [
         `execvp\(\) of '([^'\n]+)' failed: Operation not permitted`,

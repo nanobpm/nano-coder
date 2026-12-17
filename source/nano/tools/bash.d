@@ -589,13 +589,21 @@ private string headTail(string path, size_t n)
     return readAt(0, n) ~ "\n" ~ readAt(size - n, n);
 }
 
-/// `text` masked exactly as `maskFile` masks a file, using `scratch` as a
-/// temporary file it removes again.
-private string maskText(string scratch, string text,
+/// `text` masked exactly as `maskFile` masks a file, using a temporary file
+/// next to `stem` that it removes again. The file is created exclusively
+/// under an unpredictable name: its directory is writable by the sandboxed
+/// command, so a planted symlink must not redirect this unsandboxed write.
+private string maskText(string stem, string text,
     const(imported!"nano.secretmask".KnownSecret)[] values)
 {
-    import std.file : exists, readText, remove, write;
-    write(scratch, text);
+    import std.file : exists, readText, remove;
+    import std.path : baseName, dirName;
+    string scratch;
+    {
+        auto f = imported!"nano.safeio".createScratch(stem.dirName, stem.baseName ~ ".hint", scratch);
+        scope (exit) f.close();
+        f.rawWrite(text);
+    }
     scope (exit) if (scratch.exists) remove(scratch);
     maskFile(scratch, values);
     return readText(scratch);
@@ -614,7 +622,7 @@ unittest // #492: the setuid scan reads both ends of a raw file; its hint is mas
     write(p, "0123456789");
     assert(headTail(p, 2) == "01\n89");
     assert(headTail(stem ~ ".missing", 4) == "");
-    auto m = maskText(stem ~ ".hint", "see /opt/sekritvalue1/ps", [KnownSecret("declared:k", "sekritvalue1")]);
+    auto m = maskText(stem, "see /opt/sekritvalue1/ps", [KnownSecret("declared:k", "sekritvalue1")]);
     assert(m == "see /opt/[redacted:declared:k]/ps", m);
 }
 
@@ -897,7 +905,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         }
         masked = maskFile(outPath, toMask) ~ maskFile(errPath, toMask);
         // The hint quotes the path from the unmasked output: mask it the same way.
-        if (setuidNote.length) setuidNote = maskText(stem ~ ".hint", setuidNote, toMask);
+        if (setuidNote.length) setuidNote = maskText(stem, setuidNote, toMask);
     }
     // Stream-truncate stdout and stderr directly from their temp files so a
     // noisy command never loads its full output into GC memory (issue #307).
