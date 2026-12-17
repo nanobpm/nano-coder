@@ -536,7 +536,11 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
         }
         {
             const sl = stripLine(line);
-            if (sl.length) prevEndsColon = sl[$ - 1] == ':';
+            // Only a Python block header (`def f():`, `class C:`) opens a
+            // docstring; any other line ending in `:` may be secret text.
+            if (sl.length) prevEndsColon = sl[$ - 1] == ':'
+                && (startsWith(sl, "def ") || startsWith(sl, "class ")
+                    || startsWith(sl, "async def "));
         }
         i = next;
     }
@@ -547,6 +551,8 @@ unittest // a tail never starts inside an unindented TOML or PEM body
 {
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n'''\nhost = 1\n") == "host = 1\n");
+    // A secret tail ending in `:` is not a Python header.
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1:\n\"\"\"\nhost = 1\n") == "host = 1\n");
     assert(dropOrphanBody("MIIEvQIBADAN\nBgkqhkiG9w0B\n-----END PRIVATE KEY-----\nok\n") == "ok\n");
     assert(dropOrphanBody("-----END RSA PRIVATE KEY-----\n") == "");
     // Whole blocks and ordinary text are kept.

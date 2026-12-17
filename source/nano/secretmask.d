@@ -301,7 +301,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     foreach (s; starts)
     {
         // The opening quote may survive the cut (`"q8Zr…",`) or not.
-        auto c = matchFirst(m.text[s .. $], re(`^("?)((?:[^"\\\s]|\\.){6,})"[ \t]*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^("?)((?:[^"\\\r\n]|\\.){6,})"[ \t]*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -1246,7 +1246,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             ? keep(c, slug(c[2]), c[3], c[1], c[4], false, envAssignment(c[1], c[2])) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
-    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]|\)(?=[^\s;&|)'"]))+)`),
+    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]|\)+(?=[^\s;&|)'"]))+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "", false, cliFlag(c[1], c[2]) || envAssignment(c[1], c[2])) : null);
     return text;
@@ -2166,6 +2166,10 @@ unittest // issue #476 review: retained opening quotes, full call values
     assert(j.canFind(`"[redacted:truncated_value]",`), j);
     auto p = maskSecrets("mysql --password=abc(q8Zr2LmNpXwV7)tY1 db\n", o).text;
     assert(!p.canFind("q8Zr2") && !p.canFind("tY1"), p);
+    auto pp = maskSecrets("mysql --password=abc(config.get(\"X\"))tY1 db\n", o).text;
+    assert(!pp.canFind("tY1"), pp);
+    auto sp = maskSecrets("correct horse battery staple\", \"user\": \"bob\"}", o).text;
+    assert(!sp.canFind("horse"), sp);
     const call = "PASSWORD=base64.b64decode(os.getenv(\"X\"))\n";
     assert(maskSecrets(call, o).text == call, maskSecrets(call, o).text);
     assert(maskSecrets("x=$(env PASSWORD=$(cat pw))\n", o).text == "x=$(env PASSWORD=$(cat pw))\n");
