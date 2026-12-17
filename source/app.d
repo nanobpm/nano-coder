@@ -4520,22 +4520,37 @@ int runMain(string[] args)
         }, null, (string s) @safe => webMask is null ? s : webMask(s));
     }
 
-    // A question asked on the terminal: with the frame up (an interactive
-    // `/restart`), fd 1 is its capture pipe and the keyboard is in key mode,
-    // so hand the terminal back for the answer and take it again after.
+    // The prompt editor: none in -p/piped runs, and while a turn lends it to
+    // the key reader. Declared here so a consent question asked mid-session
+    // (`/restart`) goes through it, the one reader of stdin (issue #507).
+    Option!LineEditor editor;
+    // A question asked on plain stdin, before the line editor exists: the
+    // only reader of stdin then.
     string askTerminal(string question)
     {
-        immutable framed = !!gFrame;
         stdOut.flush();
-        if (framed) { gFrame.suspend(); leaveKeyMode(); }
-        scope (exit) if (framed) { enterKeyMode(0); gFrame.resume(); }
         stdErr.write(question);
         stdErr.flush;
         return stdinLine();
     }
+    // A yes/no question through the line editor's menu, the one reader of
+    // stdin once it exists (an interactive `/restart`).
+    bool askEditor(string question)
+    {
+        import std.string : splitLines, stripRight;
+        auto ls = question.splitLines;
+        foreach (l; ls[0 .. $ - 1]) writeln(l);
+        stdOut.flush();
+        auto last = ls.length ? ls[$ - 1].stripRight : "";
+        return editor.unwrap("checked by the caller").select(last, ["Yes", "No"]) == 0;
+    }
     // Interactive when a human is at the keyboard: stdin a terminal, and
-    // stdout one or the frame (which owns the terminal and pipes fd 1).
-    bool interactiveTerminal() { return !o.prompt.length && isTerminal(0) && (!!gFrame || isTerminal(1)); }
+    // stdout one or the frame (which owns the terminal and pipes fd 1). With
+    // the frame up only its editor may read stdin: without one, nobody asks.
+    bool interactiveTerminal()
+    {
+        return !o.prompt.length && isTerminal(0) && (gFrame ? editor.isSome : isTerminal(1));
+    }
     // Repository trust gates the repo's own skills, skill lock and hooks.
     bool trusted(string dir)
     {
@@ -4552,6 +4567,7 @@ int runMain(string[] args)
         to.skillsEnabled = cfg.skills.enabled && environment.get("NANO_CODER_NO_SKILLS") is null;
         bool confirm(string r, Gated g)
         {
+            if (editor.isSome) return askEditor(trustQuestion(r, g));
             auto line = askTerminal(trustQuestion(r, g));
             return line.length && isYes(line);
         }
@@ -4560,31 +4576,36 @@ int runMain(string[] args)
         decided[root] = ok;
         return ok;
     }
-    // A trusted repo's hooks ask again when they changed since approval
-    // (issue #507). Decided on `files`, the snapshot the hooks then load from.
+    // A trusted repo's hooks ask again when they changed since the stored
+    // approval (issue #507). Decided on `files`, the snapshot the hooks then
+    // load from. Called once per session (start and `/restart`) with no
+    // cache: a session-only yes is never reused by a later session.
     bool hooksApproved(string dir, const imported!"nano.claude_hooks".ProjectFile[] files)
     {
-        import nano.trust : trustRoot, decideHooks, TrustOptions = Options, isYes, trustFile, hookItems, hooksHash;
-        static bool[string] decided;
+        import nano.trust : trustRoot, decideHooks, TrustOptions = Options, trustFile, HookConsent, askHookConsent;
         auto root = trustRoot(dir);
-        // Keyed by the snapshot's hook fingerprint too: hooks edited before a
-        // `/restart` are asked about again, not served a cached yes.
-        auto key = root ~ "\0" ~ hooksHash(hookItems(files));
-        if (auto d = key in decided) return *d;
         TrustOptions to;
         to.yolo = o.yolo;
         to.acp = o.acp;
         to.interactive = interactiveTerminal();
         to.hooksEnabled = !(cfg.disableHooks || o.noHooks || cfg.disableProjectHooks);
-        bool confirm(string question)
+        HookConsent confirm(string question)
         {
-            auto line = askTerminal(question);
-            return line.length && isYes(line);
+            // One reader owns stdin: the editor's menu when it exists,
+            // otherwise a plain line read before any editor is built.
+            ptrdiff_t select(string q, const string[] labels)
+            {
+                import std.string : splitLines;
+                auto ls = q.splitLines;
+                foreach (l; ls[0 .. $ - 1]) writeln(l);
+                stdOut.flush();
+                return editor.unwrap("checked by the caller").select("Run its hooks?", labels);
+            }
+            string line(string q) => askTerminal(q);
+            return editor.isSome ? askHookConsent(question, &select, null) : askHookConsent(question, null, &line);
         }
         void note(string msg) { stdErr.write("nano-coder: ", msg); }
-        auto ok = decideHooks(root, files, to, trustFile, &confirm, &note);
-        decided[key] = ok;
-        return ok;
+        return decideHooks(root, files, to, trustFile, &confirm, &note);
     }
     // Skills: the index goes into the system prompt; `load_skill` reads one.
     // Off is an empty set (as in Rust), not null.
@@ -5098,8 +5119,6 @@ int runMain(string[] args)
     gControl = agent.control.nonNull;
     installSigint();
     Chan!string inbox;
-    // none in -p/piped runs, and while a turn lends it to the key reader.
-    Option!LineEditor editor;
     string[] held; // lines to run before reading the prompt again
     auto queue = MessageQueue.make; // Ctrl-Enter messages: one runs per following turn
 

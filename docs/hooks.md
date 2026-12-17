@@ -69,11 +69,14 @@ again and lists which hooks were added (`+`), removed (`-`) or changed (`~`):
 ```
 The hooks of /home/me/repo changed since you trusted it:
   ~ settings.json PreToolUse[Bash]#0
-Run its hooks this session? [y/N]
+Run its hooks? [y = this session only, a = always (remember this version), N = no]
 ```
 
-A yes stores the new hash; a no (or an empty answer) runs no project hooks
-this session and asks again next time. Edits to other settings in those files
+`y` runs the hooks for this session only: nothing is stored, so the next
+start or `/restart` asks again. `a` also stores the new hash, so later
+sessions load these exact hooks without asking (any further change asks
+again). A no (or an empty answer) runs no project hooks this session. In the
+full-screen interface the question is a menu with the same three choices. Edits to other settings in those files
 (permissions, env, ...) don't count as a change. A repository trusted by an
 older nano-coder has no stored hash, so it is asked once more.
 
