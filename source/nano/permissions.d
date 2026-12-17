@@ -545,7 +545,7 @@ struct Policy
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
         catch (Blocked b) throw b;
         catch (Exception ex) throw new Blocked(format("could not inspect this command (%s)", ex.msg), simplifyHint);
-        if (e.loopWrites.length) confineLoopWrites(command, e, cwd);
+        if (e.loopWrites.length) confineLoopWrites(command, e, cwd, base);
         auto commands = e.commands;
         foreach (cmd; commands)
         {
@@ -617,8 +617,11 @@ struct Policy
 /// closed when anything before the write could change what it means: a
 /// `cd`/`pushd`/`popd`, or a subshell or substitution (any `(` or
 /// backtick, so `read x <<< "`ln -s ...`"` cannot plant a symlink).
-void confineLoopWrites(string command, const Expansion e, string cwd)
+/// A relative target resolves against `base`, the directory the command
+/// runs in (the working directory when unset), never this process's cwd.
+void confineLoopWrites(string command, const Expansion e, string cwd, string base = null)
 {
+    import std.path : isAbsolute;
     import std.file : tempDir;
     Blocked refuse(string target, string why)
     {
@@ -669,7 +672,7 @@ void confineLoopWrites(string command, const Expansion e, string cwd)
     }
     foreach (t; e.loopWrites)
     {
-        auto real_ = resolveFully(t);
+        auto real_ = resolveFully(t.isAbsolute ? t : joinPath(base.length ? base : cwd, t));
         if (real_ is null) throw refuse(t, "its symlinks loop");
         if (!roots.any!(r => real_.startsWith(r ~ "/")))
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
@@ -735,6 +738,9 @@ unittest
         assert(p.checkIn("process", proc("rm -rf " ~ ws, "/tmp"), ws) !is null);
         assert(p.checkIn("bash", cmd("cd /tmp && rm -rf " ~ ws), ws) !is null);
         assert(p.checkIn("process", proc("rm -rf ..", "."), ws) !is null);
+        // A relative loop write resolves against the run directory too.
+        assert(p.checkIn("process", proc("for i in 1; do echo x > passwd; done", "/etc"), ws) !is null);
+        assert(!p.checkIn("bash", cmd("for i in 1; do echo x > out.txt; done"), ws).canFind("outside"));
     }
     assert(p.check("bash", cmd("cd /tmp && rm -rf /")) !is null);
     assert(p.check("bash", cmd("rm -rf build")) is null);
