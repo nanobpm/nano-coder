@@ -228,7 +228,7 @@ class Probing : Interfering, CapabilityProbe
         this.probes = probes;
         this.windowProbes = windowProbes;
     }
-    Capabilities probeCapabilities(bool withWindow = true)
+    Capabilities probeCapabilities(bool withWindow = true, bool strict = false)
     {
         import nano.control : cancelRequested;
         import core.time : msecs;

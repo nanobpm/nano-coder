@@ -579,3 +579,35 @@ unittest
     assert(!probesServer("together", "http://100.64.1.2:8000/v1"));
     assert(probesServer("together", "http://127.0.0.1:8000/v1"));
 }
+
+// A strict probe (a verified model switch) surfaces an HTTP failure of the
+// model list instead of reporting "unknown"; a normal probe stays best-effort.
+unittest
+{
+    import std.exception : assertThrown, assertNotThrown;
+    foreach (strict; [false, true])
+    {
+        auto srv = serve([immutable Reply(503, "", "down")]);
+        ResolvedProvider p;
+        p.name = "ollama";
+        p.model = "qwen3:8b";
+        p.config.baseUrl = srv.url ~ "/v1";
+        auto c = new OpenAIClient(p);
+        if (strict) assertThrown!(imported!"nano.http".ApiError)(c.probeCapabilities(true, true));
+        else assertNotThrown(c.probeCapabilities(true, false));
+        srv.finish();
+    }
+}
+
+// A strict probe of an unreachable endpoint throws (transport failure).
+unittest
+{
+    import std.exception : assertThrown, assertNotThrown;
+    ResolvedProvider p;
+    p.name = "ollama";
+    p.model = "qwen3:8b";
+    p.config.baseUrl = "http://127.0.0.1:1/v1";
+    auto c = new OpenAIClient(p);
+    assertNotThrown(c.probeCapabilities(true, false));
+    assertThrown(c.probeCapabilities(true, true));
+}

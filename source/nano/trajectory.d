@@ -141,6 +141,13 @@ struct Trajectory
     string sessionId;
     string createdAt; // RFC 3339 as logged, or null
     Turn[] turns;
+    /// Main-agent usage logged outside assistant messages (`usage` records,
+    /// issue #378): compactions, retried and interrupted requests.
+    UsageSum unattached;
+    /// How many `usage` records were read, so `--json` reports totals even
+    /// when every record carried zero spend (an interruption before usage
+    /// was reported).
+    size_t usageRecords;
 
     /// Rebuild the ledger from a log's committed records (each with its
     /// physical 1-based line number).
@@ -201,6 +208,10 @@ struct Trajectory
             case "subagent_usage":
                 current.rows ~= subagentUsageRow(data, lines[i], i < raws.length ? raws[i] : null);
                 break;
+            case "usage":
+                addUsageRecord(t.unattached, data);
+                t.usageRecords++;
+                break;
             default: // plan, hooks: not ledger rows
             }
         }
@@ -211,9 +222,12 @@ struct Trajectory
     /// Every request's usage in the session, sub-agents included (issue
     /// #341): main-agent rows plus one `subagent_usage` row per finished
     /// sub-agent. Rows expanded from a child log are not counted again.
+    /// Main-agent `usage` records (compactions, retries, interruptions,
+    /// issue #378) count toward the main agent.
     Totals totals() pure const
     {
         Totals t;
+        t.main = unattached;
         foreach (ref turn; turns)
             foreach (ref r; turn.rows)
             {
@@ -302,7 +316,7 @@ struct Trajectory
         }
         root.add("turns", ts);
         auto tot = totals;
-        if (tot.subagentCount)
+        if (tot.subagentCount || usageRecords)
         {
             J tj = J.obj;
             tj.add("main", usageJson(tot.main));
@@ -457,6 +471,21 @@ string str(const JSONValue j, string key, string dflt) pure
     if (j.type != JSONType.object) return dflt;
     if (auto v = key in j) if (v.type == JSONType.string) return v.str;
     return dflt;
+}
+
+/// Add a `usage` record's tokens and credits to `into` (issue #378).
+void addUsageRecord(ref UsageSum into, const JSONValue d) pure
+{
+    if (d.type != JSONType.object) return;
+    long n(string k) { long x; if (auto p = k in d) if (jsonSigned(*p, x)) return x; return 0; }
+    into.inputTokens += n("input_tokens");
+    into.outputTokens += n("output_tokens");
+    if (auto a = "aic" in d)
+        if (a.type == JSONType.float_ || a.type == JSONType.integer || a.type == JSONType.uinteger)
+        {
+            into.hasAic = true;
+            into.aic += a.type == JSONType.float_ ? a.floating : jsonWholeAsDouble(*a);
+        }
 }
 
 /// A `subagent_usage` record's row (issue #341). The child log is kept in
@@ -1297,4 +1326,49 @@ unittest
     // An old log without the record: no sub-agent totals, JSON unchanged.
     auto old = Trajectory.fromRecords(parsed[0 .. 3] ~ parsed[4], [1UL, 2, 3, 5], recs[0 .. 3] ~ recs[4]);
     assert(old.totals.subagentCount == 0 && "totals" !in parseJSON(old.toJson));
+}
+
+// Issue #378: main-agent `usage` records (compaction, retried and
+// interrupted requests) count once toward the main agent's totals; they
+// add no ledger rows.
+unittest
+{
+    auto recs = [
+        `{"type":"session","data":{"id":"s1","version":1}}`,
+        `{"type":"input","data":{"id":"i1","text":"go"}}`,
+        `{"type":"message","data":{"role":"assistant","content":"ok","usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"aic":0.25}}}`,
+        `{"type":"usage","data":{"version":1,"source":"retried","input_tokens":50,"output_tokens":5,"aic":0.5,"uncounted":1}}`,
+        `{"type":"usage","data":{"version":1,"source":"compaction","input_tokens":300,"output_tokens":40}}`,
+        `{"type":"turn_end","data":{"input_id":"i1","response":"ok"}}`,
+    ];
+    JSONValue[] parsed;
+    ulong[] lines;
+    foreach (i, l; recs) { parsed ~= parseJSON(l); lines ~= i + 1; }
+    auto t = Trajectory.fromRecords(parsed, lines, recs);
+    auto tot = t.totals;
+    assert(tot.main.inputTokens == 450 && tot.main.outputTokens == 65 && tot.main.aic == 0.75);
+    assert(tot.subagentCount == 0);
+    assert(t.turns[0].rows.length == 2, "usage records add no rows");
+    assert(t.toPlain.canFind("Total: 515 tok, 0.75 AIC"), t.toPlain);
+    auto j = parseJSON(t.toJson);
+    assert(j["totals"]["main"]["input_tokens"].integer == 450);
+}
+
+// Issue #378: a zero-spend `usage` record (an interruption before usage was
+// reported) still makes `--json` report totals.
+unittest
+{
+    auto recs = [
+        `{"type":"session","data":{"id":"s1","version":1}}`,
+        `{"type":"input","data":{"id":"i1","text":"go"}}`,
+        `{"type":"usage","data":{"version":1,"source":"interrupted","input_tokens":0,"output_tokens":0,"uncounted":1}}`,
+        `{"type":"turn_end","data":{"input_id":"i1","response":""}}`,
+    ];
+    JSONValue[] parsed;
+    ulong[] lines;
+    foreach (i, l; recs) { parsed ~= parseJSON(l); lines ~= i + 1; }
+    auto t = Trajectory.fromRecords(parsed, lines, recs);
+    auto j = parseJSON(t.toJson);
+    assert("totals" in j, t.toJson);
+    assert(j["totals"]["main"]["input_tokens"].integer == 0);
 }

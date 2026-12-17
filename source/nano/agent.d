@@ -44,6 +44,7 @@ import temp = nano.temperature;
 import nano.vision : Vision, resolveVision = resolve;
 import nano.llm : Attachment;
 import nano.tools.files : PatchSnapshot, PatchHandler;
+import nano.tools.waitfor : WaitHandler, waitTool = toolName;
 
 /// A tool result as displayed: the text plus each attached image's placeholder.
 string toolResultDisplay(string text, const(Attachment)[] attachments) pure
@@ -1406,6 +1407,19 @@ class Agent
         return Event(ToolsRan(loopStop !is null, hasReported, reported.response, control.isCancelled));
     }
 
+    /// Generated setuid hints split off by `afterTool`, by call id, until
+    /// `finishCall` (or the sub-agent relay) takes them; at most one per
+    /// in-flight call.
+    private string[string] setuidHints;
+
+    /// Takes the setuid hint `afterTool` split off call `id`, if any.
+    private string takeSetuidHint(string id)
+    {
+        string h;
+        if (auto p = id in setuidHints) { h = *p; setuidHints.remove(id); }
+        return h;
+    }
+
     /// Most worker threads one run of read-only calls uses at a time.
     enum maxConcurrentTools = 8;
 
@@ -1436,7 +1450,8 @@ class Agent
         // call a hook can see keeps its sequential place: a PostToolUse hook
         // on one read must run before the next read observes the tree.
         // Checked before the plan/timer listings so hooked ones are barriers.
-        if (hooks.match!(m => m.hasToolHooks(name), () => false)) return false;
+        if (hooks.match!(m => m.hasToolHooks(name) || (name == waitTool && m.hasToolHooks("bash")), () => false))
+            return false;
         if (planTools && isPlanTool(name)) return name == "plan_show";
         if (timerTools && isTimerTool(name)) return name == "timer_list";
         if (settingsTools && name == settings.toolName) return false;
@@ -1631,6 +1646,8 @@ class Agent
     private void finishCall(const ref ToolCall call, ref CallRun c, AgentEvents ev, ref string loopStop)
     {
         string result = c.result;
+        // A call that did not finish normally never reads its hint back.
+        scope (exit) takeSetuidHint(call.id);
         bool isError = c.isError;
         bool dispatched = c.dispatched;
         auto effectiveArgs = c.effectiveArgs;
@@ -1693,6 +1710,15 @@ class Agent
                     secretMask.learn(maskSpillFiles(unmasked, secretMask));
                 }
             }
+            // The bash tool's setuid hint (#492), split off in `afterTool`:
+            // put back after masking and hook context, tagged, or dropped
+            // when off.
+            if (auto hint = takeSetuidHint(call.id))
+                if (call.name == "bash" && dispatched && reminderOn(ReminderKind.setuidBlocked))
+                {
+                    result ~= maskExtra(hint);
+                    tagReminder(tags, ReminderKind.setuidBlocked);
+                }
             {
                 import nano.tools : truncateOutput;
                 // bash, read_file, history_read and the web tools bound their
@@ -1771,6 +1797,14 @@ class Agent
         msg.declaredSecretMasked = declaredHits;
         msg.attachments = attachments;
         if (auto sub = call.id in subLogs) msg.subLog = *sub;
+        if (auto w = call.id in waitLogs)
+        {
+            import nano.tools.waitfor : endName;
+            msg.waitOutcome = endName(w.end);
+            msg.waitChecks = w.checks;
+            msg.waitElapsedMs = w.elapsedMs;
+            waitLogs.remove(call.id);
+        }
         // Commit this call's recall changes only once the result
         // carrying their notes is durable: a failed append rolls them
         // back, so a resume never treats unseen notes as seen.
@@ -2078,11 +2112,22 @@ class Agent
     }
 
     /// What `c` reports (nothing for a client that can't probe, or on failure).
-    private static Capabilities probeOf(LLMClient c, bool window)
+    /// `strict`: a probe that throws propagates (a verified switch refuses the model).
+    private static Capabilities probeOf(LLMClient c, bool window, bool strict = false)
     {
         Capabilities caps;
-        try
-            if (auto p = cast(CapabilityProbe) c) caps = p.probeCapabilities(window);
+        auto p = cast(CapabilityProbe) c;
+        // A strict (verified) switch never skips the endpoint check: a client
+        // without a capability probe (Anthropic) proves the endpoint answers
+        // with its authenticated model list, whose failure throws.
+        if (p is null && strict)
+        {
+            c.listModels();
+            return caps;
+        }
+        if (p is null) return caps;
+        if (strict) return p.probeCapabilities(window, true);
+        try caps = p.probeCapabilities(window);
         catch (Exception) {} // a failed probe means "unknown": the fallbacks stand
         return caps;
     }
@@ -2295,6 +2340,21 @@ class Agent
         import nano.thinking : wireValue;
         auto w = wireValue(th);
         return w.isNull ? null : w.str;
+    }
+
+    /// What `session_settings get` reports for thinking: the level sent,
+    /// the model default when none is sent, or why the provider config hides it.
+    private static string thinkingReport(bool suppressed, string shown) pure nothrow
+    {
+        if (suppressed) return "not sent (the provider config drops or overrides it)";
+        return shown.length ? shown : "default (no level sent; the model uses its own default)";
+    }
+
+    unittest
+    {
+        assert(thinkingReport(false, "high") == "high");
+        assert(thinkingReport(false, null) == "default (no level sent; the model uses its own default)");
+        assert(thinkingReport(true, null) == "not sent (the provider config drops or overrides it)");
     }
 
     /// The temperature the current model is sent, and why.
@@ -2552,6 +2612,7 @@ class Agent
                 countRetried(r.retried, ev);
                 summaryUsage = r.usage;
                 recordUsage(r.usage);
+                persistUsage("compaction", r.usage, 0);
                 foreach (e; ev) e.usage(r.usage);
                 truncated = r.stopReason == "length" || r.stopReason == "max_tokens";
                 auto body_ = r.content.strip;
@@ -2831,8 +2892,21 @@ class Agent
             recordUsage(u);
             static if (is(E : AgentEvents)) ev.usage(u);
             else foreach (e; ev) e.usage(u);
+            persistUsage("interrupted", u, 0);
         }
-        else uncountedRequests++;
+        else
+        {
+            uncountedRequests++;
+            persistUsage("interrupted", TokenUsage.init, 1);
+        }
+    }
+
+    /// Log main-agent usage that no assistant message carries (issue #378),
+    /// once, so the session log's totals match the agent's.
+    private void persistUsage(string source, TokenUsage u, size_t uncounted)
+    {
+        if (!hasUsage(u) && !uncounted) return;
+        log.ifSome((SessionLog l) { l.usage(source, u, uncounted); });
     }
 
     /// `client.chat`, first counting what retried stream attempts cost when
@@ -2861,6 +2935,7 @@ class Agent
             else foreach (e; ev) e.usage(spent.usage);
         }
         uncountedRequests += spent.uncounted;
+        persistUsage("retried", hasUsage(spent.usage) ? spent.usage : TokenUsage.init, spent.uncounted);
     }
 
     /// The hard cap on a rendered layered summary (issue #369): twice the
@@ -2915,6 +2990,7 @@ class Agent
             ms = since(swStart).total!"msecs";
             countRetried(r.retried, ev);
             recordUsage(r.usage);
+            persistUsage("compaction", r.usage, 0);
             usage.inputTokens += r.usage.inputTokens;
             usage.outputTokens += r.usage.outputTokens;
             usage.cachedInputTokens += r.usage.cachedInputTokens;
@@ -3077,6 +3153,38 @@ class Agent
             }
             if (deny !is null) { refused = withContext(deny, context); return false; }
         }
+        // wait_for runs a shell command, so hooks that guard Bash see that
+        // command too (as a `bash` call): a Bash denial or rewrite can't be
+        // bypassed by polling the command through wait_for.
+        if (call.name == waitTool && args.type == JSONType.object)
+            if (auto cmd = "command" in args.objectNoRef)
+                if (cmd.type == JSONType.string)
+                    foreach (h; hooks)
+                    {
+                        auto bashArgs = JSONValue(["command": JSONValue(cmd.str)]);
+                        auto o = h.runPreToolUse("bash", bashArgs, call.id);
+                        if (auto ctx = o.contextBlock) context ~= ctx;
+                        string deny;
+                        if (o.denies) deny = o.blockReason.length ? o.blockReason : "blocked by a PreToolUse hook";
+                        else if (o.decision == Decision.ask)
+                            deny = o.blockReason.strip.length ? o.blockReason
+                                : "a PreToolUse hook requested confirmation (ask), which nano cannot prompt for yet; blocking the call";
+                        else if (o.updatedInput.type != JSONType.null_)
+                        {
+                            auto rewritten = applyUpdatedInput("bash", bashArgs, o.updatedInput);
+                            if (auto c = "command" in rewritten.objectNoRef)
+                                if (c.type == JSONType.string)
+                                {
+                                    // A fresh object: args may share its table with call.arguments.
+                                    JSONValue[string] copy;
+                                    foreach (k, v; args.objectNoRef) copy[k] = v;
+                                    copy["command"] = c.str;
+                                    args = JSONValue(copy);
+                                }
+                            if (auto blocked = policy.check(call.name, args)) deny = blocked;
+                        }
+                        if (deny !is null) { refused = withContext(deny, context); return false; }
+                    }
         return true;
     }
 
@@ -3147,6 +3255,19 @@ class Agent
                 out_ = readFile(args, childReadState.unwrap("checked isSome"));
             }
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
+            else if (call.name == waitTool)
+            {
+                // The rich handler also returns the figures logged on the
+                // result (issue #489); a plain registration just runs.
+                if (auto h = tools.handlerAs!WaitHandler(waitTool))
+                {
+                    auto w = h(args);
+                    out_ = w.text;
+                    w.text = null; // the result text is out_; keep only the figures
+                    waitLogs[call.id] = w;
+                }
+                else out_ = tools.execute(call.name, args);
+            }
             else
             {
                 out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
@@ -3445,6 +3566,9 @@ class Agent
         import std.file : getcwd;
         auto needle = cross.sessionArg(args);
         if (!needle.length) return null;
+        // A session may always name itself (issue #440): its own log, plan
+        // archives included, stays readable with cross-session history off.
+        if (needle == ownLog.id) return null;
         if (!crossSessionHistory)
             return "the session argument is disabled (cross_session_history = false)";
         auto dir = sessionDirOf(ownLog);
@@ -3494,6 +3618,19 @@ class Agent
     private string afterTool(const ref ToolCall call, JSONValue args, string out_, string[] context,
         bool isError = true, PatchEdit[] patchInputs = null)
     {
+        // The bash tool's generated setuid hint (#492) is split off while it
+        // is still the last paragraph, before hook context and later
+        // annotations bury it; `finishCall` puts it back (or drops it).
+        if (call.name == "bash")
+        {
+            import nano.sandbox : generatedSetuidHintAt;
+            auto at = generatedSetuidHintAt(out_);
+            if (at >= 0)
+            {
+                setuidHints[call.id] = out_[at .. $];
+                out_ = out_[0 .. at];
+            }
+        }
         foreach (h; hooks)
         {
             auto o = h.runPostToolUse(call.name, args, out_, call.id);
@@ -3530,6 +3667,8 @@ class Agent
     private SubSlot[] subSlots;
     private SubGate[string] subGates;
     private string[string] subLogs;
+    /// `wait_for` calls' logged figures by call id, until their result is pushed.
+    private imported!"nano.tools.waitfor".WaitResult[string] waitLogs;
     private Chan!SubMsg subUp;
     private size_t subRunning, subCallSeq;
     /// The last sub-agent number handed out (`sub-N`, `SubSpec.slot`).
@@ -3553,6 +3692,7 @@ class Agent
         dropSlots((ref const SubSlot s) => !s.background);
         subGates = null;
         subLogs = null;
+        waitLogs = null;
         if (!subUp) subUp = Chan!SubMsg.make;
         subEvents = some(ev);
     }
@@ -3928,7 +4068,10 @@ class Agent
                         // The child masks the reply with its own mask;
                         // refresh the parent's too, for its log (issue #467).
                         refreshSecretSeeds();
+                        scope (exit) takeSetuidHint(call.id);
                         rep.text = runTool(call, "tool_use", rep.isError, dispatched, effectiveArgs);
+                        // The child annotates and tags the hint itself.
+                        rep.text ~= takeSetuidHint(call.id);
                         // Tell the child which path it actually read (after
                         // any hook rewrite); only a dispatched, successful
                         // read counts as one.
@@ -5204,6 +5347,10 @@ class Agent
     /// the old model doesn't.
     void useClient(LLMClient c, ConfiguredWindow window, bool logChange = true)
     {
+        // A `session_settings` switch probes the new model first: a probe
+        // that fails keeps the old model (nothing below has run yet).
+        Capabilities verified;
+        if (verifyingSwitch) verified = verifySwitchProbe(c, window.tokens == 0);
         if (logChange)
         {
             // A resume restores the session's last model (issue #297).
@@ -5223,8 +5370,16 @@ class Agent
         setConfiguredWindow(window);
         learnedWindow = 0;
         learnedMaxOutput = 0;
+        if (verifyingSwitch)
+        {
+            // Already probed above: publish that, superseding any background probe.
+            probe.beginDetect();
+            if (probing) pendingProbe.abort.abort();
+            if (configuredWindow) probe.storeWithoutWindow(verified);
+            else probe.store(verified);
+        }
         // A mid-turn switch never waits on the endpoint.
-        if (midTurnSwitch) startBackgroundProbe();
+        else if (midTurnSwitch) startBackgroundProbe();
         else refreshCapabilities();
     }
 
@@ -5278,28 +5433,18 @@ class Agent
                     "history_tools": JSONValue(historyEnabled()),
                     "settable": JSONValue(settings.writableKeys.dup),
                 ];
+                {
+                    // What the provider is actually sent: a level dropped by
+                    // `drop_params` or overridden by `extra_body` is not active.
+                    auto th = thinking();
+                    o["thinking"] = thinkingReport(th.overridden || th.dropped, shownLevel(th));
+                }
+                if (verbosityNow !is null) o["verbosity"] = verbosityNow();
                 if (harnessVersion.length) o["nano_coder_version"] = harnessVersion;
                 if (log.isNone) o["note"] = "no session log: smart and extract compaction fall back to standard";
                 return o.toPrettyString;
             case settings.Action.set:
-                auto old = ctx.modeName(compactionMode);
-                auto next = ctx.modeName(r.mode);
-                if (old == next) return format("%s is already %s", r.key, next);
-                if (auto at = r.key in settingChangedAt)
-                    if (turnSerial < *at + settings.settingCooldownTurns)
-                        throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
-                            ~ "after %s turns, or the user can change it with /settings", r.key, turnSerial - *at,
-                            settings.settingCooldownTurns));
-                compactionMode = r.mode;
-                settingChangedAt[r.key] = turnSerial;
-                announceSetting(r.key, old, next, r.reason);
-                {
-                    // A resume restores the session's compaction mode (#297).
-                    SessionSettings s;
-                    s.compactionMode = next;
-                    logSettings(s);
-                }
-                return format("%s: %s → %s for this session (the user's config is unchanged)", r.key, old, next);
+                return setSessionSetting(r);
             case settings.Action.compactNow:
                 agentCompact = true;
                 agentCompactHasMode = r.hasMode;
@@ -5310,6 +5455,231 @@ class Agent
                 return format("Compaction (%s) queued: it runs before your next request, then you continue from "
                     ~ "the summary.", mode);
         }
+    }
+
+    /// Read the session's verbosity (the UI owns it; null: not settable here).
+    string delegate() verbosityNow;
+    /// Set the session's verbosity by name (the UI logs the change).
+    void delegate(string) setVerbosityName;
+    /// `session_settings_headless_model`: a headless run's agent may switch
+    /// to a model no dearer than the current one (issue #361).
+    bool headlessModelSwitch;
+
+    /// `session_settings set`: refuse during the key's cooldown, confirm
+    /// what needs the user (raising thinking, a costlier model), apply,
+    /// log and announce.
+    private string setSessionSetting(const settings.Request r)
+    {
+        import std.math : isNaN;
+        string old, next;
+        bool needsConfirm;
+        string spec;
+        // A thinking request equal to the resolved level still replaces a
+        // different stored override (a clamped `max` must not survive a
+        // lowering to `high` and return on a model that supports it).
+        bool storedDiffers;
+        final switch (keyOf(r.key))
+        {
+            case SetKey.compactionMode:
+                old = ctx.modeName(compactionMode);
+                next = ctx.modeName(r.mode);
+                break;
+            case SetKey.threshold:
+                old = format("%s", effectiveAutoCompactThreshold());
+                next = format("%s", r.threshold);
+                break;
+            case SetKey.verbosity:
+                if (verbosityNow is null || setVerbosityName is null)
+                    throw new SettingsError("verbosity can't be changed in this session (no terminal UI)");
+                old = verbosityNow();
+                next = r.value;
+                break;
+            case SetKey.thinking:
+                old = thinking().effective.toString;
+                next = r.value;
+                {
+                    // Rank what the model would actually be sent, not the
+                    // request: an `off` the model can't do resolves to its
+                    // default, which is no lowering (issue #361 review).
+                    import nano.thinking : sessionSetting, sessionSettingValue;
+                    auto saved = sessionThinking;
+                    storedDiffers = saved.isNull || sessionSettingValue(saved) != next;
+                    scope (exit) sessionThinking = saved;
+                    sessionThinking = sessionSetting(next).unwrap("validated by parse");
+                    const resolved = thinking().effective.toString;
+                    if (settings.thinkingRank(next) == 0 && settings.thinkingRank(resolved) != 0)
+                        throw new SettingsError(format("%s can't turn thinking off (it would use %s)",
+                            client.modelName, resolved));
+                    // Both what is sent now and the stored request must
+                    // lower: a `max` clamped to `high` is stored as `max`
+                    // and would apply unconfirmed on a later model.
+                    needsConfirm = !settings.thinkingLowers(old, resolved) || !settings.thinkingLowers(old, next);
+                }
+                break;
+            case SetKey.model:
+                if (onModelRequest is null)
+                    throw new SettingsError("the model can't be changed in this session");
+                old = client.providerName ~ "/" ~ client.modelName;
+                double nextCost;
+                spec = configuredModel(r.value, nextCost);
+                if (!spec.length)
+                    throw new SettingsError(format("%s is not a configured model; the agent may only switch to "
+                        ~ "models in the user's config (providers.<name>.models or a provider's default_model)",
+                        r.value));
+                next = spec;
+                if (old == next) break;
+                needsConfirm = settings.modelNeedsConfirmation(modelCost(client.providerName, client.modelName),
+                    nextCost);
+                if (headless && !(headlessModelSwitch && !needsConfirm))
+                    throw new SettingsError(headlessModelSwitch
+                        ? format("%s may cost more than %s and no one can confirm in a headless run", next, old)
+                        : "a headless run can't switch models (session_settings_headless_model is off)");
+                break;
+        }
+        if (old == next && !storedDiffers) return format("%s is already %s", r.key, next);
+        if (auto at = r.key in settingChangedAt)
+            if (turnSerial < *at + settings.settingCooldownTurns)
+                throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
+                    ~ "after %s turns, or the user can change it with /settings", r.key, turnSerial - *at,
+                    settings.settingCooldownTurns));
+        if (needsConfirm && !confirm(format("The agent asks to change %s from %s to %s for this session%s. Allow it?",
+                r.key, old, next, r.reason.length ? " (" ~ r.reason ~ ")" : ""), "Agent setting"))
+            throw new SettingsError(format("the user did not allow changing %s from %s to %s", r.key, old, next));
+        SessionSettings s;
+        string applied = format("%s: %s → %s for this session (the user's config is unchanged)", r.key, old, next);
+        final switch (keyOf(r.key))
+        {
+            case SetKey.compactionMode:
+                compactionMode = r.mode;
+                // A resume restores the session's compaction mode (#297).
+                s.compactionMode = next;
+                break;
+            case SetKey.threshold:
+                autoCompactThreshold = r.threshold;
+                s.autoCompactThreshold = r.threshold;
+                break;
+            case SetKey.verbosity:
+                // The UI logs a verbosity change after this step.
+                setVerbosityName(next);
+                break;
+            case SetKey.thinking:
+                import nano.thinking : sessionSetting, sessionSettingValue;
+                sessionThinking = sessionSetting(next).unwrap("validated by parse");
+                s.thinking = sessionSettingValue(sessionThinking);
+                break;
+            case SetKey.model:
+                applyVerifiedSwitch(spec, old);
+                applied = format("model: %s → %s, active now for this session (the user's config is unchanged)",
+                    old, next);
+                break;
+        }
+        settingChangedAt[r.key] = turnSerial;
+        announceSetting(r.key, old, next, r.reason);
+        const SessionSettings none;
+        if (s != none) logSettings(s);
+        return applied;
+    }
+
+    /// Switch to `spec` now, through `onModelRequest`, so the tool reports
+    /// success only once the new model is active. The new client's
+    /// capabilities are probed before it replaces the old one; a probe that
+    /// fails, or a switch that doesn't take, keeps the old model and throws.
+    private void applyVerifiedSwitch(string spec, string old)
+    {
+        switchError = null;
+        verifyingSwitch = true;
+        scope (exit) verifyingSwitch = false;
+        onModelRequest(spec);
+        const now = client.providerName ~ "/" ~ client.modelName;
+        if (now == spec) return;
+        throw new SettingsError(format("the model stays %s: switching to %s failed (%s)", old, spec,
+            switchError.length ? switchError : "the new client could not be built"));
+    }
+
+    /// How long a `session_settings` model switch may spend verifying the
+    /// new client (token exchange and capability probe together): past it the
+    /// switch fails and the old model stays, so an endpoint that never
+    /// answers can't hang the turn (issue #361 review).
+    Duration switchVerifyDeadline = 20.seconds;
+
+    /// Probe `c` strictly, bounded by `switchVerifyDeadline` (read through
+    /// `nano.clock`) and the turn's cancellation: the HTTP calls poll both.
+    /// Any failure, timeout or cancel records why and throws, before the
+    /// old client is touched.
+    private Capabilities verifySwitchProbe(LLMClient c, bool window)
+    {
+        import nano.control : setCancelDeadline, pastCancelDeadline, cancelRequested;
+        import std.exception : collectExceptionMsg;
+        setCancelDeadline(monoNow + switchVerifyDeadline);
+        scope (exit) setCancelDeadline(MonoTime.max);
+        Capabilities caps;
+        const failure = collectExceptionMsg(caps = probeOf(c, window, true));
+        // Check the deadline first: a deadline also reads as a cancel.
+        if (pastCancelDeadline())
+            switchError = format("capability probe timed out after %s", switchVerifyDeadline);
+        else if (cancelRequested())
+            switchError = "capability probe cancelled";
+        else if (failure.length)
+            switchError = "capability probe failed: " ~ failure;
+        else
+            return caps;
+        throw new SettingsError(switchError);
+    }
+
+    /// Set while `session_settings` switches the model: `useClient` then
+    /// probes the new client before using it and refuses it if the probe fails.
+    private bool verifyingSwitch;
+    /// Why the last verified switch's probe refused the new model.
+    private string switchError;
+
+    private enum SetKey { compactionMode, threshold, verbosity, thinking, model }
+
+    private static SetKey keyOf(string key) pure
+    {
+        switch (key)
+        {
+            case "compaction_mode": return SetKey.compactionMode;
+            case "auto_compact_threshold": return SetKey.threshold;
+            case "verbosity": return SetKey.verbosity;
+            case "thinking": return SetKey.thinking;
+            case "model": return SetKey.model;
+            default: throw new SettingsError("unknown setting " ~ key);
+        }
+    }
+
+    /// `want` as a configured `provider/model` (a bare model is on the
+    /// current provider), with its configured cost; empty when the user's
+    /// config doesn't name it.
+    private string configuredModel(string want, out double cost)
+    {
+        import std.string : indexOf;
+        cost = double.nan;
+        string prov = client.providerName, model = want;
+        auto slash = want.indexOf('/');
+        if (slash > 0 && providerLookup !is null && providerLookup(want[0 .. slash]) !is null)
+        {
+            prov = want[0 .. slash];
+            model = want[slash + 1 .. $];
+        }
+        if (providerLookup is null) return null;
+        auto p = providerLookup(prov);
+        // A disabled provider's model would fail at switch time, after the
+        // tool already reported success.
+        if (p is null || !model.length || p.disabled) return null;
+        // Only models the user's config names: a preset's built-in default isn't.
+        if (!(model in p.models) && !(p.defaultModelSet && p.defaultModel == model)) return null;
+        cost = modelCost(prov, model);
+        return prov ~ "/" ~ model;
+    }
+
+    /// A model's configured relative cost (NaN: not configured).
+    private double modelCost(string prov, string model)
+    {
+        if (providerLookup is null) return double.nan;
+        auto p = providerLookup(prov);
+        if (p is null) return double.nan;
+        if (auto m = model in p.models) return m.cost;
+        return double.nan;
     }
 
     /// Log and show an agent-made settings change.
@@ -5606,6 +5976,47 @@ unittest
     assert(mock.seen[1][$ - 1].content.indexOf("Blocked") == 0);
 }
 
+// wait_for (issue #489): its command passes bash's permission checks once,
+// before any poll; a denied command never runs. An allowed one polls until
+// met within the one call, and its figures land on the tool result.
+unittest
+{
+    import nano.providers.mock;
+    import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, WaitHandler, Check, Runner;
+    import nano.clock : FakeClock;
+    import std.datetime.systime : SysTime;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+    import core.time : Duration;
+    auto clock = FakeClock.install(SysTime(DateTime(2026, 1, 1), UTC()));
+    size_t polls;
+    Runner run = (string c, Duration t) { polls++; return Check(polls >= 3 ? "MERGED" : "OPEN", "", 0); };
+    auto reg = new ToolRegistry;
+    reg.register(waitDefinition(), (JSONValue a) => waitExecute(a, run).text);
+    reg.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, run));
+    auto denied = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w1", "wait_for", `{"command":"sudo rm -rf /","until":"x"}`)]),
+        LLMResponse("ok"),
+    ]);
+    auto a1 = new Agent(denied, reg, Policy.init, null);
+    a1.maxIterations = 5;
+    a1.run("x", new NullEvents);
+    assert(polls == 0);
+    import std.string : indexOf;
+    assert(denied.seen[1][$ - 1].content.indexOf("Blocked") == 0, denied.seen[1][$ - 1].content);
+    auto ok = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w2", "wait_for", `{"command":"gh pr view 1","until":"MERGED"}`)]),
+        LLMResponse("done"),
+    ]);
+    auto a2 = new Agent(ok, reg, Policy.init, null);
+    a2.maxIterations = 5;
+    assert(a2.run("x", new NullEvents) == "done");
+    assert(polls == 3);
+    auto res = ok.seen[1][$ - 1];
+    assert(res.content.indexOf("met after 3 checks") == 0, res.content);
+    assert(res.waitOutcome == "met" && res.waitChecks == 3 && res.waitElapsedMs == 60_000);
+}
+
 // A steer sent while a tool runs joins the next model call.
 // rust: agent.rs::steer_during_tool_call_joins_next_model_call
 // rust: agent.rs::steer_during_final_answer_extends_the_turn
@@ -5724,6 +6135,26 @@ unittest
     assert(results[1].content.canFind("ran") && results[1].content.canFind("post-note"), results[1].content);
     assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
     assert(ran == ["echo patched"], ran.join(","));
+
+    // wait_for's command passes the Bash PreToolUse hooks too (issue #489).
+    reg.register(ToolDefinition(waitTool, "", parseJSON(`{}`)), (JSONValue a) { ran ~= "wait:" ~ a["command"].str; return "waited"; });
+    mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("w1", waitTool, `{"command":"rm -rf x","until":"y"}`),
+            ToolCall.fromRaw("w2", waitTool, `{"command":"ls","until":"y"}`),
+            ToolCall.fromRaw("w3", waitTool, `{"command":"pwd","until":"y"}`)]),
+        LLMResponse("done"),
+    ]);
+    agent = new Agent(mock, reg, Policy.init, null);
+    agent.hooks = some(new HookManager([
+        hook(Event.preToolUse, `in=$(cat); case "$in" in *'rm -rf x'*) echo denied-rm >&2; exit 2;; *'"ls"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"echo patched"}}}';; *'"pwd"'*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"sudo rm -rf /"}}}';; esac`, "Bash"),
+    ], tempDir));
+    ran = null;
+    agent.run("go", new NullEvents);
+    results = mock.seen[1][$ - 3 .. $];
+    assert(results[0].content == "denied-rm", results[0].content);
+    assert(results[1].content.canFind("waited"), results[1].content);
+    assert(results[2].content.canFind("Blocked"), "a rewrite past the policy is blocked: " ~ results[2].content);
+    assert(ran == ["wait:echo patched"], ran.join(","));
 
     // Stop: a block keeps the turn going, capped per turn.
     mock = new MockClient([LLMResponse("a"), LLMResponse("b"), LLMResponse("c"), LLMResponse("d"), LLMResponse("e")]);

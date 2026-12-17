@@ -575,6 +575,8 @@ private string editProvider(SettingsUi ui, ref SettingsHost h, ref string[] noti
     auto dm = ui.input("Default model (optional)", current.defaultModel);
     if (dm is null) return null;
     updated.defaultModel = dm.strip;
+    // Typed by the user, so a model switch may target it (as config's default_model).
+    updated.defaultModelSet = updated.defaultModel.length > 0;
 
     ProviderConfig existingUser;
     if (userEntries !is null) if (auto e = name in userEntries) existingUser = *e;

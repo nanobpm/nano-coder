@@ -110,6 +110,7 @@ static import nano.tools;
 static import nano.tools.search;
 static import nano.tools.web;
 static import nano.tools.webtext;
+static import nano.tools.waitfor;
 static import nano.trajectory;
 static import nano.trust;
 static import nano.turn_commands;
@@ -221,6 +222,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.tools.search,
     nano.tools.web,
     nano.tools.webtext,
+    nano.tools.waitfor,
     nano.trajectory,
     nano.trust,
     nano.turn_commands,

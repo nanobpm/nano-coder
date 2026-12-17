@@ -782,11 +782,19 @@ struct SessionTally
                 subagentReport(m.content);
                 break;
             case "wait_for":
+                // Prefer the structured `wait` record; parse the text only for older logs.
+                if (m.waitOutcome.length)
+                {
+                    bump("wait_for", m.waitOutcome);
+                    hist("wait_for.checks", m.waitChecks);
+                    break;
+                }
                 string o = "other";
                 foreach (w; ["met", "timeout", "timed out", "failed", "cancelled"])
                     if (m.content.startsWith(w) || m.content.canFind("status: " ~ w)) { o = w == "timed out" ? "timeout" : w; break; }
                 bump("wait_for", o);
                 auto checks = numberBefore(m.content, " checks");
+                if (checks < 0) checks = numberBefore(m.content, " check");
                 if (checks >= 0) hist("wait_for.checks", checks);
                 break;
             case "web_search", "web_fetch":
@@ -1183,6 +1191,9 @@ unittest // tool-specific outcomes: timers, plans, memories, history, agents, we
     auto recall = res("6", "bash", "ok\n\n<system-reminder>📌 note from an earlier session: [mem-0123456789abcdef] x</system-reminder>");
     recall.reminders = ["memory_recall"];
     auto masked = res("9", "bash", "token=[masked]");
+    auto waitRes = res("17", "wait_for", "gave up");
+    waitRes.waitOutcome = "timeout";
+    waitRes.waitChecks = 4;
     masked.redactions = ["key_name/declared_secret", "known_value/declared:GH", "known_value/env:GH_TOKEN"];
     ToolStats st;
     st.addSession([
@@ -1202,6 +1213,8 @@ unittest // tool-specific outcomes: timers, plans, memories, history, agents, we
         calls(tc("13", "wait_for", `{"secrets":["GH"]}`)), res("13", "wait_for", "met after 3 checks"),
         calls(tc("14", "history_read", `{"id":3}`)), res("14", "history_read", "#3 x"),
         calls(tc("15", "read_file")), res("15", "read_file", "x"),
+        calls(tc("16", "wait_for")), res("16", "wait_for", "met after 1 check"),
+        calls(tc("17", "wait_for")), waitRes,
     ]);
     SessionTally usage;
     usage.subagentUsage(parseJSON(`{"input_tokens":1000,"output_tokens":234}`));
@@ -1216,7 +1229,8 @@ unittest // tool-specific outcomes: timers, plans, memories, history, agents, we
     assert(o["secrets"]["masked"] == 3 && o["secrets"]["declared_secret_masked"] == 1 && o["secrets"]["secrets_used"] == 1);
     assert(o["agent"]["background"] == 1 && o["agent"]["foreground"] == 1 && o["agent"]["timeouts"] == 1);
     assert(st.hists["agent.tokens"].quantile(1000) == 2047);
-    assert(o["web"]["web_fetch_refused"] == 1 && o["wait_for"]["met"] == 1 && st.hists["wait_for.checks"].count == 1);
+    assert(o["web"]["web_fetch_refused"] == 1 && o["wait_for"]["met"] == 2 && o["wait_for"]["timeout"] == 1);
+    assert(st.hists["wait_for.checks"].count == 3); // structured and singular "1 check" both counted
     assert(o["process"]["orphans"] == 1 && o["process"]["sessions_with_orphans"] == 1);
     assert(o["history"]["reads_before_compaction"] == 1 && o["history"]["reads_acted_on"] == 1);
     // Plan items done and dropped; a plan that is updated is not counted as never updated.

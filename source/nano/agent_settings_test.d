@@ -79,7 +79,7 @@ unittest
 unittest
 {
     auto mock = new MockClient([call("p", `{"action":"set","key":"permissions","value":"yolo"}`),
-        call("m", `{"action":"set","key":"model","value":"x/y"}`), LLMResponse("ok")]);
+        call("m", `{"action":"set","key":"hooks","value":"x/y"}`), LLMResponse("ok")]);
     auto agent = logged("refuse", mock);
     agent.run("go", new NullEvents);
     auto tools = mock.seen[$ - 1].filter!(m => m.role == Role.tool).array;
@@ -232,4 +232,387 @@ unittest
     assert(agent.restoreWarnings(false, true) == [w]);
     assert(agent.restoreWarnings(true, false).canFind(w));
     assert(agent.restoreWarnings(false, false).length == 0, "nothing restored, nothing to warn about");
+}
+
+// Phase 2 (issue #361): auto_compact_threshold within bounds, verbosity
+// through the UI's delegates, both logged.
+unittest
+{
+    auto mock = new MockClient([call("t", `{"action":"set","key":"auto_compact_threshold","value":"0.6"}`),
+        call("b", `{"action":"set","key":"auto_compact_threshold","value":"0.1"}`),
+        call("v", `{"action":"set","key":"verbosity","value":"quiet","reason":"less noise"}`), LLMResponse("ok")]);
+    auto agent = logged("phase2", mock);
+    string verb = "normal";
+    agent.verbosityNow = () => verb;
+    agent.setVerbosityName = (string v) { verb = v; };
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("0.8 → 0.6"), rs[0]);
+    assert(rs[1].canFind("from 0.5 to 0.95"), rs[1]);
+    assert(rs[2].canFind("normal → quiet"), rs[2]);
+    import std.math : isClose;
+    assert(agent.autoCompactThreshold.isClose(0.6) && verb == "quiet");
+    assert(records(agent).any!(r => r["type"].str == "settings" && ("auto_compact_threshold" in r["data"]) !is null));
+    assert(records(agent).any!(r => r["type"].str == "setting" && r["data"]["key"].str == "verbosity"));
+}
+
+// Without the UI's delegates (ACP, tests) verbosity is refused.
+unittest
+{
+    auto mock = new MockClient([call("v", `{"action":"set","key":"verbosity","value":"quiet"}`), LLMResponse("ok")]);
+    auto agent = logged("noverb", mock);
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("no terminal UI"));
+}
+
+// Thinking: lowering is free; raising headless (no one to confirm) is refused.
+unittest
+{
+    import nano.thinking : Thinking;
+    auto mock = new Gpt5([call("u", `{"action":"set","key":"thinking","value":"high"}`),
+        call("d", `{"action":"set","key":"thinking","value":"low"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking", mock);
+    agent.sessionThinking = Thinking.of("medium");
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("did not allow"), rs[0]);
+    assert(rs[1].canFind("→ low"), rs[1]);
+    assert(!agent.sessionThinking.isNull && agent.sessionThinking.get.toString == "low");
+    assert(records(agent).any!(r => r["type"].str == "settings" && r["data"]["thinking"].str == "low"));
+}
+
+// Raising thinking asks the user; a Yes applies it.
+unittest
+{
+    import nano.question : Answer, Answered, QuestionBroker;
+    import nano.safeio : spawn;
+    import nano.clock : sleepFor;
+    import std.datetime : msecs;
+    auto mock = new MockClient([call("u", `{"action":"set","key":"thinking","value":"high"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking-yes", mock);
+    agent.questions = QuestionBroker.make;
+    agent.questions.interactive = true;
+    static void answer(QuestionBroker b, string a)
+    {
+        while (b.pending is null) sleepFor(1.msecs);
+        b.resolve(Answer(Answered([a])));
+    }
+    auto yes = spawn(&answer, agent.questions, "Yes");
+    agent.run("go", new NullEvents);
+    yes.join();
+    assert(settingsResults(mock)[0].canFind("→ high"), settingsResults(mock)[0]);
+    assert(agent.sessionThinking.get.toString == "high");
+}
+
+// Model: only configured models; headless refuses by default, and with
+// session_settings_headless_model allows only a model no dearer.
+unittest
+{
+    import nano.config : ProviderConfig, ModelSettings;
+    ProviderConfig[string] providers;
+    ProviderConfig p;
+    ModelSettings cheap, dear, current;
+    cheap.cost = 0.5;
+    dear.cost = 3;
+    current.cost = 1;
+    p.models = ["cheap": cheap, "dear": dear, "mock": current];
+    providers["mock"] = p;
+    auto mock = new MockClient([call("x", `{"action":"set","key":"model","value":"mock/unknown"}`),
+        call("h", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = logged("model-headless", mock);
+    agent.providerLookup = (string name) => name in providers;
+    string switched;
+    agent.onModelRequest = (string spec) { switched = spec; };
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("not a configured model"), rs[0]);
+    assert(rs[1].canFind("headless run can't switch"), rs[1]);
+    assert(!switched.length);
+
+    auto mock2 = new MockClient([call("d", `{"action":"set","key":"model","value":"mock/dear"}`),
+        call("c", `{"action":"set","key":"model","value":"cheap"}`), LLMResponse("ok")]);
+    auto agent2 = logged("model-allowed", mock2);
+    agent2.providerLookup = (string name) => name in providers;
+    agent2.headlessModelSwitch = true;
+    auto cheapClient = new Probed("cheap", [LLMResponse("ok")], false);
+    agent2.onModelRequest = (string spec) { switched = spec; agent2.useClient(cheapClient, ConfiguredWindow.init); };
+    agent2.run("go", new NullEvents);
+    rs = settingsResults(cheapClient); // the switched-to model saw the whole history
+    assert(rs[0].canFind("may cost more"), rs[0]);
+    assert(rs[1].canFind("mock/mock → mock/cheap") && rs[1].canFind("active now"), rs[1]);
+    assert(switched == "mock/cheap");
+}
+
+/// A scripted client named `mock/<model>` that probes its capabilities,
+/// failing the probe when `fails` (issue #361 review).
+class Probed : MockClient, CapabilityProbe
+{
+    string model;
+    bool fails;
+    int probes;
+    this(string model, LLMResponse[] script, bool fails) { super(script); this.model = model; this.fails = fails; }
+    override string modelName() pure const { return model; }
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
+    {
+        probes++;
+        if (fails) throw new Exception("endpoint unreachable");
+        Capabilities c;
+        c.maxOutput = 4_321;
+        return c;
+    }
+}
+
+/// A headless agent on `mock/mock` allowed to switch to the cheaper `mock/cheap`.
+Agent cheapSwitchAgent(string name, MockClient mock)
+{
+    import nano.config : ProviderConfig, ModelSettings;
+    ProviderConfig[string] providers;
+    ProviderConfig p;
+    ModelSettings cheap, current;
+    cheap.cost = 0.5;
+    current.cost = 1;
+    p.models = ["cheap": cheap, "mock": current];
+    providers["mock"] = p;
+    auto agent = logged(name, mock);
+    agent.providerLookup = (string n) => n in providers;
+    agent.headlessModelSwitch = true;
+    return agent;
+}
+
+// A model switch is applied before the tool reports it: the new model is
+// active when the result says so, already probed, and the next request
+// goes to it (issue #361 review).
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`)]);
+    auto agent = cheapSwitchAgent("model-active", mock);
+    auto next = new Probed("cheap", [LLMResponse("from cheap")], false);
+    agent.onModelRequest = (string spec) { agent.useClient(next, ConfiguredWindow.init); };
+    assert(agent.run("go", new NullEvents) == "from cheap");
+    auto r = settingsResults(next)[0];
+    assert(r.canFind("active now"), r);
+    assert(agent.client is next && next.probes == 1, "probed once, before use");
+    assert(agent.capabilities.maxOutput == 4_321, "the probe's capabilities are live");
+    assert(agent.control.takeModelRequest() is null, "nothing left queued");
+}
+
+// A switch whose capability probe fails keeps the old model, and the tool
+// says why; a switch whose client can't be built does the same.
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-probe-fails", mock);
+    auto next = new Probed("cheap", [], true);
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    assert(agent.run("go", new NullEvents) == "ok");
+    auto r = settingsResults(mock)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("capability probe failed: endpoint unreachable"), r);
+    assert(agent.client is mock, "the old model stays");
+    assert(next.probes == 1);
+
+    auto mock2 = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent2 = cheapSwitchAgent("model-build-fails", mock2);
+    agent2.onModelRequest = (string spec) {}; // the build failed and was reported
+    assert(agent2.run("go", new NullEvents) == "ok");
+    r = settingsResults(mock2)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("could not be built"), r);
+    assert(agent2.client is mock2);
+}
+
+/// A client whose capability endpoint never answers: its probe polls the
+/// cancellation (as the HTTP client does) while fake time passes.
+class Hangs : MockClient, CapabilityProbe
+{
+    import core.time : seconds;
+    int polls;
+    this() { super([]); }
+    override string modelName() pure const { return "cheap"; }
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
+    {
+        import nano.control : cancelRequested, Cancelled;
+        import nano.clock : sleepFor;
+        while (!cancelRequested())
+        {
+            assert(++polls < 1_000_000, "the switch verification is unbounded");
+            sleepFor(1.seconds);
+        }
+        throw new Cancelled;
+    }
+}
+
+// A switch to a model whose endpoint never answers times out at the
+// verification deadline (fake time), fails, and keeps the old model
+// (issue #361 review).
+unittest
+{
+    import core.time : seconds;
+    import std.datetime.systime : SysTime;
+    import nano.clock : FakeClock, monoNow;
+    import nano.control : pastCancelDeadline;
+    auto clock = FakeClock.install(SysTime(0));
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-probe-hangs", mock);
+    agent.switchVerifyDeadline = 7.seconds;
+    auto next = new Hangs;
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    const start = monoNow;
+    assert(agent.run("go", new NullEvents) == "ok");
+    auto r = settingsResults(mock)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("timed out"), r);
+    assert(agent.client is mock, "the old model stays");
+    assert(next.polls >= 7 && next.polls <= 8, "stopped at the deadline");
+    assert(monoNow - start < 60.seconds);
+    assert(!pastCancelDeadline, "the deadline is cleared after the switch");
+}
+
+/// A scripted OpenAI-kinded `gpt-5` double, whose thinking has no `off`.
+class Gpt5 : MockClient, imported!"nano.config".KindedClient
+{
+    this(LLMResponse[] script) { super(script); }
+    override string modelName() pure const { return "gpt-5"; }
+    imported!"nano.config".ProviderKind kind() const { return imported!"nano.config".ProviderKind.openai; }
+}
+
+// An `off` (or alias) the model can't do resolves to its default, so it is
+// refused, not taken as a free lowering (issue #361 review).
+unittest
+{
+    import nano.thinking : Thinking;
+    auto mock = new Gpt5([call("o", `{"action":"set","key":"thinking","value":"off"}`),
+        call("n", `{"action":"set","key":"thinking","value":"none"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking-nooff", mock);
+    agent.sessionThinking = Thinking.of("low");
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("can't turn thinking off"), rs[0]);
+    assert(rs[1].canFind("can't turn thinking off"), rs[1]);
+    assert(agent.sessionThinking.get.toString == "low");
+}
+
+// A level the model clamps (`max` → `high` on gpt-5) is stored as asked, so
+// it needs confirmation even though what is sent doesn't rise; and asking for
+// the clamped level replaces the stored `max` (issue #361 review).
+unittest
+{
+    import nano.thinking : Thinking;
+    auto mock = new Gpt5([call("m", `{"action":"set","key":"thinking","value":"max"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking-clamp", mock);
+    agent.sessionThinking = Thinking.of("high");
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("did not allow"), settingsResults(mock)[0]);
+    assert(agent.sessionThinking.get.toString == "high");
+
+    auto mock2 = new Gpt5([call("h", `{"action":"set","key":"thinking","value":"high"}`), LLMResponse("ok")]);
+    auto agent2 = logged("thinking-unclamp", mock2);
+    agent2.sessionThinking = Thinking.of("max");
+    agent2.run("go", new NullEvents);
+    assert(settingsResults(mock2)[0].canFind("→ high"), settingsResults(mock2)[0]);
+    assert(agent2.sessionThinking.get.toString == "high");
+}
+
+// A model on a disabled provider is not a switch target (issue #361 review).
+unittest
+{
+    import nano.config : ProviderConfig, ModelSettings;
+    ProviderConfig[string] providers;
+    ProviderConfig p, off;
+    ModelSettings cheap, current;
+    cheap.cost = 0.5;
+    current.cost = 1;
+    p.models = ["mock": current];
+    off.models = ["cheap": cheap];
+    off.disabled = true;
+    providers["mock"] = p;
+    providers["off"] = off;
+    auto mock = new MockClient([call("x", `{"action":"set","key":"model","value":"off/cheap"}`), LLMResponse("ok")]);
+    auto agent = logged("model-disabled", mock);
+    agent.providerLookup = (string name) => name in providers;
+    agent.headlessModelSwitch = true;
+    string switched;
+    agent.onModelRequest = (string spec) { switched = spec; };
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("not a configured model"), settingsResults(mock)[0]);
+    assert(!switched.length);
+}
+
+/// A client without a capability probe whose model list fails (an unreachable endpoint).
+class Unlisted : MockClient
+{
+    this() { super([]); }
+    override string[] listModels() pure { throw new Exception("endpoint unreachable"); }
+}
+
+// A strict switch never skips endpoint verification: a client that can't
+// probe is checked through its model list, and refused when that fails
+// (issue #361 review).
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-no-probe", mock);
+    auto next = new Unlisted;
+    agent.onModelRequest = (string spec) {
+        try agent.useClient(next, ConfiguredWindow.init);
+        catch (Exception e) {} // reported by the tool, as the app's handlers report it
+    };
+    assert(agent.run("go", new NullEvents) == "ok");
+    auto r = settingsResults(mock)[0];
+    assert(r.canFind("the model stays mock/mock") && r.canFind("endpoint unreachable"), r);
+    assert(agent.client is mock);
+}
+
+/// A probe-less client named `mock/cheap` whose model list answers.
+class Listed : MockClient
+{
+    this(LLMResponse[] script) { super(script); }
+    override string modelName() pure const { return "cheap"; }
+}
+
+// A client without a capability probe (Anthropic) whose model list answers is
+// accepted by a strict switch.
+unittest
+{
+    auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = cheapSwitchAgent("model-list-ok", mock);
+    auto next = new Listed([LLMResponse("ok")]);
+    string switchError = "not attempted";
+    agent.onModelRequest = (string spec) {
+        try { agent.useClient(next, ConfiguredWindow.init); switchError = null; }
+        catch (Exception e) switchError = e.msg; // asserted below
+    };
+    assert(agent.run("go", new NullEvents) == "ok");
+    assert(switchError is null, "the switch succeeded: " ~ switchError);
+    auto r = settingsResults(next)[0];
+    assert(r.canFind("active now") && !r.canFind("the model stays"), r);
+    assert(agent.client is next, "the new model is active");
+}
+
+// The allowlist holds only models the user configured: a preset's built-in
+// default_model is refused unless the user's config sets it (issue #361 review).
+unittest
+{
+    import nano.config : presets;
+    import std.json : parseJSON;
+    auto providers = presets();
+    auto mock = new MockClient([call("x", `{"action":"set","key":"model","value":"github-copilot/gpt-4.1"}`),
+        LLMResponse("ok")]);
+    auto agent = logged("model-builtin-default", mock);
+    agent.providerLookup = (string name) => name in providers;
+    agent.onModelRequest = (string spec) {};
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("not a configured model"), settingsResults(mock)[0]);
+
+    providers["github-copilot"].merge(parseJSON(`{"default_model":"gpt-4.1"}`));
+    auto mock2 = new MockClient([call("x", `{"action":"set","key":"model","value":"github-copilot/gpt-4.1"}`),
+        LLMResponse("ok")]);
+    auto agent2 = logged("model-configured-default", mock2);
+    agent2.providerLookup = (string name) => name in providers;
+    agent2.onModelRequest = (string spec) {};
+    agent2.run("go", new NullEvents);
+    assert(!settingsResults(mock2)[0].canFind("not a configured model"), settingsResults(mock2)[0]);
 }

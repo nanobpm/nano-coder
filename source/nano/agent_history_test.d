@@ -4,6 +4,7 @@
 module nano.agent_history_test;
 @safe:
 
+import nano.reminders : ReminderKind;
 import std.string : representation;
 
 version (unittest):
@@ -128,6 +129,7 @@ unittest
         call("b1", "broken", `{}`), call("b2", "broken", `{}`), LLMResponse("gave up"),
         call("b3", "broken", `{}`), LLMResponse("again")]);
     auto agent = logged("hint", mock);
+    agent.reminderKinds.set(ReminderKind.historyHint, true); // off by default (issue 455)
     agent.run("ping", new NullEvents);
     assert(compactAs(agent, ctx.CompactionMode.smart));
     agent.run("what was the error?", new NullEvents);
@@ -142,10 +144,21 @@ unittest
     mock = new MockClient([call("c1", "echo", `{}`), LLMResponse("done"), LLMResponse("SUMMARY"),
         call("b1", "broken", `{}`), LLMResponse("x")]);
     agent = logged("hint-standard", mock);
+    agent.reminderKinds.set(ReminderKind.historyHint, true);
     agent.run("ping", new NullEvents);
     assert(compactAs(agent, ctx.CompactionMode.standard));
     agent.run("what was the error?", new NullEvents);
     assert(!brokenResults(mock).any!(r => r.canFind(hist.failedToolHint)));
+
+    // With the default switches, even a smart compaction adds no hint.
+    mock = new MockClient([call("c1", "echo", `{}`), LLMResponse("done"), LLMResponse("SUMMARY: pinged"),
+        call("b1", "broken", `{}`), LLMResponse("x")]);
+    agent = logged("hint-default", mock);
+    agent.run("ping", new NullEvents);
+    assert(compactAs(agent, ctx.CompactionMode.smart));
+    agent.run("what was the error?", new NullEvents);
+    assert(brokenResults(mock).length == 1 && !brokenResults(mock).any!(r => r.canFind(hist.failedToolHint)),
+        "history_hint is off by default");
 }
 
 // /tools lists what is offered now: plan mode hides the mutating tools, and

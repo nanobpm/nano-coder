@@ -59,7 +59,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.57.0";
+enum string packageVersion = "1.63.0";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -2077,6 +2077,13 @@ void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState re
     secrets.specs = cfg.secretSpecs;
     tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
         (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
+    {
+        import nano.tools.waitfor : waitDefinition = definition, waitExecute = execute, bashRunner, WaitHandler;
+        import nano.named_secrets : envSourceVars;
+        auto runner = bashRunner(sandbox, envSourceVars(cfg.secretSpecs));
+        tools.register(waitDefinition(), (JSONValue a) => waitExecute(a, runner).text);
+        tools.registerHandler!WaitHandler("wait_for", (JSONValue a) => waitExecute(a, runner));
+    }
     registerFiles(tools, readState);
     registerSearch(tools, deny, denyRules);
 }
@@ -4441,8 +4448,9 @@ int runMain(string[] args)
     // namespaces allow it, else note the fallback once (issue #437).
     {
         import nano.sandbox : shmNote;
-        auto why = shmNote();
-        cfg.sandbox.privateShm = why is null;
+        // shm_size = 0 opts out of the private mount: skip the probe and its note.
+        auto why = cfg.sandbox.shmSize == 0 ? null : shmNote();
+        cfg.sandbox.privateShm = cfg.sandbox.shmSize != 0 && why is null;
         if (why !is null && cfg.sandbox.active)
             stdErr.writefln("nano-coder: note: %s; sandboxed commands can't write /dev/shm (POSIX semaphores, "
                 ~ "shared memory)", why);
@@ -4534,6 +4542,41 @@ int runMain(string[] args)
         }, null, (string s) @safe => webMask is null ? s : webMask(s));
     }
 
+    // The prompt editor: none in -p/piped runs, and while a turn lends it to
+    // the key reader. Declared here so a consent question asked mid-session
+    // (`/restart`) goes through it, the one reader of stdin (issue #507).
+    Option!LineEditor editor;
+    // Plain-input mode's queue of stdin lines, fed by the background reader
+    // once it is spawned; declared here so a consent question asked then
+    // reads through it instead of racing it (issue #507).
+    Chan!string inbox;
+    // A question asked on plain stdin: read directly before the background
+    // reader exists, through its inbox after, so stdin has one reader.
+    string askTerminal(string question)
+    {
+        stdOut.flush();
+        stdErr.write(question);
+        stdErr.flush;
+        return inbox ? takeLine(inbox) : stdinLine();
+    }
+    // A yes/no question through the line editor's menu, the one reader of
+    // stdin once it exists (an interactive `/restart`).
+    bool askEditor(string question)
+    {
+        import std.string : splitLines, stripRight;
+        auto ls = question.splitLines;
+        foreach (l; ls[0 .. $ - 1]) writeln(l);
+        stdOut.flush();
+        auto last = ls.length ? ls[$ - 1].stripRight : "";
+        return editor.unwrap("checked by the caller").select(last, ["Yes", "No"], 1) == 0; // Enter alone declines
+    }
+    // Interactive when a human is at the keyboard: stdin a terminal, and
+    // stdout one or the frame (which owns the terminal and pipes fd 1). With
+    // the frame up only its editor may read stdin: without one, nobody asks.
+    bool interactiveTerminal()
+    {
+        return !o.prompt.length && isTerminal(0) && (gFrame ? editor.isSome : isTerminal(1));
+    }
     // Repository trust gates the repo's own skills, skill lock and hooks.
     bool trusted(string dir)
     {
@@ -4544,21 +4587,51 @@ int runMain(string[] args)
         TrustOptions to;
         to.yolo = o.yolo;
         to.acp = o.acp;
-        to.interactive = !o.prompt.length && isTerminal(0) && isTerminal(1);
+        to.interactive = interactiveTerminal();
         // A resource that can't load isn't gated (and never drives the question).
         to.hooksEnabled = !(cfg.disableHooks || o.noHooks || cfg.disableProjectHooks);
         to.skillsEnabled = cfg.skills.enabled && environment.get("NANO_CODER_NO_SKILLS") is null;
         bool confirm(string r, Gated g)
         {
-            stdErr.write(trustQuestion(r, g));
-            stdErr.flush;
-            auto line = stdinLine();
+            if (editor.isSome) return askEditor(trustQuestion(r, g));
+            auto line = askTerminal(trustQuestion(r, g));
             return line.length && isYes(line);
         }
         void note(string msg) { stdErr.writeln("nano-coder: ", msg); }
         auto ok = decideRoot(root, cfg.skills.dirs, cfg.skills.aiLock, to, trustFile, &confirm, &note);
         decided[root] = ok;
         return ok;
+    }
+    // A trusted repo's hooks ask again when they changed since the stored
+    // approval (issue #507). Decided on `files`, the snapshot the hooks then
+    // load from. Called once per session (start and `/restart`) with no
+    // cache: a session-only yes is never reused by a later session.
+    bool hooksApproved(string dir, const imported!"nano.claude_hooks".ProjectFile[] files)
+    {
+        import nano.trust : trustRoot, decideHooks, TrustOptions = Options, trustFile, HookConsent, askHookConsent;
+        auto root = trustRoot(dir);
+        TrustOptions to;
+        to.yolo = o.yolo;
+        to.acp = o.acp;
+        to.interactive = interactiveTerminal();
+        to.hooksEnabled = !(cfg.disableHooks || o.noHooks || cfg.disableProjectHooks);
+        HookConsent confirm(string question)
+        {
+            // One reader owns stdin: the editor's menu when it exists,
+            // otherwise a plain line read before any editor is built.
+            ptrdiff_t select(string q, const string[] labels)
+            {
+                import std.string : splitLines;
+                auto ls = q.splitLines;
+                foreach (l; ls[0 .. $ - 1]) writeln(l);
+                stdOut.flush();
+                return editor.unwrap("checked by the caller").select("Run its hooks?", labels, labels.length - 1); // Enter alone declines (the last row is No)
+            }
+            string line(string q) => askTerminal(q);
+            return editor.isSome ? askHookConsent(question, &select, null) : askHookConsent(question, null, &line);
+        }
+        void note(string msg) { stdErr.write("nano-coder: ", msg); }
+        return decideHooks(root, files, to, trustFile, &confirm, &note);
     }
     // Skills: the index goes into the system prompt; `load_skill` reads one.
     // Off is an empty set (as in Rust), not null.
@@ -4674,6 +4747,16 @@ int runMain(string[] args)
     tools.register(questionDefinition, (JSONValue a) => questions.run(a));
     Agent agent = new Agent(client, tools, policy, systemFor(cwd, o.plan));
     agent.harnessVersion = packageVersion;
+    // `session_settings set verbosity` (issue #361): the live verbosity is
+    // the UI's; the step sync logs the change.
+    // ACP has no terminal UI, and returns before the step sync that logs
+    // the change: leave the delegates unset there, so it is refused.
+    if (!o.acp)
+    {
+        agent.verbosityNow = () => nano.ui.name(verbosity);
+        agent.setVerbosityName = (string v) { setVerbosity(parseVerbosity(v)); };
+    }
+    agent.headlessModelSwitch = cfg.sessionSettingsHeadlessModel;
     built = some(agent);
     mainAgent = some(agent);
     // Exiting stops every sub-agent, background ones included; their logs
@@ -4766,15 +4849,27 @@ int runMain(string[] args)
             agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
+        {
+            // wait_for masks a check's output before cutting it (issue #489).
+            import nano.tools.waitfor : waitOutputMask = outputMask;
+            waitOutputMask = webMask;
+        }
     }
     agent.questions = questions;
     if (o.plan) agent.control.mode = AgentMode.plan;
     HookManager loadHooks(string dir)
     {
         import nano.claude_hooks : LoadOptions;
+        import nano.trust : trustRoot, readProjectFiles;
         LoadOptions lo;
         lo.disableHooks = cfg.disableHooks || o.noHooks;
-        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir);
+        // One read of the project settings: approval is decided on it and the
+        // hooks load from it, so a file replaced while the user answers can't
+        // run unreviewed commands (issue #507).
+        auto files = readProjectFiles(trustRoot(dir));
+        lo.useProjectFiles = true;
+        lo.projectFiles = files;
+        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir) || !hooksApproved(dir, files);
         lo.claudeUserHooks = cfg.claudeUserHooks;
         lo.nanoHooks = cfg.hooks;
         lo.sandbox = cfg.sandbox;
@@ -4852,6 +4947,13 @@ int runMain(string[] args)
             agent.secretMask.addKnown("provider:" ~ rp.name, rp.apiKey);
             return c;
         };
+        // A `session_settings set model` switch (issue #361), applied before
+        // the next request through `useClient` like ACP's `/model`.
+        agent.onModelRequest = (string spec) {
+            import std.exception : collectException;
+            if (auto e = collectException(agent.useClient(host.makeClient(spec), host.windowFor(spec), true)))
+                stdErr.writeln("nano-coder: model switch to ", spec, " failed: ", e.msg);
+        };
         host.plan = plan;
         host.modeSystemPrompt = (string dir, bool p) => systemFor(dir, p);
         host.savedModelKnown = (string s) => savedProviderKnown(s, cfg.providers);
@@ -4911,6 +5013,13 @@ int runMain(string[] args)
         // tool result.
         bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
         bashHeartbeatSink = (string line) => server.heartbeat(line);
+        {
+            // wait_for's polls are short bash runs that never reach the bash
+            // heartbeat, so its progress rows feed the heartbeat instead,
+            // throttled to the same interval.
+            import nano.tools.waitfor : waitProgressSink = progressSink, throttled;
+            waitProgressSink = throttled((string line) => server.heartbeat(line), bashHeartbeatInterval);
+        }
         stdErr.writefln("ACP harness ready (provider: %s, model: %s)", client.providerName, client.modelName);
         if (!server.serveStdio())
         {
@@ -5046,6 +5155,22 @@ int runMain(string[] args)
     // every interval, never in the model's context or the tool result.
     bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
     bashHeartbeatSink = (string line) => console.note(console.dim(line));
+    {
+        // wait_for's progress row replaces the running tool's name in the
+        // status bar (`waiting for <cmd> · 3m12s · next check 12s`).
+        import nano.tools.waitfor : waitProgressSink = progressSink;
+        import nano.tools.waitfor : throttled;
+        // Headless (no frame), the status bar is a no-op: send a throttled
+        // note to the console instead, the heartbeat a supervising worker
+        // needs to not idle-kill a long wait.
+        auto waitNote = throttled((string line) => console.note(console.dim(line)), bashHeartbeatInterval);
+        waitProgressSink = (string line) {
+            if (!gFrame) { waitNote(line); return; }
+            updateStatus((ref Stats s) {
+                if (s.activity == Activity.tool) s.tool = line;
+            });
+        };
+    }
     setVerbosity(cfg.verbosity);
     atomicStore(gTimestamps, cfg.timestamps);
     if (o.verbosity.length)
@@ -5064,9 +5189,6 @@ int runMain(string[] args)
 
     gControl = agent.control.nonNull;
     installSigint();
-    Chan!string inbox;
-    // none in -p/piped runs, and while a turn lends it to the key reader.
-    Option!LineEditor editor;
     string[] held; // lines to run before reading the prompt again
     auto queue = MessageQueue.make; // Ctrl-Enter messages: one runs per following turn
 
@@ -5536,23 +5658,24 @@ int runMain(string[] args)
     // the system prompt rebuilds it (true); a change to on-demand rules (or
     // their imports) only swaps the rules. A change starts attachment over:
     // a rule or nested file may attach once more, but never stays stale.
-    bool reloadInstructions()
+    string reloadInstructions()
     {
-        static string text(Option!ProjectInstructions i) { return i.match!(pi => pi.render, () => string.init); }
+        import nano.instructions : describe, reloadOf;
+        import nano.paths : tildePath;
         auto fresh = discoverInstructions(cfg, cwd);
-        // Same files read (texts, imports, rules), and the nested directories
-        // searched for tool calls still read the same: nothing to do.
-        const sameFiles = instructionsDir == cwd && instructions.match!(
-            old => fresh.match!(f => old.sameFiles(f), () => false),
-            () => fresh.match!(f => false, () => true));
-        if (sameFiles && !instructions.match!(pi => pi.nestedChanged, () => false)) return false;
-        const sameText = instructionsDir == cwd && text(fresh) == text(instructions);
+        auto r = reloadOf(instructions, instructionsDir, fresh, cwd,
+            instructions.match!(pi => pi.nestedChanged, () => false), tildePath(cwd, environment.get("HOME", "")));
+        if (!r.swap) return null;
         instructionsDir = cwd;
         instructions = fresh;
         agent.instructions = fresh;
-        if (sameText) return false;
+        if (!r.rebuild) return null;
         agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-        return true;
+        if (!r.changes.length) return null;
+        // Record the reload (paths and change kinds, no contents) so a
+        // notice can be explained from the session log afterwards.
+        agent.log.ifSome((SessionLog l) { l.instructionsReloaded(r.changes); });
+        return describe(r.changes);
     }
 
     // `h.cfg` points at runMain's `cfg`, which outlives every settings
@@ -5710,8 +5833,8 @@ int runMain(string[] args)
             stdErr.writeln(console.dim("skills: " ~ skillChange));
             agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
         }
-        if (reloadInstructions())
-            stdErr.writeln(console.dim("[instruction files changed: the system prompt now follows them]"));
+        auto reloaded = reloadInstructions();
+        if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);
