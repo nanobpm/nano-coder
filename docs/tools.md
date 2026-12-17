@@ -113,8 +113,11 @@ the session owns instead:
   SIGKILL after 5 seconds, and reports how it exited.
 
 A log has a byte cap of 1 MiB: past it, its last half moves to `<log>.1` and the log starts
-again, so it never takes more than 1.5 MiB; `tail` reads across both. The registry holds at
-most 32 entries (the oldest finished ones make room).
+again, so it never takes more than 1.5 MiB; `tail` reads across both. The log's first 2 KiB
+(startup output such as a bind error) stays at the start of the new log after each rotation,
+followed by a `[... log rotated ...]` marker. The registry holds at most 32 entries and
+256 KiB of command text (the oldest finished ones make room; a command over 256 KiB is
+refused: put it in a script).
 
 The session stops every process it owns when it ends: on exit, `/restart`, `/resume` of
 another session, Ctrl-C at the prompt, SIGTERM, and an ACP shutdown. A process started with

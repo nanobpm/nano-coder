@@ -51,6 +51,18 @@ enum Duration startPeekWait = 300.msecs;
 /// entry running is refused.
 enum size_t maxEntries = 32;
 
+/// The registry's byte bound: the text it keeps per entry (command, name,
+/// cwd, log path) totals at most this. A session runs for days and a
+/// command can be megabytes, so the entry count alone doesn't bound it;
+/// the oldest finished entries make room, as for `maxEntries`.
+enum size_t maxMetaBytes = 256 * 1024;
+
+/// The bytes entry `p` keeps alive in the registry.
+size_t metaBytes(const ref BgProcess p) pure nothrow @nogc
+{
+    return p.command.length + p.name.length + p.cwd.length + p.logPath.length + p.stoppedBy.length;
+}
+
 /// How long `stop` waits after the first signal before SIGKILL.
 enum Duration defaultGrace = 5.seconds;
 
@@ -354,7 +366,12 @@ struct ProcessTable
         if (command.indexOf('\0') >= 0) throw new ToolError(`process argument "command" contains a NUL byte`);
         if (cwd.length && !(exists(cwd) && isDir(cwd)))
             throw new ToolError(format("process: the working directory %s does not exist", cwd));
-        if (!makeRoom()) throw new ToolError(format("process: %s processes are running; stop one first", maxEntries));
+        if (command.length + name.length + cwd.length > maxMetaBytes)
+            throw new ToolError(format("process: the command is over %s bytes; put it in a script", maxMetaBytes));
+        // The log path is bounded by the session dir; 4 KiB covers it.
+        if (!makeRoom(command.length + name.length + cwd.length + 4096))
+            throw new ToolError(format("process: too many processes are running (%s, or %s bytes of commands); stop one first",
+                maxEntries, maxMetaBytes));
         string note;
         if (keep && !allowKeep)
         {
@@ -445,11 +462,20 @@ struct ProcessTable
         return text ~ note;
     }
 
-    /// Drop the oldest finished entries until one more fits; false when
-    /// every entry is running.
-    private bool makeRoom()
+    /// The bytes all entries keep alive (see `maxMetaBytes`).
+    size_t totalMetaBytes() const pure nothrow @nogc
     {
-        while (items.length >= maxEntries)
+        size_t n;
+        foreach (ref p; items) n += metaBytes(p);
+        return n;
+    }
+
+    /// Drop the oldest finished entries until one more, of `extra` bytes,
+    /// fits under both `maxEntries` and `maxMetaBytes`; false when only
+    /// running entries are left and it still doesn't fit.
+    private bool makeRoom(size_t extra)
+    {
+        while (items.length >= maxEntries || totalMetaBytes + extra > maxMetaBytes)
         {
             size_t idx = size_t.max;
             foreach (i, ref p; items) if (p.state != ProcState.running) { idx = i; break; }
@@ -780,7 +806,7 @@ struct ProcessTable
                 }
             }
             if (p.id > lastId) lastId = p.id;
-            if (items.length >= maxEntries) continue;
+            if (items.length >= maxEntries || totalMetaBytes + metaBytes(p) > maxMetaBytes) continue;
             items ~= p;
             if (p.state == ProcState.running) alive ~= line(items[$ - 1]);
         }
@@ -984,10 +1010,23 @@ ubyte[] readTail(string path, size_t n)
     return cur;
 }
 
+/// The startup bytes a rotation keeps: at most `startPeekBytes`, and a
+/// quarter of the cap, so head and marker stay well under it.
+size_t rotateHeadBytes(size_t cap) pure nothrow @nogc
+{
+    return cap / 4 < startPeekBytes ? cap / 4 : startPeekBytes;
+}
+
+/// Written after the kept startup bytes when a log rotates.
+enum string rotatedMarker = "\n[... log rotated: later output continues below, the previous part is in <log>.1 ...]\n";
+
 /// Keep a log under `cap` bytes: past it, its last half moves to `<path>.1`
 /// and the log starts again (the child appends with O_APPEND, so it carries
 /// on at the new end). Output written between the copy and the truncation is
-/// lost; the cap matters more than those bytes.
+/// lost; the cap matters more than those bytes. The log's first
+/// `rotateHeadBytes(cap)` bytes (startup diagnostics: a bind error, the
+/// config it loaded) stay at the start of the new log, so rotation never
+/// hides them.
 void rotate(string path, size_t cap)
 {
     import std.file : getSize, exists, fwrite = write;
@@ -998,9 +1037,10 @@ void rotate(string path, size_t cap)
         if (size <= cap) return;
         auto keep = readRange(path, size - cap / 2, cap / 2);
         if (keep.length > cap / 2) keep = keep[$ - cap / 2 .. $];
+        auto head = readRange(path, 0, rotateHeadBytes(cap));
         ownerOnlyFile(path ~ ".1");
         fwrite(path ~ ".1", keep);
-        fwrite(path, "");
+        fwrite(path, head ~ imported!"std.string".representation(rotatedMarker));
     }
     catch (FileException) {} // a failed rotation is retried on the next check
     catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
@@ -1072,15 +1112,65 @@ unittest // the log keeps under its byte cap, with the rotated half readable by 
     import std.array : replicate;
     auto path = buildPath(tempDir, format("nano-bgproc-rot-%s.log", thisProcessID));
     scope (exit) removeLogs(path);
-    fwrite(path, "a".replicate(900) ~ "b".replicate(200));
+    fwrite(path, "S".replicate(250) ~ "a".replicate(650) ~ "b".replicate(200));
     rotate(path, 1000);
-    assert(getSize(path) == 0 && getSize(path ~ ".1") == 500);
+    assert(getSize(path) == 250 + rotatedMarker.length && getSize(path ~ ".1") == 500);
     rotate(path, 1000);
     assert(getSize(path ~ ".1") == 500);
     imported!"std.file".append(path, "c".replicate(10));
-    auto t = readTail(path, 20);
-    assert(lossyUtf8(t) == "b".replicate(10) ~ "c".replicate(10));
     assert(lossyUtf8(readTail(path, 5)) == "ccccc");
+    import std.algorithm : startsWith, endsWith;
+    assert(lossyUtf8(readTail(path, 20)).endsWith("c".replicate(10)));
+}
+
+unittest // rotation keeps the startup output at the start of the log, across rotations
+{
+    import std.file : tempDir, fwrite = write, readText, append;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    import std.algorithm : startsWith, canFind;
+    auto path = buildPath(tempDir, format("nano-bgproc-rothead-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    auto startup = "error: bind failed\n";
+    fwrite(path, startup ~ "x".replicate(2000));
+    rotate(path, 1000);
+    assert(readText(path).startsWith(startup), "the first rotation keeps the startup lines");
+    append(path, "y".replicate(2000));
+    rotate(path, 1000);
+    auto t = readText(path);
+    assert(t.startsWith(startup), "a later rotation keeps them too");
+    assert(t.length < 1000 && !t.canFind("y"), "the log still stays under its cap");
+}
+
+unittest // the registry's command text is bounded in bytes, evicting the oldest finished entries
+{
+    import std.array : replicate;
+    ProcessTable t;
+    auto big = "x".replicate(maxMetaBytes / 4);
+    foreach (i; 0 .. 8)
+    {
+        BgProcess b;
+        b.id = ++t.lastId;
+        b.command = big;
+        b.state = ProcState.exited;
+        if (t.makeRoom(metaBytes(b))) t.items ~= b;
+        assert(t.totalMetaBytes <= maxMetaBytes);
+    }
+    assert(t.items.length < 8 && t.items[$ - 1].id == 8, "the oldest finished entries went");
+    // Running entries are never evicted: a start that won't fit is refused.
+    foreach (ref p; t.items) p.state = ProcState.running;
+    assert(!t.makeRoom(maxMetaBytes / 2));
+    assert(t.items.length && t.items[0].id != 1);
+}
+
+unittest // a command over the byte cap is refused before anything starts
+{
+    import std.array : replicate;
+    import std.exception : assertThrown;
+    ProcessTable t;
+    assertThrown!ToolError(t.start("x".replicate(maxMetaBytes + 1), "", "", false));
+    assert(!t.items.length);
 }
 
 unittest // a saved entry whose pid is alive with another start time is not adopted (a reused pid)
