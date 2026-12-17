@@ -127,11 +127,14 @@ struct SessionTally
     /// Note a message record that could not be decoded: it is skipped and
     /// counted. Its role is unknown, so the call ids of the current step no
     /// longer carry results: a later result is counted but not attributed,
-    /// rather than pinned on a call the lost record may have replaced.
+    /// rather than pinned on a call the lost record may have replaced. It
+    /// may also have started a user turn, so it ends every measurement
+    /// window: no later step is credited across the gap.
     void addMalformed() pure nothrow
     {
         ++malformed;
         callIndex = null;
+        ++turn;
     }
 
     /// Add the next message of the session (in log order).
@@ -141,7 +144,10 @@ struct SessionTally
         {
             // A new turn: the previous step's ids no longer carry results.
             callIndex = null;
-            if (m.role == Role.user) ++turn;
+            // Only a genuine request ends a window: timer, automatic and
+            // hook-context messages are injected mid-turn by the harness.
+            import nano.context : isUserRequest;
+            if (isUserRequest(m)) ++turn;
             return;
         }
         if (m.role == Role.assistant)
@@ -1006,4 +1012,18 @@ unittest // issue #454 fixture: malformed records are skipped and counted, not f
     auto w = st.kinds[ReminderKind.loopWarning];
     assert(w.count == 1 && w.followable == 0 && w.followed == 0, format("%s", w));
     assert(st.toJson["malformed"].uinteger == 3 && st.toText.canFind("3 malformed message record(s)"));
+}
+
+unittest // review of #512: a lost record ends windows; harness injections do not
+{
+    enum nudge = "Your plan has not changed in 12 tool calls";
+    auto st = fixture("gap", [
+        callRec("1", "bash"), resultRec("1", "bash", nudge, ["plan_nudge"]),
+        `{"type":"message","data":{"role":`, // may have been the user's turn
+        callRec("2", "plan_update"), resultRec("2", "plan_update", "ok", []),
+        callRec("3", "bash"), resultRec("3", "bash", nudge, ["plan_nudge"]),
+        msgRec(Message.auto_("[timer fired]")),
+        callRec("4", "plan_update"), resultRec("4", "plan_update", "ok", [])]);
+    auto p = st.kinds[ReminderKind.planNudge];
+    assert(p.count == 2 && p.followable == 1 && p.followed == 1, format("%s", p));
 }

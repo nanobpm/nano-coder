@@ -125,9 +125,10 @@ kinds worth an A/B run. A reminder counts against the call it was attached to in
 and counted (`unreadable`); a directory that can't be listed or a broken symlink is skipped and
 counted (`skipped`), so one bad path never stops the report. A message record inside a log that
 can't be decoded is skipped and counted (`malformed`); the result after it is counted but not
-attributed to a call. A follow-up window ends where the user's next turn begins: an action taken
-after the user spoke again answers the user, not the reminder, and the baseline windows follow the
-same rule. When one tool result carries several reminders, each kind is charged only the bytes of
+attributed to a call, and it ends every open window, since it may have been the user's turn. A
+follow-up window ends where the user's next request begins: an action taken after the user spoke
+again answers the user, not the reminder, and the baseline windows follow the same rule. Messages
+the harness injects (timers, automatic turns, hook context) don't end a window. When one tool result carries several reminders, each kind is charged only the bytes of
 its own appended blocks. The report ends with the secrets
 masked in tool output, by detector and by tool (see
 [Secrets](permissions-sandbox.md#secrets)). For the same measure over every tool, see
