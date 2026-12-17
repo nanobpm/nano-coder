@@ -255,6 +255,7 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     const knownHit = m.text !is text;
     maskShapes(m, o);
     maskKeyNames(m, o);
+    maskOrphanJsonValues(m, o);
     // A known value inside a longer secret was already replaced, so what
     // the detectors captured holds a marker, not the credential. Learn
     // from the original text instead (issue #467); the masking stays.
@@ -262,6 +263,123 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     // can hide the shape of the longer credential it sits in.
     if (knownHit) m.learned = detectSecrets(text, o);
     return m;
+}
+
+/// Where a tool's output resumes after a cut: the text's start (a page or a
+/// tail) and the byte after each `[... N characters omitted …]` marker.
+private size_t[] cutResumes(string text) pure
+{
+    import std.string : indexOf;
+    size_t[] r = [0];
+    enum open = "[... ", close = " ...]\n\n";
+    for (size_t at = 0;;)
+    {
+        auto i = text[at .. $].indexOf(open);
+        if (i < 0) break;
+        auto s = at + i;
+        auto e = text[s .. $].indexOf(close);
+        if (e < 0) break;
+        // Past the whole marker: a nested `[... ` inside it would otherwise
+        // record the same resume twice (issue #476).
+        if (text[s .. s + e].canFind(" characters omitted ")) { r ~= s + e + close.length; at = s + e + close.length; }
+        else at = s + open.length;
+    }
+    return r;
+}
+
+/// The end of a JSON string value whose opening quote and key a cut dropped
+/// (`q8Zr…Xw", "user": "x"}` at the start of a tail or page): the key
+/// detector never sees its key, so the fragment is masked on its shape, a
+/// run of non-blank text closed by a quote that a JSON `,`, `}` or `]`
+/// follows (issue #476).
+private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
+{
+    if (!m.text.canFind('"')) return;
+    auto starts = cutResumes(m.text);
+    Appender!string all;
+    size_t done;
+    foreach (s; starts)
+    {
+        // The opening quote may survive the cut (`"q8Zr…",`) or not; blank
+        // lines and grep `path:20:` decorations may come first.
+        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*\r?\n)*(?:[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
+        if (s < done || c.empty) continue;
+        auto v = c[2];
+        if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
+        all ~= m.text[done .. s + c[1].length];
+        all ~= mark("truncated_value");
+        done = s + c[1].length + v.length;
+        m.redactions ~= Redaction("key_name", "truncated_value");
+        noteLearned(m, v, true);
+    }
+    if (!done) return;
+    all ~= m.text[done .. $];
+    m.text = all.data;
+}
+
+/// Whether unquoted `v` is a call in code (`os.getenv("X")`,
+/// `getpass()`, `base64.b64decode(env)`): a callee that is an identifier
+/// path, then balanced parentheses ending the value. A literal secret that
+/// merely holds a `(` (`Xy7(q9!Z`, `q8(Zr2)Lm`) is not one (issue #476).
+bool looksLikeCall(string v) pure
+{
+    import std.regex : ctRegex;
+    auto c = matchFirst(v, ctRegex!(`^([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|->|::)[A-Za-z_$][A-Za-z0-9_$]*|\[(?:"[^"]*"|'[^']*'|[A-Za-z0-9_$.]*)\])*)\((.*)\)$`));
+    if (c.empty) return false;
+    // Parentheses balance and close only at the end.
+    int depth = 1;
+    foreach (i, ch; c[2])
+    {
+        if (ch == '(') ++depth;
+        else if (ch == ')' && --depth == 0) return false;
+    }
+    if (depth != 1) return false;
+    // A random token rarely reads as a callee: one with digits must be a
+    // dotted path (`base64.b64decode`), and the arguments are empty,
+    // quoted or identifiers, not more random text.
+    const callee = c[1];
+    if (callee.any!isDigit && !callee.canFind('.') && !callee.canFind("::") && !callee.canFind("->")) return false;
+    // Arguments are separated by commas, at both nesting levels:
+    // `abc(correct horse battery staple)` is text, not a call.
+    enum ident = `[A-Za-z_$](?:[A-Za-z0-9_$.]|\[(?:"[^"]*"|'[^']*'|[A-Za-z0-9_$.]*)\])*`;
+    enum kw = `(?:[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*)?`;
+    enum leaf = `(?:"[^"]*"|'[^']*'|` ~ ident ~ `|[0-9]+)`;
+    enum list(string a) = `[ \t]*(?:` ~ kw ~ a ~ `[ \t]*(?:,[ \t]*` ~ kw ~ a ~ `[ \t]*)*,?[ \t]*)?`;
+    enum arg = `(?:"[^"]*"|'[^']*'|` ~ ident ~ `(?:\(` ~ list!leaf ~ `\))?|[0-9]+)`;
+    return !matchFirst(c[2], ctRegex!(`^` ~ list!arg ~ `$`)).empty;
+}
+
+unittest
+{
+    // A nested call's arguments pass the same checks as the outer ones.
+    assert(!looksLikeCall("abc(inner(q8Zr!2LmNpXw))"));
+    assert(looksLikeCall("f(os.getenv(\"X\"))"));
+    // Quotes only inside balanced strings or index brackets.
+    assert(!looksLikeCall("abc(q8Zr'2LmNpXw)"));
+    assert(!looksLikeCall("abc(q8Zr\"2LmNpXw)"));
+    assert(looksLikeCall("f(env['X'])"));
+    // Callee indexes follow the same token rules.
+    assert(!looksLikeCall("abc[qZr!LmNpXw]()"));
+    assert(!looksLikeCall("abc['q8Zr]()"));
+    assert(looksLikeCall("cfg['db'].get()"));
+    // Adjacent arguments need a separator, at either nesting level.
+    assert(!looksLikeCall("abc(correct horse battery staple)"));
+    assert(!looksLikeCall("f(g(correct horse battery))"));
+    assert(looksLikeCall("f(a, b=1, \"x\")"));
+    assert(looksLikeCall("f(g(a, key=None), )"));
+    assert(looksLikeCall("getpass()"));
+}
+
+/// Whether every `(` in `v` is closed and no `)` comes unopened.
+bool balancedParens(string v) pure nothrow @nogc
+{
+    int depth;
+    foreach (ch; v)
+    {
+        if (ch == '(') ++depth;
+        else if (ch == ')' && --depth < 0) return false;
+    }
+    return depth == 0;
 }
 
 /// The credentials the shape and key detectors find in `text`, run on the
@@ -275,6 +393,7 @@ string[] detectSecrets(string text, const ref MaskOptions o)
     if (!o.enabled || !text.length) return null;
     maskShapes(raw, o);
     maskKeyNames(raw, o);
+    maskOrphanJsonValues(raw, o);
     return raw.learned;
 }
 
@@ -1088,7 +1207,27 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         }
         // A call (`$(cmd)`), only unquoted: a quoted value is a literal.
         const explicitlyQuoted = sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
-        if (shellLike && !explicitlyQuoted && bare.canFind("(")) return null;
+        // The assignment regex stops before a `)`; restore it only when it
+        // really follows, so an incomplete `abc(q8Zr` or `x$(q8Zr` is no call.
+        if (shellLike && !explicitlyQuoted)
+        {
+            // The value regex keeps a `)` that more value text follows, so
+            // only closers ending the value are left: try each count of them.
+            const after = suffix.length ? suffix : c.post;
+            size_t closers;
+            while (closers < after.length && after[closers] == ')') ++closers;
+            // Only the count that balances the value can make a call:
+            // check it alone, not every prefix (quadratic on a long run).
+            size_t opens, shut;
+            foreach (ch; bare) { if (ch == '(') ++opens; else if (ch == ')') ++shut; }
+            const need = opens.saturatingSub(shut);
+            foreach (k; need ? [size_t(0), need] : [size_t(0)])
+            {
+                if (k > closers) continue;
+                const full = k ? bare ~ after[0 .. k] : bare;
+                if ((full.canFind("$(") && balancedParens(full)) || looksLikeCall(full)) return null;
+            }
+        }
         m.redactions ~= Redaction("key_name", kind);
         {
             // The credential itself, without its scheme (`Bearer x` → `x`).
@@ -1142,7 +1281,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             ? keep(c, slug(c[2]), c[3], c[1], c[4], false, envAssignment(c[1], c[2])) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
-    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"])+)`),
+    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]|\)+(?=[^\s;&|)]))+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "", false, cliFlag(c[1], c[2]) || envAssignment(c[1], c[2])) : null);
     return text;
@@ -1370,7 +1509,7 @@ bool ordinaryValue(string v, bool quoted = false) pure
         return ordinaryValue(v[sp .. $].stripLeft);
     }
     if (!quoted)
-        foreach (p; ["{", "[", "|", ">", "*", "(", "<"])
+        foreach (p; ["{", "[", "|", ">", "*", "<"])
             if (v.startsWith(p)) return true;
     // Numbers and versions (`^4.0.0`, `1.2.3-beta`).
     {
@@ -1385,7 +1524,7 @@ bool ordinaryValue(string v, bool quoted = false) pure
     }
     // Code: a call or a dotted identifier (`config.get("x")`, `self._token`,
     // `process.env.TOKEN`, `req.headers['authorization']`).
-    if (!quoted && v.canFind("(") && v.endsWith(")")) return true;
+    if (!quoted && looksLikeCall(v)) return true;
     if (!quoted && isDottedIdentifier(v)) return true;
     // No prose exemption: a passphrase or a cookie header has spaces too.
     return false;
@@ -1726,6 +1865,12 @@ unittest // round-8 review fixes for #463: grep paths with spaces, TOML inline t
     assert(!mk("DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
     assert(!mk("export DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
     assert(!mk("mysql --password=!Sup3rS3cret99 db").text.canFind("Sup3r"));
+    {
+        // A long run of closers after a value is checked in linear time.
+        import std.array : replicate;
+        auto many = "mysql --password=Zq9" ~ "xW7pL2" ~ replicate(")", 200_000);
+        assert(!mk(many).text.canFind("Zq9xW7pL2"));
+    }
     assert(!mk("--password=!Sup3rS3cret99").text.canFind("Sup3r"));
 }
 
@@ -1995,4 +2140,107 @@ unittest // review round 7 (#491): truncated Base64 forms and late-starting valu
     // A short ordinary prefix not at a cut is kept.
     m = maskSecrets("see " ~ v[0 .. 12] ~ " here\n", o);
     assert(m.text.indexOf(v[0 .. 12]) >= 0, m.text);
+}
+
+unittest // issue #476: an unquoted value holding `(` is code only when it reads as a call
+{
+    assert(looksLikeCall(`os.getenv("X")`));
+    assert(looksLikeCall("getpass()"));
+    assert(looksLikeCall("base64.b64decode(env)"));
+    assert(looksLikeCall("config.get('x', None)"));
+    assert(!looksLikeCall("Xy7(q9!Z"));
+    assert(!looksLikeCall("q8Zr2Lm(NpXwV7tY1)"));
+    assert(!looksLikeCall("f(q8Zr2!LmNp@XwV)"));
+    assert(!looksLikeCall("a(b)c(d)"));
+    MaskOptions o;
+    o.enabled = true;
+    import std.algorithm.searching : canFind;
+    foreach (t; ["PASSWORD=q8Zr2(LmNpXwV7", "password: q8Zr2(LmNpXwV7", "DB_PASSWORD=q8Zr2Lm(NpXwV7tY1)",
+            "password = abc(q8Zr!2LmNpXw)"])
+        assert(!maskSecrets(t, o).text.canFind("LmNpXw"), maskSecrets(t, o).text);
+    foreach (t; [`PASSWORD=os.getenv("X")`, "api_key = get_secret()", "token = self.load(name)"])
+        assert(maskSecrets(t, o).text == t, maskSecrets(t, o).text);
+}
+
+unittest // issue #476: a JSON value whose key a cut dropped is masked at the cut
+{
+    MaskOptions o;
+    o.enabled = true;
+    import std.algorithm.searching : canFind;
+    auto t = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n"
+        ~ `q8Zr2LmNpXwV7tY1", "user": "bob"}`;
+    auto m = maskSecrets(t, o);
+    assert(!m.text.canFind("q8Zr2"), m.text);
+    assert(m.text.canFind(`[redacted:truncated_value]", "user": "bob"}`), m.text);
+    assert(m.learned.canFind("q8Zr2LmNpXwV7tY1"));
+    // A page that starts mid-value too.
+    assert(!maskSecrets(`q8Zr2LmNpXwV7tY1"}`, o).text.canFind("q8Zr2"));
+    // JSON whitespace, newlines included, may precede the delimiter.
+    foreach (c; ["q8Zr2LmNpXwV7tY1\"\n}\n", "\"q8Zr2LmNpXwV7tY1\"\r\n}", "q8Zr2LmNpXwV7tY1\"\n  ,\"u\":1}"])
+        assert(!maskSecrets(c, o).text.canFind("q8Zr2"), maskSecrets(c, o).text);
+    assert(!maskSecrets("password: abc(inner(q8Zr!2LmNpXw))\n", o).text.canFind("LmNpXw"));
+    // Ordinary text is kept.
+    foreach (s; [`He said "hi", then left`, `enabled", "x": 1}`, "plain text\n", `12345678", 1]`])
+        assert(maskSecrets(s, o).text == s, maskSecrets(s, o).text);
+}
+
+unittest // issue #476 review: incomplete calls, `(` values, nested markers, learning
+{
+    MaskOptions o;
+    o.enabled = true;
+    assert(maskSecrets("PASSWORD=abc(q8ZrLmNpXwV7\n", o).text != "PASSWORD=abc(q8ZrLmNpXwV7\n");
+    assert(maskSecrets("PASSWORD=q8Zr2$(LmNpXwV7\n", o).text != "PASSWORD=q8Zr2$(LmNpXwV7\n");
+    assert(maskSecrets("PASSWORD=$(cat pw)\n", o).text == "PASSWORD=$(cat pw)\n");
+    assert(maskSecrets("password: (q8Zr2LmNpXwV7tY1\n", o).text != "password: (q8Zr2LmNpXwV7tY1\n");
+    // A nested marker records one resume, not two (no bounds failure).
+    auto n = "[... outer [... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\nq8Zr2LmNpXwV7tY1\"}";
+    assert(!maskSecrets(n, o).text.canFind("q8Zr2LmNpXwV7tY1"));
+    // The orphan fragment is learned even when a known value also hit.
+    o.known = [KnownSecret("K", "zzKnownValue123456")];
+    auto r = maskSecrets("q8Zr2LmNpXwV7tY1\"} zzKnownValue123456", o);
+    assert(r.learned.canFind("q8Zr2LmNpXwV7tY1"));
+}
+
+unittest // issue #476 review: retained opening quotes, full call values
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    auto j = maskSecrets("\"q8Zr2LmNpXwV7tY1\",\n\"user\":\"bob\"}", o).text;
+    assert(!j.canFind("q8Zr2"), j);
+    assert(j.canFind(`"[redacted:truncated_value]",`), j);
+    // A diff marker before the orphan value (`+"q8Zr…",`) is kept.
+    auto dm = maskSecrets("+\"q8Zr2LmNpXwV7tY1\",\n+\"user\":\"bob\"}", o).text;
+    assert(!dm.canFind("q8Zr2") && dm.canFind(`+"[redacted:truncated_value]",`), dm);
+    // Any indentation, with or without a diff marker, before the value.
+    auto ind = maskSecrets("  \"q8Zr2LmNpXwV7tY1\",\n  \"user\":\"bob\"}", o).text;
+    assert(!ind.canFind("q8Zr2") && ind.canFind(`  "[redacted:truncated_value]",`), ind);
+    // A closing delimiter on the next diff line, its marker kept.
+    auto nl = maskSecrets("+\"q8Zr2LmNpXwV7tY1\"\n+}\n", o).text;
+    assert(!nl.canFind("q8Zr2") && nl.canFind("\"\n+}"), nl);
+    // grep decorations and leading blank lines before the value, and
+    // decorations on the closer's line, are kept.
+    auto gd = maskSecrets("config.json:20:\"q8Zr2LmNpXwV7tY1\",\nconfig.json:21:\"user\":\"bob\"}", o).text;
+    assert(!gd.canFind("q8Zr2") && gd.canFind(`config.json:20:"[redacted:truncated_value]",`), gd);
+    auto gs = maskSecrets("keys/private config.json:20:\"q8Zr2LmNpXwV7tY1\",\nkeys/private config.json:21:\"user\":\"bob\"}", o).text;
+    assert(!gs.canFind("q8Zr2"), gs);
+    auto bl = maskSecrets("\n\n\"q8Zr2LmNpXwV7tY1\",\n\"user\":\"bob\"}", o).text;
+    assert(!bl.canFind("q8Zr2") && bl.canFind("\n\n\"[redacted"), bl);
+    auto gc = maskSecrets("c.json-20-\"q8Zr2LmNpXwV7tY1\"\nc.json-21-}\n", o).text;
+    assert(!gc.canFind("q8Zr2") && gc.canFind("c.json-21-}"), gc);
+    auto dind = maskSecrets("+\t\t\"q8Zr2LmNpXwV7tY1\",\n+\"user\":\"bob\"}", o).text;
+    assert(!dind.canFind("q8Zr2"), dind);
+    auto ci = maskSecrets("password: abc[qZr!LmNpXw]()\n", o).text;
+    assert(!ci.canFind("qZr!"), ci);
+    auto uq = maskSecrets("password: abc(q8Zr'2LmNpXw)\n", o).text;
+    assert(!uq.canFind("q8Zr"), uq);
+    auto p = maskSecrets("mysql --password=abc(q8Zr2LmNpXwV7)tY1 db\n", o).text;
+    assert(!p.canFind("q8Zr2") && !p.canFind("tY1"), p);
+    auto pp = maskSecrets("mysql --password=abc(config.get(\"X\"))tY1 db\n", o).text;
+    assert(!pp.canFind("tY1"), pp);
+    auto sp = maskSecrets("correct horse battery staple\", \"user\": \"bob\"}", o).text;
+    assert(!sp.canFind("horse"), sp);
+    const call = "PASSWORD=base64.b64decode(os.getenv(\"X\"))\n";
+    assert(maskSecrets(call, o).text == call, maskSecrets(call, o).text);
+    assert(maskSecrets("x=$(env PASSWORD=$(cat pw))\n", o).text == "x=$(env PASSWORD=$(cat pw))\n");
 }

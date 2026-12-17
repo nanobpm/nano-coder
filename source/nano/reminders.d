@@ -52,6 +52,7 @@ enum ReminderKind
     loopHardStop, /// the repeated-call hard stop
     verifyBeforeComplete, /// report_outcome(completed) bounced after unchecked edits
     backgroundHint, /// a bash command backgrounded something: use the process tool (issue #490)
+    setuidBlocked, /// macOS sandbox refused a setuid program (issue #492)
 }
 
 /// The config and log name of a kind, e.g. `plan_nudge`.
@@ -68,6 +69,7 @@ string kindName(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopHardStop: return "loop_hard_stop";
         case ReminderKind.verifyBeforeComplete: return "verify_before_complete";
         case ReminderKind.backgroundHint: return "background_hint";
+        case ReminderKind.setuidBlocked: return "setuid_blocked";
     }
 }
 
@@ -92,22 +94,29 @@ unittest
     assert(!parseKind("nope", k));
 }
 
-/// Which reminder kinds are on (config `reminders`): all by default.
+/// Whether kind `k` is on when the config doesn't name it. `history_hint` is
+/// off: only 1.6% of its firings were followed by a history call, and the
+/// compaction summary already names the history tools (issue 455).
+bool defaultOn(ReminderKind k) pure nothrow @nogc { return k != ReminderKind.historyHint; }
+
+/// Which reminder kinds are on (config `reminders`): each starts at `defaultOn`.
 struct ReminderSwitches
 {
-    private bool[ReminderKind.max + 1] off;
+    private bool[ReminderKind.max + 1] flipped;
 
     /// Whether `k` may be injected.
-    bool on(ReminderKind k) pure const nothrow @nogc { return !off[k]; }
+    bool on(ReminderKind k) pure const nothrow @nogc { return defaultOn(k) != flipped[k]; }
 
     /// Switch `k` on or off.
-    void set(ReminderKind k, bool enabled) pure nothrow @nogc { off[k] = !enabled; }
+    void set(ReminderKind k, bool enabled) pure nothrow @nogc { flipped[k] = enabled != defaultOn(k); }
 }
 
 unittest
 {
     ReminderSwitches s;
-    assert(s.on(ReminderKind.planNudge));
+    assert(s.on(ReminderKind.planNudge) && !s.on(ReminderKind.historyHint), "history_hint is off by default");
+    s.set(ReminderKind.historyHint, true);
+    assert(s.on(ReminderKind.historyHint));
     s.set(ReminderKind.historyHint, false);
     assert(!s.on(ReminderKind.historyHint) && s.on(ReminderKind.planNudge));
 }

@@ -2399,3 +2399,27 @@ unittest // an unverifiable loop's ask reason names the real substitution
     assert(!r.canFind("$(...)"), r);
     assert(r.canFind("$(printf x)"), r);
 }
+
+// Issue #429: for shell forms the hint scanner can't map exactly, the block
+// message names the right command or gives none, never a wrong one.
+unittest // substitution_hints_on_hard_shell_forms
+{
+    // Concatenated quotes: the one real substitution is named.
+    auto cat_ = blocked(`bash -c 'echo '"$(cat payload)"`);
+    assert(cat_.canFind("Run `cat payload` first"), cat_);
+    // Comments: the commented-out substitution never runs; don't name it.
+    foreach (command; [`bash -c "$CMD" # $(cat payload)`, "bash -c \"$(cat payload)\" # $(id)"])
+    {
+        auto m = blocked(command);
+        assert(!m.canFind("Run `id` first") && !m.canFind("Run `cat payload` first"), m);
+    }
+    // Parameter expansion: `id` only runs when x is unset; no rewrite names it.
+    auto param = blocked(`bash -c "${x:-$(id)}"`);
+    assert(!param.canFind("Run `id` first"), param);
+    // Unparseable input falls back to the generic message.
+    foreach (command; ["bash -c \"$(cat payload", "echo 'a'\"b", "echo ${x:-$(id"])
+    {
+        auto m = blocked(command);
+        assert(m.canFind("could not inspect") && m.canFind("Split it into simpler commands"), m);
+    }
+}

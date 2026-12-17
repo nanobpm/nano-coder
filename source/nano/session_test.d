@@ -276,3 +276,22 @@ unittest
     assert(!r.pending.hasContinuation && !r.pending.hasBase && r.pending.recallNotes == 0);
     assertThrown(create(dir, "s1"), "create must not clobber");
 }
+
+// The instruction reload record is an audit trail only (issue #505).
+unittest
+{
+    import nano.instruction_state : Change, ChangeKind;
+    auto dir = fresh("instr-reload");
+    scope (exit) rmdirRecurse(dir);
+    auto log = create(dir, "s9");
+    log.input("in-1", "hi");
+    log.add(Message.user("hi"));
+    log.instructionsReloaded([Change(ChangeKind.edited, "AGENTS.md"), Change(ChangeKind.added, "docs/AGENTS.md")]);
+    log.add(Message.assistant("hello"));
+    log.turnEnd("in-1", "hello", "end_turn");
+    auto r = restore(log.path);
+    assert(r.conversation.length == 2, "the reload record adds no conversation rows");
+    auto text = readText(log.path);
+    assert(text.canFind(`"type":"instructions_reloaded"`) && text.canFind(`"path":"docs/AGENTS.md"`)
+        && text.canFind(`"kind":"edited"`));
+}

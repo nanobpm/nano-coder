@@ -443,10 +443,13 @@ struct Capabilities
 /// A client that can ask its endpoint what the model supports. With
 /// `window` false (a configured window wins anyway) the window half is
 /// skipped: no window-only follow-up requests are made, and the agent
-/// ignores any window the shared responses carried.
+/// ignores any window the shared responses carried. With `strict` true
+/// (a verified model switch) an unreachable endpoint or a failed primary
+/// request throws instead of reporting "unknown", so the caller can keep
+/// its working client.
 interface CapabilityProbe
 {
-    Capabilities probeCapabilities(bool window = true);
+    Capabilities probeCapabilities(bool window = true, bool strict = false);
 }
 
 interface LLMClient

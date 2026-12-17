@@ -174,7 +174,17 @@ private, writable `/dev/shm`: a fresh tmpfs (at most `shm_size` bytes, default 1
 user and mount namespace, seen only by that command and its children and removed when its last
 process exits, so leaked semaphores are cleaned up too. Your uid and gid are mapped to
 themselves, so file ownership is unchanged. If that setup fails for one command after the
-startup check passed, the command is not run (exit status 126, with the reason). On macOS semaphores aren't files and the Seatbelt
+startup check passed (for example `user.max_user_namespaces` is reached while many commands
+run in parallel, or writing `uid_map` fails), the command is not run rather than run in a
+half-set-up namespace: it exits with status 126 and a message naming the cause and the
+opt-out, `shm_size = 0` under `[sandbox]`. That only skips the private mount: commands then
+see the host's `/dev/shm` under the usual sandbox rules (no write access; reads follow your
+read confinement), and startup skips the private `/dev/shm` probe and its note.
+
+Inside the namespace, files owned by other users show as owned by 65534 (`nobody`), and your
+supplementary groups show as `nogroup`, because only your own uid and gid are mapped. This is
+display only: the kernel still checks access with your real IDs, so what you can read and
+write is unchanged (verified on Ubuntu 24.04 with an AppArmor `userns` profile). On macOS semaphores aren't files and the Seatbelt
 profile already allows them.
 
 This needs unprivileged user namespaces. Ubuntu 23.10 and later (including GitHub's Ubuntu
@@ -241,6 +251,24 @@ denied, so host-key verification fails unless you also point ssh at a known_host
 outside `~/.ssh` (e.g. `GIT_SSH_COMMAND='ssh -o UserKnownHostsFile=/path/known_hosts'`). The harness
 process itself can still read those files.
 
+### macOS limits
+
+Sandboxed commands on macOS can't run setuid or setgid programs (`ps`, `sudo`, `top`,
+`login`, …). macOS refuses to exec them inside `sandbox-exec` whatever the profile says,
+even `(allow default)`, so there is no setting for it. The command fails with
+`execvp() of '/bin/ps' failed: Operation not permitted` (or `spawn ps EPERM` from Node).
+Non-setuid programs (`id`, `sysctl`) and `kill` work. When a failed bash result shows this
+for a setuid program, nano-coder adds a line saying so (`note: macOS sandbox can't run
+setuid programs (/bin/ps); …`), so the agent doesn't debug its own code; `nano-coder stats
+reminders` counts it as `setuid_blocked`, and `[reminders] setuid_blocked = false` turns
+it off. Linux is unaffected: its `ps` isn't setuid and reads `/proc`.
+
+Tools that need process information should read it without `ps`, e.g. with
+`proc_pidinfo` or `sysctl kern.proc.pid.<pid>`, or run outside the sandbox. For a trusted
+interactive session you can turn the sandbox off (`--sandbox off` or
+`NANO_CODER_SANDBOX=off`), at the cost of all its write and read limits: commands can then
+write anywhere and read your credentials.
+
 ## Secrets
 
 Anything a tool prints is sent to the model provider and written to the session log, which
@@ -256,6 +284,13 @@ Masking is best-effort, not a guarantee: it recognises common formats and token 
 a secret in an unusual layout (for example split across lines or encoded) can get through.
 Don't rely on it to keep a secret out of a session; known gaps are tracked in
 [issue #473](https://github.com/nanobpm/nano-coder/issues/473).
+
+Where a long output is cut, the kept tail starts after any orphaned value: indented block
+lines (diff `+`/`-` lines included), and an unindented TOML multi-line string or PEM key body
+whose opening line was cut off, are dropped (the full output stays in the spill file). A JSON
+string value whose key was cut off is masked as `[redacted:truncated_value]`. An unquoted
+value containing `(` is treated as code only when it reads as a call (`os.getenv("X")`);
+other values with `(` are masked like any other.
 
 Three detectors find secrets:
 

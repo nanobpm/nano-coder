@@ -16,6 +16,7 @@ temperature = 0.7                       # or "default" to send none (see Tempera
 max_tokens = 4096
 max_iterations = 0                      # LLM calls per user input (0 = unbounded; headless runs get a 300-call safety cap)
 system_prompt = "You are a helpful assistant with access to tools."
+batch_tool_calls_hint = true            # append "make independent tool calls in the same reply" (kept with a custom system_prompt)
 bash_timeout_secs = 600
 # bash_heartbeat_secs = 60               # supervisor-visible "still running" note interval (or NANO_CODER_BASH_HEARTBEAT_SECS)
 persist_sessions = true
@@ -86,7 +87,7 @@ tool_caches = true                      # workspace mode: allow ~/.cargo/registr
 # read_confine = "secrets"              # secrets | workspace | off (default secrets whenever the sandbox is on)
 deny_read = []                          # extra paths never readable
 readable = []                           # extra readable paths when read_confine is workspace
-shm_size = 1073741824                   # Linux: byte cap of each command's private /dev/shm
+shm_size = 1073741824                   # Linux: byte cap of each command's private /dev/shm (0: none)
 ```
 
 The default model is `gpt-4o-mini` on the `mock` provider, so the harness still works offline.
@@ -107,6 +108,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `context_window` | integer |  | Override the model's context window, in tokens |
 | `max_iterations` | integer | `0` | LLM calls per user input (0 = unbounded; headless runs get a 300-call safety cap) |
 | `system_prompt` | string |  | Replace the built-in system prompt |
+| `batch_tool_calls_hint` | boolean | `true` | Ask the model to make independent tool calls in the same reply (kept with a custom `system_prompt`) |
 | `timestamps` | boolean | `true` | Prefix CLI messages with the local time (HH:MM:SS) |
 | `verbosity` | string | `"normal"` | quiet \| normal \| verbose \| debug (or `--verbosity`) |
 | `renderer` | string |  | Retired: only `"frame"` remains; any other value prints a warning |
@@ -121,11 +123,12 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `reminders.plan_nudge` | boolean | `true` | Remind about a plan that has not changed in a while |
 | `reminders.plan_suggest` | boolean | `true` | Suggest a plan once a task has taken many tool calls |
 | `reminders.memory_save` | boolean | `true` | Suggest saving a memory after many tool calls without one |
-| `reminders.history_hint` | boolean | `true` | After compaction, point a failed call at the history tools |
+| `reminders.history_hint` | boolean | `false` | After compaction, point a failed call at the history tools |
 | `reminders.loop_warning` | boolean | `true` | Warn about the same tool call repeated with the same result |
 | `reminders.loop_hard_stop` | boolean | `true` | End the turn when the repeated call goes on after the warnings |
 | `reminders.verify_before_complete` | boolean | `true` | Bounce report_outcome(completed) once after unchecked edits |
 | `reminders.background_hint` | boolean | `true` | Point a bash command that backgrounds a process (`&`, `nohup`) at the process tool |
+| `reminders.setuid_blocked` | boolean | `true` | On macOS, say when the sandbox refused a setuid program (ps, sudo) |
 | `verify_before_complete` | boolean | `true` | Remind the agent to verify edits before it finishes |
 | `check_updates` | boolean | `true` | Check for a newer release at startup |
 | `show_release_notes` | boolean | `true` | After an update, show what changed |
@@ -142,6 +145,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `session_messages_max_hops` | integer | `4` | Loop guard: refuse sends beyond this many hops in a message thread |
 | `session_messages_max_per_hour` | integer | `10` | Loop guard: most messages to one session per hour (0 = no cap) |
 | `acp_session_messages` | boolean | `false` | Let `--acp` sessions send and receive messages |
+| `session_settings_headless_model` | boolean | `false` | Let the agent switch models with session_settings in a headless run (only to one no dearer) |
 | `subagents` | boolean | `true` | Offer the `agent` tool: read-only sub-agents with their own context |
 | `subagent_model` | string |  | Model for sub-agents (default: the session's; a call may name one) |
 | `subagent_max_concurrency` | integer | `4` | Sub-agents running at once |
@@ -202,7 +206,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `sandbox.read_confine` | string | `"secrets"` | secrets \| workspace \| off: how far sandboxed commands and file tools may read |
 | `sandbox.deny_read` | array | `[]` | Extra paths never readable, on top of the built-in credential deny list |
 | `sandbox.readable` | array | `[]` | Extra readable paths when read_confine is workspace |
-| `sandbox.shm_size` | integer | `1073741824` | Linux: byte cap of each command's private /dev/shm |
+| `sandbox.shm_size` | integer | `1073741824` | Linux: byte cap of each command's private /dev/shm (0: none) |
 | `web.search` | string |  | brave \| searxng: the web_search backend (unset: no web_search) |
 | `web.api_key` | string |  | Brave API key (prefer api_key_env) |
 | `web.api_key_env` | string |  | Environment variable holding the Brave API key |
@@ -250,6 +254,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `providers.<name>.models.<model>.name` | string |  | Display name in the model picker |
 | `providers.<name>.models.<model>.max_tokens` | integer |  | Most tokens per reply for this model, over the provider's |
 | `providers.<name>.models.<model>.context_window` | integer |  | Context window of this model, overriding the provider's |
+| `providers.<name>.models.<model>.cost` | float |  | Relative cost of this model; the agent may switch to a model no dearer without asking |
 | `providers.<name>.models.<model>.base_url` | string |  | Endpoint for this model, overriding the provider's |
 
 <!-- END GENERATED -->

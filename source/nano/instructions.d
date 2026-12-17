@@ -22,8 +22,9 @@ import std.path : buildPath, baseName, dirName, extension;
 import std.regex : Regex, regex, matchFirst;
 import std.string : strip, stripLeft, stripRight, indexOf, lineSplitter, KeepTerminator;
 import std.uni : isWhite;
+import nano.option : Option, some, match, unwrap;
 import nano.paths : canonicalize, startsWithPath, isSymlink, homeDir;
-public import nano.instruction_state : InstructionFile, Kind, Options, maxTotalBytes;
+public import nano.instruction_state : InstructionFile, Kind, Options, maxTotalBytes, Change, ChangeKind, describe;
 import nano.instruction_state : Graph, Read, DirRead, RuleRead, Source, Startup, State, begin, attach, forget, needsRead;
 static import st = nano.instruction_state;
 
@@ -728,6 +729,23 @@ class ProjectInstructions
         return false;
     }
 
+    /// What another read (`other`) says differently from this one's start:
+    /// files edited, added, removed or moved into/out of an import, for
+    /// the reload notice. Line endings never count as an edit.
+    Change[] changesTo(const ProjectInstructions other) const pure
+    {
+        import nano.instruction_state : changes;
+        return changes(startup, other.startup);
+    }
+
+    /// Every file of this read, as added (`added`) or removed: the change
+    /// when instructions appear or disappear altogether.
+    Change[] allFiles(bool added) const pure
+    {
+        import nano.instruction_state : changes;
+        return added ? changes(Startup.init, startup) : changes(startup, Startup.init);
+    }
+
     /// Files in the prompt, for the banner, `/context` and ACP.
     string[] loadedPaths() const pure { return st.loadedPaths(startup, state); }
 
@@ -748,6 +766,45 @@ private string[] dirsDown(string from, string root)
         d = up;
     }
     return dirs;
+}
+
+/// What re-reading the instruction files before a turn means for the
+/// session: whether the read replaces the held one (`swap`), whether the
+/// system prompt is rebuilt (`rebuild`), and the changes to report and log
+/// (empty when no file's line-ending-normalised text differs and no file
+/// moved into or out of an import: a CRLF-only save is not an edit). Pure, so a resume or
+/// `/relaunch` (a fresh discovery of unchanged files) is testable: it must
+/// report nothing. `nestedChanged` is the held read's `nestedChanged()`,
+/// `cwdName` how a new working directory is shown.
+struct Reload
+{
+    /// The fresh read replaces the held one.
+    bool swap;
+    /// The system prompt text differs and is rebuilt.
+    bool rebuild;
+    /// What changed, for the notice and the session log.
+    Change[] changes;
+}
+
+/// ditto
+Reload reloadOf(Option!ProjectInstructions heldRead, string heldDir, Option!ProjectInstructions freshRead, string cwd,
+    bool nestedChanged, string cwdName)
+{
+    static string text(Option!ProjectInstructions i) { return i.match!(pi => pi.render, () => string.init); }
+    const sameDir = heldDir == cwd;
+    const sameFiles = sameDir && heldRead.match!(
+        old => freshRead.match!(f => old.sameFiles(f), () => false),
+        () => freshRead.match!(f => false, () => true));
+    if (sameFiles && !nestedChanged) return Reload.init;
+    Reload r;
+    r.swap = true;
+    r.rebuild = !sameDir || text(freshRead) != text(heldRead);
+    if (!sameDir) r.changes = [Change(ChangeKind.workingDirectory, cwdName)];
+    else if (r.rebuild)
+        r.changes = heldRead.match!(
+            old => freshRead.match!(f => old.changesTo(f), () => old.allFiles(false)),
+            () => freshRead.match!(f => f.allFiles(true), () => Change[].init));
+    return r;
 }
 
 version (unittest)
@@ -1406,4 +1463,55 @@ unittest // a file symlinked under another name keeps its own import rules
     put(buildPath(root, "child/keep.txt"), "");
     symlink("../CLAUDE.md", buildPath(root, "child/AGENTS.md"));
     assert(find(buildPath(root, "child")).render.canFind("the detail"));
+}
+
+unittest // a resume or /relaunch of unchanged files reports no change (issue #505)
+{
+    import std.file : rmdirRecurse;
+    auto base = testDir("relaunch");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, ".claude/rules/a.md"), "---\npaths: \"a/**\"\n---\nrule a, see @../detail.md");
+    put(buildPath(root, ".claude/detail.md"), "detail");
+    put(buildPath(root, "AGENTS.md"), "top  \r\nline\r\n\r\n");
+    put(buildPath(root, "pkg/AGENTS.md"), "pkg rule");
+    // The process before the relaunch attached nested files and rules.
+    auto before = find(root);
+    before.nestedFor(buildPath(root, "pkg/x"), root);
+    before.nestedFor(buildPath(root, "a/x"), root);
+    // The relaunched process discovers afresh, then reloads before its first turn.
+    auto started = some(find(root));
+    auto first = reloadOf(started, root, some(find(root)), root, started.unwrap("just set").nestedChanged, root);
+    assert(!first.swap && !first.rebuild && !first.changes.length);
+    // Against the pre-relaunch read too: nothing to report.
+    auto cross = reloadOf(some(before), root, some(find(root)), root, before.nestedChanged, root);
+    assert(!cross.rebuild && !cross.changes.length);
+    // No instruction files at all on both sides: no change either.
+    Option!ProjectInstructions none;
+    assert(reloadOf(none, root, none, root, false, root) == Reload.init);
+    // A real edit is still reported, and a new directory is named.
+    put(buildPath(root, "AGENTS.md"), "top, revised");
+    auto edit = reloadOf(started, root, some(find(root)), root, false, root);
+    assert(edit.rebuild && edit.changes == [Change(ChangeKind.edited, "AGENTS.md")]);
+    auto moved = reloadOf(started, buildPath(base, "elsewhere"), some(find(root)), root, false, "~/repo");
+    assert(moved.rebuild && moved.changes == [Change(ChangeKind.workingDirectory, "~/repo")]);
+}
+
+unittest // a save that only changes line endings reports no edit
+{
+    import std.file : rmdirRecurse;
+    auto base = testDir("eol-only");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, "AGENTS.md"), "one\ntwo\n");
+    put(buildPath(root, ".claude/rules/r.md"), "---\npaths: \"r/**\"\n---\nrule\nbody\n");
+    auto held = some(find(root));
+    put(buildPath(root, "AGENTS.md"), "one\r\ntwo\r\n");
+    auto r = reloadOf(held, root, some(find(root)), root, false, root);
+    assert(!r.changes.length);
+    // An on-demand rule's line-ending-only save: nothing to report either.
+    auto held2 = some(find(root));
+    put(buildPath(root, ".claude/rules/r.md"), "---\r\npaths: \"r/**\"\r\n---\r\nrule\r\nbody\r\n");
+    auto q = reloadOf(held2, root, some(find(root)), root, false, root);
+    assert(!q.rebuild && !q.changes.length);
 }

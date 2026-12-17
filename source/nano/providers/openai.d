@@ -221,8 +221,9 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
         r.reasoning ~= parts[1];
     }
 
-    /// GET/POST `url` with a short timeout; null on any failure.
-    private JSONValue probe(string url, string body_ = null)
+    /// GET/POST `url` with a short timeout; null on any failure, or with
+    /// `strict` an `ApiError` (HTTP) or the transport exception propagates.
+    private JSONValue probe(string url, string body_ = null, bool strict = false)
     {
         import core.time : seconds;
         Request req;
@@ -233,6 +234,13 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
         if (body_ !is null) { req.headers["Content-Type"] = "application/json"; req.body_ = body_; }
         req.connectTimeout = 3.seconds;
         req.idleTimeout = 3.seconds;
+        if (strict)
+        {
+            string text;
+            auto status = perform(req, text);
+            if (status < 200 || status >= 300) throw new ApiError(status, text, p.name ~ " capability probe");
+            return parseJSON(text);
+        }
         try
         {
             string text;
@@ -252,16 +260,18 @@ class OpenAIClient : LLMClient, CapabilityProbe, KindedClient
 
     /// Thinking levels and vision from `/models`, then (by server) llama.cpp
     /// `/props` or Ollama `/api/show` (port of `detect_capabilities`).
-    Capabilities probeCapabilities(bool window = true)
+    Capabilities probeCapabilities(bool window = true, bool strict = false)
     {
         import nano.thinking : Reported;
         import nano.vision : Vision;
         import std.uri : encodeComponent;
         Capabilities c;
-        if (!shouldProbe()) return c;
+        // A strict probe (a verified switch) always checks the endpoint; the
+        // skip is a startup optimisation for remote hosted endpoints only.
+        if (!strict && !shouldProbe()) return c;
         auto base = baseUrl;
         auto root = base.length > 3 && base[$ - 3 .. $] == "/v1" ? base[0 .. $ - 3] : base;
-        auto entry = modelEntry(probe(base ~ "/models"), p.model, !copilotLimits);
+        auto entry = modelEntry(probe(base ~ "/models", null, strict), p.model, !copilotLimits);
         if (entry.type == JSONType.object)
         {
             c.thinking = Reported.fromModelEntry(entry);
@@ -459,6 +469,26 @@ class CopilotClient : OpenAIClient
     }
 
     override protected bool shouldProbe() pure { return true; }
+
+    /// How many times a strict probe (a verified model switch) re-exchanges
+    /// the session token after a 401 before it gives up: bounded, so a
+    /// revoked login fails the switch instead of retrying (issue #361 review).
+    enum maxProbeAuthRetries = 1;
+
+    /// A strict probe that hears 401 refreshes the token, at most
+    /// `maxProbeAuthRetries` times; a lenient one reports "unknown" as before.
+    override Capabilities probeCapabilities(bool window = true, bool strict = false)
+    {
+        for (int attempt = 0;; attempt++)
+        {
+            try return super.probeCapabilities(window, strict);
+            catch (ApiError e)
+            {
+                if (!strict || e.status != 401 || attempt >= maxProbeAuthRetries) throw e;
+                forceRefresh = true;
+            }
+        }
+    }
 
     override protected bool copilotLimits() pure { return true; }
 

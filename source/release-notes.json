@@ -1,5 +1,37 @@
 {
   "releases": [
+    {"version": "1.62.1", "date": "2026-12-18", "items": [
+      {"type":"fix","scope":"sandbox","title":"explain macOS setuid exec refusals to the agent","pr":497}
+    ]},
+    {"version": "1.62.0", "date": "2026-12-18", "items": [
+      {"type":"feat","scope":"agent","title":"session_settings phase 2 — auto_compact_threshold, verbosity, thinking, model","pr":516}
+    ]},
+    {"version": "1.61.1", "date": "2026-12-18", "items": [
+      {"type":"fix","scope":"secrets","title":"close masking gaps after truncation and paging","pr":515}
+    ]},
+    {"version": "1.61.0", "date": "2026-12-18", "items": [
+      {"type":"feat","scope":"trust","title":"re-prompt for trust when a project's hooks change","pr":518}
+    ]},
+    {"version": "1.60.0", "date": "2026-12-17", "items": [
+      {"type":"feat","scope":"instructions","title":"name the changed files in the reload message","pr":506}
+    ]},
+    {"version": "1.59.1", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"sandbox","title":"actionable refusal when a command's private /dev/shm setup fails","pr":511}
+    ]},
+    {"version": "1.59.0", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"history","title":"a session can always read its own plan archive","pr":517},
+      {"type":"feat","scope":"prompt","title":"ask models to batch independent tool calls","pr":509}
+    ]},
+    {"version": "1.58.2", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"permissions","title":"no wrong rewrite hints for comments and parameter expansions","pr":510}
+    ]},
+    {"version": "1.58.1", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"stats","title":"reminder stats handle malformed records and turn boundaries","pr":512}
+    ]},
+    {"version": "1.58.0", "date": "2026-12-17", "items": [
+      {"type":"fix","scope":"reminders","title":"default reminders.history_hint to off","pr":519},
+      {"type":"feat","scope":"session","title":"persist compaction and retry/interruption usage in the session log","pr":508}
+    ]},
     {"version": "1.57.0", "date": "2026-12-17", "items": [
       {"type":"feat","scope":"secrets","title":"use a secret by name without its value entering the context","pr":494}
     ]},
@@ -272,39 +304,6 @@
     ]},
     {"version": "1.13.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"subagents","title":"background sub-agents the agent can check, read, cancel and wait on","pr":285}
-    ]},
-    {"version": "1.12.1", "date": "2026-11-23", "items": [
-      {"type":"perf","scope":"session","title":"resume heap no longer scales with the session log size","pr":269}
-    ]},
-    {"version": "1.12.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"subagents","title":"candidate sub-agent models in config, and /subagents on|off at runtime","pr":268}
-    ]},
-    {"version": "1.11.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"","title":"probe capabilities in the background with generations","pr":260}
-    ]},
-    {"version": "1.10.1", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"","title":"keep fold texts and folded tool outputs out of memory; Ctrl-O expands in batches","pr":251}
-    ]},
-    {"version": "1.10.0", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"ui","title":"merge reasoning streamed after answer text into one thinking block","pr":262},
-      {"type":"feat","scope":"agent","title":"read-only sub-agents via an agent tool","pr":236}
-    ]},
-    {"version": "1.9.2", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"attachment","title":"rotate EXIF-oriented pixels on the sips path","pr":261}
-    ]},
-    {"version": "1.9.1", "date": "2026-11-23", "items": [
-      {"type":"fix","scope":"parity","title":"default check-parity.py --ref to rust-final","pr":259}
-    ]},
-    {"version": "1.9.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"tools","title":"apply_patch — atomic multi-file, content-anchored patch tool","pr":235},
-      {"type":"perf","scope":"session","title":"skim superseded records on resume; keep the Rust folded stash once","pr":249}
-    ]},
-    {"version": "1.8.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"agent","title":"run a reply's read-only tool calls in parallel","pr":224},
-      {"type":"fix","scope":"session","title":"/relaunch log-lock inheritance and silent appends to a replaced log","pr":238}
-    ]},
-    {"version": "1.7.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"plan","title":"show plan item marks as symbols in the terminal","pr":245}
     ]}
   ]
 }
