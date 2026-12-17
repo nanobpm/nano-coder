@@ -4546,6 +4546,30 @@ int runMain(string[] args)
         decided[root] = ok;
         return ok;
     }
+    // A trusted repo's hooks ask again when they changed since approval (issue #507).
+    bool hooksApproved(string dir)
+    {
+        import nano.trust : trustRoot, decideHooks, TrustOptions = Options, isYes, trustFile;
+        static bool[string] decided;
+        auto root = trustRoot(dir);
+        if (auto d = root in decided) return *d;
+        TrustOptions to;
+        to.yolo = o.yolo;
+        to.acp = o.acp;
+        to.interactive = !o.prompt.length && isTerminal(0) && isTerminal(1);
+        to.hooksEnabled = !(cfg.disableHooks || o.noHooks || cfg.disableProjectHooks);
+        bool confirm(string question)
+        {
+            stdErr.write(question);
+            stdErr.flush;
+            auto line = stdinLine();
+            return line.length && isYes(line);
+        }
+        void note(string msg) { stdErr.write("nano-coder: ", msg); }
+        auto ok = decideHooks(root, to, trustFile, &confirm, &note);
+        decided[root] = ok;
+        return ok;
+    }
     // Skills: the index goes into the system prompt; `load_skill` reads one.
     // Off is an empty set (as in Rust), not null.
     // NANO_CODER_NO_SKILLS turns skills off for one run (as in Rust).
@@ -4760,7 +4784,7 @@ int runMain(string[] args)
         import nano.claude_hooks : LoadOptions;
         LoadOptions lo;
         lo.disableHooks = cfg.disableHooks || o.noHooks;
-        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir);
+        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir) || !hooksApproved(dir);
         lo.claudeUserHooks = cfg.claudeUserHooks;
         lo.nanoHooks = cfg.hooks;
         lo.sandbox = cfg.sandbox;

@@ -51,3 +51,34 @@ Run `/hooks` at the prompt to list the loaded hooks, which files they came
 from, and any that were skipped (e.g. unsupported events reserved for later
 phases). Disable them with `--no-hooks`, or granularly via the
 `disable_hooks`, `disable_project_hooks`, and `claude_user_hooks` settings.
+
+#### Project hooks and repository trust
+
+Project hooks (items 3 and 4 above) load only from a repository you trust.
+The first interactive start in a repository that carries skills or hooks asks
+`Trust this repo?`; a yes is remembered in `~/.config/nano-coder/trusted-projects`
+(or `$NANO_CODER_TRUST_FILE`).
+
+The yes covers the hooks as they were when you gave it: nano-coder stores a
+hash of the project's hook entries next to the trust record (in a
+`trusted-hooks/` directory beside the trust file). When the hooks differ at a
+later start (a pulled commit, a branch switch or an agent edited
+`.claude/settings.json` or `.claude/settings.local.json`), nano-coder asks
+again and lists which hooks were added (`+`), removed (`-`) or changed (`~`):
+
+```
+The hooks of /home/me/repo changed since you trusted it:
+  ~ settings.json PreToolUse[Bash]#0
+Run its hooks this session? [y/N]
+```
+
+A yes stores the new hash; a no (or an empty answer) runs no project hooks
+this session and asks again next time. Edits to other settings in those files
+(permissions, env, ...) don't count as a change. A repository trusted by an
+older nano-coder has no stored hash, so it is asked once more.
+
+- With no terminal to ask (`-p`, piped stdio) project hooks of a trusted
+  repository still load as before, and nano-coder reports on stderr that they
+  changed since approval and which entries differ.
+- `--yolo` and `--acp` trust without asking, as before: they never re-prompt
+  and never warn about changed hooks.
