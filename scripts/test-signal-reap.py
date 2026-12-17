@@ -97,13 +97,16 @@ def commands(pidfile):
     rec = f"echo $$ >> {pidfile}"
     out = [
         ("plain sleep", f"{rec}; sleep 300 & echo $! >> {pidfile}; wait", 2),
-        # Job control: the background job gets a process group of its own.
+        # Job control in the tool's own bash (dash ignores `set -m` without a
+        # terminal): the background job gets a process group of its own.
         ("second process group (set -m)",
-         f"{rec}; sh -c 'set -m; sleep 300 & echo $! >> {pidfile}; wait' & echo $! >> {pidfile}; wait", 3),
+         f"{rec}; set -m; sleep 300 & echo $! >> {pidfile}; wait", 2),
     ]
     if shutil.which("timeout"):
+        # `timeout` itself is recorded too ($!), so a surviving one is caught.
         out.append(("second process group (timeout)",
-                    f"{rec}; timeout 60 sh -c 'echo $$ >> {pidfile}; sleep 300 & echo $! >> {pidfile}; wait'", 3))
+                    f"{rec}; timeout 60 sh -c 'echo $$ >> {pidfile}; sleep 300 & echo $! >> {pidfile}; wait' & "
+                    f"echo $! >> {pidfile}; wait", 4))
     return out
 
 
@@ -149,6 +152,7 @@ def run_case(binary, base_url, work, stop, name, command, expect):
         raise TimeoutError(f"no reply to request {i}")
 
     pids = []
+    passed = False
     try:
         reader.start()
         send(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
@@ -180,6 +184,15 @@ def run_case(binary, base_url, work, stop, name, command, expect):
         left = [p for p in pids if alive(p)]
         if left:
             raise AssertionError(f"still running after {stop}: {left}")
+        # nano-coder itself must be gone too, by the signal or a clean EOF exit.
+        try:
+            code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"nano-coder still running after {stop}")
+        want = 0 if stop == "EOF" else -getattr(signal, stop)
+        if code != want:
+            raise AssertionError(f"nano-coder exited with {code} after {stop}, expected {want}")
+        passed = True
         print(f"ok   {stop:7} {name}")
         return True
     except Exception as e:
@@ -191,11 +204,15 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             print("  nano-coder stderr:\n  " + tail.replace("\n", "\n  "))
         return False
     finally:
-        for p in pids + read_pids(pidfile):
-            try:
-                os.kill(p, signal.SIGKILL)
-            except OSError:
-                pass
+        # Only after a failure, and only pids still alive now: a pid the
+        # test saw die may have been reused by an unrelated process.
+        if not passed:
+            for p in pids + read_pids(pidfile):
+                if alive(p):
+                    try:
+                        os.kill(p, signal.SIGKILL)
+                    except OSError:
+                        pass
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)

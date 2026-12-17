@@ -2544,18 +2544,68 @@ int[] allPids() @trusted
     }
 }
 
+version (OSX)
+{
+    // forEachPidRaw's buffer: preallocated because a signal handler can't
+    // allocate, and sized past macOS's kern.maxproc limit (it can't exceed
+    // the 99998 pid space), so proc_listallpids never truncates the list.
+    private __gshared int[100_000] gRawPidBuf;
+    private shared bool gRawPidBusy;
+}
+
+version (linux)
+{
+    extern (C) private long syscall(long number, ...) nothrow @nogc @system;
+    // The same numbers on every Linux architecture (the unified table).
+    private enum sysPidfdSendSignal = 424, sysPidfdOpen = 434;
+}
+
+/// SIGKILL `pid` only if it is still in session `sid`, without racing pid
+/// reuse where the OS allows it: on Linux the pid is pinned with a pidfd
+/// before its session is checked, and the signal goes through that pidfd,
+/// so a pid that exited and was reused in between can't be hit (issue #442).
+/// Elsewhere (or on kernels before 5.3) it is check-then-kill. True when
+/// the signal was delivered. Async-signal-safe.
+bool killIfInSession(int pid, int sid) @trusted nothrow @nogc
+{
+    import core.sys.posix.signal : kill, SIGKILL;
+    import core.sys.posix.unistd : getsid;
+    version (linux)
+    {
+        import core.sys.posix.unistd : close;
+        immutable fd = cast(int) syscall(sysPidfdOpen, pid, 0);
+        if (fd >= 0)
+        {
+            scope (exit) close(fd);
+            // The pidfd pins this process: getsid now names the same one.
+            if (getsid(pid) != sid) return false;
+            return syscall(sysPidfdSendSignal, fd, SIGKILL, null, 0) == 0;
+        }
+    }
+    return getsid(pid) == sid && kill(pid, SIGKILL) == 0;
+}
+
 version (linux) extern (C) private ptrdiff_t getdents64(int fd, void* buf, size_t n) nothrow @nogc @system;
 
 /// Call `dg` with the id of every process on the machine, without
 /// allocating: async-signal-safe (proc_listallpids on macOS; open, getdents64
 /// and close of `/proc` into a stack buffer on Linux), so a fatal-signal
 /// handler can sweep a command's session (issue #442). Best effort: lists
-/// at most 4096 pids on macOS, nothing when `/proc` can't be read.
+/// nothing when `/proc` can't be read; on macOS the buffer covers the
+/// highest kern.maxproc the kernel allows.
 void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted nothrow @nogc
 {
     version (OSX)
     {
-        int[4096] buf;
+        import core.atomic : cas, atomicStore;
+        // One preallocated buffer, larger than macOS's kern.maxproc ceiling,
+        // so a full machine is listed whole; a concurrent walk (two fatal
+        // signals at once) falls back to a stack buffer rather than share it.
+        int[] buf = gRawPidBuf[];
+        int[1024] fallback;
+        immutable mine = cas(&gRawPidBusy, false, true);
+        if (!mine) buf = fallback[];
+        scope (exit) if (mine) atomicStore(gRawPidBusy, false);
         // proc_listallpids writes at most buffersize bytes into buf.
         immutable n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
         if (n <= 0) return;
