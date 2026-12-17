@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.63.1", "date": "2026-12-18", "items": [
+      {"type":"fix","scope":"","title":"bound forced-exit terminal writes; cancelled searches never report no matches","pr":514}
+    ]},
     {"version": "1.63.0", "date": "2026-12-18", "items": [
       {"type":"feat","scope":"tools","title":"wait_for polls a command until a condition holds","pr":496}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.15.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"update","title":"show what changed since the previously run version after an update","pr":283}
-    ]},
-    {"version": "1.14.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"memory","title":"entities, fact kinds and supersession, with a conflict check on save","pr":284}
     ]}
   ]
 }
