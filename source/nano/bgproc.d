@@ -297,6 +297,10 @@ extern (C) private int setsid() nothrow @nogc;
 /// sends the group SIGTERM, then SIGKILL after `grace`, so a command that
 /// ignores SIGTERM is still stopped. It exits on its own when the command's
 /// main process is gone, so a finished command leaves no watchdog behind.
+/// The watchdog runs unconfined, so nothing in the inherited environment
+/// may pick its code: `/bin/bash -p` skips `BASH_ENV`/`ENV` and exported
+/// functions, and its subshell searches only `/usr/bin:/bin`. The command
+/// itself still gets the unchanged environment.
 string[] ownerWatchArgv(int owner, Duration poll, Duration grace, string[] argv) pure
 {
     import std.conv : to;
@@ -306,18 +310,19 @@ string[] ownerWatchArgv(int owner, Duration poll, Duration grace, string[] argv)
         return format("%s.%03d", ms / 1000, ms % 1000);
     }
     enum script = `o=$1; p=$2; g=$3; shift 3; m=$$; `
-        ~ `( alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || { kill -0 "$1" 2>/dev/null; return; }; case $s in *Z*) return 1;; esac; }; `
+        ~ `( PATH=/usr/bin:/bin; alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || { kill -0 "$1" 2>/dev/null; return; }; case $s in *Z*) return 1;; esac; }; `
         ~ `while alive "$o"; do kill -0 "$m" 2>/dev/null || exit 0; sleep "$p"; done; `
         ~ `trap '' TERM; kill -TERM -- -"$m" 2>/dev/null; sleep "$g"; kill -KILL -- -"$m" 2>/dev/null ) `
         ~ `</dev/null >/dev/null 2>&1 & exec "$@"`;
-    return ["bash", "-c", script, "nano-owner-watch", owner.to!string, secs(poll), secs(grace)] ~ argv;
+    return ["/bin/bash", "-p", "-c", script, "nano-owner-watch", owner.to!string, secs(poll), secs(grace)] ~ argv;
 }
 
 unittest
 {
     import core.time : msecs;
     auto a = ownerWatchArgv(42, 250.msecs, 2.seconds, ["bash", "-c", "x"]);
-    assert(a[3 .. $] == ["nano-owner-watch", "42", "0.250", "2.000", "bash", "-c", "x"]);
+    assert(a[0 .. 2] == ["/bin/bash", "-p"]);
+    assert(a[4 .. $] == ["nano-owner-watch", "42", "0.250", "2.000", "bash", "-c", "x"]);
 }
 
 /// The session's background processes.

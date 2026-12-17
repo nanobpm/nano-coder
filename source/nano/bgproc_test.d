@@ -216,6 +216,22 @@ unittest // a stalled port probe times out to "unknown"; a large answer is read 
     assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
 }
 
+/// Whether process group `pgid` has a member that is not a zombie.
+private bool groupHasLive(int pgid)
+{
+    import std.process : execute;
+    import std.array : split;
+    import std.string : splitLines, strip;
+    auto r = execute(["ps", "-A", "-o", "pgid=,stat="]);
+    assert(r.status == 0, r.output);
+    foreach (l; r.output.splitLines)
+    {
+        auto f = l.strip.split;
+        if (f.length >= 2 && f[0] == pgid.to!string && !f[1].canFind('Z')) return true;
+    }
+    return false;
+}
+
 unittest // a non-kept process's group is stopped when its owner is SIGKILLed (issue #500)
 {
     import std.process : spawnProcess, wait;
@@ -240,7 +256,9 @@ unittest // a non-kept process's group is stopped when its owner is SIGKILLed (i
     // watchdog failure. Poll the group alone, past poll + grace.
     foreach (_; 0 .. 150)
     {
-        if (killPid(-pid, 0) != 0) { gone = true; break; }
+        // The leader stays an unreaped zombie until endSession, so
+        // `kill -0` on the group can't tell; count live members instead.
+        if (!groupHasLive(pid)) { gone = true; break; }
         sleepFor(10.msecs);
     }
     wait(ownerPid);
