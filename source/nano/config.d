@@ -47,6 +47,10 @@ struct ModelSettings
     long maxTokens;
     /// Context window of this model (0: unset), over the provider's.
     long contextWindow;
+    /// Relative cost of this model (NaN: unset), e.g. a price multiplier:
+    /// the agent's `session_settings set model` (issue #361) switches to a
+    /// model no dearer than the current one without asking the user.
+    double cost = double.nan;
 
     static ModelSettings fromJSON(JSONValue o) pure
     {
@@ -66,6 +70,7 @@ struct ModelSettings
         if (auto v = "base_url" in o) baseUrl = v.str;
         if (auto v = "max_tokens" in o) maxTokens = v.integer;
         if (auto v = "context_window" in o) contextWindow = v.integer;
+        if (auto v = "cost" in o) cost = v.type == JSONType.integer ? v.integer : v.floating;
     }
 }
 
@@ -111,6 +116,8 @@ struct ProviderConfig
     bool apiKeyEnvSet;
     string apiKeyCommand;
     string defaultModel;
+    /// Whether the user's config set `default_model` (not a built-in preset's).
+    bool defaultModelSet;
     string[string] headers;
     JSONValue extraBody;
     string[] dropParams;
@@ -196,7 +203,7 @@ struct ProviderConfig
         if (auto v = "api_key" in o) apiKey = v.str;
         if (auto v = "api_key_env" in o) { apiKeyEnv = v.str; apiKeyEnvSet = true; }
         if (auto v = "api_key_command" in o) apiKeyCommand = v.str;
-        if (auto v = "default_model" in o) defaultModel = v.str;
+        if (auto v = "default_model" in o) { defaultModel = v.str; defaultModelSet = true; }
         if (auto v = "headers" in o) foreach (k, h; v.objectNoRef) headers[k] = h.str;
         if (auto v = "extra_body" in o) extraBody = *v;
         if (auto v = "drop_params" in o) { dropParams = null; foreach (p; v.arrayNoRef) dropParams ~= p.str; }
@@ -495,6 +502,10 @@ struct Config
     bool subagents = true;
     /// The model sub-agents run on (`subagent_model`); null: the session's.
     string subagentModel;
+    /// Let a headless run's agent switch models with `session_settings`
+    /// (`session_settings_headless_model`, issue #361): only to a model no
+    /// dearer than the current one, since no one can confirm.
+    bool sessionSettingsHeadlessModel;
     /// Sub-agents running at once (`subagent_max_concurrency`).
     long subagentMaxConcurrency = 4;
     /// Per sub-agent caps (`subagent_timeout_secs`, `subagent_max_turns`,
@@ -708,6 +719,7 @@ struct Config
         if (auto v = "subagents" in doc) c.subagents = v.boolean;
         if (auto v = "batch_tool_calls_hint" in doc) c.batchToolCalls = v.boolean;
         if (auto v = "subagent_model" in doc) c.subagentModel = v.str;
+        if (auto v = "session_settings_headless_model" in doc) c.sessionSettingsHeadlessModel = v.boolean;
         if (auto v = "subagent_max_concurrency" in doc) c.subagentMaxConcurrency = v.integer;
         if (auto v = "subagent_timeout_secs" in doc) c.subagentTimeoutSecs = v.integer;
         if (auto v = "subagent_max_turns" in doc) c.subagentMaxTurns = v.integer;

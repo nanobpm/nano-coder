@@ -143,6 +143,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `session_messages_max_hops` | integer | `4` | Loop guard: refuse sends beyond this many hops in a message thread |
 | `session_messages_max_per_hour` | integer | `10` | Loop guard: most messages to one session per hour (0 = no cap) |
 | `acp_session_messages` | boolean | `false` | Let `--acp` sessions send and receive messages |
+| `session_settings_headless_model` | boolean | `false` | Let the agent switch models with session_settings in a headless run (only to one no dearer) |
 | `subagents` | boolean | `true` | Offer the `agent` tool: read-only sub-agents with their own context |
 | `subagent_model` | string |  | Model for sub-agents (default: the session's; a call may name one) |
 | `subagent_max_concurrency` | integer | `4` | Sub-agents running at once |
@@ -251,6 +252,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `providers.<name>.models.<model>.name` | string |  | Display name in the model picker |
 | `providers.<name>.models.<model>.max_tokens` | integer |  | Most tokens per reply for this model, over the provider's |
 | `providers.<name>.models.<model>.context_window` | integer |  | Context window of this model, overriding the provider's |
+| `providers.<name>.models.<model>.cost` | float |  | Relative cost of this model; the agent may switch to a model no dearer without asking |
 | `providers.<name>.models.<model>.base_url` | string |  | Endpoint for this model, overriding the provider's |
 
 <!-- END GENERATED -->

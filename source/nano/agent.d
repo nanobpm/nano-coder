@@ -2078,11 +2078,22 @@ class Agent
     }
 
     /// What `c` reports (nothing for a client that can't probe, or on failure).
-    private static Capabilities probeOf(LLMClient c, bool window)
+    /// `strict`: a probe that throws propagates (a verified switch refuses the model).
+    private static Capabilities probeOf(LLMClient c, bool window, bool strict = false)
     {
         Capabilities caps;
-        try
-            if (auto p = cast(CapabilityProbe) c) caps = p.probeCapabilities(window);
+        auto p = cast(CapabilityProbe) c;
+        // A strict (verified) switch never skips the endpoint check: a client
+        // without a capability probe (Anthropic) proves the endpoint answers
+        // with its authenticated model list, whose failure throws.
+        if (p is null && strict)
+        {
+            c.listModels();
+            return caps;
+        }
+        if (p is null) return caps;
+        if (strict) return p.probeCapabilities(window, true);
+        try caps = p.probeCapabilities(window);
         catch (Exception) {} // a failed probe means "unknown": the fallbacks stand
         return caps;
     }
@@ -2295,6 +2306,21 @@ class Agent
         import nano.thinking : wireValue;
         auto w = wireValue(th);
         return w.isNull ? null : w.str;
+    }
+
+    /// What `session_settings get` reports for thinking: the level sent,
+    /// the model default when none is sent, or why the provider config hides it.
+    private static string thinkingReport(bool suppressed, string shown) pure nothrow
+    {
+        if (suppressed) return "not sent (the provider config drops or overrides it)";
+        return shown.length ? shown : "default (no level sent; the model uses its own default)";
+    }
+
+    unittest
+    {
+        assert(thinkingReport(false, "high") == "high");
+        assert(thinkingReport(false, null) == "default (no level sent; the model uses its own default)");
+        assert(thinkingReport(true, null) == "not sent (the provider config drops or overrides it)");
     }
 
     /// The temperature the current model is sent, and why.
@@ -5223,6 +5249,10 @@ class Agent
     /// the old model doesn't.
     void useClient(LLMClient c, ConfiguredWindow window, bool logChange = true)
     {
+        // A `session_settings` switch probes the new model first: a probe
+        // that fails keeps the old model (nothing below has run yet).
+        Capabilities verified;
+        if (verifyingSwitch) verified = verifySwitchProbe(c, window.tokens == 0);
         if (logChange)
         {
             // A resume restores the session's last model (issue #297).
@@ -5242,8 +5272,16 @@ class Agent
         setConfiguredWindow(window);
         learnedWindow = 0;
         learnedMaxOutput = 0;
+        if (verifyingSwitch)
+        {
+            // Already probed above: publish that, superseding any background probe.
+            probe.beginDetect();
+            if (probing) pendingProbe.abort.abort();
+            if (configuredWindow) probe.storeWithoutWindow(verified);
+            else probe.store(verified);
+        }
         // A mid-turn switch never waits on the endpoint.
-        if (midTurnSwitch) startBackgroundProbe();
+        else if (midTurnSwitch) startBackgroundProbe();
         else refreshCapabilities();
     }
 
@@ -5297,28 +5335,18 @@ class Agent
                     "history_tools": JSONValue(historyEnabled()),
                     "settable": JSONValue(settings.writableKeys.dup),
                 ];
+                {
+                    // What the provider is actually sent: a level dropped by
+                    // `drop_params` or overridden by `extra_body` is not active.
+                    auto th = thinking();
+                    o["thinking"] = thinkingReport(th.overridden || th.dropped, shownLevel(th));
+                }
+                if (verbosityNow !is null) o["verbosity"] = verbosityNow();
                 if (harnessVersion.length) o["nano_coder_version"] = harnessVersion;
                 if (log.isNone) o["note"] = "no session log: smart and extract compaction fall back to standard";
                 return o.toPrettyString;
             case settings.Action.set:
-                auto old = ctx.modeName(compactionMode);
-                auto next = ctx.modeName(r.mode);
-                if (old == next) return format("%s is already %s", r.key, next);
-                if (auto at = r.key in settingChangedAt)
-                    if (turnSerial < *at + settings.settingCooldownTurns)
-                        throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
-                            ~ "after %s turns, or the user can change it with /settings", r.key, turnSerial - *at,
-                            settings.settingCooldownTurns));
-                compactionMode = r.mode;
-                settingChangedAt[r.key] = turnSerial;
-                announceSetting(r.key, old, next, r.reason);
-                {
-                    // A resume restores the session's compaction mode (#297).
-                    SessionSettings s;
-                    s.compactionMode = next;
-                    logSettings(s);
-                }
-                return format("%s: %s → %s for this session (the user's config is unchanged)", r.key, old, next);
+                return setSessionSetting(r);
             case settings.Action.compactNow:
                 agentCompact = true;
                 agentCompactHasMode = r.hasMode;
@@ -5329,6 +5357,231 @@ class Agent
                 return format("Compaction (%s) queued: it runs before your next request, then you continue from "
                     ~ "the summary.", mode);
         }
+    }
+
+    /// Read the session's verbosity (the UI owns it; null: not settable here).
+    string delegate() verbosityNow;
+    /// Set the session's verbosity by name (the UI logs the change).
+    void delegate(string) setVerbosityName;
+    /// `session_settings_headless_model`: a headless run's agent may switch
+    /// to a model no dearer than the current one (issue #361).
+    bool headlessModelSwitch;
+
+    /// `session_settings set`: refuse during the key's cooldown, confirm
+    /// what needs the user (raising thinking, a costlier model), apply,
+    /// log and announce.
+    private string setSessionSetting(const settings.Request r)
+    {
+        import std.math : isNaN;
+        string old, next;
+        bool needsConfirm;
+        string spec;
+        // A thinking request equal to the resolved level still replaces a
+        // different stored override (a clamped `max` must not survive a
+        // lowering to `high` and return on a model that supports it).
+        bool storedDiffers;
+        final switch (keyOf(r.key))
+        {
+            case SetKey.compactionMode:
+                old = ctx.modeName(compactionMode);
+                next = ctx.modeName(r.mode);
+                break;
+            case SetKey.threshold:
+                old = format("%s", effectiveAutoCompactThreshold());
+                next = format("%s", r.threshold);
+                break;
+            case SetKey.verbosity:
+                if (verbosityNow is null || setVerbosityName is null)
+                    throw new SettingsError("verbosity can't be changed in this session (no terminal UI)");
+                old = verbosityNow();
+                next = r.value;
+                break;
+            case SetKey.thinking:
+                old = thinking().effective.toString;
+                next = r.value;
+                {
+                    // Rank what the model would actually be sent, not the
+                    // request: an `off` the model can't do resolves to its
+                    // default, which is no lowering (issue #361 review).
+                    import nano.thinking : sessionSetting, sessionSettingValue;
+                    auto saved = sessionThinking;
+                    storedDiffers = saved.isNull || sessionSettingValue(saved) != next;
+                    scope (exit) sessionThinking = saved;
+                    sessionThinking = sessionSetting(next).unwrap("validated by parse");
+                    const resolved = thinking().effective.toString;
+                    if (settings.thinkingRank(next) == 0 && settings.thinkingRank(resolved) != 0)
+                        throw new SettingsError(format("%s can't turn thinking off (it would use %s)",
+                            client.modelName, resolved));
+                    // Both what is sent now and the stored request must
+                    // lower: a `max` clamped to `high` is stored as `max`
+                    // and would apply unconfirmed on a later model.
+                    needsConfirm = !settings.thinkingLowers(old, resolved) || !settings.thinkingLowers(old, next);
+                }
+                break;
+            case SetKey.model:
+                if (onModelRequest is null)
+                    throw new SettingsError("the model can't be changed in this session");
+                old = client.providerName ~ "/" ~ client.modelName;
+                double nextCost;
+                spec = configuredModel(r.value, nextCost);
+                if (!spec.length)
+                    throw new SettingsError(format("%s is not a configured model; the agent may only switch to "
+                        ~ "models in the user's config (providers.<name>.models or a provider's default_model)",
+                        r.value));
+                next = spec;
+                if (old == next) break;
+                needsConfirm = settings.modelNeedsConfirmation(modelCost(client.providerName, client.modelName),
+                    nextCost);
+                if (headless && !(headlessModelSwitch && !needsConfirm))
+                    throw new SettingsError(headlessModelSwitch
+                        ? format("%s may cost more than %s and no one can confirm in a headless run", next, old)
+                        : "a headless run can't switch models (session_settings_headless_model is off)");
+                break;
+        }
+        if (old == next && !storedDiffers) return format("%s is already %s", r.key, next);
+        if (auto at = r.key in settingChangedAt)
+            if (turnSerial < *at + settings.settingCooldownTurns)
+                throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
+                    ~ "after %s turns, or the user can change it with /settings", r.key, turnSerial - *at,
+                    settings.settingCooldownTurns));
+        if (needsConfirm && !confirm(format("The agent asks to change %s from %s to %s for this session%s. Allow it?",
+                r.key, old, next, r.reason.length ? " (" ~ r.reason ~ ")" : ""), "Agent setting"))
+            throw new SettingsError(format("the user did not allow changing %s from %s to %s", r.key, old, next));
+        SessionSettings s;
+        string applied = format("%s: %s → %s for this session (the user's config is unchanged)", r.key, old, next);
+        final switch (keyOf(r.key))
+        {
+            case SetKey.compactionMode:
+                compactionMode = r.mode;
+                // A resume restores the session's compaction mode (#297).
+                s.compactionMode = next;
+                break;
+            case SetKey.threshold:
+                autoCompactThreshold = r.threshold;
+                s.autoCompactThreshold = r.threshold;
+                break;
+            case SetKey.verbosity:
+                // The UI logs a verbosity change after this step.
+                setVerbosityName(next);
+                break;
+            case SetKey.thinking:
+                import nano.thinking : sessionSetting, sessionSettingValue;
+                sessionThinking = sessionSetting(next).unwrap("validated by parse");
+                s.thinking = sessionSettingValue(sessionThinking);
+                break;
+            case SetKey.model:
+                applyVerifiedSwitch(spec, old);
+                applied = format("model: %s → %s, active now for this session (the user's config is unchanged)",
+                    old, next);
+                break;
+        }
+        settingChangedAt[r.key] = turnSerial;
+        announceSetting(r.key, old, next, r.reason);
+        const SessionSettings none;
+        if (s != none) logSettings(s);
+        return applied;
+    }
+
+    /// Switch to `spec` now, through `onModelRequest`, so the tool reports
+    /// success only once the new model is active. The new client's
+    /// capabilities are probed before it replaces the old one; a probe that
+    /// fails, or a switch that doesn't take, keeps the old model and throws.
+    private void applyVerifiedSwitch(string spec, string old)
+    {
+        switchError = null;
+        verifyingSwitch = true;
+        scope (exit) verifyingSwitch = false;
+        onModelRequest(spec);
+        const now = client.providerName ~ "/" ~ client.modelName;
+        if (now == spec) return;
+        throw new SettingsError(format("the model stays %s: switching to %s failed (%s)", old, spec,
+            switchError.length ? switchError : "the new client could not be built"));
+    }
+
+    /// How long a `session_settings` model switch may spend verifying the
+    /// new client (token exchange and capability probe together): past it the
+    /// switch fails and the old model stays, so an endpoint that never
+    /// answers can't hang the turn (issue #361 review).
+    Duration switchVerifyDeadline = 20.seconds;
+
+    /// Probe `c` strictly, bounded by `switchVerifyDeadline` (read through
+    /// `nano.clock`) and the turn's cancellation: the HTTP calls poll both.
+    /// Any failure, timeout or cancel records why and throws, before the
+    /// old client is touched.
+    private Capabilities verifySwitchProbe(LLMClient c, bool window)
+    {
+        import nano.control : setCancelDeadline, pastCancelDeadline, cancelRequested;
+        import std.exception : collectExceptionMsg;
+        setCancelDeadline(monoNow + switchVerifyDeadline);
+        scope (exit) setCancelDeadline(MonoTime.max);
+        Capabilities caps;
+        const failure = collectExceptionMsg(caps = probeOf(c, window, true));
+        // Check the deadline first: a deadline also reads as a cancel.
+        if (pastCancelDeadline())
+            switchError = format("capability probe timed out after %s", switchVerifyDeadline);
+        else if (cancelRequested())
+            switchError = "capability probe cancelled";
+        else if (failure.length)
+            switchError = "capability probe failed: " ~ failure;
+        else
+            return caps;
+        throw new SettingsError(switchError);
+    }
+
+    /// Set while `session_settings` switches the model: `useClient` then
+    /// probes the new client before using it and refuses it if the probe fails.
+    private bool verifyingSwitch;
+    /// Why the last verified switch's probe refused the new model.
+    private string switchError;
+
+    private enum SetKey { compactionMode, threshold, verbosity, thinking, model }
+
+    private static SetKey keyOf(string key) pure
+    {
+        switch (key)
+        {
+            case "compaction_mode": return SetKey.compactionMode;
+            case "auto_compact_threshold": return SetKey.threshold;
+            case "verbosity": return SetKey.verbosity;
+            case "thinking": return SetKey.thinking;
+            case "model": return SetKey.model;
+            default: throw new SettingsError("unknown setting " ~ key);
+        }
+    }
+
+    /// `want` as a configured `provider/model` (a bare model is on the
+    /// current provider), with its configured cost; empty when the user's
+    /// config doesn't name it.
+    private string configuredModel(string want, out double cost)
+    {
+        import std.string : indexOf;
+        cost = double.nan;
+        string prov = client.providerName, model = want;
+        auto slash = want.indexOf('/');
+        if (slash > 0 && providerLookup !is null && providerLookup(want[0 .. slash]) !is null)
+        {
+            prov = want[0 .. slash];
+            model = want[slash + 1 .. $];
+        }
+        if (providerLookup is null) return null;
+        auto p = providerLookup(prov);
+        // A disabled provider's model would fail at switch time, after the
+        // tool already reported success.
+        if (p is null || !model.length || p.disabled) return null;
+        // Only models the user's config names: a preset's built-in default isn't.
+        if (!(model in p.models) && !(p.defaultModelSet && p.defaultModel == model)) return null;
+        cost = modelCost(prov, model);
+        return prov ~ "/" ~ model;
+    }
+
+    /// A model's configured relative cost (NaN: not configured).
+    private double modelCost(string prov, string model)
+    {
+        if (providerLookup is null) return double.nan;
+        auto p = providerLookup(prov);
+        if (p is null) return double.nan;
+        if (auto m = model in p.models) return m.cost;
+        return double.nan;
     }
 
     /// Log and show an agent-made settings change.
