@@ -1006,27 +1006,53 @@ unittest // oneLine drops terminal controls before shortening
 /// reach the masker without its tail.
 private string readHead(string path, size_t n)
 {
-    import std.file : exists;
     import nano.tools : lineHead;
-    if (!exists(path)) return null;
     try
     {
-        auto f = File(path, "rb");
         // One byte more than shown tells a cut head from a whole log.
-        auto buf = new ubyte[n + 1];
-        auto got = f.rawRead(buf);
+        auto got = readRange(path, 0, n + 1);
         if (got.length <= n) return lossyUtf8(got);
         return lineHead(lossyUtf8(got[0 .. n]), got[n] == '\n').idup;
     }
-    catch (ErrnoException) return null; // unreadable: show no output
+    catch (ErrnoException) return null; // missing or unreadable: show no output
+}
+
+/// `path` opened for reading as a log the parent owns: never through a
+/// symlink or a hard link a sandboxed command planted in the log directory
+/// (`openOwnRegularNoFollow`, issue #490). Throws `ErrnoException`.
+private File openLog(string path, out ulong size)
+{
+    import nano.safeio : openOwnRegularNoFollow, closeFd;
+    import std.exception : errnoEnforce;
+    immutable fd = openOwnRegularNoFollow(path, size);
+    errnoEnforce(fd >= 0, "can't open log " ~ path);
+    File f;
+    try f.fdopen(fd, "rb");
+    catch (ErrnoException e)
+    {
+        closeFd(fd);
+        throw e;
+    }
+    return f;
 }
 
 /// At most `n` bytes of `path` from `offset`: a fixed-size read, so output
 /// appended meanwhile can't grow it.
 private ubyte[] readRange(string path, ulong offset, size_t n)
 {
-    auto f = File(path, "rb");
+    ulong size;
+    auto f = openLog(path, size);
     f.seek(offset);
+    auto buf = new ubyte[n];
+    return f.rawRead(buf);
+}
+
+/// The last `n` bytes of `path`, sized from the same descriptor it reads.
+private ubyte[] readLast(string path, size_t n)
+{
+    ulong size;
+    auto f = openLog(path, size);
+    f.seek(saturatingSub(size, n));
     auto buf = new ubyte[n];
     return f.rawRead(buf);
 }
@@ -1050,7 +1076,7 @@ private ubyte[] keptHead(string path, size_t n)
     if (path.length && exists(path ~ ".head"))
     {
         try head = readRange(path ~ ".head", 0, startPeekBytes) ~ imported!"std.string".representation(rotatedMarker);
-        catch (ErrnoException) {} // vanished mid-read: the recent output alone
+        catch (ErrnoException) {} // vanished, or not a plain log we own (#490): the recent output alone
         if (head.length * 2 > n) head = null; // too small a tail: recent output only
     }
     return head;
@@ -1077,17 +1103,15 @@ string safeTail(string path, size_t bytes)
 /// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
 private ubyte[] readRecent(string path, size_t n)
 {
-    import std.file : getSize, exists;
+    import std.file : exists;
     ubyte[] cur;
     if (exists(path))
     {
         try
         {
-            auto size = getSize(path);
-            cur = readRange(path, saturatingSub(size, n), n);
+            cur = readLast(path, n);
         }
-        catch (FileException) {} // vanished mid-read: nothing from it
-        catch (ErrnoException) {} // ditto, between the size and the read
+        catch (ErrnoException) {} // vanished, or not a plain log we own (#490): nothing from it
     }
     if (cur.length > n) cur = cur[$ - n .. $];
     if (cur.length < n && path.length && exists(path ~ ".1"))
@@ -1095,13 +1119,11 @@ private ubyte[] readRecent(string path, size_t n)
         auto need = n - cur.length;
         try
         {
-            auto size = getSize(path ~ ".1");
-            auto prev = readRange(path ~ ".1", saturatingSub(size, need), need);
+            auto prev = readLast(path ~ ".1", need);
             if (prev.length > need) prev = prev[$ - need .. $];
             cur = prev ~ cur;
         }
-        catch (FileException) {} // vanished mid-read: the current half alone
-        catch (ErrnoException) {} // ditto, between the size and the read
+        catch (ErrnoException) {} // vanished, or not a plain log we own (#490): the current half alone
     }
     return cur;
 }
@@ -1293,6 +1315,34 @@ unittest // the log keeps under its byte cap, with the rotated half readable by 
     assert(lossyUtf8(readTail(path, 5)) == "ccccc");
     import std.algorithm : startsWith, endsWith;
     assert(lossyUtf8(readTail(path, 20)).endsWith("c".replicate(10)));
+}
+
+unittest // issue #490: log readers never follow a planted symlink or hard link
+{
+    import std.file : tempDir, fwrite = write, remove, symlink, exists;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.algorithm : canFind;
+    import std.process : execute;
+    auto secret = buildPath(tempDir, format("nano-bgproc-secret-%s", thisProcessID));
+    auto path = buildPath(tempDir, format("nano-bgproc-link-%s.log", thisProcessID));
+    fwrite(secret, "SECRET=hunter2\n");
+    scope (exit) { removeLogs(path); if (exists(secret)) remove(secret); }
+    foreach (hard; [false, true])
+        foreach (suffix; ["", ".1", ".head"])
+        {
+            removeLogs(path);
+            fwrite(path, "recent\n");
+            if (suffix.length) fwrite(path ~ ".1", "older\n");
+            if (suffix.length) fwrite(path ~ ".head", "start\n");
+            if (exists(path ~ suffix)) remove(path ~ suffix);
+            if (hard) assert(execute(["ln", secret, path ~ suffix]).status == 0);
+            else symlink(secret, path ~ suffix);
+            auto what = format("%s %s", hard ? "hard link" : "symlink", suffix.length ? suffix : "log");
+            assert(!lossyUtf8(readTail(path, 4096)).canFind("hunter2"), "readTail through a " ~ what);
+            assert(!safeTail(path, 4096).canFind("hunter2"), "safeTail through a " ~ what);
+            assert(!readHead(path ~ suffix, 4096).canFind("hunter2"), "readHead through a " ~ what);
+        }
 }
 
 unittest // rotation keeps the startup output at the start of the log, across rotations

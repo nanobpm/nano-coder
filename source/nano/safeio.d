@@ -149,6 +149,34 @@ int openPath(string path, int flags, uint mode = 0) @trusted nothrow
     return open(path.toStringz, flags, cast(mode_t) mode);
 }
 
+/// Open `path` read-only for a log reader that runs outside the sandbox
+/// (issue #490): the last component must not be a symlink (`O_NOFOLLOW`) and
+/// the file must be a regular file this user owns with a single link, so a
+/// sandboxed command that can write the log directory can't swap in a
+/// symlink or a hard link to a file it may not read itself. The fd is
+/// close-on-exec and non-blocking (a planted FIFO can't hang the open);
+/// `size` is its size. Returns the fd, or -1 with errno set.
+int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
+{
+    import core.sys.posix.fcntl : open, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
+    import core.sys.posix.unistd : close, getuid;
+    import core.stdc.errno : errno, EINVAL;
+    import std.string : toStringz;
+    immutable fd = open(path.toStringz, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    setCloexec(fd);
+    stat_t st;
+    if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_nlink != 1 || st.st_uid != getuid())
+    {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    size = st.st_size;
+    return fd;
+}
+
 /// `access(path, W_OK)` (issue #384): whether the real user may write
 /// `path`, so `/update` can refuse an install prefix it can't write before
 /// running the installer.
