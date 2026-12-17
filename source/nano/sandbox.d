@@ -1585,7 +1585,7 @@ string setuidBlockedPath(string output, scope bool delegate(string) @safe isSetu
     import std.regex : ctRegex, matchAll;
     static immutable string[] forms = [
         `execvp\(\) of '([^'\n]+)' failed: Operation not permitted`,
-        `spawn(?:Sync)? (\S+) EPERM`,
+        `spawn(?:Sync)? ([^\n]+?) EPERM`,
         `\[Errno 1\] Operation not permitted: '([^'\n]+)'`,
         `(?:^|\n)(?:[^\s:]*/)?(?:ba|z|k|da)?sh: (?:line \d+: )?(/[^:\n]+): Operation not permitted`,
     ];
@@ -1624,6 +1624,13 @@ unittest // issue #492: the setuid-exec detector
     assert(setuidBlockedPath("bash: /bin/ps: Operation not permitted\n", &fake) == "/bin/ps");
     assert(setuidBlockedPath("out\nbash: line 3: /bin/ps: Operation not permitted", &fake) == "/bin/ps");
     assert(setuidBlockedPath("/bin/sh: /usr/bin/sudo: Operation not permitted", &fake) == "/usr/bin/sudo");
+    // Paths with spaces are kept whole, never split on whitespace.
+    bool spaced(string p) { return p == "/opt/My Tools/ps"; }
+    assert(setuidBlockedPath("Error: spawnSync /opt/My Tools/ps EPERM\n", &spaced) == "/opt/My Tools/ps");
+    assert(setuidBlockedPath("Error: spawn /opt/My Tools/ps EPERM", &spaced) == "/opt/My Tools/ps");
+    assert(setuidBlockedPath("execvp() of '/opt/My Tools/ps' failed: Operation not permitted", &spaced) == "/opt/My Tools/ps");
+    assert(setuidBlockedPath("bash: /opt/My Tools/ps: Operation not permitted", &spaced) == "/opt/My Tools/ps");
+    assert(setuidBlockedPath("[Errno 1] Operation not permitted: '/opt/My Tools/ps'", &spaced) == "/opt/My Tools/ps");
     assert(setuidBlockedPath("bash: /usr/bin/id: Operation not permitted", &fake) is null);
     assert(setuidBlockedPath("PermissionError: [Errno 1] Operation not permitted: '/bin/ps'", &fake) == "/bin/ps");
     // Unrelated EPERMs, and refused programs that aren't setuid.
