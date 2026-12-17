@@ -3497,9 +3497,42 @@ TidyResult tidySessions(string dir, long compressAfterDays, long retentionDays)
     foreach (DirEntry e; dirEntries(dir, SpanMode.shallow, false))
         if (e.isDir && !e.name.baseName.endsWith(".attachments"))
             tidyDir(e.name, now, compressAfterDays, retentionDays, mayDelete && e.name.baseName !in named, named, result);
+    if (mayDelete) tidyProcessLogs(dir, now, retentionDays, result);
     try std.file.write(stampPath, "");
     catch (Exception) {} // a stamp that won't write just tidies again next start
     return result;
+}
+
+/// Remove `processes/<id>` log directories whose session log (plain or
+/// compressed) is gone and whose newest file is older than `retentionDays`:
+/// a kept process still writing its log keeps the directory alive.
+private void tidyProcessLogs(string dir, SysTime now, long retentionDays, ref TidyResult result)
+{
+    import std.file : rmdirRecurse;
+    auto root = buildPath(dir, "processes");
+    if (!root.exists) return;
+    import std.exception : collectException;
+    // Best effort: an unlistable processes directory is skipped, and an
+    // unreadable entry is left for the next pass.
+    collectException({ foreach (DirEntry e; dirEntries(root, SpanMode.shallow, false))
+    {
+        if (!e.isDir) continue;
+        auto id = e.name.baseName;
+        if (buildPath(dir, id ~ ".jsonl").exists || buildPath(dir, id ~ ".jsonl" ~ compressedExtension).exists)
+            continue;
+        collectException({
+            SysTime newest = e.timeLastModified;
+            ulong bytes;
+            foreach (DirEntry f; dirEntries(e.name, SpanMode.depth, false))
+            {
+                if (f.timeLastModified > newest) newest = f.timeLastModified;
+                if (f.isFile) bytes += f.size;
+            }
+            if (now - newest < dur!"days"(retentionDays)) return;
+            rmdirRecurse(e.name);
+            result.freedBytes += bytes;
+        }());
+    }}());
 }
 
 /// One directory's pass of `tidySessions` (also used for the child-log
@@ -4431,6 +4464,28 @@ unittest
     auto r = tidySessions(dir, 0, 180);
     assert(r.deleted == 0 && t.path.exists, "a titled archive in the index is protected");
     remove(t.path);
+
+    // Process logs of a deleted session go once they are old; a live
+    // session's and a recently written orphan's stay.
+    {
+        auto orphan = buildPath(dir, "processes", "gone");
+        auto fresh = buildPath(dir, "processes", "fresh");
+        auto owned = buildPath(dir, "processes", "owned");
+        foreach (d; [orphan, fresh, owned]) { mkdirRecurse(d); std.file.write(buildPath(d, "1.log"), "out"); }
+        std.file.write(buildPath(dir, "owned.jsonl"), "");
+        foreach (d; [orphan, owned])
+        {
+            setTimes(buildPath(d, "1.log"), wallNow - 200.days, wallNow - 200.days);
+            setTimes(d, wallNow - 200.days, wallNow - 200.days);
+        }
+        setTimes(buildPath(dir, "owned.jsonl"), wallNow - 1.days, wallNow - 1.days);
+        setTimes(buildPath(dir, tidyStampFile), wallNow - 2.days, wallNow - 2.days);
+        tidySessions(dir, 0, 180);
+        assert(!orphan.exists, "an old orphaned process log directory is removed");
+        assert(fresh.exists && owned.exists, "fresh or owned process logs stay");
+        rmdirRecurse(buildPath(dir, "processes"));
+        remove(buildPath(dir, "owned.jsonl"));
+    }
 
     // Permissions: logs, archives and decompressed copies are owner-only.
     auto p = new SessionLog(dir, "mock/m", "/w", "private");

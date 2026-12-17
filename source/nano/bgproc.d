@@ -162,10 +162,10 @@ ToolDefinition definition(bool allowKeep) pure
 bool backgrounds(string command) pure nothrow
 {
     import std.string : strip;
-    import std.ascii : isAlphaNum;
     char quote = 0;
     bool trailingAmp;
     bool lastWasAmp;
+    bool cmdStart = true; // the next word is in command position
     size_t i;
     while (i < command.length)
     {
@@ -177,15 +177,14 @@ bool backgrounds(string command) pure nothrow
             i++;
             continue;
         }
-        if (c == '\\') { i += 2; trailingAmp = false; continue; }
-        if (c == '\'' || c == '"') { quote = c; trailingAmp = false; i++; continue; }
+        if (c == '\\') { i += 2; trailingAmp = false; cmdStart = false; continue; }
+        if (c == '\'' || c == '"') { quote = c; trailingAmp = false; cmdStart = false; i++; continue; }
         if (c == '#' && (i == 0 || command[i - 1] == ' ' || command[i - 1] == '\t' || command[i - 1] == '\n'))
         {
             while (i < command.length && command[i] != '\n') i++;
             continue;
         }
-        if (c == 'n' && i + 5 <= command.length && command[i .. i + 5] == "nohup"
-            && (i == 0 || (!isAlphaNum(command[i - 1]) && command[i - 1] != '_' && command[i - 1] != '-'))
+        if (c == 'n' && cmdStart && i + 5 <= command.length && command[i .. i + 5] == "nohup"
             && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
             return true;
         if (c == '&')
@@ -193,11 +192,13 @@ bool backgrounds(string command) pure nothrow
             bool dbl = i + 1 < command.length && command[i + 1] == '&';
             bool redirect = (i > 0 && (command[i - 1] == '>' || command[i - 1] == '<'))
                 || (i + 1 < command.length && command[i + 1] == '>');
-            if (dbl) { i += 2; trailingAmp = false; continue; }
-            if (!redirect) { trailingAmp = true; lastWasAmp = true; i++; continue; }
+            if (dbl) { i += 2; trailingAmp = false; cmdStart = true; continue; }
+            if (!redirect) { trailingAmp = true; lastWasAmp = true; cmdStart = true; i++; continue; }
         }
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ';')
             trailingAmp = false;
+        if (c == ';' || c == '|' || c == '(' || c == '\n') cmdStart = true;
+        else if (c != ' ' && c != '\t' && c != '\r') cmdStart = false;
         i++;
     }
     return trailingAmp;
@@ -211,6 +212,8 @@ unittest
     assert(backgrounds("cd x && nohup make serve"));
     assert(backgrounds("./server &\n"));
     assert(!backgrounds("make && make test"));
+    assert(!backgrounds("echo nohup x") && !backgrounds("grep nohup script.sh"));
+    assert(backgrounds("a; nohup b") && backgrounds("a | nohup b") && backgrounds("(nohup b)"));
     assert(!backgrounds("cmd 2>&1"));
     assert(!backgrounds("cmd &> out"));
     assert(!backgrounds("echo 'a &'"));
