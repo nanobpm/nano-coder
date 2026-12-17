@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.61.1", "date": "2026-12-18", "items": [
+      {"type":"fix","scope":"secrets","title":"close masking gaps after truncation and paging","pr":515}
+    ]},
     {"version": "1.61.0", "date": "2026-12-18", "items": [
       {"type":"feat","scope":"trust","title":"re-prompt for trust when a project's hooks change","pr":518}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.12.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"subagents","title":"candidate sub-agent models in config, and /subagents on|off at runtime","pr":268}
-    ]},
-    {"version": "1.11.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"","title":"probe capabilities in the background with generations","pr":260}
     ]}
   ]
 }
