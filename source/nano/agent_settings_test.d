@@ -566,13 +566,20 @@ unittest
     assert(agent.client is mock);
 }
 
+/// A probe-less client named `mock/cheap` whose model list answers.
+class Listed : MockClient
+{
+    this(LLMResponse[] script) { super(script); }
+    override string modelName() pure const { return "cheap"; }
+}
+
 // A client without a capability probe (Anthropic) whose model list answers is
 // accepted by a strict switch.
 unittest
 {
     auto mock = new MockClient([call("c", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
     auto agent = cheapSwitchAgent("model-list-ok", mock);
-    auto next = new MockClient([LLMResponse("ok")]);
+    auto next = new Listed([LLMResponse("ok")]);
     string switchError = "not attempted";
     agent.onModelRequest = (string spec) {
         try { agent.useClient(next, ConfiguredWindow.init); switchError = null; }
