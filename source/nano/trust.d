@@ -1142,3 +1142,12 @@ unittest
     assert(parseHookConsent("A") == HookConsent.persist && parseHookConsent("") == HookConsent.no
         && parseHookConsent(null) == HookConsent.no && parseHookConsent("yes") == HookConsent.session);
 }
+
+// Issue #507 review: a menu opens on its last row so Enter alone declines;
+// that row must be "No" and must map to no consent.
+unittest
+{
+    assert(hookConsentLabels[$ - 1] == "No");
+    ptrdiff_t enter(string q, const string[] labels) @safe { return labels.length - 1; }
+    assert(askHookConsent("q", &enter, null) == HookConsent.no);
+}

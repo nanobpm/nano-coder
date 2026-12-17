@@ -4546,7 +4546,7 @@ int runMain(string[] args)
         foreach (l; ls[0 .. $ - 1]) writeln(l);
         stdOut.flush();
         auto last = ls.length ? ls[$ - 1].stripRight : "";
-        return editor.unwrap("checked by the caller").select(last, ["Yes", "No"]) == 0;
+        return editor.unwrap("checked by the caller").select(last, ["Yes", "No"], 1) == 0; // Enter alone declines
     }
     // Interactive when a human is at the keyboard: stdin a terminal, and
     // stdout one or the frame (which owns the terminal and pipes fd 1). With
@@ -4603,7 +4603,7 @@ int runMain(string[] args)
                 auto ls = q.splitLines;
                 foreach (l; ls[0 .. $ - 1]) writeln(l);
                 stdOut.flush();
-                return editor.unwrap("checked by the caller").select("Run its hooks?", labels);
+                return editor.unwrap("checked by the caller").select("Run its hooks?", labels, labels.length - 1); // Enter alone declines (the last row is No)
             }
             string line(string q) => askTerminal(q);
             return editor.isSome ? askHookConsent(question, &select, null) : askHookConsent(question, null, &line);
