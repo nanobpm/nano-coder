@@ -72,7 +72,34 @@ void killLive() nothrow @nogc
     foreach (i; 0 .. maxLive)
         if (auto s = atomicLoad(gLive[i])) killPid(-s, SIGKILL);
     killAdopted();
+    sweepLiveMembers();
     atomicOp!"-="(gReaders, 1);
+}
+
+/// SIGKILL every process left in a tracked command's session outside its
+/// group (a `set -m` job, `timeout`'s child): killing the group alone leaves
+/// them running once nano-coder is gone (issue #442). A few rounds, since a
+/// member may fork as it dies. Async-signal-safe, like `killLive`.
+private void sweepLiveMembers() nothrow @nogc
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : forEachPidRaw, killPid, sessionOf;
+    foreach (round; 0 .. 3)
+    {
+        bool found;
+        forEachPidRaw((int p) {
+            if (p <= 1) return;
+            immutable sid = sessionOf(p);
+            if (sid <= 1 || sid == p) return;
+            foreach (i; 0 .. maxLive)
+                if (atomicLoad(gLive[i]) == sid)
+                {
+                    if (killPid(p, SIGKILL) == 0) found = true;
+                    return;
+                }
+        });
+        if (!found) break;
+    }
 }
 
 /// Adopted background processes (issue #490): sessions a resumed session
@@ -247,3 +274,30 @@ unittest
 }
 
 extern (C) private int setsid() nothrow @nogc;
+
+// `killLive` also kills a tracked session's members that left its process
+// group (a `set -m` job), as the signal handlers need (issue #442).
+unittest
+{
+    import std.process : pipeProcess, Config, wait, Redirect;
+    import std.string : strip;
+    import std.conv : to;
+    import nano.safeio : killPid;
+    import nano.clock : sleepFor;
+    import core.time : msecs;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    auto p = pipeProcess(["sh", "-c", "set -m; sleep 30 & echo $!; wait"], Redirect.stdout, null, cfg);
+    immutable job = p.stdout.readln.strip.to!int;
+    track(p.pid.processID);
+    killLive();
+    untrack(p.pid.processID);
+    wait(p.pid);
+    // The orphaned job is reparented and reaped by init; poll briefly.
+    foreach (_; 0 .. 100)
+    {
+        if (killPid(job, 0) != 0) break;
+        sleepFor(10.msecs);
+    }
+    assert(killPid(job, 0) != 0, "a member in another group must die too");
+}

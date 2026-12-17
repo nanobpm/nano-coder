@@ -2544,6 +2544,68 @@ int[] allPids() @trusted
     }
 }
 
+version (linux) extern (C) private ptrdiff_t getdents64(int fd, void* buf, size_t n) nothrow @nogc @system;
+
+/// Call `dg` with the id of every process on the machine, without
+/// allocating: async-signal-safe (proc_listallpids on macOS; open, getdents64
+/// and close of `/proc` into a stack buffer on Linux), so a fatal-signal
+/// handler can sweep a command's session (issue #442). Best effort: lists
+/// at most 4096 pids on macOS, nothing when `/proc` can't be read.
+void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted nothrow @nogc
+{
+    version (OSX)
+    {
+        int[4096] buf;
+        // proc_listallpids writes at most buffersize bytes into buf.
+        immutable n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
+        if (n <= 0) return;
+        foreach (p; buf[0 .. n < buf.length ? n : buf.length]) dg(p);
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : close;
+        immutable fd = open("/proc", O_RDONLY);
+        if (fd < 0) return;
+        scope (exit) close(fd);
+        align(8) ubyte[8192] buf;
+        for (;;)
+        {
+            // getdents64 writes at most buf.length bytes of whole records.
+            immutable got = getdents64(fd, buf.ptr, buf.length);
+            if (got <= 0) return;
+            size_t off;
+            while (off + 19 < got)
+            {
+                // struct linux_dirent64: u64 ino, s64 off, u16 reclen, u8 type, name.
+                immutable reclen = *cast(ushort*)(buf.ptr + off + 16);
+                if (reclen <= 19 || off + reclen > got) return;
+                int pid;
+                bool digits = true, any;
+                foreach (c; buf[off + 19 .. off + reclen])
+                {
+                    if (c == 0) break;
+                    if (c < '0' || c > '9') { digits = false; break; }
+                    pid = pid * 10 + (c - '0');
+                    any = true;
+                }
+                if (digits && any) dg(pid);
+                off += reclen;
+            }
+        }
+    }
+}
+
+unittest // the signal-safe pid walk sees this process, like allPids
+{
+    import std.process : thisProcessID;
+    import std.algorithm : canFind;
+    bool seen;
+    immutable me = thisProcessID;
+    forEachPidRaw((int p) { if (p == me) seen = true; });
+    assert(seen && allPids().canFind(me));
+}
+
 /// Whether `sig` is ignored (`SIG_IGN`), e.g. SIGHUP under `nohup`; such a
 /// signal must stay ignored rather than get a handler.
 bool signalIgnored(int sig) @trusted nothrow @nogc
