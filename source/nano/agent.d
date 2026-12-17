@@ -5352,12 +5352,7 @@ class Agent
         }
         if (done.stopped > 0)
             addProcessNote(format("Stopped %s background process%s.", done.stopped, done.stopped == 1 ? "" : "es"));
-        auto keepCfg = processes;
-        processes = typeof(processes).init;
-        processes.sandbox = keepCfg.sandbox;
-        processes.allowKeep = keepCfg.allowKeep;
-        processes.grace = keepCfg.grace;
-        processes.maskCommand = keepCfg.maskCommand;
+        processes = processes.freshSession();
     }
 
     /// The registry for the session log: masked and learned, but its

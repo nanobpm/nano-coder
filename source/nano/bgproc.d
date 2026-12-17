@@ -253,6 +253,20 @@ struct ProcessTable
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
 
+    /// A table for a new session: no entries, the same configuration
+    /// (sandbox, keep policy, grace, mask, env exclusions). One place
+    /// copies the settings, so a session transition can't drop one.
+    ProcessTable freshSession()
+    {
+        ProcessTable t;
+        t.sandbox = sandbox;
+        t.allowKeep = allowKeep;
+        t.grace = grace;
+        t.maskCommand = maskCommand;
+        t.stripEnv = stripEnv.dup;
+        return t;
+    }
+
     /// Whether any entry is (as far as known) running.
     bool anyRunning() const pure nothrow
     {
@@ -265,7 +279,10 @@ struct ProcessTable
     {
         if (args.type != JSONType.object) throw new ToolError("process arguments must be a JSON object");
         auto action = requireString(args, "action", toolName);
-        lastFields = JSONValue(["action": action]);
+        // Only a known action name reaches the session log: an invalid one
+        // is model text that could hold a secret, so it gets a fixed label.
+        import std.algorithm.searching : canFind;
+        lastFields = JSONValue(["action": ["start", "list", "tail", "stop"].canFind(action) ? action : "invalid"]);
         refresh();
         switch (action)
         {
@@ -1134,6 +1151,12 @@ unittest // argument validation
     assert(collectExceptionMsg(t.execute(parseJSON(`{"action":"tail"}`), ".")).canFind(`"id"`));
     assert(t.execute(parseJSON(`{"action":"list"}`), ".") == "No background processes.");
     assert(t.lastFields["action"].str == "list");
+    collectExceptionMsg(t.execute(parseJSON(`{"action":"sk-secret"}`), "."));
+    assert(t.lastFields["action"].str == "invalid");
+    t.stripEnv = ["A_SECRET"];
+    t.allowKeep = true;
+    auto f = t.freshSession();
+    assert(f.stripEnv == ["A_SECRET"] && f.allowKeep && f.items.length == 0);
     auto d = definition(false);
     assert(("keep" in d.parameters["properties"]) is null);
     assert(("keep" in definition(true).parameters["properties"]) !is null);
