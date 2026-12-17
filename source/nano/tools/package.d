@@ -593,23 +593,27 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
                 if (opensMultiline(code, d))
                 {
                     if (!i) return tail;
-                    dead[k] = true;
-                    // A later block that closes is whole: the other kind's
-                    // delimiters inside it are its content, not an orphan
-                    // closer, so skip past it (`api_key = """` holding
-                    // `first'''`).
-                    for (size_t j = next; j < tail.length;)
+                    // A later block that closes is whole: everything after
+                    // its opener, on the opener line too, up to the first
+                    // delimiter of its kind is content (a `#` in it is no
+                    // comment), so skip past it (`api_key = """` holding
+                    // `first'''`) and keep scanning both kinds after it.
+                    size_t op;
+                    foreach (p; 0 .. code.length) if (delimAt(code, p, d)) op = p;
+                    size_t close = size_t.max;
+                    for (size_t j = i + op + d.length; j + d.length <= tail.length; ++j)
+                        if (delimAt(tail, j, d)) { close = j; break; }
+                    if (close == size_t.max)
                     {
-                        size_t f = j;
-                        while (f < tail.length && tail[f] != '\n') ++f;
-                        if (count(tail[j .. f], d) % 2 == 1)
-                        {
-                            skipTo = f < tail.length ? f + 1 : f;
-                            break;
-                        }
-                        j = f < tail.length ? f + 1 : f;
+                        // Unclosed: it may be content of an orphaned body
+                        // of the other kind, so only this kind stops.
+                        dead[k] = true;
+                        continue;
                     }
-                    continue;
+                    size_t f = close;
+                    while (f < tail.length && tail[f] != '\n') ++f;
+                    skipTo = f < tail.length ? f + 1 : f;
+                    break;
                 }
                 if (!endsWith(stripLine(code), d) || prevEndsColon)
                 {
@@ -670,6 +674,12 @@ unittest // a tail never starts inside an unindented TOML or PEM body
     // A whole later block's other quote kind isn't an orphan closer.
     assert(dropOrphanBody("host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n")
         == "host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n");
+    // A complete later block doesn't stop later openers of its kind; a
+    // `#` after the closer and text on the opener line are handled.
+    foreach (t; ["host = 0\nnotes = \"\"\"\nx\n\"\"\"\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n",
+            "host = 0\napi_key = \"\"\"\nfirst'''\nq8Zr2LmNpXwV7tY1\n\"\"\" # end of \"\"\" string\n",
+            "host = 0\napi_key = \"\"\"first'''\nq8Zr2LmNpXwV7tY1\n\"\"\"\n"])
+        assert(dropOrphanBody(t) == t, t);
     assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nnotes = '''\nx\n'''\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
     // Whole blocks and ordinary text are kept.
     assert(dropOrphanBody("a\nkey = \"\"\"\nx\n\"\"\"\n") == "a\nkey = \"\"\"\nx\n\"\"\"\n");

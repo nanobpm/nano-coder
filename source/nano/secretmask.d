@@ -302,7 +302,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     {
         // The opening quote may survive the cut (`"q8Zr…",`) or not; blank
         // lines and grep `path:20:` decorations may come first.
-        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*\r?\n)*(?:[^\s"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[^\s"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*\r?\n)*(?:[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -1216,9 +1216,15 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             const after = suffix.length ? suffix : c.post;
             size_t closers;
             while (closers < after.length && after[closers] == ')') ++closers;
-            foreach (k; 0 .. closers + 1)
+            // Only the count that balances the value can make a call:
+            // check it alone, not every prefix (quadratic on a long run).
+            size_t opens, shut;
+            foreach (ch; bare) { if (ch == '(') ++opens; else if (ch == ')') ++shut; }
+            const need = opens.saturatingSub(shut);
+            foreach (k; need ? [size_t(0), need] : [size_t(0)])
             {
-                const full = bare ~ after[0 .. k];
+                if (k > closers) continue;
+                const full = k ? bare ~ after[0 .. k] : bare;
                 if ((full.canFind("$(") && balancedParens(full)) || looksLikeCall(full)) return null;
             }
         }
@@ -1859,6 +1865,12 @@ unittest // round-8 review fixes for #463: grep paths with spaces, TOML inline t
     assert(!mk("DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
     assert(!mk("export DB_PASSWORD=q8Zr2LmN.pXwV7tY1").text.canFind("q8Zr2"));
     assert(!mk("mysql --password=!Sup3rS3cret99 db").text.canFind("Sup3r"));
+    {
+        // A long run of closers after a value is checked in linear time.
+        import std.array : replicate;
+        auto many = "mysql --password=Zq9" ~ "xW7pL2" ~ replicate(")", 200_000);
+        assert(!mk(many).text.canFind("Zq9xW7pL2"));
+    }
     assert(!mk("--password=!Sup3rS3cret99").text.canFind("Sup3r"));
 }
 
@@ -2210,6 +2222,8 @@ unittest // issue #476 review: retained opening quotes, full call values
     // decorations on the closer's line, are kept.
     auto gd = maskSecrets("config.json:20:\"q8Zr2LmNpXwV7tY1\",\nconfig.json:21:\"user\":\"bob\"}", o).text;
     assert(!gd.canFind("q8Zr2") && gd.canFind(`config.json:20:"[redacted:truncated_value]",`), gd);
+    auto gs = maskSecrets("keys/private config.json:20:\"q8Zr2LmNpXwV7tY1\",\nkeys/private config.json:21:\"user\":\"bob\"}", o).text;
+    assert(!gs.canFind("q8Zr2"), gs);
     auto bl = maskSecrets("\n\n\"q8Zr2LmNpXwV7tY1\",\n\"user\":\"bob\"}", o).text;
     assert(!bl.canFind("q8Zr2") && bl.canFind("\n\n\"[redacted"), bl);
     auto gc = maskSecrets("c.json-20-\"q8Zr2LmNpXwV7tY1\"\nc.json-21-}\n", o).text;
