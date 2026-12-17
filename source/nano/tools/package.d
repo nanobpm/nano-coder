@@ -392,15 +392,80 @@ const(char)[] dropOrphanIndent(return scope const(char)[] tail) pure nothrow @no
     {
         size_t j = i;
         if (j < tail.length && (tail[j] == '+' || tail[j] == '-')) ++j;
-        // A blank line may sit between orphaned block lines: skip it too.
-        size_t k = i;
+        // A blank line may sit between orphaned block lines: skip it too,
+        // and so is a diff's blank `+`/`-` line (issue #476).
+        size_t k = j;
         while (k < tail.length && (tail[k] == ' ' || tail[k] == '\t' || tail[k] == '\r')) ++k;
         const blank = k >= tail.length || tail[k] == '\n';
         if (!blank && (j >= tail.length || (tail[j] != ' ' && tail[j] != '\t'))) break;
         while (i < tail.length && tail[i] != '\n') ++i;
         if (i < tail.length) ++i;
     }
-    return tail[i .. $];
+    tail = tail[i .. $];
+    return dropOrphanBody(tail);
+}
+
+/// `tail` without a leading TOML multi-line string body or PEM private key
+/// body whose opening line (`api_key = """`, `-----BEGIN … PRIVATE KEY-----`)
+/// was cut off: unindented, `dropOrphanIndent` keeps it, and the masker
+/// can't tell its lines are a secret value (issue #476). Everything up to
+/// and including the closing line (`"""`, `-----END … PRIVATE KEY-----`) is
+/// dropped when no line before it opens one. The full output is in the
+/// spill file.
+const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
+{
+    static size_t count(const(char)[] s, const(char)[] d) pure nothrow @nogc
+    {
+        size_t n;
+        for (size_t i = 0; i + d.length <= s.length;)
+            if (s[i .. i + d.length] == d) { ++n; i += d.length; } else ++i;
+        return n;
+    }
+    static bool has(const(char)[] s, const(char)[] d) pure nothrow @nogc { return count(s, d) > 0; }
+    size_t i;
+    while (i < tail.length)
+    {
+        size_t e = i;
+        while (e < tail.length && tail[e] != '\n') ++e;
+        auto line = tail[i .. e];
+        const next = e < tail.length ? e + 1 : e;
+        // A PEM END line closes an orphaned key body; a BEGIN line means the
+        // block is whole and the masker sees it.
+        if (has(line, "-----BEGIN ")) return tail;
+        if (has(line, "-----END ") && has(line, "PRIVATE KEY-----")) return tail[next .. $];
+        // One triple quote on a line opens or closes a multi-line string;
+        // an opener (`key = """`) means nothing before it was orphaned.
+        foreach (d; [`"""`, "'''"])
+            if (count(line, d) % 2 == 1)
+            {
+                size_t k;
+                while (k < line.length && line[k] != '=' && line[k] != '"' && line[k] != '\'') ++k;
+                return k < line.length && line[k] == '=' ? tail : tail[next .. $];
+            }
+        i = next;
+    }
+    return tail;
+}
+
+unittest // a tail never starts inside an unindented TOML or PEM body
+{
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\nmore\"\"\"\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n'''\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("MIIEvQIBADAN\nBgkqhkiG9w0B\n-----END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("-----END RSA PRIVATE KEY-----\n") == "");
+    // Whole blocks and ordinary text are kept.
+    assert(dropOrphanBody("a\nkey = \"\"\"\nx\n\"\"\"\n") == "a\nkey = \"\"\"\nx\n\"\"\"\n");
+    assert(dropOrphanBody("x = \"\"\"one\"\"\"\ny\n") == "x = \"\"\"one\"\"\"\ny\n");
+    assert(dropOrphanBody("-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n")
+        == "-----BEGIN PRIVATE KEY-----\nA\n-----END PRIVATE KEY-----\n");
+    assert(dropOrphanBody("host: x\nport: 1\n") == "host: x\nport: 1\n");
+}
+
+unittest // a diff's blank marker lines don't end the orphan-indent drop
+{
+    assert(dropOrphanIndent("+  q8Zr2LmNpXwV7tY1\n+\n+  more2LmNpXwV7\n-\n+host: x\n") == "+host: x\n");
+    assert(dropOrphanIndent("+ \n  q8Zr2LmNpXwV7tY1\nok\n") == "ok\n");
+    assert(dropOrphanIndent("+x\n") == "+x\n");
 }
 
 unittest // a tail never starts inside an indented block

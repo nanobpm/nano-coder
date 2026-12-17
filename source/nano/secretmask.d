@@ -255,6 +255,7 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     const knownHit = m.text !is text;
     maskShapes(m, o);
     maskKeyNames(m, o);
+    maskOrphanJsonValues(m, o);
     // A known value inside a longer secret was already replaced, so what
     // the detectors captured holds a marker, not the credential. Learn
     // from the original text instead (issue #467); the masking stays.
@@ -262,6 +263,79 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     // can hide the shape of the longer credential it sits in.
     if (knownHit) m.learned = detectSecrets(text, o);
     return m;
+}
+
+/// Where a tool's output resumes after a cut: the text's start (a page or a
+/// tail) and the byte after each `[... N characters omitted …]` marker.
+private size_t[] cutResumes(string text) pure
+{
+    import std.string : indexOf;
+    size_t[] r = [0];
+    enum open = "[... ", close = " ...]\n\n";
+    for (size_t at = 0;;)
+    {
+        auto i = text[at .. $].indexOf(open);
+        if (i < 0) break;
+        auto s = at + i;
+        auto e = text[s .. $].indexOf(close);
+        if (e < 0) break;
+        if (text[s .. s + e].canFind(" characters omitted ")) r ~= s + e + close.length;
+        at = s + open.length;
+    }
+    return r;
+}
+
+/// The end of a JSON string value whose opening quote and key a cut dropped
+/// (`q8Zr…Xw", "user": "x"}` at the start of a tail or page): the key
+/// detector never sees its key, so the fragment is masked on its shape, a
+/// run of non-blank text closed by a quote that a JSON `,`, `}` or `]`
+/// follows (issue #476).
+private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
+{
+    if (!m.text.canFind('"')) return;
+    auto starts = cutResumes(m.text);
+    Appender!string all;
+    size_t done;
+    foreach (s; starts)
+    {
+        auto c = matchFirst(m.text[s .. $], re(`^((?:[^"\\\s]|\\.){6,})"[ \t]*[,}\]]`));
+        if (c.empty) continue;
+        auto v = c[1];
+        if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
+        all ~= m.text[done .. s];
+        all ~= mark("truncated_value");
+        done = s + v.length;
+        m.redactions ~= Redaction("key_name", "truncated_value");
+        noteLearned(m, v, true);
+    }
+    if (!done) return;
+    all ~= m.text[done .. $];
+    m.text = all.data;
+}
+
+/// Whether unquoted `v` is a call in code (`os.getenv("X")`,
+/// `getpass()`, `base64.b64decode(env)`): a callee that is an identifier
+/// path, then balanced parentheses ending the value. A literal secret that
+/// merely holds a `(` (`Xy7(q9!Z`, `q8(Zr2)Lm`) is not one (issue #476).
+bool looksLikeCall(string v) pure
+{
+    import std.regex : ctRegex;
+    auto c = matchFirst(v, ctRegex!(`^([A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|->|::)[A-Za-z_$][A-Za-z0-9_$]*|\[[^\]]*\])*)\((.*)\)$`));
+    if (c.empty) return false;
+    // Parentheses balance and close only at the end.
+    int depth = 1;
+    foreach (i, ch; c[2])
+    {
+        if (ch == '(') ++depth;
+        else if (ch == ')' && --depth == 0) return false;
+    }
+    if (depth != 1) return false;
+    // A random token rarely reads as a callee: one with digits must be a
+    // dotted path (`base64.b64decode`), and the arguments are empty,
+    // quoted or identifiers, not more random text.
+    const callee = c[1];
+    if (callee.any!isDigit && !callee.canFind('.') && !callee.canFind("::") && !callee.canFind("->")) return false;
+    return !matchFirst(c[2], ctRegex!(`^[ \t]*(?:(?:"[^"]*"|'[^']*'|[A-Za-z_$][A-Za-z0-9_$.\[\]'"]*(?:\([^()]*\))?|[0-9]+|None|null)[ \t]*(?:,[ \t]*|=[ \t]*)?)*$`)).empty;
 }
 
 /// The credentials the shape and key detectors find in `text`, run on the
@@ -1088,7 +1162,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         }
         // A call (`$(cmd)`), only unquoted: a quoted value is a literal.
         const explicitlyQuoted = sv.length >= 2 && (sv[0] == '"' || sv[0] == '\'') && sv[$ - 1] == sv[0];
-        if (shellLike && !explicitlyQuoted && bare.canFind("(")) return null;
+        if (shellLike && !explicitlyQuoted && (bare.canFind("$(") || looksLikeCall(bare) || looksLikeCall(bare ~ ")"))) return null;
         m.redactions ~= Redaction("key_name", kind);
         {
             // The credential itself, without its scheme (`Bearer x` → `x`).
@@ -1385,7 +1459,7 @@ bool ordinaryValue(string v, bool quoted = false) pure
     }
     // Code: a call or a dotted identifier (`config.get("x")`, `self._token`,
     // `process.env.TOKEN`, `req.headers['authorization']`).
-    if (!quoted && v.canFind("(") && v.endsWith(")")) return true;
+    if (!quoted && looksLikeCall(v)) return true;
     if (!quoted && isDottedIdentifier(v)) return true;
     // No prose exemption: a passphrase or a cookie header has spaces too.
     return false;
@@ -1995,4 +2069,42 @@ unittest // review round 7 (#491): truncated Base64 forms and late-starting valu
     // A short ordinary prefix not at a cut is kept.
     m = maskSecrets("see " ~ v[0 .. 12] ~ " here\n", o);
     assert(m.text.indexOf(v[0 .. 12]) >= 0, m.text);
+}
+
+unittest // issue #476: an unquoted value holding `(` is code only when it reads as a call
+{
+    assert(looksLikeCall(`os.getenv("X")`));
+    assert(looksLikeCall("getpass()"));
+    assert(looksLikeCall("base64.b64decode(env)"));
+    assert(looksLikeCall("config.get('x', None)"));
+    assert(!looksLikeCall("Xy7(q9!Z"));
+    assert(!looksLikeCall("q8Zr2Lm(NpXwV7tY1)"));
+    assert(!looksLikeCall("f(q8Zr2!LmNp@XwV)"));
+    assert(!looksLikeCall("a(b)c(d)"));
+    MaskOptions o;
+    o.enabled = true;
+    import std.algorithm.searching : canFind;
+    foreach (t; ["PASSWORD=q8Zr2(LmNpXwV7", "password: q8Zr2(LmNpXwV7", "DB_PASSWORD=q8Zr2Lm(NpXwV7tY1)",
+            "password = abc(q8Zr!2LmNpXw)"])
+        assert(!maskSecrets(t, o).text.canFind("LmNpXw"), maskSecrets(t, o).text);
+    foreach (t; [`PASSWORD=os.getenv("X")`, "api_key = get_secret()", "token = self.load(name)"])
+        assert(maskSecrets(t, o).text == t, maskSecrets(t, o).text);
+}
+
+unittest // issue #476: a JSON value whose key a cut dropped is masked at the cut
+{
+    MaskOptions o;
+    o.enabled = true;
+    import std.algorithm.searching : canFind;
+    auto t = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n"
+        ~ `q8Zr2LmNpXwV7tY1", "user": "bob"}`;
+    auto m = maskSecrets(t, o);
+    assert(!m.text.canFind("q8Zr2"), m.text);
+    assert(m.text.canFind(`[redacted:truncated_value]", "user": "bob"}`), m.text);
+    assert(m.learned.canFind("q8Zr2LmNpXwV7tY1"));
+    // A page that starts mid-value too.
+    assert(!maskSecrets(`q8Zr2LmNpXwV7tY1"}`, o).text.canFind("q8Zr2"));
+    // Ordinary text is kept.
+    foreach (s; [`He said "hi", then left`, `enabled", "x": 1}`, "plain text\n", `12345678", 1]`])
+        assert(maskSecrets(s, o).text == s, maskSecrets(s, o).text);
 }
