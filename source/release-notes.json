@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.62.1", "date": "2026-12-18", "items": [
+      {"type":"fix","scope":"sandbox","title":"explain macOS setuid exec refusals to the agent","pr":497}
+    ]},
     {"version": "1.62.0", "date": "2026-12-18", "items": [
       {"type":"feat","scope":"agent","title":"session_settings phase 2 — auto_compact_threshold, verbosity, thinking, model","pr":516}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.13.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"subagents","title":"background sub-agents the agent can check, read, cancel and wait on","pr":285}
-    ]},
-    {"version": "1.12.1", "date": "2026-11-23", "items": [
-      {"type":"perf","scope":"session","title":"resume heap no longer scales with the session log size","pr":269}
     ]}
   ]
 }
