@@ -63,6 +63,26 @@ size_t metaBytes(const ref BgProcess p) pure nothrow @nogc
     return p.command.length + p.name.length + p.cwd.length + p.logPath.length + p.stoppedBy.length;
 }
 
+/// The bytes a restored running entry keeps of its name, command and cwd
+/// when the registry is over its caps (see `ProcessTable.adopt`).
+enum size_t restoredFieldBytes = 1024;
+
+/// `s` cut to at most `n` bytes, on a UTF-8 character boundary.
+string clipUtf8(string s, size_t n) pure nothrow @nogc
+{
+    if (s.length <= n) return s;
+    while (n > 0 && (s[n] & 0xC0) == 0x80) --n;
+    return s[0 .. n];
+}
+
+unittest // clipUtf8 never splits a character
+{
+    assert(clipUtf8("abc", 5) == "abc");
+    assert(clipUtf8("abc", 2) == "ab");
+    assert(clipUtf8("a\u00e9", 2) == "a");
+    assert(clipUtf8("", 0) == "");
+}
+
 /// How long `stop` waits after the first signal before SIGKILL.
 enum Duration defaultGrace = 5.seconds;
 
@@ -800,7 +820,17 @@ struct ProcessTable
                 }
             }
             if (p.id > lastId) lastId = p.id;
-            if (items.length >= maxEntries || totalMetaBytes + metaBytes(p) > maxMetaBytes) continue;
+            // A finished entry may be dropped to stay under the caps, but a
+            // running one never: it would escape session cleanup. Masking can
+            // make a saved entry larger than it was in memory, so shrink a
+            // running entry's display fields when it still doesn't fit.
+            if (!makeRoom(metaBytes(p)))
+            {
+                if (p.state != ProcState.running) continue;
+                p.name = clipUtf8(p.name, restoredFieldBytes);
+                p.command = clipUtf8(p.command, restoredFieldBytes);
+                p.cwd = clipUtf8(p.cwd, restoredFieldBytes);
+            }
             items ~= p;
             if (p.state == ProcState.running) alive ~= line(items[$ - 1]);
         }
@@ -1353,6 +1383,26 @@ unittest // a saved entry whose pid is alive with another start time is not adop
     // The round trip keeps every field the resume needs.
     auto back = parseJSON(t.toJSON.toString);
     assert(back["items"].arrayNoRef.length == 3 && back["items"][0]["pgid"].integer == me);
+}
+
+unittest // a restore never drops a running entry, even over the caps
+{
+    import std.array : replicate;
+    import std.process : thisProcessID;
+    import nano.safeio : processStartTime;
+    auto me = thisProcessID;
+    auto big = "x".replicate(maxMetaBytes);
+    auto saved = parseJSON(format(`{"items":[{"id":1,"pid":1,"start_time":0,"state":"exited","command":"%s"},
+        {"id":2,"pid":%s,"start_time":%s,"state":"running","command":"%s","name":"%s"}]}`,
+        big, me, processStartTime(me), big, big));
+    ProcessTable t;
+    auto alive = t.adopt(saved);
+    assert(alive.length == 1 && t.items.length == 1, "the finished entry makes room");
+    assert(t.items[0].state == ProcState.running && t.items[0].command.length == restoredFieldBytes);
+    assert(t.items[0].name.length == restoredFieldBytes);
+    // Don't stop this test process: forget it.
+    t.items[0].state = ProcState.exited;
+    imported!"nano.procreap".untrack(me);
 }
 
 unittest // a restored keep is dropped where keep isn't honoured; reads stay within their byte bound
