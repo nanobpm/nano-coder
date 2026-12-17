@@ -189,8 +189,8 @@ UnitTestResult runModuleTests() @trusted
     if (jobs <= 1) runQueue(all, queue, results, running, limits);
     else
     {
-        typeof(spawn(&runQueue, all, queue, results, running, limits))[] workers;
-        foreach (_; 0 .. jobs) workers ~= spawn(&runQueue, all, queue, results, running, limits);
+        typeof(spawn(&runQueue, all, queue, results, running, limits, false))[] workers;
+        foreach (_; 0 .. jobs) workers ~= spawn(&runQueue, all, queue, results, running, limits, false);
         foreach (ref w; workers) w.join();
     }
     results.close();
@@ -245,7 +245,7 @@ unittest
 // report it and go on, as druntime's does.
 void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t queue,
     imported!"nano.safeio".Chan!ModuleRun results, imported!"nano.safeio".Shared!(immutable(Running)[]) running,
-    immutable(HardLimit)[] limits) @trusted
+    immutable(HardLimit)[] limits, bool creditOthers = true) @trusted
 {
     import std.process : environment;
     import nano.safeio : stdErr;
@@ -291,7 +291,9 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
         // Other threads' wait: the process total minus this thread's own.
         // Exited threads drop out of the total, so this undercounts (fail-safe).
-        const otherWaitMs = d.sampled && procStart.sampled && procEnd.sampled
+        // Only while modules run one at a time: in parallel, the total also
+        // holds the other runners' threads, whose wait says nothing of this one.
+        const otherWaitMs = creditOthers && d.sampled && procStart.sampled && procEnd.sampled
             ? saturatingSub(saturatingSub(procEnd.waitNs, procStart.waitNs) / 1_000_000, cast(ulong) d.waitMs) : 0;
         results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, d.waitMs, d.cpuMs, d.sampled,
             cast(long) otherWaitMs));
@@ -447,7 +449,7 @@ unittest
     queue.put(0);
     queue.close();
     immutable limits = [immutable HardLimit("", 5)];
-    auto worker = spawn(&runQueue, all, queue, results, running, limits);
+    auto worker = spawn(&runQueue, all, queue, results, running, limits, true);
     while (running.get().length == 0) sleepFor(1.msecs);
     string hungName;
     assert(watchdogTick(running, monoNow + 1.seconds, (Running r) { hungName = r.name; }));
@@ -702,16 +704,55 @@ SchedStat processWaitNs()
     SchedStat total;
     try
     {
+        SchedStat[] samples;
         foreach (e; dirEntries("/proc/self/task", SpanMode.shallow))
         {
-            // A thread can exit between listing and reading: skip it.
-            try total.waitNs += parseSchedStat(readText(e.name ~ "/schedstat")).waitNs;
-            catch (FileException) continue; // that thread exited; its wait is lost, which only undercounts
+            try samples ~= parseSchedStat(readText(e.name ~ "/schedstat"));
+            catch (FileException) samples ~= SchedStat.init; // exited or unreadable: sumThreadWaits fails closed
         }
+        return sumThreadWaits(samples);
     }
     catch (FileException) return SchedStat.init; // no procfs (macOS): nothing is excused
+}
+
+/// The summed wait of `samples`, or not `sampled` if any failed: a thread
+/// missing from one snapshot but not the other would add its whole history
+/// to the delta and could excuse an over-budget sleep (issue #471).
+SchedStat sumThreadWaits(const SchedStat[] samples) pure nothrow
+{
+    SchedStat total;
+    foreach (s; samples)
+    {
+        if (!s.sampled) return SchedStat.init;
+        total.waitNs += s.waitNs;
+    }
     total.sampled = true;
     return total;
+}
+
+unittest // parallel runners credit no other-thread wait (issue #471)
+{
+    import nano.safeio : Chan, Shared;
+    static void busy() @safe { foreach (_; 0 .. 1000) { } }
+    immutable all = [immutable TestEntry("nano.busy", &busy)];
+    auto queue = Chan!size_t.make;
+    auto results = Chan!ModuleRun.make;
+    auto running = Shared!(immutable(Running)[]).make;
+    queue.put(0);
+    queue.close();
+    runQueue(all, queue, results, running, [immutable HardLimit("", 10_000)], false);
+    results.close();
+    ModuleRun r;
+    assert(results.take(r) && r.passed && r.otherWaitMs == 0);
+}
+
+unittest // one failed read or parse invalidates the whole snapshot (issue #471)
+{
+    const ok = SchedStat(5, 1_000, true);
+    assert(sumThreadWaits([ok, ok]) == SchedStat(0, 2_000, true));
+    assert(!sumThreadWaits([ok, SchedStat.init]).sampled);
+    assert(!sumThreadWaits([ok, parseSchedStat("garbage")]).sampled);
+    assert(sumThreadWaits([]).sampled);
 }
 
 /// The calling thread's scheduler counters so far (Linux
