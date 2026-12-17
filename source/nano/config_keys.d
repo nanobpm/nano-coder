@@ -31,6 +31,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("context_window", "integer", "", "Override the model's context window, in tokens"),
     ConfigKey("max_iterations", "integer", "0", "LLM calls per user input (0 = unbounded; headless runs get a 300-call safety cap)"),
     ConfigKey("system_prompt", "string", "", "Replace the built-in system prompt"),
+    ConfigKey("batch_tool_calls_hint", "boolean", "true", "Ask the model to make independent tool calls in the same reply (kept with a custom `system_prompt`)"),
     ConfigKey("timestamps", "boolean", "true", "Prefix CLI messages with the local time (HH:MM:SS)"),
     ConfigKey("verbosity", "string", `"normal"`, "quiet | normal | verbose | debug (or `--verbosity`)"),
     ConfigKey("renderer", "string", "", "Retired: only `\"frame\"` remains; any other value prints a warning"),

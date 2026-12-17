@@ -479,6 +479,11 @@ struct Config
     Nullable!bool vision;
     long maxTokens = 0;
     string systemPrompt;
+    /// Append `batchToolCallsHint` to the system prompt (`batch_tool_calls_hint`,
+    /// issue #189): it asks the model to put independent tool calls in one
+    /// reply, saving a model round trip (about 5 s) per folded call. Kept apart
+    /// from `systemPrompt` so a custom prompt still gets it.
+    bool batchToolCalls = true;
     /// Ask a model for a few-word title per session (`session_titles`).
     bool sessionTitles;
     /// Start with tweet mode on (`tweet_mode`): messages typed at the prompt
@@ -701,6 +706,7 @@ struct Config
         if (auto v = "tweet_mode" in doc) c.tweetMode = v.boolean;
         if (auto v = "title_model" in doc) c.titleModel = v.str;
         if (auto v = "subagents" in doc) c.subagents = v.boolean;
+        if (auto v = "batch_tool_calls_hint" in doc) c.batchToolCalls = v.boolean;
         if (auto v = "subagent_model" in doc) c.subagentModel = v.str;
         if (auto v = "subagent_max_concurrency" in doc) c.subagentMaxConcurrency = v.integer;
         if (auto v = "subagent_timeout_secs" in doc) c.subagentTimeoutSecs = v.integer;

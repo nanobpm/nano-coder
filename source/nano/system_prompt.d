@@ -8,6 +8,11 @@ import nano.config : Config;
 import nano.mode : planPromptNote;
 import nano.skills : Skills;
 
+/// The default instruction asking for independent tool calls in one reply
+/// (issue #189): model round trips, not tool calls, dominate a task's time.
+enum batchToolCallsHint = "When several tool calls don't depend on each other's results, "
+    ~ "make them all in the same reply instead of one per reply.";
+
 /// The prompt for `cwd` on the date `today` (YYYY-MM-DD); `instructions` and
 /// `memoryIndex` are pre-rendered.
 string buildSystemPrompt(const ref Config c, string cwd, string today, bool plan, const Skills skills,
@@ -17,6 +22,7 @@ string buildSystemPrompt(const ref Config c, string cwd, string today, bool plan
     version (OSX) enum os = "macOS";
     else version (linux) enum os = "Linux";
     else enum os = "unknown";
+    if (c.batchToolCalls) base ~= "\n\n" ~ batchToolCallsHint;
     auto s = format("%s\n\nWorking directory: %s\nPlatform: %s\nToday's date: %s", base, cwd, os, today);
     // The session's own handle (issue #300), so the agent can introduce
     // itself and other sessions can be told how to reach it.
@@ -27,6 +33,17 @@ string buildSystemPrompt(const ref Config c, string cwd, string today, bool plan
     s ~= memoryIndex;
     if (plan) s ~= planPromptNote;
     return s;
+}
+
+unittest // the batching hint (issue #189) survives a custom prompt and can be turned off
+{
+    import std.algorithm : canFind;
+    Config c;
+    c.systemPrompt = "custom";
+    auto s = buildSystemPrompt(c, "/w", "2026-01-02", false, new Skills);
+    assert(s.canFind("custom\n\n" ~ batchToolCallsHint), s);
+    c.batchToolCalls = false;
+    assert(!buildSystemPrompt(c, "/w", "2026-01-02", false, new Skills).canFind(batchToolCallsHint));
 }
 
 unittest // the session's handle (issue #300) is in the prompt when set

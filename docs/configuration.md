@@ -16,6 +16,7 @@ temperature = 0.7                       # or "default" to send none (see Tempera
 max_tokens = 4096
 max_iterations = 0                      # LLM calls per user input (0 = unbounded; headless runs get a 300-call safety cap)
 system_prompt = "You are a helpful assistant with access to tools."
+batch_tool_calls_hint = true            # append "make independent tool calls in the same reply" (kept with a custom system_prompt)
 bash_timeout_secs = 600
 # bash_heartbeat_secs = 60               # supervisor-visible "still running" note interval (or NANO_CODER_BASH_HEARTBEAT_SECS)
 persist_sessions = true
@@ -107,6 +108,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `context_window` | integer |  | Override the model's context window, in tokens |
 | `max_iterations` | integer | `0` | LLM calls per user input (0 = unbounded; headless runs get a 300-call safety cap) |
 | `system_prompt` | string |  | Replace the built-in system prompt |
+| `batch_tool_calls_hint` | boolean | `true` | Ask the model to make independent tool calls in the same reply (kept with a custom `system_prompt`) |
 | `timestamps` | boolean | `true` | Prefix CLI messages with the local time (HH:MM:SS) |
 | `verbosity` | string | `"normal"` | quiet \| normal \| verbose \| debug (or `--verbosity`) |
 | `renderer` | string |  | Retired: only `"frame"` remains; any other value prints a warning |
