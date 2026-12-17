@@ -253,13 +253,28 @@ ProviderConfig diffFrom(const ref ProviderConfig preset, const ref ProviderConfi
     e.hasKind = updated.hasKind && !(preset.hasKind && preset.kind == updated.kind);
     e.kind = updated.kind;
     e.baseUrl = updated.baseUrl == preset.baseUrl ? null : updated.baseUrl;
-    e.defaultModel = updated.defaultModel == preset.defaultModel ? null : updated.defaultModel;
+    // An explicitly chosen default is kept even when it equals the preset's:
+    // `default_model` in the file is what lets session_settings switch to it.
+    const keepModel = updated.defaultModelSet && updated.defaultModel.length > 0;
+    e.defaultModel = !keepModel && updated.defaultModel == preset.defaultModel ? null : updated.defaultModel;
+    e.defaultModelSet = e.defaultModel.length > 0;
     e.apiKey = updated.apiKey;
     e.apiKeyCommand = updated.apiKeyCommand;
     e.apiKeyEnv = updated.apiKeyEnv == preset.apiKeyEnv ? null : updated.apiKeyEnv;
     e.apiKeyEnvSet = e.apiKeyEnv.length > 0;
     if (preset.apiKeyEnv.length && !updated.apiKeyEnv.length) { e.apiKeyEnv = ""; e.apiKeyEnvSet = true; }
     return e;
+}
+
+unittest
+{
+    ProviderConfig preset, existing, updated;
+    preset.defaultModel = "gpt-4.1";
+    updated.defaultModel = "gpt-4.1";
+    assert(diffFrom(preset, existing, updated).defaultModel is null);
+    updated.defaultModelSet = true;
+    const e = diffFrom(preset, existing, updated);
+    assert(e.defaultModel == "gpt-4.1" && e.defaultModelSet);
 }
 
 string kindName(ProviderKind k) pure
