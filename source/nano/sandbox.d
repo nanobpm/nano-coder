@@ -975,8 +975,9 @@ struct SandboxConfig
         if (auto x = "readable" in v) foreach (w; x.arrayNoRef) c.readable ~= w.str;
         if (auto x = "shm_size" in v)
         {
-            if (x.type != JSONType.integer || x.integer <= 0)
-                throw new Exception("sandbox.shm_size must be a positive number of bytes");
+            if (x.type != JSONType.integer || x.integer < 0)
+                throw new Exception("sandbox.shm_size must be a non-negative number of bytes "
+                    ~ "(0 turns off the private /dev/shm)");
             c.shmSize = x.integer;
         }
         return c;
@@ -2080,7 +2081,9 @@ unittest // issue #437: shm_size parses as a positive byte count and survives du
     assert(SandboxConfig.fromJSON(parseJSON(`{}`)).shmSize == defaultShmSize);
     auto c = SandboxConfig.fromJSON(parseJSON(`{"shm_size": 4096}`));
     assert(c.shmSize == 4096 && c.dup.shmSize == 4096);
-    assert(collectExceptionMsg(SandboxConfig.fromJSON(parseJSON(`{"shm_size": 0}`))).length);
+    // 0 is the documented opt-out (issue #443): accepted, negatives are not.
+    assert(SandboxConfig.fromJSON(parseJSON(`{"shm_size": 0}`)).shmSize == 0);
+    assert(collectExceptionMsg(SandboxConfig.fromJSON(parseJSON(`{"shm_size": -1}`))).length);
     assert(collectExceptionMsg(SandboxConfig.fromJSON(parseJSON(`{"shm_size": "1G"}`))).length);
 }
 

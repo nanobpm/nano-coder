@@ -153,6 +153,42 @@ string userns(string e) pure
         ~ "kernel.apparmor_restrict_unprivileged_userns): %s", shmUnavailable, e);
 }
 
+/// Set up this command's private `/dev/shm` with `setup`
+/// (`nano.safeio.enterPrivateShm`, whose raw error is unwrapped; tests pass a
+/// fake) after the session's startup probe passed. Returns null, or
+/// the actionable refusal the agent sees with exit status 126: the command is
+/// not run rather than run in a half-set-up namespace (issue #443).
+string commandShm(ulong bytes, string function(ulong) @safe setup)
+{
+    auto e = setup(bytes);
+    return e is null ? null : shmRefusal(e);
+}
+
+/// The refusal note for one command whose private `/dev/shm` setup failed
+/// after a passing startup probe: names the likely cause and the
+/// `shm_size = 0` opt-out, so the agent (or user) can act on it.
+string shmRefusal(string e) pure
+{
+    import std.algorithm.searching : canFind;
+    string cause;
+    if (e.canFind("unshare") && (e.canFind("No space left") || e.canFind("ENOSPC")))
+        cause = "a namespace limit is reached (sysctl user.max_user_namespaces or "
+            ~ "user.max_mnt_namespaces), e.g. by many parallel commands; retry when fewer commands "
+            ~ "run, or raise the limit";
+    else if (e.canFind("uid_map") || e.canFind("gid_map") || e.canFind("setgroups"))
+        cause = "mapping the user namespace IDs failed";
+    else if (e.canFind("unshare"))
+        cause = "creating the user and mount namespaces failed";
+    else if (e.canFind("make / private"))
+        cause = "making the mount namespace private failed (before the tmpfs mount)";
+    else
+        cause = "mounting the private tmpfs failed";
+    return format("sandbox: command not run (exit 126): %s for this command although the "
+        ~ "startup check passed: %s. Cause: %s. To run commands without a private /dev/shm "
+        ~ "(the usual sandbox rules still apply to it), set `shm_size = 0` under [sandbox] in the config.",
+        shmUnavailable, e, cause);
+}
+
 /// Why each sandboxed command can't get a private `/dev/shm` here, or null.
 /// Runs the probe helper in a fresh single-threaded process (a threaded one
 /// can't enter a user namespace).
@@ -333,7 +369,10 @@ int helperMain(string[] args) @trusted
         // where IDs show as the overflow ID: refuse to run the command.
         if (shmBytes > 0)
         {
-            if (auto e = privateShm(shmBytes)) { fail(e); return 126; }
+            import nano.safeio : enterPrivateShm;
+            // The raw error: privateShm's wording (prefix, AppArmor hint) is
+            // for the startup probe and would contradict the refusal's cause.
+            if (auto e = commandShm(shmBytes, &enterPrivateShm)) { fail(e); return 126; }
             roots ~= "/dev/shm";
         }
         if (auto e = restrict(network, roots, confineReads, reads)) { fail(e); return 126; }
@@ -424,6 +463,33 @@ unittest // issue #333: the Landlock rule set grants reads only on the read root
     auto g = ruleSet(fs | removeDir | removeFile | refer, ["!/w", "/w/sub"], false, null, &dir);
     assert(g[0] == Rule("/w", writeFile | truncate | makeDir), "guarded root lost REMOVE_*/REFER");
     assert(g[1] == Rule("/w/sub", writeFile | truncate | makeDir | removeDir | removeFile | refer));
+}
+
+unittest // issue #443: shm_size = 0 tells the helper to skip the private /dev/shm
+{
+    assert(helperArgs("/x", false, 0, ["/w"], false, null)[3] == "0");
+}
+
+unittest // issue #443: a setup failure after a passing probe is refused, actionably
+{
+    import std.algorithm.searching : canFind;
+    static string ok(ulong) @safe { return null; }
+    static string full(ulong) @safe { return "unshare: No space left on device"; }
+    static string uidMap(ulong) @safe { return "write /proc/self/uid_map: Operation not permitted"; }
+    assert(commandShm(1 << 20, &ok) is null);
+    auto e = commandShm(1 << 20, &full);
+    assert(e.canFind("not run") && e.canFind("user.max_user_namespaces") && e.canFind("shm_size = 0"), e);
+    assert(e.canFind("user.max_mnt_namespaces"), e);
+    e = commandShm(1 << 20, &uidMap);
+    assert(e.canFind("uid_map") && e.canFind("mapping") && e.canFind("shm_size = 0"), e);
+    assert(shmRefusal("mount: tmpfs on /dev/shm: x").canFind("mounting"));
+    assert(shmRefusal("unshare: Operation not permitted").canFind("user and mount namespaces"));
+    auto p = shmRefusal("mount: make / private: Invalid argument");
+    assert(p.canFind("making the mount namespace private") && !p.canFind("mounting the private tmpfs"), p);
+    // The prefix appears once and an ENOSPC cause never blames AppArmor.
+    import std.algorithm.searching : count;
+    e = commandShm(1 << 20, &full);
+    assert(e.count(shmUnavailable) == 1 && !e.canFind("AppArmor"), e);
 }
 
 unittest // issue #437: the fallback note names the user-namespace restriction

@@ -4427,8 +4427,9 @@ int runMain(string[] args)
     // namespaces allow it, else note the fallback once (issue #437).
     {
         import nano.sandbox : shmNote;
-        auto why = shmNote();
-        cfg.sandbox.privateShm = why is null;
+        // shm_size = 0 opts out of the private mount: skip the probe and its note.
+        auto why = cfg.sandbox.shmSize == 0 ? null : shmNote();
+        cfg.sandbox.privateShm = cfg.sandbox.shmSize != 0 && why is null;
         if (why !is null && cfg.sandbox.active)
             stdErr.writefln("nano-coder: note: %s; sandboxed commands can't write /dev/shm (POSIX semaphores, "
                 ~ "shared memory)", why);
