@@ -75,6 +75,11 @@ struct FrameUi
         setNonBlocking(f.wakeFd);
         dup2Fd(p[1], 1);
         dup2Fd(p[1], 2);
+        // Emergency notes to the tty and bounded writes to the new fd 2
+        // must never block behind the frame writer (issue #499).
+        import nano.safeio : prepareBoundedWrites;
+        prepareBoundedWrites(tty);
+        prepareBoundedWrites(2);
         ttyOut = f.tty;
         // Line-buffered: a pipe would otherwise hold whole blocks back.
         lineBufferStdout();
@@ -133,7 +138,9 @@ struct FrameUi
         dup2Fd(tty, 1);
         dup2Fd(tty, 2);
         ttyOut = 1;
-        leaveKeyMode(0);
+        // The reset goes to the saved tty, which has a non-blocking shadow;
+        // fd 1 has none, so a write there could block (issue #499).
+        leaveKeyMode(0, tty);
         writeFd(tty, "\x1b[?25h\x1b[?2004l\r\n");
     }
 
@@ -142,7 +149,10 @@ struct FrameUi
     /// frame thread that stopped draining it. Best effort.
     void emergencyNote(string line)
     {
-        writeFd(tty, "\r\n" ~ line ~ "\r\n");
+        import nano.safeio : writeBoundedFd, forcedExitWriteWaitMs;
+        // Bounded even before forced exit: the key reader that writes this
+        // must stay free to read the next Ctrl-C (issue #499).
+        writeBoundedFd(tty, "\r\n" ~ line ~ "\r\n", forcedExitWriteWaitMs);
     }
 
     /// Hands the real terminal to a child (a pager) until `resume`.

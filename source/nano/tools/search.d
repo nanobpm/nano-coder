@@ -277,6 +277,11 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
         return true;
     }
     visit("");
+    // A cancel that landed after the last poll (during a deny check or a
+    // skipped entry) still marks the walk unfinished: a completed walk is
+    // only reported when no cancel is pending at its end (issue #499).
+    // A pending cancel also outranks an exhausted entry budget.
+    if ((end == WalkEnd.done || end == WalkEnd.budget) && cancelRequested()) end = WalkEnd.cancelled;
     // On budget, report the listed count: that is what the budget caps.
     visited = budgetHit ? listed : seen;
     // A visitor stop after the budget was hit still reports the budget, so
@@ -440,13 +445,21 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     }
     auto end = WalkEnd.done;
     // A named file is searched even if .gitignore would skip it; deny rules still apply.
-    if (root.isFile) { if (denied is null || !denied(root)) searchFile(baseName(root)); }
+    if (root.isFile)
+    {
+        import nano.control : cancelRequested;
+        if (!cancelRequested() && (denied is null || !denied(root)))
+            searchFile(baseName(root));
+        // A cancel that landed before, during the deny check or during the
+        // scan marks it unfinished.
+        if (cancelRequested()) end = WalkEnd.cancelled;
+    }
     else end = walkFiles(root, denied, &searchFile, visited, maxEntries);
     auto note = walkNote(end, visited);
-    if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
-    // A cancelled search leads with the note, so partial results never read
-    // as a completed search.
+    // A cancelled search is never reported as "(no matches)": it did not
+    // finish, so the absence of hits proves nothing (issue #499).
     if (end == WalkEnd.cancelled) return note ~ out_.data;
+    if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
     if (capped) out_.put(format("[limit of %s reached; narrow the search or raise limit]\n", limit));
     out_.put(note);
     return out_.data;
@@ -487,8 +500,8 @@ string glob(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     }
     if (capped) out_.put(format("[limit of %s reached; narrow the pattern or raise limit]\n", limit));
     auto note = walkNote(end, visited);
-    if (!hits.length) return note.length ? "(no matches)\n" ~ note : "(no matches)";
     if (end == WalkEnd.cancelled) return note ~ out_.data;
+    if (!hits.length) return note.length ? "(no matches)\n" ~ note : "(no matches)";
     out_.put(note);
     return out_.data;
 }
@@ -1051,6 +1064,52 @@ unittest
     // grep with cancel already set reports cancelled and scans nothing.
     auto g = grep(parseJSON(`{"pattern":"hit","output_mode":"files","path":` ~ JSONValue(root).toString ~ `}`));
     assert(g.canFind("[cancelled after visiting") && !g.canFind("f0000"), g);
+    // Issue #499: a cancelled search with no hits says cancelled, never
+    // "(no matches)", for grep on a tree, grep on one file and glob.
+    assert(!g.canFind("(no matches)"), g);
+    auto miss = grep(parseJSON(`{"pattern":"absent","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(miss.canFind("[cancelled") && !miss.canFind("(no matches)"), miss);
+    auto one = grep(parseJSON(`{"pattern":"absent","path":` ~ JSONValue(buildPath(root, "f0001.txt")).toString ~ `}`));
+    assert(one.canFind("[cancelled") && !one.canFind("(no matches)"), one);
+    auto gm = glob(parseJSON(`{"pattern":"*.none","path":` ~ JSONValue(root).toString ~ `}`));
+    assert(gm.canFind("[cancelled") && !gm.canFind("(no matches)"), gm);
+}
+
+// A cancel that lands during the final deny check (after the walk's last
+// poll) still reports cancelled, for grep on a tree, grep on a named file and
+// glob, never "(no matches)" (issue #499 review).
+unittest
+{
+    import std.file : mkdirRecurse, rmdirRecurse, write, tempDir;
+    import core.atomic : atomicStore;
+    import nano.control : pushCancelScope, popCancelScope;
+    auto root = buildPath(tempDir, "nano-d-search-cancel-deny");
+    if (root.exists) rmdirRecurse(root);
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    write(buildPath(root, "only.txt"), "hit\n");
+    auto flag = new shared bool;
+    pushCancelScope(flag);
+    scope (exit) popCancelScope();
+    Denied cancelling = (string p) { atomicStore(*flag, true); return true; };
+    auto rootJ = JSONValue(root).toString;
+    auto g = grep(parseJSON(`{"pattern":"hit","path":` ~ rootJ ~ `}`), cancelling);
+    assert(g.canFind("[cancelled") && !g.canFind("(no matches)"), g);
+    atomicStore(*flag, false);
+    auto one = grep(parseJSON(`{"pattern":"hit","path":` ~ JSONValue(buildPath(root, "only.txt")).toString ~ `}`), cancelling);
+    assert(one.canFind("[cancelled") && !one.canFind("(no matches)"), one);
+    atomicStore(*flag, false);
+    auto gm = glob(parseJSON(`{"pattern":"*.txt","path":` ~ rootJ ~ `}`), cancelling);
+    assert(gm.canFind("[cancelled") && !gm.canFind("(no matches)"), gm);
+    // Same when the walk also exhausts its entry budget: cancel wins.
+    write(buildPath(root, "two.txt"), "hit\n");
+    size_t v;
+    atomicStore(*flag, false);
+    auto gb = grep(parseJSON(`{"pattern":"hit","path":` ~ rootJ ~ `}`), cancelling, 1, v);
+    assert(gb.canFind("[cancelled") && !gb.canFind("(no matches)"), gb);
+    atomicStore(*flag, false);
+    auto bb = glob(parseJSON(`{"pattern":"*.txt","path":` ~ rootJ ~ `}`), cancelling, 1, v);
+    assert(bb.canFind("[cancelled") && !bb.canFind("(no matches)"), bb);
 }
 
 // The lazy walk visits files in full-path byte order, as the tools promise:

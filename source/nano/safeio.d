@@ -940,10 +940,160 @@ void lineBufferStdout() @trusted
     stdout.setvbuf(4096, _IOLBF);
 }
 
+/// Set by `beginForcedExit`: from then on `writeAllFd` never blocks for
+/// long, so a forced exit cannot hang on a full PTY buffer or a stopped
+/// reader (issue #499).
+private shared bool forcedExit_;
+/// Set once a bounded write timed out: later writes try once, without waiting.
+private shared bool exitWriteStalled_;
+
+/// How long one bounded write waits for the terminal to accept output
+/// before the exit path gives up on it.
+enum int forcedExitWriteWaitMs = 100;
+
+/// Switches every later `writeAllFd` to bounded mode for the forced-exit
+/// path: writes are non-blocking and wait at most `forcedExitWriteWaitMs`
+/// in total for the fd to drain, then drop the rest. Async-signal-safe.
+void beginForcedExit() nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    atomicStore(forcedExit_, true);
+}
+
+/// Slots for `prepareBoundedWrites`: fd `boundedSrc_[i]` (or -1) writes
+/// through `boundedShadow_[i]`, its own non-blocking open file description.
+private enum boundedSlots = 4;
+private shared int[boundedSlots] boundedSrc_ = [-1, -1, -1, -1];
+private shared int[boundedSlots] boundedShadow_ = [-1, -1, -1, -1];
+
+/// Opens a private non-blocking open file description of what `fd` refers
+/// to (the terminal device by name, or on Linux `/proc/self/fd/N`) and
+/// registers it, so `writeBoundedFd(fd, …)` can write without ever blocking
+/// and without touching the flags of the description other threads share:
+/// `poll` reporting `POLLOUT` reserves no space, so a concurrent writer can
+/// fill the buffer before a blocking `write` (issue #499). Call it outside
+/// signal handlers (`ttyname_r` is not async-signal-safe), again whenever
+/// `fd` is pointed elsewhere. Returns whether a shadow is now registered.
+bool prepareBoundedWrites(int fd) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : isatty, ttyname_r, close;
+    import core.sys.posix.fcntl : open, fcntl, F_SETFD, FD_CLOEXEC, O_WRONLY, O_NONBLOCK, O_NOCTTY;
+    import core.atomic : atomicLoad, atomicStore;
+    import core.stdc.stdio : snprintf;
+    // ttyname_r/snprintf write only into the stack buffer `path`, which is
+    // NUL-terminated before `open` reads it; the fds are plain ints.
+    char[256] path = 0;
+    bool named;
+    // Only terminals, pipes and sockets can block. A regular file reopened
+    // by name would start at offset 0 without O_APPEND and overwrite what
+    // `2>err.log` / `2>>err.log` already holds, so it keeps its own fd.
+    import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFCHR, S_IFIFO, S_IFSOCK;
+    stat_t st;
+    immutable kind = fstat(fd, &st) == 0 ? (st.st_mode & S_IFMT) : 0;
+    immutable shadowable = kind == S_IFCHR || kind == S_IFIFO || kind == S_IFSOCK;
+    if (shadowable && isatty(fd) && ttyname_r(fd, path.ptr, path.length - 1) == 0) named = true;
+    else if (shadowable)
+    {
+        version (linux)
+            named = snprintf(path.ptr, path.length, "/proc/self/fd/%d", fd) > 0;
+    }
+    immutable shadow = named ? open(path.ptr, O_WRONLY | O_NONBLOCK | O_NOCTTY) : -1;
+    if (shadow >= 0) fcntl(shadow, F_SETFD, FD_CLOEXEC);
+    size_t slot = boundedSlots;
+    foreach (i; 0 .. boundedSlots)
+        if (atomicLoad(boundedSrc_[i]) == fd) { slot = i; break; }
+    if (slot == boundedSlots)
+        foreach (i; 0 .. boundedSlots)
+            if (atomicLoad(boundedSrc_[i]) == -1) { slot = i; break; }
+    if (slot == boundedSlots) { if (shadow >= 0) close(shadow); return false; }
+    // A replaced shadow is not closed: a concurrent writer may still hold
+    // it, and a closed number could be reused. One fd per re-point.
+    atomicStore(boundedShadow_[slot], shadow);
+    atomicStore(boundedSrc_[slot], shadow >= 0 ? fd : -1);
+    return shadow >= 0;
+}
+
+/// The registered non-blocking shadow of `fd`, or -1. Async-signal-safe.
+private int boundedShadow(int fd) nothrow @nogc
+{
+    import core.atomic : atomicLoad;
+    foreach (i; 0 .. boundedSlots)
+        if (atomicLoad(boundedSrc_[i]) == fd) return atomicLoad(boundedShadow_[i]);
+    return -1;
+}
+
+/// Writes `s` to `fd` without blocking past `waitMs` in total, against ONE
+/// monotonic deadline (retries, short writes and `EINTR` never restart the
+/// budget). When `prepareBoundedWrites(fd)` registered a shadow, the write
+/// goes through that private non-blocking description, so `EAGAIN` (a
+/// concurrent writer filled the buffer) just waits for the deadline and
+/// nothing can block. Without one, it `poll`s before each small chunk; that
+/// fallback can still block if another writer fills the buffer between the
+/// poll and the write. The fd's own flags are never changed. Returns the
+/// bytes written; fewer than `s.length` means the fd did not drain in time.
+/// Async-signal-safe.
+size_t writeBoundedFd(int fd, scope const(char)[] s, int waitMs) @trusted nothrow @nogc
+{
+    import core.sys.posix.unistd : write;
+    import core.sys.posix.poll : poll, pollfd, POLLOUT;
+    import core.stdc.errno : errno, EINTR, EAGAIN, EWOULDBLOCK;
+    // poll/write/clock_gettime on a caller-owned fd with a pointer into the
+    // live slice `s`; no D memory is retained.
+    immutable shadow = boundedShadow(fd);
+    immutable out_ = shadow >= 0 ? shadow : fd;
+    // Without a shadow: a chunk no larger than the smallest PIPE_BUF (512).
+    immutable size_t chunk = shadow >= 0 ? size_t.max : 256;
+    immutable deadline = monoMs() + (waitMs > 0 ? waitMs : 0);
+    size_t done;
+    bool mustPoll = shadow < 0;
+    bool first = true;
+    while (done < s.length)
+    {
+        immutable now = monoMs();
+        immutable left = deadline > now ? cast(int)(deadline - now) : 0;
+        // Past the deadline only the first attempt runs: an always-writable
+        // fd must not keep a large write going beyond `waitMs`.
+        if (left == 0 && !first) break;
+        first = false;
+        if (mustPoll)
+        {
+            pollfd p = pollfd(out_, POLLOUT, 0);
+            immutable r = poll(&p, 1, left);
+            if (r < 0 && errno == EINTR) { if (left == 0) break; continue; }
+            if (r <= 0 || !(p.revents & POLLOUT)) break;
+        }
+        immutable len = s.length - done < chunk ? s.length - done : chunk;
+        auto n = write(out_, s.ptr + done, len);
+        if (n > 0) { done += n; mustPoll = shadow < 0; continue; }
+        if (n < 0 && errno == EINTR && left > 0) continue;
+        if (n < 0 && shadow >= 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && left > 0)
+        { mustPoll = true; continue; }
+        break;
+    }
+    return done;
+}
+
+/// Monotonic milliseconds for `writeBoundedFd`'s deadline. Read straight
+/// from `MonoTime` (a clock syscall, no allocation or lock), not the faked
+/// `nano.clock`, because a signal handler calls this.
+private long monoMs() nothrow @nogc
+{
+    import core.time : MonoTime;
+    return MonoTime.currTime.ticks / (MonoTime.ticksPerSecond / 1000);
+}
+
 /// `write(2)` all of `s`, retrying short writes; stops at the first error.
+/// After `beginForcedExit` the write is bounded (see `writeBoundedFd`).
 void writeAllFd(int fd, scope const(char)[] s) @trusted nothrow @nogc
 {
     import core.sys.posix.unistd : write;
+    import core.atomic : atomicLoad, atomicStore;
+    if (atomicLoad(forcedExit_))
+    {
+        immutable wait = atomicLoad(exitWriteStalled_) ? 0 : forcedExitWriteWaitMs;
+        if (writeBoundedFd(fd, s, wait) < s.length) atomicStore(exitWriteStalled_, true);
+        return;
+    }
     while (s.length)
     {
         auto n = write(fd, s.ptr, s.length);
@@ -1114,6 +1264,96 @@ string stdinLine() @trusted
 {
     import std.stdio : readln;
     return readln();
+}
+
+// Issue #499: a bounded write to a full pipe (no reader draining it)
+// returns after the wait instead of blocking.
+unittest
+{
+    int[2] p;
+    assert(pipeFds(p) == 0);
+    scope (exit) { closeFd(p[0]); closeFd(p[1]); }
+    auto big = new char[1 << 20];
+    big[] = 'x';
+    immutable n = writeBoundedFd(p[1], big, 1);
+    assert(n > 0 && n < big.length);
+    // The 1 ms deadline may expire before the pipe is full; top it up with
+    // zero-wait writes until one makes no progress.
+    while (writeBoundedFd(p[1], big, 0) > 0) {}
+    assert(writeBoundedFd(p[1], "y", 0) == 0);
+    // One deadline for the whole write: a full pipe costs about waitMs, not
+    // waitMs per retry.
+    import core.time : MonoTime, msecs;
+    immutable t0 = MonoTime.currTime;
+    assert(writeBoundedFd(p[1], big, 50) == 0);
+    assert(MonoTime.currTime - t0 < 1000.msecs);
+    // The fd's flags are untouched (a shared descriptor stays as it was).
+    import core.sys.posix.fcntl : fcntl, F_GETFL, O_NONBLOCK;
+    // fcntl F_GETFL only reads the flags of the test's own pipe fd.
+    assert(!((() @trusted => fcntl(p[1], F_GETFL))() & O_NONBLOCK));
+}
+
+// Issue #499: with a registered shadow, a writer that fills the buffer
+// (as a concurrent frame writer would, after any POLLOUT) cannot make a
+// bounded write block, and the shared fd stays blocking.
+unittest
+{
+    import core.sys.posix.fcntl : fcntl, F_GETFL, O_NONBLOCK;
+    import core.sys.posix.stdlib : posix_openpt, grantpt, unlockpt, ptsname;
+    import core.sys.posix.fcntl : open, O_RDWR, O_NOCTTY;
+    import core.time : MonoTime, msecs;
+    int[2] pty = [-1, -1];
+    // Opens a pseudo-terminal pair owned by this test; ptsname's static
+    // buffer is read once on this thread before open.
+    (() @trusted {
+        pty[0] = posix_openpt(O_RDWR | O_NOCTTY);
+        if (pty[0] < 0 || grantpt(pty[0]) != 0 || unlockpt(pty[0]) != 0) return;
+        pty[1] = open(ptsname(pty[0]), O_RDWR | O_NOCTTY);
+    })();
+    scope (exit) { if (pty[0] >= 0) closeFd(pty[0]); if (pty[1] >= 0) closeFd(pty[1]); }
+    immutable slave = pty[1];
+    if (slave < 0) return;
+    assert(prepareBoundedWrites(slave));
+    auto big = new char[1 << 16];
+    big[] = 'x';
+    // Fill the terminal buffer (nobody reads the master). Linux moves pty
+    // output to the master's buffer asynchronously, so a buffer that looked
+    // full can gain room a moment later: keep writing with a bound until a
+    // bounded write finds no room at all. Every attempt must return in time,
+    // and the loop is capped, since the master's buffer is finite.
+    while (writeBoundedFd(slave, big, 0) > 0) {}
+    bool full;
+    foreach (_; 0 .. 10_000)
+    {
+        immutable t0 = MonoTime.currTime;
+        immutable n = writeBoundedFd(slave, big, 20);
+        assert(MonoTime.currTime - t0 < 1000.msecs);
+        if (n == 0) { full = true; break; }
+    }
+    assert(full);
+    // fcntl F_GETFL only reads the flags of the test's own pty fd.
+    assert(!((() @trusted => fcntl(slave, F_GETFL))() & O_NONBLOCK));
+}
+
+// Issue #499: a regular file (redirected stderr) gets no shadow, so its
+// position and append mode are kept and earlier content is not overwritten.
+unittest
+{
+    import std.file : fwrite = write, readText, remove, tempDir;
+    import std.path : buildPath;
+    import core.sys.posix.fcntl : open, O_WRONLY, O_APPEND;
+    auto p = buildPath(tempDir, "nano-safeio-shadow-test");
+    fwrite(p, "old\n");
+    scope (exit) remove(p);
+    import std.string : toStringz;
+    immutable cp = p.toStringz;
+    // open on a NUL-terminated copy of the test's own path.
+    immutable fd = (() @trusted => open(cp, O_WRONLY | O_APPEND))();
+    assert(fd >= 0);
+    scope (exit) closeFd(fd);
+    assert(!prepareBoundedWrites(fd));
+    assert(writeBoundedFd(fd, "new\n", 20) == 4);
+    assert(readText(p) == "old\nnew\n");
 }
 
 unittest

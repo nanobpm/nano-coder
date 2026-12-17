@@ -643,20 +643,27 @@ void installSigint()
     import core.sys.posix.signal : SIGINT;
     import nano.safeio : onSignal;
     onSignal(SIGINT, &onInterrupt);
+    // The handler's bounded stderr write must never block (issue #499).
+    import nano.safeio : prepareBoundedWrites;
+    prepareBoundedWrites(2);
 }
 
 extern (C) void onInterrupt(int) nothrow @nogc @system
 {
-    import core.sys.posix.unistd : write, _exit;
+    import core.sys.posix.unistd : _exit;
     if (atomicLoad(gTurnRunning) && gControl !is null)
     {
         gControl.cancel();
         enum msg = "\n[cancelling...]\n";
-        write(2, msg.ptr, msg.length);
+        // Non-blocking: a stopped terminal must not hang the signal handler.
+        import nano.safeio : writeBoundedFd;
+        writeBoundedFd(2, msg, 0);
     }
     else
     {
         import nano.procreap : killLive;
+        import nano.safeio : beginForcedExit;
+        beginForcedExit();
         killLive();
         _exit(130);
     }
@@ -705,8 +712,11 @@ string takeLine(Chan!string inbox)
 /// the key reader before the next Ctrl-C reaches the forced exit.
 private void stuckNote(string line)
 {
+    import nano.safeio : writeBoundedFd, forcedExitWriteWaitMs;
     if (gFrame) gFrame.emergencyNote(line);
-    else stdErr.writeln(line);
+    // Bounded even before forced exit: the key reader writes this and must
+    // stay free to read the next Ctrl-C (issue #499).
+    else writeBoundedFd(2, line ~ "\n", forcedExitWriteWaitMs);
 }
 
 /// What a Ctrl-C does once the turn was already cancelled but has not
@@ -1116,7 +1126,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                 if (!gControl.isCancelled)
                 {
                     gControl.cancel();
-                    stdErr.writeln(console.dim("[cancelling...]"));
+                    stuckNote(console.dim("[cancelling...]"));
                 }
                 else if (r.outcome == Outcome.interrupt)
                 {
@@ -1129,6 +1139,10 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                         case StuckAction.exit:
                             // The session log is appended as the turn runs, so it holds
                             // everything up to the stuck step; `--resume` continues it.
+                            // Every write from here is bounded: a full PTY buffer or a
+                            // stopped reader must not delay the exit (issue #499).
+                            import nano.safeio : beginForcedExit;
+                            beginForcedExit();
                             stuckNote(console.dim("[quitting: the turn did not stop]"));
                             import nano.procreap : killLive;
                             killLive();
