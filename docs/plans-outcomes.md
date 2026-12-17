@@ -99,17 +99,18 @@ record):
 | `plan_nudge` | the plan has not changed in 12 tool calls |
 | `plan_suggest` | a long task with no plan: suggests `plan_add` |
 | `memory_save` | many tool calls without a memory save |
-| `history_hint` | after compaction, a failed call is pointed at `history_search` |
+| `history_hint` | after compaction, a failed call is pointed at `history_search` (off by default) |
 | `loop_warning` | the same call repeated with the same result |
 | `loop_hard_stop` | the repeat went on after the warnings: the turn ends as blocked |
 | `verify_before_complete` | `report_outcome(completed)` after edits with no later check, bounced once |
 
 `reminders` also takes a table that switches kinds off one at a time, so the same tasks can be
-run with and without a kind; kinds it doesn't name stay on:
+run with and without a kind; kinds it doesn't name keep their default (all on except
+`history_hint`, which is off because the compaction summary already names the history tools):
 
 ```toml
 [reminders]
-history_hint = false
+history_hint = true
 memory_save = false
 ```
 

@@ -45,7 +45,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("reminders.plan_nudge", "boolean", "true", "Remind about a plan that has not changed in a while"),
     ConfigKey("reminders.plan_suggest", "boolean", "true", "Suggest a plan once a task has taken many tool calls"),
     ConfigKey("reminders.memory_save", "boolean", "true", "Suggest saving a memory after many tool calls without one"),
-    ConfigKey("reminders.history_hint", "boolean", "true", "After compaction, point a failed call at the history tools"),
+    ConfigKey("reminders.history_hint", "boolean", "false", "After compaction, point a failed call at the history tools"),
     ConfigKey("reminders.loop_warning", "boolean", "true", "Warn about the same tool call repeated with the same result"),
     ConfigKey("reminders.loop_hard_stop", "boolean", "true", "End the turn when the repeated call goes on after the warnings"),
     ConfigKey("reminders.verify_before_complete", "boolean", "true", "Bounce report_outcome(completed) once after unchecked edits"),

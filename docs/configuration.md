@@ -121,7 +121,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `reminders.plan_nudge` | boolean | `true` | Remind about a plan that has not changed in a while |
 | `reminders.plan_suggest` | boolean | `true` | Suggest a plan once a task has taken many tool calls |
 | `reminders.memory_save` | boolean | `true` | Suggest saving a memory after many tool calls without one |
-| `reminders.history_hint` | boolean | `true` | After compaction, point a failed call at the history tools |
+| `reminders.history_hint` | boolean | `false` | After compaction, point a failed call at the history tools |
 | `reminders.loop_warning` | boolean | `true` | Warn about the same tool call repeated with the same result |
 | `reminders.loop_hard_stop` | boolean | `true` | End the turn when the repeated call goes on after the warnings |
 | `reminders.verify_before_complete` | boolean | `true` | Bounce report_outcome(completed) once after unchecked edits |
