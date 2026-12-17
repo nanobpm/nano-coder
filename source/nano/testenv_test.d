@@ -98,6 +98,11 @@ struct ModuleRun
     /// whole wall time is judged. Explicit, because a short module can
     /// truncate both deltas to 0 ms while the counters exist.
     bool sampled;
+    /// Run-queue wait of the process's other threads during the module, in
+    /// msecs (Linux; 0 elsewhere or when unreadable): the most worker
+    /// contention can excuse of this thread's blocked time, so a sleep on
+    /// a quiet process is never excused (issue #471).
+    long otherWaitMs;
 }
 
 /// A module's unittest function, as druntime lists it.
@@ -252,6 +257,7 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         scope (exit) if (trace) stdErr.writefln("test end %s", all[i].name);
         const start = monoNow;
         const statStart = schedStat();
+        const procStart = processWaitNs();
         bool ok = true;
         string reason;
         {
@@ -277,12 +283,18 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         // Sample the counters before the wall-time endpoint, so the wait
         // and CPU time deducted stay inside the measured interval.
         const statEnd = schedStat();
+        const procEnd = processWaitNs();
         const took = since(start).total!"msecs";
         const d = schedDelta(statStart, statEnd, took);
         // Over its plain budget: measure the load now, while whatever slowed
         // it is likely still running.
         const loadMs = took > plainLimitOf(limits, all[i].name) ? calibrate() : 0;
-        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, d.waitMs, d.cpuMs, d.sampled));
+        // Other threads' wait: the process total minus this thread's own.
+        // Exited threads drop out of the total, so this undercounts (fail-safe).
+        const otherWaitMs = d.sampled && procStart.sampled && procEnd.sampled
+            ? saturatingSub(saturatingSub(procEnd.waitNs, procStart.waitNs) / 1_000_000, cast(ulong) d.waitMs) : 0;
+        results.put(ModuleRun(all[i].name, took, ok, reason, loadMs, d.waitMs, d.cpuMs, d.sampled,
+            cast(long) otherWaitMs));
     }
 }
 
@@ -520,11 +532,16 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
             // Blocking time can be a wait on a worker thread whose own
             // run-queue wait this thread's counters don't see (issue #471).
             // A calibration taken right after the module (`loadMs`) saw that
-            // contention, so it scales the blocking part too; the run-start
-            // or end-of-run calibration never excuses a sleep.
+            // contention, so it scales the blocking part too, but the
+            // discount is capped by the run-queue wait the process's other
+            // threads actually had: a sleep with no contended worker is
+            // never excused, and the run-start or end-of-run calibration
+            // never excuses one either.
             const blocked = own - cpu;
             const spike = r.loadMs > 0 ? loadFactor(r.loadMs) : 1.0;
-            judged = cast(long)(blocked / spike) + cast(long)(cpu / f);
+            const scaledOff = blocked - cast(long)(blocked / spike);
+            const off = scaledOff < r.otherWaitMs ? scaledOff : r.otherWaitMs;
+            judged = blocked - off + cast(long)(cpu / f);
             limit = cast(long) base;
         }
         if (judged <= limit) continue;
@@ -677,6 +694,26 @@ unittest
     assert(parseSchedStat("") == SchedStat.init && parseSchedStat("1 x 2") == SchedStat.init);
 }
 
+/// Run-queue wait summed over the process's live threads (Linux
+/// `/proc/self/task/*/schedstat`); not `sampled` where unavailable.
+SchedStat processWaitNs()
+{
+    import std.file : dirEntries, FileException, readText, SpanMode;
+    SchedStat total;
+    try
+    {
+        foreach (e; dirEntries("/proc/self/task", SpanMode.shallow))
+        {
+            // A thread can exit between listing and reading: skip it.
+            try total.waitNs += parseSchedStat(readText(e.name ~ "/schedstat")).waitNs;
+            catch (FileException) continue; // that thread exited; its wait is lost, which only undercounts
+        }
+    }
+    catch (FileException) return SchedStat.init; // no procfs (macOS): nothing is excused
+    total.sampled = true;
+    return total;
+}
+
 /// The calling thread's scheduler counters so far (Linux
 /// `/proc/thread-self/schedstat`); zeros where they aren't available, which
 /// makes the budgets plain wall-clock as before.
@@ -819,9 +856,18 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     // A contended worker (issue #471): the module thread blocks on it, so
     // its own counters show no wait; the calibration taken right after the
     // module saw the contention and scales the blocked time.
-    runs = [ModuleRun("nano.nonesuch", 2500, true, null, calibrationIdleMs * 3L, 0, 100, true)];
+    runs = [ModuleRun("nano.nonesuch", 2500, true, null, calibrationIdleMs * 3L, 0, 100, true, 2000)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
     assert(runs[0].passed, runs[0].reason);
+    // A fixed sleep under a load spike (#469): no other thread waited, so
+    // the post-module calibration excuses none of it.
+    runs = [ModuleRun("nano.nonesuch", 3000, true, null, calibrationIdleMs * 3L, 0, 0, true, 0)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    assert(!runs[0].passed, runs[0].reason);
+    // ...and other threads' wait excuses only that much of it.
+    runs = [ModuleRun("nano.nonesuch", 3000, true, null, calibrationIdleMs * 3L, 0, 0, true, 500)];
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    assert(!runs[0].passed, runs[0].reason);
     // ...but the same blocked time on an idle host still fails.
     runs = [ModuleRun("nano.nonesuch", 2500, true, null, 0, 0, 100, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
