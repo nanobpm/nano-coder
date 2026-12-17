@@ -1008,3 +1008,56 @@ unittest // a fork's note after a recorded answer or a cut-off chunk doesn't hid
         }
     }
 }
+
+// Issue #440: a rolled plan's archived notes stay reachable after a resume
+// with cross-session history off — by default and when the session names
+// itself — while naming another session is still refused.
+unittest
+{
+    import std.algorithm : canFind, map;
+    import std.array : join;
+    import std.format : format;
+    import std.range : iota;
+    import nano.plan : rollAt;
+    import hist = nano.session_history;
+    auto dir = freshDir("plan-roll-restricted");
+    auto titles = "[" ~ iota(1, rollAt + 4).map!(i => format!`"s%s"`(i)).join(",") ~ "]";
+    auto ups = "[" ~ iota(1, rollAt + 2).map!(i => format!`{"id":%s,"status":"done"}`(i)).join(",") ~ "]";
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("p1", "plan_add", `{"goal":"Long","items":` ~ titles ~ `}`)]),
+        LLMResponse("", "", [ToolCall.fromRaw("n1", "plan_update", `{"id":1,"note":"archived needle note"}`)]),
+        LLMResponse("", "", [ToolCall.fromRaw("p2", "plan_update", `{"updates":` ~ ups ~ `}`)]),
+        LLMResponse("done")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    log.append(agent.messages[0]);
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    assert(agent.plan.rolled > 0);
+    assert(!agent.plan.items.canFind!(i => i.notes.canFind("archived needle note")), "the note was rolled out");
+    auto id = log.id;
+    log.close();
+
+    auto m2 = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("s1", hist.searchTool, `{"pattern":"archived needle","role":"user"}`)]), LLMResponse("a"),
+        LLMResponse("", "", [ToolCall.fromRaw("s2", hist.searchTool, `{"pattern":"archived needle","role":"user","session":"` ~ id ~ `"}`)]),
+        LLMResponse("b"),
+        LLMResponse("", "", [ToolCall.fromRaw("s3", hist.searchTool, `{"pattern":"archived needle","session":"sess-other"}`)]),
+        LLMResponse("c")]);
+    auto resumed = new Agent(m2, echoTools, Policy.init, "sys");
+    resumed.crossSessionHistory = false;
+    auto r = restore(log.path);
+    resumed.loadRestored(r, some(new SessionLog(log.path)));
+    assert(resumed.historyEnabled, "the archive offers the history tools");
+    string lastTool()
+    {
+        foreach_reverse (m; m2.seen[$ - 1]) if (m.role == Role.tool) return m.content;
+        return null;
+    }
+    resumed.run("find it", new NullEvents);
+    assert(lastTool.canFind("archived needle note"), lastTool);
+    resumed.run("find it by own id", new NullEvents);
+    assert(lastTool.canFind("archived needle note"), lastTool);
+    resumed.run("find it elsewhere", new NullEvents);
+    assert(lastTool.canFind("cross_session_history = false"), lastTool);
+}
