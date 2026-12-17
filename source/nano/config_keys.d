@@ -65,6 +65,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("session_messages_max_hops", "integer", "4", "Loop guard: refuse sends beyond this many hops in a message thread"),
     ConfigKey("session_messages_max_per_hour", "integer", "10", "Loop guard: most messages to one session per hour (0 = no cap)"),
     ConfigKey("acp_session_messages", "boolean", "false", "Let `--acp` sessions send and receive messages"),
+    ConfigKey("session_settings_headless_model", "boolean", "false", "Let the agent switch models with session_settings in a headless run (only to one no dearer)"),
     ConfigKey("subagents", "boolean", "true", "Offer the `agent` tool: read-only sub-agents with their own context"),
     ConfigKey("subagent_model", "string", "", "Model for sub-agents (default: the session's; a call may name one)"),
     ConfigKey("subagent_max_concurrency", "integer", "4", "Sub-agents running at once"),
@@ -173,6 +174,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("providers.<name>.models.<model>.name", "string", "", "Display name in the model picker"),
     ConfigKey("providers.<name>.models.<model>.max_tokens", "integer", "", "Most tokens per reply for this model, over the provider's"),
     ConfigKey("providers.<name>.models.<model>.context_window", "integer", "", "Context window of this model, overriding the provider's"),
+    ConfigKey("providers.<name>.models.<model>.cost", "float", "", "Relative cost of this model; the agent may switch to a model no dearer without asking"),
     ConfigKey("providers.<name>.models.<model>.base_url", "string", "", "Endpoint for this model, overriding the provider's"),
 ];
 

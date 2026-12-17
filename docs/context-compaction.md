@@ -117,11 +117,26 @@ keeps its header and its prose is cut to an equal share. Each compaction's `repl
 The `session_settings` tool lets the agent manage its own context (issue
 [#293](https://github.com/nanobpm/nano-coder/issues/293)):
 
-- `action: "get"` - the effective settings: nano-coder version, model, compaction mode, auto-compaction and its
-  threshold, context use and window, whether the history tools are on.
+- `action: "get"` - the effective settings: nano-coder version, model, thinking level, verbosity,
+  compaction mode, auto-compaction and its threshold, context use and window, whether the history
+  tools are on.
 - `action: "set"`, `key: "compaction_mode"`, `value: standard|smart|extract` - changes the mode
   for **this session only**. Nothing is written to `config.toml`; a resumed session starts from
   the config again. After a change, the same setting can't change again for 3 turns.
+- `set` also takes these keys (issue [#361](https://github.com/nanobpm/nano-coder/issues/361)),
+  for this session only and under the same cooldown:
+  - `auto_compact_threshold` - a number from 0.5 to 0.95; anything else is refused.
+  - `verbosity` - `quiet`, `normal`, `verbose` or `debug` (terminal sessions only).
+  - `thinking` - `off`, a level (`minimal`, `low`, `medium`, `high`, ...), `default` or `reset`.
+    Lowering it is free; raising it (or any change nano-coder can't rank, such as `default`) asks
+    you first, and a headless run, where no one can answer, refuses it.
+  - `model` - `provider/model` (or a bare model on the current provider) of a model your config
+    names (`providers.<name>.models.<model>` or a provider's `default_model`). It applies from
+    the agent's next request, like a mid-turn `/model`. Switching to a costlier model asks you
+    first: a model counts as no dearer only when both it and the current one set
+    `providers.<name>.models.<model>.cost` (a relative cost, e.g. a price multiplier) and the new
+    cost is not higher. Headless runs refuse model switches unless
+    `session_settings_headless_model = true`, and then only to a model no dearer.
 - `action: "compact_now"` (optional `mode`, `focus`) - compacts before the agent's next request,
   e.g. before reading something large or once old tool output is no longer needed. It doesn't
   change the session's mode.
@@ -129,7 +144,7 @@ The `session_settings` tool lets the agent manage its own context (issue
 Every change takes a `reason`, is shown as an `[agent] …` line and is logged as a `setting`
 record; a compaction's `replace` record carries its `trigger` (`manual`, `threshold`,
 `overflow`, `idle` or `agent`), which `scripts/compaction-report.py` tabulates. Security and
-cost settings (permissions, sandbox, yolo, hooks, providers and keys, model, thinking) are
+cost settings (permissions, sandbox, yolo, hooks, providers and keys, `max_tokens`) are
 refused whatever the request, so a prompt injection can't loosen them. Sub-agents don't get
 the tool. It is allowed in plan mode: it changes the harness, not the workspace.
 

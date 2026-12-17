@@ -5278,28 +5278,13 @@ class Agent
                     "history_tools": JSONValue(historyEnabled()),
                     "settable": JSONValue(settings.writableKeys.dup),
                 ];
+                o["thinking"] = thinking().effective.toString;
+                if (verbosityNow !is null) o["verbosity"] = verbosityNow();
                 if (harnessVersion.length) o["nano_coder_version"] = harnessVersion;
                 if (log.isNone) o["note"] = "no session log: smart and extract compaction fall back to standard";
                 return o.toPrettyString;
             case settings.Action.set:
-                auto old = ctx.modeName(compactionMode);
-                auto next = ctx.modeName(r.mode);
-                if (old == next) return format("%s is already %s", r.key, next);
-                if (auto at = r.key in settingChangedAt)
-                    if (turnSerial < *at + settings.settingCooldownTurns)
-                        throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
-                            ~ "after %s turns, or the user can change it with /settings", r.key, turnSerial - *at,
-                            settings.settingCooldownTurns));
-                compactionMode = r.mode;
-                settingChangedAt[r.key] = turnSerial;
-                announceSetting(r.key, old, next, r.reason);
-                {
-                    // A resume restores the session's compaction mode (#297).
-                    SessionSettings s;
-                    s.compactionMode = next;
-                    logSettings(s);
-                }
-                return format("%s: %s → %s for this session (the user's config is unchanged)", r.key, old, next);
+                return setSessionSetting(r);
             case settings.Action.compactNow:
                 agentCompact = true;
                 agentCompactHasMode = r.hasMode;
@@ -5310,6 +5295,156 @@ class Agent
                 return format("Compaction (%s) queued: it runs before your next request, then you continue from "
                     ~ "the summary.", mode);
         }
+    }
+
+    /// Read the session's verbosity (the UI owns it; null: not settable here).
+    string delegate() verbosityNow;
+    /// Set the session's verbosity by name (the UI logs the change).
+    void delegate(string) setVerbosityName;
+    /// `session_settings_headless_model`: a headless run's agent may switch
+    /// to a model no dearer than the current one (issue #361).
+    bool headlessModelSwitch;
+
+    /// `session_settings set`: refuse during the key's cooldown, confirm
+    /// what needs the user (raising thinking, a costlier model), apply,
+    /// log and announce.
+    private string setSessionSetting(const settings.Request r)
+    {
+        import std.math : isNaN;
+        string old, next;
+        bool needsConfirm;
+        string spec;
+        final switch (keyOf(r.key))
+        {
+            case SetKey.compactionMode:
+                old = ctx.modeName(compactionMode);
+                next = ctx.modeName(r.mode);
+                break;
+            case SetKey.threshold:
+                old = format("%s", effectiveAutoCompactThreshold());
+                next = format("%s", r.threshold);
+                break;
+            case SetKey.verbosity:
+                if (verbosityNow is null || setVerbosityName is null)
+                    throw new SettingsError("verbosity can't be changed in this session (no terminal UI)");
+                old = verbosityNow();
+                next = r.value;
+                break;
+            case SetKey.thinking:
+                old = thinking().effective.toString;
+                next = r.value;
+                needsConfirm = !settings.thinkingLowers(old, next);
+                break;
+            case SetKey.model:
+                if (onModelRequest is null)
+                    throw new SettingsError("the model can't be changed in this session");
+                old = client.providerName ~ "/" ~ client.modelName;
+                double nextCost;
+                spec = configuredModel(r.value, nextCost);
+                if (!spec.length)
+                    throw new SettingsError(format("%s is not a configured model; the agent may only switch to "
+                        ~ "models in the user's config (providers.<name>.models or a provider's default_model)",
+                        r.value));
+                next = spec;
+                if (old == next) break;
+                needsConfirm = settings.modelNeedsConfirmation(modelCost(client.providerName, client.modelName),
+                    nextCost);
+                if (headless && !(headlessModelSwitch && !needsConfirm))
+                    throw new SettingsError(headlessModelSwitch
+                        ? format("%s may cost more than %s and no one can confirm in a headless run", next, old)
+                        : "a headless run can't switch models (session_settings_headless_model is off)");
+                break;
+        }
+        if (old == next) return format("%s is already %s", r.key, next);
+        if (auto at = r.key in settingChangedAt)
+            if (turnSerial < *at + settings.settingCooldownTurns)
+                throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
+                    ~ "after %s turns, or the user can change it with /settings", r.key, turnSerial - *at,
+                    settings.settingCooldownTurns));
+        if (needsConfirm && !confirm(format("The agent asks to change %s from %s to %s for this session%s. Allow it?",
+                r.key, old, next, r.reason.length ? " (" ~ r.reason ~ ")" : ""), "Agent setting"))
+            throw new SettingsError(format("the user did not allow changing %s from %s to %s", r.key, old, next));
+        SessionSettings s;
+        string applied = format("%s: %s → %s for this session (the user's config is unchanged)", r.key, old, next);
+        final switch (keyOf(r.key))
+        {
+            case SetKey.compactionMode:
+                compactionMode = r.mode;
+                // A resume restores the session's compaction mode (#297).
+                s.compactionMode = next;
+                break;
+            case SetKey.threshold:
+                autoCompactThreshold = r.threshold;
+                s.autoCompactThreshold = r.threshold;
+                break;
+            case SetKey.verbosity:
+                // The UI logs a verbosity change after this step.
+                setVerbosityName(next);
+                break;
+            case SetKey.thinking:
+                import nano.thinking : sessionSetting, sessionSettingValue;
+                sessionThinking = sessionSetting(next).unwrap("validated by parse");
+                s.thinking = sessionSettingValue(sessionThinking);
+                break;
+            case SetKey.model:
+                // Applied (and logged) before the next request, like a mid-turn /model.
+                control.requestModel(spec);
+                applied = format("model: %s → %s from your next request, for this session (the user's config is "
+                    ~ "unchanged)", old, next);
+                break;
+        }
+        settingChangedAt[r.key] = turnSerial;
+        announceSetting(r.key, old, next, r.reason);
+        const SessionSettings none;
+        if (s != none) logSettings(s);
+        return applied;
+    }
+
+    private enum SetKey { compactionMode, threshold, verbosity, thinking, model }
+
+    private static SetKey keyOf(string key) pure
+    {
+        switch (key)
+        {
+            case "compaction_mode": return SetKey.compactionMode;
+            case "auto_compact_threshold": return SetKey.threshold;
+            case "verbosity": return SetKey.verbosity;
+            case "thinking": return SetKey.thinking;
+            case "model": return SetKey.model;
+            default: throw new SettingsError("unknown setting " ~ key);
+        }
+    }
+
+    /// `want` as a configured `provider/model` (a bare model is on the
+    /// current provider), with its configured cost; empty when the user's
+    /// config doesn't name it.
+    private string configuredModel(string want, out double cost)
+    {
+        import std.string : indexOf;
+        cost = double.nan;
+        string prov = client.providerName, model = want;
+        auto slash = want.indexOf('/');
+        if (slash > 0 && providerLookup !is null && providerLookup(want[0 .. slash]) !is null)
+        {
+            prov = want[0 .. slash];
+            model = want[slash + 1 .. $];
+        }
+        if (providerLookup is null) return null;
+        auto p = providerLookup(prov);
+        if (p is null || !model.length) return null;
+        if (!(model in p.models) && p.defaultModel != model) return null;
+        cost = modelCost(prov, model);
+        return prov ~ "/" ~ model;
+    }
+
+    /// A model's configured relative cost (NaN: not configured).
+    private double modelCost(string prov, string model)
+    {
+        if (providerLookup is null) return double.nan;
+        auto p = providerLookup(prov);
+        if (p is null) return double.nan;
+        if (auto m = model in p.models) return m.cost;
+        return double.nan;
     }
 
     /// Log and show an agent-made settings change.

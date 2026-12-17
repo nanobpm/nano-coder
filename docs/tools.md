@@ -74,7 +74,8 @@ The agent works through tools. This page describes them; the generated reference
 - `timer_set`, `timer_list`, `timer_cancel`, `timer_done` - Timers the agent sets to come back
   to something later in the session. A fired timer is restated until `timer_done`; at most 10
   wait at once, and older ones are auto-closed (with a notice) beyond that.
-- `session_settings` - The agent reads or adjusts its own session's settings (see
+- `session_settings` - The agent reads or adjusts its own session's settings: compaction, the
+  auto-compaction threshold, verbosity, thinking and model (see
   [Agent-adjusted compaction](context-compaction.md#agent-adjusted-compaction)).
 - `report_outcome` - Report the task `completed`, `blocked` or `needs_input`, with a `summary`; ends
   the turn (see [Outcomes](plans-outcomes.md#outcomes)).
@@ -559,7 +560,7 @@ Available in plan mode: yes (read-only).
 
 ### session_settings
 
-Read or adjust this session's harness settings. action "get" shows the effective settings (nano-coder version, model, compaction mode and threshold, context use). action "set" changes one setting for this session only (never the user's config); allowed keys: compaction_mode. action "compact_now" compacts the context before your next request (optional mode and focus), e.g. before reading something large or when old tool output is no longer needed. compaction_mode: standard (model summary), smart (model summary citing #N, history tools) or extract (summary built in code, no model call; you recover details with history_read). Give a reason: the user sees every change. Security and cost settings (permissions, sandbox, hooks, providers, model, thinking) cannot be changed.
+Read or adjust this session's harness settings. action "get" shows the effective settings (nano-coder version, model, compaction mode and threshold, context use). action "set" changes one setting for this session only (never the user's config); allowed keys: compaction_mode, auto_compact_threshold, verbosity, thinking, model. action "compact_now" compacts the context before your next request (optional mode and focus), e.g. before reading something large or when old tool output is no longer needed. compaction_mode: standard (model summary), smart (model summary citing #N, history tools) or extract (summary built in code, no model call; you recover details with history_read). Give a reason: the user sees every change. Security and cost settings (permissions, sandbox, hooks, providers, keys) cannot be changed. auto_compact_threshold: 0.5 to 0.95. verbosity: quiet, normal, verbose or debug. thinking: off, a level (minimal, low, medium, high, ...), default or reset; raising it asks the user. model: provider/model of a configured model; a costlier one asks the user.
 
 Available in plan mode: yes (read-only).
 

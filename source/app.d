@@ -4660,6 +4660,11 @@ int runMain(string[] args)
     tools.register(questionDefinition, (JSONValue a) => questions.run(a));
     Agent agent = new Agent(client, tools, policy, systemFor(cwd, o.plan));
     agent.harnessVersion = packageVersion;
+    // `session_settings set verbosity` (issue #361): the live verbosity is
+    // the UI's; the step sync logs the change.
+    agent.verbosityNow = () => nano.ui.name(verbosity);
+    agent.setVerbosityName = (string v) { setVerbosity(parseVerbosity(v)); };
+    agent.headlessModelSwitch = cfg.sessionSettingsHeadlessModel;
     built = some(agent);
     mainAgent = some(agent);
     // Exiting stops every sub-agent, background ones included; their logs

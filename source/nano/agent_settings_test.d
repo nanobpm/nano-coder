@@ -79,7 +79,7 @@ unittest
 unittest
 {
     auto mock = new MockClient([call("p", `{"action":"set","key":"permissions","value":"yolo"}`),
-        call("m", `{"action":"set","key":"model","value":"x/y"}`), LLMResponse("ok")]);
+        call("m", `{"action":"set","key":"hooks","value":"x/y"}`), LLMResponse("ok")]);
     auto agent = logged("refuse", mock);
     agent.run("go", new NullEvents);
     auto tools = mock.seen[$ - 1].filter!(m => m.role == Role.tool).array;
@@ -232,4 +232,110 @@ unittest
     assert(agent.restoreWarnings(false, true) == [w]);
     assert(agent.restoreWarnings(true, false).canFind(w));
     assert(agent.restoreWarnings(false, false).length == 0, "nothing restored, nothing to warn about");
+}
+
+// Phase 2 (issue #361): auto_compact_threshold within bounds, verbosity
+// through the UI's delegates, both logged.
+unittest
+{
+    auto mock = new MockClient([call("t", `{"action":"set","key":"auto_compact_threshold","value":"0.6"}`),
+        call("b", `{"action":"set","key":"auto_compact_threshold","value":"0.1"}`),
+        call("v", `{"action":"set","key":"verbosity","value":"quiet","reason":"less noise"}`), LLMResponse("ok")]);
+    auto agent = logged("phase2", mock);
+    string verb = "normal";
+    agent.verbosityNow = () => verb;
+    agent.setVerbosityName = (string v) { verb = v; };
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("0.8 → 0.6"), rs[0]);
+    assert(rs[1].canFind("from 0.5 to 0.95"), rs[1]);
+    assert(rs[2].canFind("normal → quiet"), rs[2]);
+    import std.math : isClose;
+    assert(agent.autoCompactThreshold.isClose(0.6) && verb == "quiet");
+    assert(records(agent).any!(r => r["type"].str == "settings" && ("auto_compact_threshold" in r["data"]) !is null));
+    assert(records(agent).any!(r => r["type"].str == "setting" && r["data"]["key"].str == "verbosity"));
+}
+
+// Without the UI's delegates (ACP, tests) verbosity is refused.
+unittest
+{
+    auto mock = new MockClient([call("v", `{"action":"set","key":"verbosity","value":"quiet"}`), LLMResponse("ok")]);
+    auto agent = logged("noverb", mock);
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("no terminal UI"));
+}
+
+// Thinking: lowering is free; raising headless (no one to confirm) is refused.
+unittest
+{
+    auto mock = new MockClient([call("u", `{"action":"set","key":"thinking","value":"high"}`),
+        call("d", `{"action":"set","key":"thinking","value":"off"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking", mock);
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("did not allow"), rs[0]);
+    assert(rs[1].canFind("→ off"), rs[1]);
+    assert(!agent.sessionThinking.isNull && agent.sessionThinking.get.toString == "off");
+    assert(records(agent).any!(r => r["type"].str == "settings" && r["data"]["thinking"].str == "off"));
+}
+
+// Raising thinking asks the user; a Yes applies it.
+unittest
+{
+    import nano.question : Answer, Answered, QuestionBroker;
+    import nano.safeio : spawn;
+    import nano.clock : sleepFor;
+    import std.datetime : msecs;
+    auto mock = new MockClient([call("u", `{"action":"set","key":"thinking","value":"high"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking-yes", mock);
+    agent.questions = QuestionBroker.make;
+    agent.questions.interactive = true;
+    static void answer(QuestionBroker b, string a)
+    {
+        while (b.pending is null) sleepFor(1.msecs);
+        b.resolve(Answer(Answered([a])));
+    }
+    auto yes = spawn(&answer, agent.questions, "Yes");
+    agent.run("go", new NullEvents);
+    yes.join();
+    assert(settingsResults(mock)[0].canFind("→ high"), settingsResults(mock)[0]);
+    assert(agent.sessionThinking.get.toString == "high");
+}
+
+// Model: only configured models; headless refuses by default, and with
+// session_settings_headless_model allows only a model no dearer.
+unittest
+{
+    import nano.config : ProviderConfig, ModelSettings;
+    ProviderConfig[string] providers;
+    ProviderConfig p;
+    ModelSettings cheap, dear, current;
+    cheap.cost = 0.5;
+    dear.cost = 3;
+    current.cost = 1;
+    p.models = ["cheap": cheap, "dear": dear, "mock": current];
+    providers["mock"] = p;
+    auto mock = new MockClient([call("x", `{"action":"set","key":"model","value":"mock/unknown"}`),
+        call("h", `{"action":"set","key":"model","value":"mock/cheap"}`), LLMResponse("ok")]);
+    auto agent = logged("model-headless", mock);
+    agent.providerLookup = (string name) => name in providers;
+    string switched;
+    agent.onModelRequest = (string spec) { switched = spec; };
+    agent.run("go", new NullEvents);
+    auto rs = settingsResults(mock);
+    assert(rs[0].canFind("not a configured model"), rs[0]);
+    assert(rs[1].canFind("headless run can't switch"), rs[1]);
+    assert(!switched.length);
+
+    auto mock2 = new MockClient([call("d", `{"action":"set","key":"model","value":"mock/dear"}`),
+        call("c", `{"action":"set","key":"model","value":"cheap"}`), LLMResponse("ok")]);
+    auto agent2 = logged("model-allowed", mock2);
+    agent2.providerLookup = (string name) => name in providers;
+    agent2.headlessModelSwitch = true;
+    agent2.onModelRequest = (string spec) { switched = spec; };
+    agent2.run("go", new NullEvents);
+    rs = settingsResults(mock2);
+    assert(rs[0].canFind("may cost more"), rs[0]);
+    assert(rs[1].canFind("mock/mock → mock/cheap"), rs[1]);
+    assert(switched == "mock/cheap");
 }
