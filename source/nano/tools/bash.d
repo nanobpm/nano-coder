@@ -405,6 +405,63 @@ BashResult run(string command, Duration timeout, string cwd = null, const Sandbo
     return r;
 }
 
+/// Like `run`, but keeps at most the last `cap` bytes of each stream, so a
+/// noisy command polled by `wait_for` (issue #489) can't load unbounded
+/// output into memory: the output files are read only from `size - cap`.
+///
+/// `stripEnv` names inherited variables the command must not see (the
+/// sources of env-backed named secrets, as `bash.execute` strips them).
+BashResult runTail(string command, Duration timeout, size_t cap, const SandboxConfig sandbox = SandboxConfig.init,
+    const string[] stripEnv = null)
+{
+    import std.file : getSize;
+    import nano.safeio : readFrom;
+    import nano.arith : saturatingSub;
+    auto stem = tempStem();
+    auto outPath = stem ~ ".out", errPath = stem ~ ".err";
+    scope (exit)
+    {
+        if (outPath.exists) remove(outPath);
+        if (errPath.exists) remove(errPath);
+    }
+    auto st = runToFiles(command, timeout, outPath, errPath, null, sandbox, null, stripEnv);
+    string tailOf(string path)
+    {
+        if (!path.exists) return "";
+        auto size = getSize(path);
+        auto bytes = readFrom(path, saturatingSub(size, ulong(cap)));
+        if (bytes.length > cap) bytes = bytes[$ - cap .. $]; // the file grew after the size check
+        size_t from;
+        if (size > cap) while (from < bytes.length && (bytes[from] & 0xC0) == 0x80) from++;
+        return lossyUtf8(bytes[from .. $]);
+    }
+    BashResult r;
+    r.exitCode = st.exitCode;
+    r.timedOut = st.timedOut;
+    r.cancelled = st.cancelled;
+    r.stdout_ = tailOf(outPath);
+    r.stderr_ = tailOf(errPath);
+    return r;
+}
+
+unittest // runTail strips the named variables from the inherited environment
+{
+    import std.process : environment;
+    environment["NANO_RUNTAIL_STRIP_TEST"] = "leak";
+    scope (exit) environment.remove("NANO_RUNTAIL_STRIP_TEST");
+    assert(runTail("printf %s \"$NANO_RUNTAIL_STRIP_TEST\"", 10.seconds, 64).stdout_ == "leak");
+    assert(runTail("printf %s \"$NANO_RUNTAIL_STRIP_TEST\"", 10.seconds, 64, SandboxConfig.init,
+        ["NANO_RUNTAIL_STRIP_TEST"]).stdout_ == "");
+}
+
+unittest // runTail keeps only the last cap bytes of each stream
+{
+    auto r = runTail("printf 'aaaaaaaaaaBBBB'; printf 'xxxxEEEE' >&2", 10.seconds, 4);
+    assert(r.stdout_ == "BBBB", r.stdout_);
+    assert(r.stderr_ == "EEEE", r.stderr_);
+    assert(r.exitCode == 0);
+}
+
 /// What the bash tool needs to pass declared secrets to a command (issue #491).
 struct SecretUse
 {
