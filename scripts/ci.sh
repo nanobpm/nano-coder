@@ -141,6 +141,11 @@ test_() {
     step "release build"
     dub build -q -b release
     ./nano-coder --version
+    step "bash commands die with nano-coder (real SIGTERM/SIGHUP/SIGPIPE and ACP EOF)"
+    # Issue #442: the procreap unit tests call killLive directly; this one
+    # sends real signals to a running nano-coder and checks no descendant
+    # of its bash command survives, on each CI OS.
+    python3 scripts/test-signal-reap.py ./nano-coder
     step "docs reference drift"
     # docs/{cli,commands,tools,configuration}.md hold blocks generated from
     # `nano-coder --dump-reference` (issue #397): a flag, command, tool or
