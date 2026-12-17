@@ -5278,7 +5278,12 @@ class Agent
                     "history_tools": JSONValue(historyEnabled()),
                     "settable": JSONValue(settings.writableKeys.dup),
                 ];
-                o["thinking"] = thinking().effective.toString;
+                {
+                    // What the provider is actually sent: a level dropped by
+                    // `drop_params` or overridden by `extra_body` is not active.
+                    auto shown = shownLevel(thinking());
+                    o["thinking"] = shown.length ? shown : "not sent (the provider config drops or overrides it)";
+                }
                 if (verbosityNow !is null) o["verbosity"] = verbosityNow();
                 if (harnessVersion.length) o["nano_coder_version"] = harnessVersion;
                 if (log.isNone) o["note"] = "no session log: smart and extract compaction fall back to standard";
@@ -5314,6 +5319,10 @@ class Agent
         string old, next;
         bool needsConfirm;
         string spec;
+        // A thinking request equal to the resolved level still replaces a
+        // different stored override (a clamped `max` must not survive a
+        // lowering to `high` and return on a model that supports it).
+        bool storedDiffers;
         final switch (keyOf(r.key))
         {
             case SetKey.compactionMode:
@@ -5337,15 +5346,19 @@ class Agent
                     // Rank what the model would actually be sent, not the
                     // request: an `off` the model can't do resolves to its
                     // default, which is no lowering (issue #361 review).
-                    import nano.thinking : sessionSetting;
+                    import nano.thinking : sessionSetting, sessionSettingValue;
                     auto saved = sessionThinking;
+                    storedDiffers = saved.isNull || sessionSettingValue(saved) != next;
                     scope (exit) sessionThinking = saved;
                     sessionThinking = sessionSetting(next).unwrap("validated by parse");
                     const resolved = thinking().effective.toString;
                     if (settings.thinkingRank(next) == 0 && settings.thinkingRank(resolved) != 0)
                         throw new SettingsError(format("%s can't turn thinking off (it would use %s)",
                             client.modelName, resolved));
-                    needsConfirm = !settings.thinkingLowers(old, resolved);
+                    // Both what is sent now and the stored request must
+                    // lower: a `max` clamped to `high` is stored as `max`
+                    // and would apply unconfirmed on a later model.
+                    needsConfirm = !settings.thinkingLowers(old, resolved) || !settings.thinkingLowers(old, next);
                 }
                 break;
             case SetKey.model:
@@ -5368,7 +5381,7 @@ class Agent
                         : "a headless run can't switch models (session_settings_headless_model is off)");
                 break;
         }
-        if (old == next) return format("%s is already %s", r.key, next);
+        if (old == next && !storedDiffers) return format("%s is already %s", r.key, next);
         if (auto at = r.key in settingChangedAt)
             if (turnSerial < *at + settings.settingCooldownTurns)
                 throw new SettingsError(format("%s was changed %s turn(s) ago; it can change again "
@@ -5444,7 +5457,9 @@ class Agent
         }
         if (providerLookup is null) return null;
         auto p = providerLookup(prov);
-        if (p is null || !model.length) return null;
+        // A disabled provider's model would fail at switch time, after the
+        // tool already reported success.
+        if (p is null || !model.length || p.disabled) return null;
         if (!(model in p.models) && p.defaultModel != model) return null;
         cost = modelCost(prov, model);
         return prov ~ "/" ~ model;

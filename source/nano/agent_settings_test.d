@@ -365,3 +365,49 @@ unittest
     assert(rs[1].canFind("can't turn thinking off"), rs[1]);
     assert(agent.sessionThinking.get.toString == "low");
 }
+
+// A level the model clamps (`max` → `high` on gpt-5) is stored as asked, so
+// it needs confirmation even though what is sent doesn't rise; and asking for
+// the clamped level replaces the stored `max` (issue #361 review).
+unittest
+{
+    import nano.thinking : Thinking;
+    auto mock = new Gpt5([call("m", `{"action":"set","key":"thinking","value":"max"}`), LLMResponse("ok")]);
+    auto agent = logged("thinking-clamp", mock);
+    agent.sessionThinking = Thinking.of("high");
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("did not allow"), settingsResults(mock)[0]);
+    assert(agent.sessionThinking.get.toString == "high");
+
+    auto mock2 = new Gpt5([call("h", `{"action":"set","key":"thinking","value":"high"}`), LLMResponse("ok")]);
+    auto agent2 = logged("thinking-unclamp", mock2);
+    agent2.sessionThinking = Thinking.of("max");
+    agent2.run("go", new NullEvents);
+    assert(settingsResults(mock2)[0].canFind("→ high"), settingsResults(mock2)[0]);
+    assert(agent2.sessionThinking.get.toString == "high");
+}
+
+// A model on a disabled provider is not a switch target (issue #361 review).
+unittest
+{
+    import nano.config : ProviderConfig, ModelSettings;
+    ProviderConfig[string] providers;
+    ProviderConfig p, off;
+    ModelSettings cheap, current;
+    cheap.cost = 0.5;
+    current.cost = 1;
+    p.models = ["mock": current];
+    off.models = ["cheap": cheap];
+    off.disabled = true;
+    providers["mock"] = p;
+    providers["off"] = off;
+    auto mock = new MockClient([call("x", `{"action":"set","key":"model","value":"off/cheap"}`), LLMResponse("ok")]);
+    auto agent = logged("model-disabled", mock);
+    agent.providerLookup = (string name) => name in providers;
+    agent.headlessModelSwitch = true;
+    string switched;
+    agent.onModelRequest = (string spec) { switched = spec; };
+    agent.run("go", new NullEvents);
+    assert(settingsResults(mock)[0].canFind("not a configured model"), settingsResults(mock)[0]);
+    assert(!switched.length);
+}
