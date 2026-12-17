@@ -3494,9 +3494,15 @@ TidyResult tidySessions(string dir, long compressAfterDays, long retentionDays)
     // Sub-agent logs sit one level down (<session>/sub-<call>.jsonl): the
     // same rules apply to them, except that a named (retained) parent
     // session keeps its children too: compressed, never deleted.
+    // Their process logs sit at <session>/processes/sub-<call>, reclaimed
+    // under the same rule as the top level's.
     foreach (DirEntry e; dirEntries(dir, SpanMode.shallow, false))
-        if (e.isDir && !e.name.baseName.endsWith(".attachments"))
-            tidyDir(e.name, now, compressAfterDays, retentionDays, mayDelete && e.name.baseName !in named, named, result);
+        if (e.isDir && !e.name.baseName.endsWith(".attachments") && e.name.baseName != "processes")
+        {
+            immutable childDelete = mayDelete && e.name.baseName !in named;
+            tidyDir(e.name, now, compressAfterDays, retentionDays, childDelete, named, result);
+            if (childDelete) tidyProcessLogs(e.name, now, retentionDays, result);
+        }
     if (mayDelete) tidyProcessLogs(dir, now, retentionDays, result);
     try std.file.write(stampPath, "");
     catch (Exception) {} // a stamp that won't write just tidies again next start
@@ -4485,6 +4491,23 @@ unittest
         assert(fresh.exists && owned.exists, "fresh or owned process logs stay");
         rmdirRecurse(buildPath(dir, "processes"));
         remove(buildPath(dir, "owned.jsonl"));
+
+        // A sub-agent's process logs, one level down, follow the same rule.
+        auto subOrphan = buildPath(dir, "parent", "processes", "sub-gone");
+        auto subOwned = buildPath(dir, "parent", "processes", "sub-owned");
+        foreach (d; [subOrphan, subOwned])
+        {
+            mkdirRecurse(d);
+            std.file.write(buildPath(d, "1.log"), "out");
+            setTimes(buildPath(d, "1.log"), wallNow - 200.days, wallNow - 200.days);
+            setTimes(d, wallNow - 200.days, wallNow - 200.days);
+        }
+        std.file.write(buildPath(dir, "parent", "sub-owned.jsonl"), "");
+        setTimes(buildPath(dir, tidyStampFile), wallNow - 2.days, wallNow - 2.days);
+        tidySessions(dir, 0, 180);
+        assert(!subOrphan.exists, "an old orphaned sub-agent process log directory is removed");
+        assert(subOwned.exists, "a live sub-agent's process logs stay");
+        rmdirRecurse(buildPath(dir, "parent"));
     }
 
     // Permissions: logs, archives and decompressed copies are owner-only.
