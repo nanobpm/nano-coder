@@ -24,7 +24,11 @@ log gets one `subagent_usage` record (`version` 1: `id`, child `log` path, `mode
 `output_tokens`, and `aic` when reported), so anything reading the parent log sees sub-agent spend.
 `/trajectory` shows it as a `SUB-AGENT sub-N (model)` row and ends with a `Total:` line that counts
 it once beside the main agent's usage (`--json` adds a `totals` object when there were sub-agents);
-older logs without the record still load.
+older logs without the record still load. The main agent's own usage that no assistant
+message carries (a compaction's summary requests, stream attempts dropped and retried, and interrupted
+or cancelled requests) is logged once as a `usage` record (`version` 1: `source` of `compaction`,
+`retried` or `interrupted`, `input_tokens`, `output_tokens`, `aic` when reported, `uncounted` for
+requests that reported no usage) and counts toward the main agent in that `Total:` line and `totals`.
 
 To give the agent a curated, cost-controlled choice of sub-agent models, list them:
 
