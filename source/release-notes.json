@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.63.0", "date": "2026-12-18", "items": [
+      {"type":"feat","scope":"tools","title":"wait_for polls a command until a condition holds","pr":496}
+    ]},
     {"version": "1.62.1", "date": "2026-12-18", "items": [
       {"type":"fix","scope":"sandbox","title":"explain macOS setuid exec refusals to the agent","pr":497}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.14.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"memory","title":"entities, fact kinds and supersession, with a conflict check on save","pr":284}
-    ]},
-    {"version": "1.13.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"subagents","title":"background sub-agents the agent can check, read, cancel and wait on","pr":285}
     ]}
   ]
 }
