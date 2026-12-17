@@ -426,7 +426,10 @@ private const(char)[] stripLine(return scope const(char)[] line) pure nothrow @n
     size_t k;
     while (k < t.length && t[k] >= '0' && t[k] <= '9') ++k;
     if (k && k < t.length && t[k] == '\t') t = t[k + 1 .. $];
-    if (t.length && (t[0] == '+' || t[0] == '-') && !startsWith(t, "-----")) t = t[1 .. $];
+    // A diff marker, but not PEM armor's own first hyphen: a removed
+    // armor line has six (`------END …`), raw armor five.
+    if (t.length && (t[0] == '+' || t[0] == '-') && (!startsWith(t, "-----") || startsWith(t, "------")))
+        t = t[1 .. $];
     while (t.length && isBlank(t[0])) t = t[1 .. $];
     return t;
 }
@@ -439,7 +442,10 @@ private bool pemBody(const(char)[] s) pure nothrow @nogc
     {
         size_t e = i;
         while (e < s.length && s[e] != '\n') ++e;
-        foreach (ch; stripLine(s[i .. e]))
+        auto l = stripLine(s[i .. e]);
+        // An encrypted key's RFC 1421 headers precede its base64 data.
+        if (startsWith(l, "Proc-Type:") || startsWith(l, "DEK-Info:")) { i = e + 1; continue; }
+        foreach (ch; l)
             if (!(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')
                     && ch != '+' && ch != '/' && ch != '=') return false;
         i = e + 1;
@@ -491,6 +497,7 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
         return n;
     }
     size_t i;
+    bool prevEndsColon;
     while (i < tail.length)
     {
         size_t e = i;
@@ -507,9 +514,30 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
         // One triple quote on a line opens or closes a multi-line string;
         // an opener (`key = """`, `"api_key" = """`) means nothing before
         // it was orphaned.
+        // A `#` comment after the first delimiter may hold more of them.
+        // Only a line ending in the delimiter closes (`more"""`, `"""`):
+        // `"""Docstring` opens, and a delimiter after a `def f():` line is
+        // a Python docstring, not an orphaned TOML closer.
         foreach (d; [`"""`, "'''"])
-            if (count(line, d) % 2 == 1)
-                return opensMultiline(line, d) ? tail : tail[next .. $];
+        {
+            auto code = line;
+            foreach (p; 0 .. line.length)
+                if (startsWith(line[p .. $], d))
+                {
+                    foreach (h; p + d.length .. line.length)
+                        if (line[h] == '#') { code = line[0 .. h]; break; }
+                    break;
+                }
+            if (count(code, d) % 2 == 1)
+            {
+                if (opensMultiline(code, d) || !endsWith(stripLine(code), d) || prevEndsColon) return tail;
+                return tail[next .. $];
+            }
+        }
+        {
+            const sl = stripLine(line);
+            if (sl.length) prevEndsColon = sl[$ - 1] == ':';
+        }
         i = next;
     }
     return tail;
@@ -539,6 +567,13 @@ unittest // a tail never starts inside an unindented TOML or PEM body
 
 unittest // a diff's blank marker lines don't end the orphan-indent drop
 {
+    assert(dropOrphanBody("-MIIEvQIBADAN\n-BgkqhkiG9w0B\n------END PRIVATE KEY-----\nok\n") == "ok\n");
+    assert(dropOrphanBody("Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\nMIIEvQIBADAN\n-----END RSA PRIVATE KEY-----\nok\n")
+        == "ok\n");
+    assert(dropOrphanBody("q8Zr2LmNpXwV7tY1\n\"\"\" # end of \"\"\" string\nhost = 1\n") == "host = 1\n");
+    assert(dropOrphanBody("def f():\n    \"\"\"Docstring\n    \"\"\"\n    return 1\n")
+        == "def f():\n    \"\"\"Docstring\n    \"\"\"\n    return 1\n");
+    assert(dropOrphanBody("def f():\n    \"\"\"\n    Doc\n    \"\"\"\n") == "def f():\n    \"\"\"\n    Doc\n    \"\"\"\n");
     assert(dropOrphanIndent("+  q8Zr2LmNpXwV7tY1\n+\n+  more2LmNpXwV7\n-\n+host: x\n") == "+host: x\n");
     assert(dropOrphanIndent("+ \n  q8Zr2LmNpXwV7tY1\nok\n") == "ok\n");
     assert(dropOrphanIndent("+x\n") == "+x\n");

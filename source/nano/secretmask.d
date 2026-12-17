@@ -300,13 +300,14 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     size_t done;
     foreach (s; starts)
     {
-        auto c = matchFirst(m.text[s .. $], re(`^((?:[^"\\\s]|\\.){6,})"[ \t]*[,}\]]`));
+        // The opening quote may survive the cut (`"q8Zr…",`) or not.
+        auto c = matchFirst(m.text[s .. $], re(`^("?)((?:[^"\\\s]|\\.){6,})"[ \t]*[,}\]]`));
         if (s < done || c.empty) continue;
-        auto v = c[1];
+        auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
-        all ~= m.text[done .. s];
+        all ~= m.text[done .. s + c[1].length];
         all ~= mark("truncated_value");
-        done = s + v.length;
+        done = s + c[1].length + v.length;
         m.redactions ~= Redaction("key_name", "truncated_value");
         noteLearned(m, v, true);
     }
@@ -1181,9 +1182,16 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
         // really follows, so an incomplete `abc(q8Zr` or `x$(q8Zr` is no call.
         if (shellLike && !explicitlyQuoted)
         {
+            // The value regex keeps a `)` that more value text follows, so
+            // only closers ending the value are left: try each count of them.
             const after = suffix.length ? suffix : c.post;
-            const full = after.length && after[0] == ')' ? bare ~ ")" : bare;
-            if ((full.canFind("$(") && balancedParens(full)) || looksLikeCall(full)) return null;
+            size_t closers;
+            while (closers < after.length && after[closers] == ')') ++closers;
+            foreach (k; 0 .. closers + 1)
+            {
+                const full = bare ~ after[0 .. k];
+                if ((full.canFind("$(") && balancedParens(full)) || looksLikeCall(full)) return null;
+            }
         }
         m.redactions ~= Redaction("key_name", kind);
         {
@@ -1238,7 +1246,7 @@ private string maskKeyNamesIn(string text, ref Masked m, const ref MaskOptions o
             ? keep(c, slug(c[2]), c[3], c[1], c[4], false, envAssignment(c[1], c[2])) : null);
     // An assignment inside a command line: `GITHUB_TOKEN=… cmd`, `--password=…`.
     if (hasCI(text, "="))
-    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"])+)`),
+    text = substitute(text, re(`((?:^|[\s;&|(+])(?:--?)?([A-Za-z_][A-Za-z0-9_-]*)=)((?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s;&|)'"]|\)(?=[^\s;&|)'"]))+)`),
         (Captures!string c) => namesSecret(c[2], o.extraKeys) && !isPwdPath(c[2], c[3])
             ? keep(c, slug(c[2]), c[3], c[1], "", false, cliFlag(c[1], c[2]) || envAssignment(c[1], c[2])) : null);
     return text;
@@ -2146,4 +2154,19 @@ unittest // issue #476 review: incomplete calls, `(` values, nested markers, lea
     o.known = [KnownSecret("K", "zzKnownValue123456")];
     auto r = maskSecrets("q8Zr2LmNpXwV7tY1\"} zzKnownValue123456", o);
     assert(r.learned.canFind("q8Zr2LmNpXwV7tY1"));
+}
+
+unittest // issue #476 review: retained opening quotes, full call values
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    auto j = maskSecrets("\"q8Zr2LmNpXwV7tY1\",\n\"user\":\"bob\"}", o).text;
+    assert(!j.canFind("q8Zr2"), j);
+    assert(j.canFind(`"[redacted:truncated_value]",`), j);
+    auto p = maskSecrets("mysql --password=abc(q8Zr2LmNpXwV7)tY1 db\n", o).text;
+    assert(!p.canFind("q8Zr2") && !p.canFind("tY1"), p);
+    const call = "PASSWORD=base64.b64decode(os.getenv(\"X\"))\n";
+    assert(maskSecrets(call, o).text == call, maskSecrets(call, o).text);
+    assert(maskSecrets("x=$(env PASSWORD=$(cat pw))\n", o).text == "x=$(env PASSWORD=$(cat pw))\n");
 }
