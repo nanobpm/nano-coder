@@ -4686,11 +4686,21 @@ int runMain(string[] args)
     // interactive session; headless and ACP runs stop everything at the end.
     agent.enableProcessTool(cfg.sandbox, !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1),
         imported!"nano.named_secrets".envSourceVars(cfg.secretSpecs));
-    scope (exit)
+    void endOwnedProcesses()
     {
         agent.endSessionProcesses();
         // ACP's stdout is the protocol: its notes go to stderr.
         foreach (n; cleanupNotesShown(agent.takeProcessNotes, verbosity)) (o.acp ? stdErr : stdOut).writeln(n);
+    }
+    scope (exit) endOwnedProcesses();
+    // `die` exits without unwinding, so the guard above would not run: a
+    // startup failure after this point (e.g. `--resume S --name <taken>`,
+    // which adopts S's processes first) stops them before exiting.
+    noreturn dieOwned(string msg)
+    {
+        endOwnedProcesses();
+        agent.stopSubagents();
+        die(msg);
     }
     agent.memory = memory;
     agent.memoryRecallMode = parseRecallMode(cfg.memoryRecall);
@@ -4808,7 +4818,7 @@ int runMain(string[] args)
     agent.autoCompactThreshold = cfg.autoCompactThreshold;
     {
         import nano.context : parseCompactionMode;
-        agent.compactionMode = parseCompactionMode(cfg.compactionMode).match!(m => m, () => die(
+        agent.compactionMode = parseCompactionMode(cfg.compactionMode).match!(m => m, () => dieOwned(
             `compaction_mode must be "standard" or "smart", got "` ~ cfg.compactionMode ~ `"`));
     }
     bool compactingByHand;
@@ -5040,14 +5050,14 @@ int runMain(string[] args)
             agent.log = some(log);
         }
     }
-    catch (Exception e) die(e.msg);
+    catch (Exception e) dieOwned(e.msg);
     // `--name` (issue #300) names the new session, or renames the resumed one.
     if (o.name.length)
     {
         string why;
         try why = agent.setName(o.name);
         catch (Exception e) why = e.msg;
-        if (why !is null) die("--name " ~ o.name ~ ": " ~ why);
+        if (why !is null) dieOwned("--name " ~ o.name ~ ": " ~ why);
     }
     scope (exit) agent.releaseName();
     if (agent.name.length) agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
@@ -5064,7 +5074,7 @@ int runMain(string[] args)
     if (o.verbosity.length)
     {
         try setVerbosity(parseVerbosity(o.verbosity));
-        catch (Exception e) die(e.msg);
+        catch (Exception e) dieOwned(e.msg);
     }
     agent.onPlanChanged = () {
         if (console.quiet) return;
@@ -5887,7 +5897,7 @@ int runMain(string[] args)
         if (!gFrame)
         {
             leaveKeyMode();
-            die("could not start the terminal renderer");
+            dieOwned("could not start the terminal renderer");
         }
         startProgramStatus(cfg.programStatus, (string b) { if (auto f = gFrame) f.report(b); });
         editor = some(makeEditor(console.link, agent.control.nonNull));
