@@ -136,7 +136,8 @@ When a `bash` command ends with a lone `&` or uses `nohup`, its result carries a
 to use the process tool instead (reminder kind `background_hint`, switched off with
 `[reminders] background_hint = false`). Each `process` result is logged with
 `{"process": {"action": …, "id": …}}`, and the session's end logs
-`{"process_cleanup": {"stopped": N, "kept": M}}`.
+`{"process_cleanup": {"stopped": N, "kept": M}}`. The cleanup summary printed at the end
+(stopped and kept processes) is not shown with `--verbosity quiet`.
 
 ### Web tools
 

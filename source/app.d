@@ -3518,6 +3518,21 @@ bool replayTransparent(const ref Message x) pure nothrow @safe
     return x.role == Role.system || (x.role == Role.user && (x.hookContext || (x.timer && !x.continuation)));
 }
 
+/// The background-process cleanup notes to print when a session ends
+/// (issue #490): none in quiet mode, which shows final answers only.
+string[] cleanupNotesShown(string[] notes, Verbosity v) pure nothrow @nogc
+{
+    return v == Verbosity.quiet ? null : notes;
+}
+
+unittest
+{
+    auto notes = ["Stopped 1 background process."];
+    assert(cleanupNotesShown(notes, Verbosity.quiet) is null, "quiet prints nothing");
+    assert(cleanupNotesShown(notes, Verbosity.normal) == notes);
+    assert(cleanupNotesShown(notes, Verbosity.verbose) == notes);
+}
+
 /// What of an assistant message a quiet replay shows (Rust ui.rs quiet
 /// mode): live, an answer's deltas stream only while nothing supersedes
 /// them — a tool call or a Stop-hook rejection hides them, and an
@@ -4675,7 +4690,7 @@ int runMain(string[] args)
     {
         agent.endSessionProcesses();
         // ACP's stdout is the protocol: its notes go to stderr.
-        foreach (n; agent.takeProcessNotes) (o.acp ? stdErr : stdOut).writeln(n);
+        foreach (n; cleanupNotesShown(agent.takeProcessNotes, verbosity)) (o.acp ? stdErr : stdOut).writeln(n);
     }
     agent.memory = memory;
     agent.memoryRecallMode = parseRecallMode(cfg.memoryRecall);
@@ -6343,7 +6358,7 @@ int runMain(string[] args)
                     nano.progstatus.update((ref ProgSession s) { s = ProgSession.init; });
                     if (gFrame) gFrame.clear();
                     refreshStatus();
-                    foreach (n; agent.takeProcessNotes) writeln(n);
+                    foreach (n; cleanupNotesShown(agent.takeProcessNotes, verbosity)) writeln(n);
                     log.match!(l => writefln("Session: %s (resume with nano-coder --resume %s)", l.id, l.id),
                         () => writefln("Session: %s", newSessionId()));
                     continue;
