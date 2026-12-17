@@ -114,8 +114,8 @@ the session owns instead:
 
 A log has a byte cap of 1 MiB: past it, its last half moves to `<log>.1` and the log starts
 again, so it never takes more than 1.5 MiB; `tail` reads across both. The log's first 2 KiB
-(startup output such as a bind error) stays at the start of the new log after each rotation,
-followed by a `[... log rotated ...]` marker. The registry holds at most 32 entries and
+(startup output such as a bind error) is kept in `<log>.head` on the first rotation (cut at a line end) and `tail` shows it first,
+followed by a `[... log rotated ...]` marker, when the tail is large enough. The registry holds at most 32 entries and
 256 KiB of command text (the oldest finished ones make room; a command over 256 KiB is
 refused: put it in a script).
 

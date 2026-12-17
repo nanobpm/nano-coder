@@ -579,7 +579,7 @@ struct ProcessTable
     {
         import std.file : getSize, exists;
         ulong size;
-        foreach (path; [p.logPath, p.logPath ~ ".1"])
+        foreach (path; [p.logPath, p.logPath ~ ".1", p.logPath ~ ".head"])
             if (path.length && exists(path))
             {
                 try size += getSize(path);
@@ -978,8 +978,25 @@ private ubyte[] readRange(string path, ulong offset, size_t n)
     return f.rawRead(buf);
 }
 
-/// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
+/// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest
+/// first. Once the log has rotated, its kept startup output (`<path>.head`)
+/// and `rotatedMarker` come first, as the oldest part, when `n` leaves room
+/// for them after the recent bytes they precede.
 ubyte[] readTail(string path, size_t n)
+{
+    import std.file : exists;
+    ubyte[] head;
+    if (exists(path ~ ".head"))
+    {
+        try head = readRange(path ~ ".head", 0, startPeekBytes) ~ imported!"std.string".representation(rotatedMarker);
+        catch (ErrnoException) {} // vanished mid-read: the recent output alone
+        if (head.length * 2 > n) head = null; // too small a tail: recent output only
+    }
+    return head ~ readRecent(path, n - head.length);
+}
+
+/// The last `n` bytes of a log and its rotated half (`<path>.1`), oldest first.
+private ubyte[] readRecent(string path, size_t n)
 {
     import std.file : getSize, exists;
     ubyte[] cur;
@@ -1017,16 +1034,40 @@ size_t rotateHeadBytes(size_t cap) pure nothrow @nogc
     return cap / 4 < startPeekBytes ? cap / 4 : startPeekBytes;
 }
 
-/// Written after the kept startup bytes when a log rotates.
-enum string rotatedMarker = "\n[... log rotated: later output continues below, the previous part is in <log>.1 ...]\n";
+/// The whole lines among the first `n` bytes of `got` (which holds one byte
+/// more, to tell a line ending exactly at `n`): a line cut at `n` is dropped,
+/// so a credential on it never survives as a prefix the masker can't match.
+ubyte[] wholeLines(ubyte[] got, size_t n) pure nothrow @nogc
+{
+    if (got.length <= n) return got;
+    if (got[n] == '\n') return got[0 .. n];
+    foreach_reverse (i; 0 .. n)
+        if (got[i] == '\n') return got[0 .. i + 1];
+    return got[0 .. 0];
+}
+
+unittest
+{
+    import std.string : representation;
+    auto b = "ab\ncd\nef".dup.representation;
+    assert(wholeLines(b, 4) == "ab\n".representation);
+    assert(wholeLines(b, 5) == "ab\ncd".representation);
+    assert(wholeLines(b, 6) == "ab\ncd\n".representation);
+    assert(wholeLines(b, 1).length == 0);
+    assert(wholeLines(b, 20) == b);
+}
+
+/// Put between the kept startup bytes and the recent output in a tail of a rotated log.
+enum string rotatedMarker = "\n[... log rotated: startup output above, recent output below ...]\n";
 
 /// Keep a log under `cap` bytes: past it, its last half moves to `<path>.1`
 /// and the log starts again (the child appends with O_APPEND, so it carries
 /// on at the new end). Output written between the copy and the truncation is
-/// lost; the cap matters more than those bytes. The log's first
-/// `rotateHeadBytes(cap)` bytes (startup diagnostics: a bind error, the
-/// config it loaded) stay at the start of the new log, so rotation never
-/// hides them.
+/// lost; the cap matters more than those bytes. On the first rotation the
+/// log's startup lines (at most `rotateHeadBytes(cap)` bytes: a bind error,
+/// the config it loaded) go to `<path>.head`, cut back to a whole line by
+/// `wholeLines` so a credential is never split, and `readTail` shows them first,
+/// so rotation never hides them nor puts them after newer output.
 void rotate(string path, size_t cap)
 {
     import std.file : getSize, exists, fwrite = write;
@@ -1037,10 +1078,15 @@ void rotate(string path, size_t cap)
         if (size <= cap) return;
         auto keep = readRange(path, size - cap / 2, cap / 2);
         if (keep.length > cap / 2) keep = keep[$ - cap / 2 .. $];
-        auto head = readRange(path, 0, rotateHeadBytes(cap));
+        if (!exists(path ~ ".head"))
+        {
+            auto head = wholeLines(readRange(path, 0, rotateHeadBytes(cap) + 1), rotateHeadBytes(cap));
+            ownerOnlyFile(path ~ ".head");
+            fwrite(path ~ ".head", head);
+        }
         ownerOnlyFile(path ~ ".1");
         fwrite(path ~ ".1", keep);
-        fwrite(path, head ~ imported!"std.string".representation(rotatedMarker));
+        fwrite(path, "");
     }
     catch (FileException) {} // a failed rotation is retried on the next check
     catch (ErrnoException) {} // ditto (the log vanished between the size and the read)
@@ -1072,7 +1118,7 @@ unittest // logs and their rotated copy are owner-only
 private void removeLogs(string path)
 {
     import std.file : exists, remove;
-    foreach (p; [path, path ~ ".1"])
+    foreach (p; [path, path ~ ".1", path ~ ".head"])
         if (p.length && exists(p))
         {
             try remove(p);
@@ -1114,7 +1160,7 @@ unittest // the log keeps under its byte cap, with the rotated half readable by 
     scope (exit) removeLogs(path);
     fwrite(path, "S".replicate(250) ~ "a".replicate(650) ~ "b".replicate(200));
     rotate(path, 1000);
-    assert(getSize(path) == 250 + rotatedMarker.length && getSize(path ~ ".1") == 500);
+    assert(getSize(path) == 0 && getSize(path ~ ".1") == 500);
     rotate(path, 1000);
     assert(getSize(path ~ ".1") == 500);
     imported!"std.file".append(path, "c".replicate(10));
@@ -1135,12 +1181,32 @@ unittest // rotation keeps the startup output at the start of the log, across ro
     auto startup = "error: bind failed\n";
     fwrite(path, startup ~ "x".replicate(2000));
     rotate(path, 1000);
-    assert(readText(path).startsWith(startup), "the first rotation keeps the startup lines");
+    assert(lossyUtf8(readTail(path, 600)).startsWith(startup ~ rotatedMarker), "the first rotation keeps the startup lines");
     append(path, "y".replicate(2000));
     rotate(path, 1000);
-    auto t = readText(path);
-    assert(t.startsWith(startup), "a later rotation keeps them too");
-    assert(t.length < 1000 && !t.canFind("y"), "the log still stays under its cap");
+    append(path, "recent\n");
+    auto t = lossyUtf8(readTail(path, 600));
+    assert(t.startsWith(startup ~ rotatedMarker), "a later rotation keeps them too");
+    import std.algorithm : endsWith;
+    assert(t.endsWith("recent\n"), "the tail still ends with the newest output");
+    assert(lossyUtf8(readTail(path, 10)) == "yyyrecent\n", "a small tail is recent output only");
+    assert(imported!"std.file".getSize(path) < 1000, "the log still stays under its cap");
+}
+
+unittest // a credential crossing the kept startup boundary is dropped, not cut
+{
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.array : replicate;
+    import std.algorithm : canFind;
+    auto path = buildPath(tempDir, format("nano-bgproc-rotsecret-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    auto pad = "p".replicate(rotateHeadBytes(1000) - 10) ~ "\n";
+    fwrite(path, pad ~ "TOKEN=abcdefghijklmnop\n" ~ "x".replicate(2000));
+    rotate(path, 1000);
+    auto t = lossyUtf8(readTail(path, 800));
+    assert(!t.canFind("TOKEN=abc"), "no prefix of the split credential survives");
 }
 
 unittest // the registry's command text is bounded in bytes, evicting the oldest finished entries
