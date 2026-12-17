@@ -1108,6 +1108,11 @@ string safeTail(string path, size_t bytes)
     string recent;
     if (raw.length > room)
         recent = dropOrphanIndent(lineTail(lossyUtf8(raw[1 .. $]), raw[0] == '\n')).idup;
+    else if (path.length && imported!"std.file".exists(path ~ ".1"))
+        // The whole recent output fits, but it starts at the rotated half,
+        // which `rotate` or `capSide` cut at a byte offset, maybe inside a
+        // secret's line: it is a cut too, of unknown line boundary.
+        recent = dropOrphanIndent(lineTail(lossyUtf8(raw), false)).idup;
     else recent = lossyUtf8(raw);
     return lossyUtf8(head) ~ recent;
 }
@@ -1577,6 +1582,24 @@ unittest // a recent cut inside a credential starts at a safe line, and the star
     assert(!t.canFind("wx\n") || t.canFind("TOKEN="), "no keyless credential fragment");
     assert(!t.canFind("ghij"), "the cut credential line is dropped");
     assert(t.endsWith("recent\n"));
+}
+
+unittest // a rotated half that starts mid-line never leaks a keyless credential fragment (issue #490)
+{
+    import std.file : tempDir, fwrite = write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.algorithm : canFind, endsWith;
+    auto path = buildPath(tempDir, format("nano-bgproc-cuthalf-%s.log", thisProcessID));
+    scope (exit) removeLogs(path);
+    // A `.1` cut inside a secret's value, as rotate/capSide leave it, and
+    // an orphaned block-scalar line after it.
+    fwrite(path ~ ".1", "ghijklmnopqrstuvwx\n  q8Zr2LmNpXwV7tY1\nok line\n");
+    fwrite(path, "recent\n");
+    auto t = safeTail(path, 4096);
+    assert(!t.canFind("ghij"), "the cut first line of the rotated half is dropped");
+    assert(!t.canFind("q8Zr"), "an orphaned indented value is dropped");
+    assert(t.canFind("ok line\n") && t.endsWith("recent\n"));
 }
 
 unittest // the registry's command text is bounded in bytes, evicting the oldest finished entries
