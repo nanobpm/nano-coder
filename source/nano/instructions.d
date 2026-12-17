@@ -730,11 +730,13 @@ class ProjectInstructions
     }
 
     /// What another read (`other`) says differently from this one's start:
-    /// files edited, added or removed, for the reload notice.
-    Change[] changesTo(const ProjectInstructions other) const pure
+    /// files edited, added or removed, for the reload notice. With `raw`,
+    /// texts compare byte for byte (line endings and trailing blank lines
+    /// count).
+    Change[] changesTo(const ProjectInstructions other, bool raw = false) const pure
     {
         import nano.instruction_state : changes;
-        return changes(startup, other.startup);
+        return changes(startup, other.startup, raw);
     }
 
     /// Every file of this read, as added (`added`) or removed: the change
@@ -802,6 +804,14 @@ Reload reloadOf(Option!ProjectInstructions heldRead, string heldDir, Option!Proj
         r.changes = heldRead.match!(
             old => freshRead.match!(f => old.changesTo(f), () => old.allFiles(false)),
             () => freshRead.match!(f => f.allFiles(true), () => Change[].init));
+    // The prompt carries the files' raw text, so a save that only changed
+    // line endings (or trailing blank lines) rebuilds it while the
+    // normalised comparison sees nothing. Report those files too, so every
+    // rebuild is shown and logged.
+    if (r.rebuild && !r.changes.length)
+        r.changes = heldRead.match!(
+            old => freshRead.match!(f => old.changesTo(f, true), () => Change[].init),
+            () => Change[].init);
     return r;
 }
 
@@ -1493,4 +1503,23 @@ unittest // a resume or /relaunch of unchanged files reports no change (issue #5
     assert(edit.rebuild && edit.changes == [Change(ChangeKind.edited, "AGENTS.md")]);
     auto moved = reloadOf(started, buildPath(base, "elsewhere"), some(find(root)), root, false, "~/repo");
     assert(moved.rebuild && moved.changes == [Change(ChangeKind.workingDirectory, "~/repo")]);
+}
+
+unittest // a save that only changes line endings and rebuilds the prompt is still reported
+{
+    import std.file : rmdirRecurse;
+    auto base = testDir("eol-only");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, "AGENTS.md"), "one\ntwo\n");
+    put(buildPath(root, ".claude/rules/r.md"), "---\npaths: \"r/**\"\n---\nrule\nbody\n");
+    auto held = some(find(root));
+    put(buildPath(root, "AGENTS.md"), "one\r\ntwo\r\n");
+    auto r = reloadOf(held, root, some(find(root)), root, false, root);
+    assert(r.rebuild && r.changes == [Change(ChangeKind.edited, "AGENTS.md")]);
+    // An on-demand rule's line-ending-only save swaps without a rebuild: nothing to report.
+    auto held2 = some(find(root));
+    put(buildPath(root, ".claude/rules/r.md"), "---\r\npaths: \"r/**\"\r\n---\r\nrule\r\nbody\r\n");
+    auto q = reloadOf(held2, root, some(find(root)), root, false, root);
+    assert(!q.rebuild && !q.changes.length);
 }

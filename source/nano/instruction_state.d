@@ -353,7 +353,7 @@ private bool present(const Read r) { return r.text !is null && r.refused is null
 /// Each present file's text by display name: graph reads and rule sources
 /// together, so a file reached at several depths, or moving between the
 /// graph and the rules, is one entry.
-private string[string] textsByName(const Startup st, string root, string home)
+private string[string] textsByName(const Startup st, string root, string home, bool raw)
 {
     import std.algorithm : canFind, sort;
     import std.array : join;
@@ -368,12 +368,12 @@ private string[string] textsByName(const Startup st, string root, string home)
         const path = r.path.length ? r.path : k;
         if (path is null) continue;
         auto t = &reads.require(display(path, root, home), null);
-        const n = normalised(r.text);
+        const n = raw ? r.text : normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
     }
     string[string] out_;
     foreach (name, ts; reads) { ts.sort(); out_[name] = ts.join("\0"); }
-    foreach (r; st.rules) out_[display(r.path, root, home)] = normalised(r.source);
+    foreach (r; st.rules) out_[display(r.path, root, home)] = raw ? r.source : normalised(r.source);
     return out_;
 }
 
@@ -395,14 +395,16 @@ private string normalised(string text)
 /// read: each file edited, added or removed (rules by their source too),
 /// once per file. A file counts as edited only when its own text changed:
 /// an import target appearing is that target's addition, not its importer's
-/// edit. Empty when the same files say the same (after `normalised`),
+/// edit. Empty when the same files say the same (after `normalised`;
+/// with `raw`, byte for byte: a line-ending-only save then counts as an
+/// edit, for a reload that rebuilt the prompt over it),
 /// whatever was attached since or however the files are ordered.
-Change[] changes(const Startup old, const Startup fresh)
+Change[] changes(const Startup old, const Startup fresh, bool raw = false)
 {
     import std.algorithm : sort;
     const root = fresh.root.length ? fresh.root : old.root;
     const home = fresh.home.length ? fresh.home : old.home;
-    auto a = textsByName(old, root, home), b = textsByName(fresh, root, home);
+    auto a = textsByName(old, root, home, raw), b = textsByName(fresh, root, home, raw);
     string[] names = a.keys;
     foreach (n, _; b) if (!(n in a)) names ~= n;
     names.sort();
