@@ -1146,28 +1146,64 @@ private void removeLogs(string path)
         }
 }
 
+/// How long `listeningPorts` waits for `lsof` before reporting ports unknown,
+/// so a stalled probe never blocks exit, `/restart` or `/resume`.
+enum portProbeTimeout = 2.seconds;
+
 /// The TCP ports process group `pgid` listens on, best effort (`lsof`), or
-/// null when unknown.
-string listeningPorts(int pgid)
+/// null when unknown (no `lsof`, a failure, or no answer within `timeout`).
+string listeningPorts(int pgid, Duration timeout = portProbeTimeout)
 {
-    import std.process : execute;
+    return probePorts(["lsof", "-a", "-g", pgid.to!string, "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fn"], timeout);
+}
+
+/// Runs the port probe `argv` with a deadline read through `nano.clock`; on
+/// timeout the probe is killed and the ports are unknown (null).
+private string probePorts(string[] argv, Duration timeout)
+{
+    import std.process : pipeProcess, Redirect, tryWait;
+    import nano.safeio : killPid;
     import std.string : lineSplitter, lastIndexOf;
     import std.algorithm : canFind;
+    import std.array : join;
     string[] ports;
     try
     {
-        auto r = execute(["lsof", "-a", "-g", pgid.to!string, "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fn"]);
-        if (r.status != 0) return null;
-        foreach (l; r.output.lineSplitter)
+        auto pp = pipeProcess(argv, Redirect.stdout | Redirect.stderrToStdout);
+        immutable deadline = monoNow() + timeout;
+        for (;;)
+        {
+            auto w = tryWait(pp.pid);
+            if (w.terminated)
+            {
+                if (w.status != 0) return null;
+                break;
+            }
+            if (monoNow() >= deadline)
+            {
+                killPid(pp.pid.processID, 9); // a failure means it already exited
+                wait(pp.pid);
+                return null;
+            }
+            sleepFor(10.msecs);
+        }
+        foreach (l; pp.stdout.byLineCopy)
             if (l.length > 1 && l[0] == 'n')
             {
                 auto c = l.lastIndexOf(':');
-                if (c >= 0 && !ports.canFind(l[c + 1 .. $])) ports ~= l[c + 1 .. $].idup;
+                if (c >= 0 && !ports.canFind(l[c + 1 .. $])) ports ~= l[c + 1 .. $];
             }
     }
     catch (ProcessException) return null; // no lsof: ports unknown
-    import std.array : join;
     return ports.join(", ");
+}
+
+unittest // a stalled port probe times out to "unknown" instead of blocking
+{
+    assert(probePorts(["sleep", "30"], 50.msecs) is null);
+    assert(probePorts(["sh", "-c", "echo n127.0.0.1:8080; echo n*:8080; echo n*:9"], 5.seconds) == "8080, 9");
+    assert(probePorts(["false"], 5.seconds) is null);
+    assert(probePorts(["/nonexistent-probe"], 5.seconds) is null);
 }
 
 unittest // the log keeps under its byte cap, with the rotated half readable by tail
