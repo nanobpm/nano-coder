@@ -1163,23 +1163,22 @@ string listeningPorts(int pgid, Duration timeout = portProbeTimeout)
 /// on a full pipe until the deadline.
 package string probePorts(string[] argv, Duration timeout)
 {
-    import std.process : tryWait, thisProcessID;
-    import std.utf : UTFException;
-    import std.file : tempDir, readText;
-    import std.path : buildPath;
+    import std.process : tryWait, Config;
+    import std.utf : UTFException, validate;
+    import std.array : appender;
+    import std.typecons : Yes;
     import nano.safeio : killPid;
     import std.string : lineSplitter, lastIndexOf;
     import std.algorithm : canFind;
     import std.array : join;
-    static int seq;
-    auto outPath = buildPath(tempDir, format("nano-lsof-%s-%s.out", thisProcessID, ++seq));
-    scope (exit) removeLogs(outPath);
     string[] ports;
     try
     {
-        auto f = File(outPath, "w");
-        auto pid = spawnProcess(argv, File("/dev/null"), f, f);
-        f.close();
+        // An anonymous temp file: no name a sandboxed command could pre-plant
+        // as a symlink for this unsandboxed parent to truncate.
+        auto f = File.tmpfile();
+        // Retained: spawnProcess would otherwise close the copy read back below.
+        auto pid = spawnProcess(argv, File("/dev/null"), f, f, null, Config.retainStdout | Config.retainStderr);
         immutable deadline = monoNow() + timeout;
         for (;;)
         {
@@ -1197,7 +1196,12 @@ package string probePorts(string[] argv, Duration timeout)
             }
             sleepFor(10.msecs);
         }
-        foreach (l; readText(outPath).lineSplitter)
+        f.rewind();
+        auto buf = appender!string;
+        foreach (line; f.byLine(Yes.keepTerminator)) buf ~= line;
+        auto text = buf[];
+        validate(text);
+        foreach (l; text.lineSplitter)
             if (l.length > 1 && l[0] == 'n')
             {
                 auto c = l.lastIndexOf(':');
