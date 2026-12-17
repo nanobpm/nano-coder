@@ -370,7 +370,9 @@ struct Policy
                         auto runCwd = cwd;
                         if (auto d = stringArg(args, "cwd"))
                             if (d.length) runCwd = normalize(joinPath(cwd, expandTilde(d)));
-                        ask = checkCommand(c, runCwd);
+                        // The session workspace stays the protected one; only
+                        // relative paths resolve against the run directory.
+                        ask = checkCommand(c, cwd, runCwd);
                     }
                 return null;
             case "read_file", "write_file", "edit_file":
@@ -522,17 +524,19 @@ struct Policy
     }
 
     /// Throws Blocked with the reason a shell command is refused; returns the
-    /// reason it can't be verified (an unverifiable loop), or null.
-    string checkCommand(string command, string cwd)
+    /// reason it can't be verified (an unverifiable loop), or null. `cwd` is
+    /// the session workspace the guard protects; `base`, when set, is the
+    /// directory the command runs in (relative paths resolve against it).
+    string checkCommand(string command, string cwd, string base = null)
     {
         string ask;
-        try ask = checkCommandIn(command, cwd);
+        try ask = checkCommandIn(command, cwd, base.length ? base : cwd);
         catch (Blocked b) throw namingSubstitution(b, command);
         // The returned loop reason carries the same placeholder.
         return ask is null ? null : namingSubstitution(new Blocked(ask, loopHint), command).reason;
     }
 
-    private string checkCommandIn(string command, string cwd)
+    private string checkCommandIn(string command, string cwd, string base)
     {
         auto denyRules = deny.filter!(r => r.subject == Subject.command).array;
         foreach (r; denyRules)
@@ -583,7 +587,7 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
-            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, realCwd, 0);
+            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (isWriteRedirect(r.op)) guard.deviceWrite(r.target.text);
@@ -724,6 +728,14 @@ unittest
     assert(p.check("process", proc("git push --force origin main")) !is null);
     assert(p.check("process", proc("rm -rf build")) is null);
     assert(p.checkIn("process", proc("rm -rf build", "/"), currentDir()) !is null);
+    // A different run directory still protects the session workspace, and
+    // relative paths resolve against the run directory.
+    {
+        auto ws = currentDir();
+        assert(p.checkIn("process", proc("rm -rf " ~ ws, "/tmp"), ws) !is null);
+        assert(p.checkIn("bash", cmd("cd /tmp && rm -rf " ~ ws), ws) !is null);
+        assert(p.checkIn("process", proc("rm -rf ..", "."), ws) !is null);
+    }
     assert(p.check("bash", cmd("cd /tmp && rm -rf /")) !is null);
     assert(p.check("bash", cmd("rm -rf build")) is null);
     assert(p.check("bash", cmd("git push --force origin main")) !is null);
