@@ -1385,6 +1385,16 @@ class SessionLog
         write_(record("subagent_usage", subagentUsageData(id, childLog, model, u, nowStamp())));
     }
 
+    /// Main-agent usage that no assistant message carries (issue #378): a
+    /// compaction's summary requests, stream attempts dropped and retried,
+    /// and interrupted or cancelled requests. Written once when spent, so
+    /// `/trajectory` totals match the session's. Record `usage`, `version`
+    /// 1; a resume ignores it.
+    void usage(string source, imported!"nano.llm".TokenUsage u, size_t uncounted = 0)
+    {
+        write_(record("usage", usageData(source, u, uncounted, nowStamp())));
+    }
+
     /// A session setting the agent changed (`session_settings`, issue #293).
     /// Audit only: a resumed session starts from the config again.
     void setting(string key, string old, string next, string reason)
@@ -2786,7 +2796,7 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
                 if (v.type == JSONType.true_ || v.type == JSONType.false_)
                     r.settings.messagesConfirm = v.type == JSONType.true_ ? 1 : 0;
             break;
-        default: // hooks, setting, subagent_usage: audit only
+        default: // hooks, setting, subagent_usage, usage: audit only
             break;
         }
         index++;
@@ -5441,6 +5451,42 @@ JSONValue subagentUsageData(string id, string childLog, string model, imported!"
         "output_tokens": JSONValue(u.outputTokens), "recorded_at": JSONValue(recordedAt)];
     if (u.hasAic) d["aic"] = u.aic;
     return d;
+}
+
+/// The `usage` record's data (issue #378). `aic` only when the provider
+/// reported credits; `uncounted` only for requests that reported no usage.
+JSONValue usageData(string source, imported!"nano.llm".TokenUsage u, size_t uncounted, string recordedAt) pure
+{
+    JSONValue d = ["version": JSONValue(1), "source": JSONValue(source), "input_tokens": JSONValue(u.inputTokens),
+        "output_tokens": JSONValue(u.outputTokens), "recorded_at": JSONValue(recordedAt)];
+    if (u.hasAic) d["aic"] = u.aic;
+    if (uncounted) d["uncounted"] = uncounted;
+    return d;
+}
+
+// Issue #378: main-agent usage outside assistant messages round-trips
+// through the log into the trajectory totals; a resume still loads.
+unittest
+{
+    import nano.llm : TokenUsage;
+    import nano.trajectory : load;
+    auto dir = buildPath(tempDir, "nano-coder-session-usage");
+    if (dir.exists) rmdirRecurse(dir);
+    auto log = new SessionLog(dir, "mock/a", "/x");
+    auto sys = Message.system("sys");
+    log.append(sys);
+    TokenUsage u = TokenUsage(100, 20);
+    u.hasAic = true;
+    u.aic = 0.25;
+    log.usage("compaction", u);
+    log.usage("retried", TokenUsage(5, 1), 2);
+    auto r = restore(log.path);
+    assert(r.model == "mock/a" && r.conversation.length == 1);
+    auto tot = load(log.path).totals;
+    assert(tot.main.inputTokens == 105 && tot.main.outputTokens == 21);
+    assert(tot.main.hasAic && tot.main.aic == 0.25);
+    assert(tot.subagentCount == 0);
+    rmdirRecurse(dir);
 }
 
 // Issue #341: a finished sub-agent's usage round-trips through the log, and

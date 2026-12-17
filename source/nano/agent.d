@@ -2552,6 +2552,7 @@ class Agent
                 countRetried(r.retried, ev);
                 summaryUsage = r.usage;
                 recordUsage(r.usage);
+                persistUsage("compaction", r.usage, 0);
                 foreach (e; ev) e.usage(r.usage);
                 truncated = r.stopReason == "length" || r.stopReason == "max_tokens";
                 auto body_ = r.content.strip;
@@ -2831,8 +2832,21 @@ class Agent
             recordUsage(u);
             static if (is(E : AgentEvents)) ev.usage(u);
             else foreach (e; ev) e.usage(u);
+            persistUsage("interrupted", u, 0);
         }
-        else uncountedRequests++;
+        else
+        {
+            uncountedRequests++;
+            persistUsage("interrupted", TokenUsage.init, 1);
+        }
+    }
+
+    /// Log main-agent usage that no assistant message carries (issue #378),
+    /// once, so the session log's totals match the agent's.
+    private void persistUsage(string source, TokenUsage u, size_t uncounted)
+    {
+        if (!hasUsage(u) && !uncounted) return;
+        log.ifSome((SessionLog l) { l.usage(source, u, uncounted); });
     }
 
     /// `client.chat`, first counting what retried stream attempts cost when
@@ -2861,6 +2875,7 @@ class Agent
             else foreach (e; ev) e.usage(spent.usage);
         }
         uncountedRequests += spent.uncounted;
+        persistUsage("retried", hasUsage(spent.usage) ? spent.usage : TokenUsage.init, spent.uncounted);
     }
 
     /// The hard cap on a rendered layered summary (issue #369): twice the
@@ -2915,6 +2930,7 @@ class Agent
             ms = since(swStart).total!"msecs";
             countRetried(r.retried, ev);
             recordUsage(r.usage);
+            persistUsage("compaction", r.usage, 0);
             usage.inputTokens += r.usage.inputTokens;
             usage.outputTokens += r.usage.outputTokens;
             usage.cachedInputTokens += r.usage.cachedInputTokens;
