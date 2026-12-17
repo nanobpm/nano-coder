@@ -1046,10 +1046,15 @@ size_t writeBoundedFd(int fd, scope const(char)[] s, int waitMs) @trusted nothro
     immutable deadline = monoMs() + (waitMs > 0 ? waitMs : 0);
     size_t done;
     bool mustPoll = shadow < 0;
+    bool first = true;
     while (done < s.length)
     {
         immutable now = monoMs();
         immutable left = deadline > now ? cast(int)(deadline - now) : 0;
+        // Past the deadline only the first attempt runs: an always-writable
+        // fd must not keep a large write going beyond `waitMs`.
+        if (left == 0 && !first) break;
+        first = false;
         if (mustPoll)
         {
             pollfd p = pollfd(out_, POLLOUT, 0);

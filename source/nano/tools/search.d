@@ -280,7 +280,8 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
     // A cancel that landed after the last poll (during a deny check or a
     // skipped entry) still marks the walk unfinished: a completed walk is
     // only reported when no cancel is pending at its end (issue #499).
-    if (end == WalkEnd.done && cancelRequested()) end = WalkEnd.cancelled;
+    // A pending cancel also outranks an exhausted entry budget.
+    if ((end == WalkEnd.done || end == WalkEnd.budget) && cancelRequested()) end = WalkEnd.cancelled;
     // On budget, report the listed count: that is what the budget caps.
     visited = budgetHit ? listed : seen;
     // A visitor stop after the budget was hit still reports the budget, so
@@ -1100,6 +1101,15 @@ unittest
     atomicStore(*flag, false);
     auto gm = glob(parseJSON(`{"pattern":"*.txt","path":` ~ rootJ ~ `}`), cancelling);
     assert(gm.canFind("[cancelled") && !gm.canFind("(no matches)"), gm);
+    // Same when the walk also exhausts its entry budget: cancel wins.
+    write(buildPath(root, "two.txt"), "hit\n");
+    size_t v;
+    atomicStore(*flag, false);
+    auto gb = grep(parseJSON(`{"pattern":"hit","path":` ~ rootJ ~ `}`), cancelling, 1, v);
+    assert(gb.canFind("[cancelled") && !gb.canFind("(no matches)"), gb);
+    atomicStore(*flag, false);
+    auto bb = glob(parseJSON(`{"pattern":"*.txt","path":` ~ rootJ ~ `}`), cancelling, 1, v);
+    assert(bb.canFind("[cancelled") && !bb.canFind("(no matches)"), bb);
 }
 
 // The lazy walk visits files in full-path byte order, as the tools promise:
