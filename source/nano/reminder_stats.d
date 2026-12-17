@@ -65,6 +65,17 @@ private struct Step
     size_t[] calls; /// hash of name + arguments, to tell a changed call from a repeat
     string[] commands; /// a bash call's command (null otherwise), for the detector's equivalence
     size_t[] rests; /// hash of a bash call's other arguments, which must match as in the detector
+    size_t turn; /// the user turn it belongs to: a follow-up window never crosses into the next
+}
+
+/// The end of the window of at most `followUpWindow` steps starting at
+/// `from`, cut at the first step of a later user turn: an action after the
+/// user spoke again answers the user, not the reminder.
+private size_t windowEnd(const Step[] steps, size_t from) pure nothrow @nogc
+{
+    size_t end = from;
+    while (end < steps.length && end < from + followUpWindow && steps[end].turn == steps[from].turn) ++end;
+    return end;
 }
 
 /// The longest bash command kept for the loop-warning comparison; a longer
@@ -100,16 +111,31 @@ struct SessionTally
     private Step[] steps;
     private size_t[ReminderKind.max + 1] seen, bytes;
     // (kind, index of the next step, the call that got the reminder)
-    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; string command; size_t rest; }
+    private static struct Hit { ReminderKind kind; size_t next; size_t call; bool hasCall; string command; size_t rest; size_t turn; }
     private Hit[] hits;
     // Tool call id -> its index in the latest assistant step. Only that
     // step's calls are kept: providers reuse ids across turns (`call_0`),
     // so an id from an earlier turn must never claim a later result.
     private size_t[string] callIndex;
     private size_t tagged;
+    private size_t malformed;
+    private size_t turn;
     // Masked secrets (issue #463): by detector, by kind and by tool (a bash
     // call by its program).
     private size_t[string] secretDetectors, secretKinds, secretTools;
+
+    /// Note a message record that could not be decoded: it is skipped and
+    /// counted. Its role is unknown, so the call ids of the current step no
+    /// longer carry results: a later result is counted but not attributed,
+    /// rather than pinned on a call the lost record may have replaced. It
+    /// may also have started a user turn, so it ends every measurement
+    /// window: no later step is credited across the gap.
+    void addMalformed() pure nothrow
+    {
+        ++malformed;
+        callIndex = null;
+        ++turn;
+    }
 
     /// Add the next message of the session (in log order).
     void add(const ref Message m) pure
@@ -118,6 +144,10 @@ struct SessionTally
         {
             // A new turn: the previous step's ids no longer carry results.
             callIndex = null;
+            // Only a genuine request ends a window: timer, automatic and
+            // hook-context messages are injected mid-turn by the harness.
+            import nano.context : isUserRequest;
+            if (isUserRequest(m)) ++turn;
             return;
         }
         if (m.role == Role.assistant)
@@ -125,6 +155,7 @@ struct SessionTally
             // A final answer (no tools) is still an observed step: a
             // reminder it follows was not acted on, rather than unmeasured.
             Step s;
+            s.turn = turn;
             callIndex = null;
             foreach (ref c; m.toolCalls)
             {
@@ -159,6 +190,7 @@ struct SessionTally
             seen[k] += n;
             bytes[k] += reminderBytes(m.content, k, n);
             Hit h = Hit(k, steps.length);
+            h.turn = turn;
             if (last !is null)
             {
                 h.hasCall = true;
@@ -239,6 +271,7 @@ struct ReminderStats
     KindStats[ReminderKind.max + 1] kinds;
     size_t sessions; /// sessions read
     size_t tagged; /// tool results carrying a `reminders` tag
+    size_t malformed; /// message records skipped because they could not be decoded
     size_t unreadable; /// logs left out because they could not be read
     string lastError; /// why the last of them could not be
     size_t skipped; /// directory entries skipped because they could not be listed or inspected
@@ -260,6 +293,7 @@ struct ReminderStats
     {
         ++sessions;
         tagged += t.tagged;
+        malformed += t.malformed;
         foreach (k, n; t.secretDetectors) secretDetectors[k] = secretDetectors.get(k, 0) + n;
         foreach (k, n; t.secretKinds) secretKinds[k] = secretKinds.get(k, 0) + n;
         foreach (k, n; t.secretTools) secretTools[k] = secretTools.get(k, 0) + n;
@@ -273,18 +307,21 @@ struct ReminderStats
             asked(k, "", measurable);
             kinds[k].measurable = measurable || k == ReminderKind.loopWarning;
             if (!t.seen[k] || !measurable) continue;
-            // Baseline: every window of the same length in this session.
+            // Baseline: every full window of the same length in this
+            // session, within one user turn like the follow-up windows.
             foreach (a; 0 .. steps.length)
             {
-                if (a + followUpWindow > steps.length) break;
+                if (windowEnd(steps, a) - a < followUpWindow) continue;
                 ++kinds[k].baseWindows;
                 if (windowDoes(k, steps[a .. a + followUpWindow])) ++kinds[k].baseHits;
             }
         }
         foreach (h; t.hits)
         {
-            if (h.next >= steps.length) continue;
-            auto end = h.next + followUpWindow < steps.length ? h.next + followUpWindow : steps.length;
+            // No step after it in its own turn (the user spoke next, or the
+            // log ends): unmeasured.
+            if (h.next >= steps.length || steps[h.next].turn != h.turn) continue;
+            auto end = windowEnd(steps, h.next);
             if (h.kind == ReminderKind.loopWarning)
             {
                 // Followed: the next step is not the same call again. A
@@ -316,6 +353,7 @@ struct ReminderStats
         }
         o ~= secretsText;
         if (unreadable) o ~= format("\n%s log(s) could not be read and are left out (last: %s)\n", unreadable, lastError);
+        if (malformed) o ~= format("\n%s malformed message record(s) were skipped\n", malformed);
         if (skipped) o ~= format("\n%s path(s) could not be listed or inspected and were skipped (last: %s)\n", skipped, lastSkipped);
         o ~= format("\nfollowed: the asked-for action within %s calls (plan_* for the plan kinds, memory_save, "
             ~ "history_search/history_read, bash before reporting again; for loop_warning, a different next call).\n"
@@ -362,7 +400,8 @@ struct ReminderStats
             }
             k[kindName(kind)] = v;
         }
-        JSONValue j = ["sessions": sessions, "tagged": tagged, "unreadable": unreadable, "skipped": skipped];
+        JSONValue j = ["sessions": sessions, "tagged": tagged, "unreadable": unreadable, "skipped": skipped,
+            "malformed": malformed];
         j["kinds"] = k;
         JSONValue counts(const size_t[string] m)
         {
@@ -459,18 +498,27 @@ private string percent(size_t a, size_t b) pure
 SessionTally logTally(string path)
 {
     import nano.session : streamLogLinesUntil, messageFromRecord, recordType;
+    import std.exception : collectException;
     SessionTally t;
     // A record too large to read would silently drop out of the counts and
     // windows; reject the whole log instead of reporting a partial tally.
     streamLogLinesUntil(path, (const(char)[] line) {
         // The record's own type, not a match inside a nested payload.
         if (recordType(line) != "message") return true;
-        auto j = parseJSON(line);
-        if (auto d = "data" in j)
-        {
-            auto m = messageFromRecord(*d);
-            t.add(m);
-        }
+        // A record that doesn't decode is skipped and counted, not fatal:
+        // one bad line must not hide the rest of the session.
+        Message m;
+        bool has;
+        auto bad = collectException({
+            auto j = parseJSON(line);
+            if (auto d = "data" in j)
+            {
+                m = messageFromRecord(*d);
+                has = true;
+            }
+        }());
+        if (bad !is null || !has) t.addMalformed();
+        else t.add(m);
         return true;
     }, null, (size_t b) { throw new Exception(format("a record of %s bytes is too large to read", b)); });
     return t;
@@ -866,4 +914,116 @@ unittest // review of #452: a reminder belongs to the call in its own turn, even
         bash("call_0", "make test"), result("call_0", "bash", "x")]);
     auto y = t.kinds[ReminderKind.loopWarning];
     assert(y.count == 2 && y.followable == 2 && y.followed == 1, format("%s", y));
+}
+
+version (unittest)
+{
+    // Write `records` as a session log in a fresh directory and collect it.
+    private ReminderStats fixture(string name, string[] records)
+    {
+        import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+        import std.path : buildPath;
+        import std.array : join;
+        auto dir = buildPath(tempDir, "nano-d-reminder-stats-fx-" ~ name);
+        if (dir.exists) rmdirRecurse(dir);
+        mkdirRecurse(dir);
+        scope (exit) rmdirRecurse(dir);
+        write(buildPath(dir, "s1.jsonl"), records.join("\n") ~ "\n");
+        return collect(dir);
+    }
+
+    private string rec(JSONValue data)
+    {
+        JSONValue j = ["type": JSONValue("message"), "data": data];
+        return j.toString;
+    }
+
+    private string msgRec(Message m)
+    {
+        import nano.session : messageRecord;
+        return rec(messageRecord(m));
+    }
+
+    private string callRec(string id, string name)
+    {
+        return msgRec(call(id, name));
+    }
+
+    private string resultRec(string id, string name, string content, string[] tags)
+    {
+        auto m = result(id, name, content, tags);
+        m.remindersTagged = true;
+        return msgRec(m);
+    }
+}
+
+unittest // issue #454 fixture: bytes of a result carrying several reminders of several kinds
+{
+    import nano.reminders : wrap;
+    auto quoted = wrap("A note from an earlier session: quoted in the file, not injected."),
+        m1 = wrap("A note from an earlier session: one."),
+        m2 = wrap("A note from an earlier session: two, which is a good deal longer than one."),
+        nudge = wrap("Your plan has not changed in 12 tool calls and #1 is still in progress.");
+    auto st = fixture("bytes", [callRec("1", "read_file"),
+        resultRec("1", "read_file", "file:\n\n" ~ quoted ~ "\n\n" ~ m1 ~ "\n\n" ~ nudge ~ "\n\n" ~ m2,
+            ["memory_recall", "plan_nudge", "memory_recall"])]);
+    assert(st.sessions == 1 && st.malformed == 0 && st.unreadable == 0, format("%s %s %s", st.sessions, st.malformed, st.lastError));
+    auto r = st.kinds[ReminderKind.memoryRecall], p = st.kinds[ReminderKind.planNudge];
+    assert(r.count == 2 && r.bytes == m1.length + m2.length, format("%s", r));
+    assert(p.count == 1 && p.bytes == nudge.length, format("%s", p));
+    assert(st.tagged == 1);
+}
+
+unittest // issue #454 fixture: a follow-up window ends at the user's next turn
+{
+    enum nudge = "Your plan has not changed in 12 tool calls";
+    // Nudge 1 (turn 1) is followed in its turn; nudge 2 is the turn's last
+    // call: the plan_update after the user speaks again doesn't count for it.
+    // Nudge 3 is followed only by a final answer (counted, not followed).
+    auto st = fixture("turns", [
+        callRec("1", "bash"), resultRec("1", "bash", nudge, ["plan_nudge"]),
+        callRec("2", "plan_update"), resultRec("2", "plan_update", "ok", []),
+        callRec("3", "bash"), resultRec("3", "bash", nudge, ["plan_nudge"]),
+        msgRec(Message.user("go on")),
+        callRec("1", "plan_update"), resultRec("1", "plan_update", "ok", []),
+        callRec("2", "bash"), resultRec("2", "bash", nudge, ["plan_nudge"]),
+        msgRec(Message.assistant("done", null))]);
+    auto p = st.kinds[ReminderKind.planNudge];
+    assert(p.count == 3 && p.followable == 2 && p.followed == 1, format("%s", p));
+    // Windows of 2 steps within one turn: turn 1 has 3 steps (2 windows,
+    // both with plan_update), turn 2 has 3 steps (2 windows, 1 with it).
+    assert(p.baseWindows == 4 && p.baseHits == 3, format("%s", p));
+}
+
+unittest // issue #454 fixture: malformed records are skipped and counted, not fatal or misattributed
+{
+    enum warn = "You have now made this same `bash` call 3 times";
+    auto st = fixture("malformed", [
+        callRec("1", "read_file"), resultRec("1", "read_file", "x", ["memory_recall"]),
+        `{"type":"message","data":{"role":`, // truncated JSON
+        `{"type":"message","data":{"role":"nonsense","content":1}}`, // undecodable message
+        `{"type":"message"}`, // no data
+        // The lost records may have held the call for id 1: this warning is
+        // counted but not pinned on the earlier read_file call.
+        resultRec("1", "bash", warn, ["loop_warning"]),
+        callRec("2", "read_file"), resultRec("2", "read_file", "x", [])]);
+    assert(st.sessions == 1 && st.unreadable == 0 && st.malformed == 3, format("%s %s", st.malformed, st.lastError));
+    assert(st.kinds[ReminderKind.memoryRecall].count == 1);
+    auto w = st.kinds[ReminderKind.loopWarning];
+    assert(w.count == 1 && w.followable == 0 && w.followed == 0, format("%s", w));
+    assert(st.toJson["malformed"].uinteger == 3 && st.toText.canFind("3 malformed message record(s)"));
+}
+
+unittest // review of #512: a lost record ends windows; harness injections do not
+{
+    enum nudge = "Your plan has not changed in 12 tool calls";
+    auto st = fixture("gap", [
+        callRec("1", "bash"), resultRec("1", "bash", nudge, ["plan_nudge"]),
+        `{"type":"message","data":{"role":`, // may have been the user's turn
+        callRec("2", "plan_update"), resultRec("2", "plan_update", "ok", []),
+        callRec("3", "bash"), resultRec("3", "bash", nudge, ["plan_nudge"]),
+        msgRec(Message.auto_("[timer fired]")),
+        callRec("4", "plan_update"), resultRec("4", "plan_update", "ok", [])]);
+    auto p = st.kinds[ReminderKind.planNudge];
+    assert(p.count == 2 && p.followable == 1 && p.followed == 1, format("%s", p));
 }
