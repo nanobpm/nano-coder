@@ -336,7 +336,10 @@ string[] onDemandPaths(const Startup st, const State s)
 }
 
 /// How one instruction file differs between two reads.
-enum ChangeKind { edited, added, removed, workingDirectory }
+/// `imported`/`unimported`: the same text, now reached only through
+/// another file's `@path` import (or no longer): the prompt shows it under
+/// its importer, so it is reported without being called edited.
+enum ChangeKind { edited, added, removed, workingDirectory, imported, unimported }
 
 /// One difference between two reads of the instruction files, named for
 /// the user so a reload says what it follows (`display` path, as in
@@ -350,10 +353,15 @@ struct Change
 
 private bool present(const Read r) { return r.text !is null && r.refused is null; }
 
+/// A file's text across a read, and whether it is reached only as an
+/// import (no rule or project/user entry of its own).
+private struct Entry { string text; bool importedOnly; }
+
 /// Each present file's text by display name: graph reads and rule sources
 /// together, so a file reached at several depths, or moving between the
-/// graph and the rules, is one entry.
-private string[string] textsByName(const Startup st, string root, string home, bool raw)
+/// graph and the rules, is one entry. Texts are `normalised`, so a
+/// line-ending-only save (CRLF vs LF) is never an edit.
+private Entry[string] textsByName(const Startup st, string root, string home)
 {
     import std.algorithm : canFind, sort;
     import std.array : join;
@@ -362,18 +370,21 @@ private string[string] textsByName(const Startup st, string root, string home, b
     // joined, so the comparison is deterministic, sees an edit to either,
     // and ignores the same text reached at more or fewer import depths.
     string[][string] reads;
+    bool[string] own;
     foreach (k, r; st.graph)
     {
         if (!present(r)) continue;
         const path = r.path.length ? r.path : k;
         if (path is null) continue;
-        auto t = &reads.require(display(path, root, home), null);
-        const n = raw ? r.text : normalised(r.text);
+        const name = display(path, root, home);
+        auto t = &reads.require(name, null);
+        const n = normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
+        if (r.kind != Kind.imported) own[name] = true;
     }
-    string[string] out_;
-    foreach (name, ts; reads) { ts.sort(); out_[name] = ts.join("\0"); }
-    foreach (r; st.rules) out_[display(r.path, root, home)] = raw ? r.source : normalised(r.source);
+    Entry[string] out_;
+    foreach (name, ts; reads) { ts.sort(); out_[name] = Entry(ts.join("\0"), !(name in own)); }
+    foreach (r; st.rules) out_[display(r.path, root, home)] = Entry(normalised(r.source), false);
     return out_;
 }
 
@@ -395,16 +406,17 @@ private string normalised(string text)
 /// read: each file edited, added or removed (rules by their source too),
 /// once per file. A file counts as edited only when its own text changed:
 /// an import target appearing is that target's addition, not its importer's
-/// edit. Empty when the same files say the same (after `normalised`;
-/// with `raw`, byte for byte: a line-ending-only save then counts as an
-/// edit, for a reload that rebuilt the prompt over it),
-/// whatever was attached since or however the files are ordered.
-Change[] changes(const Startup old, const Startup fresh, bool raw = false)
+/// edit. A file whose text is unchanged but that moved into (or out of)
+/// being reached only by import is `imported` (`unimported`), never
+/// `edited`. Empty when the same files say the same (after `normalised`:
+/// CRLF vs LF is no edit), whatever was attached since or however the
+/// files are ordered.
+Change[] changes(const Startup old, const Startup fresh)
 {
     import std.algorithm : sort;
     const root = fresh.root.length ? fresh.root : old.root;
     const home = fresh.home.length ? fresh.home : old.home;
-    auto a = textsByName(old, root, home, raw), b = textsByName(fresh, root, home, raw);
+    auto a = textsByName(old, root, home), b = textsByName(fresh, root, home);
     string[] names = a.keys;
     foreach (n, _; b) if (!(n in a)) names ~= n;
     names.sort();
@@ -412,7 +424,12 @@ Change[] changes(const Startup old, const Startup fresh, bool raw = false)
     foreach (n; names)
     {
         auto x = n in a, y = n in b;
-        if (x !is null && y !is null) { if (*x != *y) out_ ~= Change(ChangeKind.edited, n); }
+        if (x !is null && y !is null)
+        {
+            if (x.text != y.text) out_ ~= Change(ChangeKind.edited, n);
+            else if (x.importedOnly != y.importedOnly)
+                out_ ~= Change(y.importedOnly ? ChangeKind.imported : ChangeKind.unimported, n);
+        }
         else if (y !is null) out_ ~= Change(ChangeKind.added, n);
         else out_ ~= Change(ChangeKind.removed, n);
     }
@@ -434,6 +451,8 @@ string describe(const Change[] list, size_t cap = 3)
             case ChangeKind.added: parts ~= c.name ~ " added"; break;
             case ChangeKind.removed: parts ~= c.name ~ " removed"; break;
             case ChangeKind.workingDirectory: parts ~= "working directory changed to " ~ c.name; break;
+            case ChangeKind.imported: parts ~= c.name ~ " now imported"; break;
+            case ChangeKind.unimported: parts ~= c.name ~ " no longer imported"; break;
         }
     }
     if (list.length > cap) parts ~= format("+%s more", list.length - cap);
@@ -706,6 +725,64 @@ unittest // changes: importer unchanged, one entry per file, graph/rule moves ar
     h2.graph = h1.graph.dup;
     h2.graph["/r/rule.md#i"] = Read("/r/rule.md", "/r/rule.md", "---\na: 2\n---\nbody", Kind.project, false, null, null);
     assert(changes(h1, h2) == [Change(ChangeKind.edited, "rule.md")]);
+}
+
+unittest // changes table: mixed line endings, with and without real edits; import transitions
+{
+    struct Case { string name, before, after; Change[] want; }
+    const cases = [
+        Case("LF to CRLF", "a\nb\n", "a\r\nb\r\n", null),
+        Case("CRLF to LF", "a\r\nb\r\n", "a\nb\n", null),
+        Case("mixed to LF", "a\r\nb\nc\r\n", "a\nb\nc\n", null),
+        Case("mixed, same mix reordered", "a\nb\r\n", "a\r\nb\n", null),
+        Case("CRLF plus a real edit", "a\nb\n", "a\r\nX\r\n", [Change(ChangeKind.edited, "AGENTS.md")]),
+        Case("mixed plus a real edit", "a\r\nb\n", "a\nb\r\nc\n", [Change(ChangeKind.edited, "AGENTS.md")]),
+        Case("old-Mac CR line endings", "a\rb\r", "a\nb\n", null),
+    ];
+    foreach (c; cases)
+    {
+        Startup a, b;
+        a.root = b.root = "/r";
+        a.sources = [Source("/r", file(a.graph, "/r/AGENTS.md", c.before))];
+        b.sources = [Source("/r", file(b.graph, "/r/AGENTS.md", c.after))];
+        assert(changes(a, b) == c.want, c.name);
+        // Rules (compared by source) follow the same rule.
+        Startup r1, r2;
+        r1.root = r2.root = "/r";
+        r1.rules = [RuleRead("/r/AGENTS.md", "/r/AGENTS.md", c.before, c.before, false)];
+        r2.rules = [RuleRead("/r/AGENTS.md", "/r/AGENTS.md", c.after, c.after, false)];
+        assert(changes(r1, r2) == c.want, "rule: " ~ c.name);
+    }
+    // Import transitions: an unscoped rule that becomes reached only as an
+    // import (and back), same text and CRLF-only re-saved, is reported as
+    // such, never as edited; with a real edit it is edited.
+    Startup own, imp, impCrlf, impEdit;
+    own.root = imp.root = impCrlf.root = impEdit.root = "/r";
+    own.sources = [Source(null, file(own.graph, "/r/x.md", "body\n", null, Kind.rule))];
+    imp.sources = [Source("/r", file(imp.graph, "/r/AGENTS.md", "@x.md", ["/r/x.md"]))];
+    file(imp.graph, "/r/x.md", "body\n", null, Kind.imported);
+    impCrlf.sources = imp.sources;
+    file(impCrlf.graph, "/r/AGENTS.md", "@x.md", ["/r/x.md"]);
+    file(impCrlf.graph, "/r/x.md", "body\r\n", null, Kind.imported);
+    impEdit.sources = imp.sources;
+    file(impEdit.graph, "/r/AGENTS.md", "@x.md", ["/r/x.md"]);
+    file(impEdit.graph, "/r/x.md", "other\n", null, Kind.imported);
+    const imported = Change(ChangeKind.imported, "x.md"), unimported = Change(ChangeKind.unimported, "x.md");
+    const added = Change(ChangeKind.added, "AGENTS.md"), removed = Change(ChangeKind.removed, "AGENTS.md");
+    assert(changes(own, imp) == [added, imported]);
+    assert(changes(imp, own) == [removed, unimported]);
+    assert(changes(own, impCrlf) == [added, imported]);
+    assert(changes(impCrlf, own) == [removed, unimported]);
+    assert(changes(own, impEdit) == [added, Change(ChangeKind.edited, "x.md")]);
+    assert(changes(imp, impCrlf) is null);
+    // An import added or removed altogether is that file's addition/removal.
+    Startup bare;
+    bare.root = "/r";
+    bare.sources = [Source("/r", file(bare.graph, "/r/AGENTS.md", "@x.md", ["/r/x.md"]))];
+    assert(changes(bare, imp) == [Change(ChangeKind.added, "x.md")]);
+    assert(changes(imp, bare) == [Change(ChangeKind.removed, "x.md")]);
+    assert(describe([imported, unimported])
+        == "[instructions reloaded: x.md now imported, x.md no longer imported]");
 }
 
 unittest // describe: working directory and the cap

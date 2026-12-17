@@ -730,13 +730,12 @@ class ProjectInstructions
     }
 
     /// What another read (`other`) says differently from this one's start:
-    /// files edited, added or removed, for the reload notice. With `raw`,
-    /// texts compare byte for byte (line endings and trailing blank lines
-    /// count).
-    Change[] changesTo(const ProjectInstructions other, bool raw = false) const pure
+    /// files edited, added, removed or moved into/out of an import, for
+    /// the reload notice. Line endings never count as an edit.
+    Change[] changesTo(const ProjectInstructions other) const pure
     {
         import nano.instruction_state : changes;
-        return changes(startup, other.startup, raw);
+        return changes(startup, other.startup);
     }
 
     /// Every file of this read, as added (`added`) or removed: the change
@@ -772,9 +771,8 @@ private string[] dirsDown(string from, string root)
 /// What re-reading the instruction files before a turn means for the
 /// session: whether the read replaces the held one (`swap`), whether the
 /// system prompt is rebuilt (`rebuild`), and the changes to report and log
-/// (empty when no file's normalised text differs, unless the prompt is
-/// rebuilt: then a raw byte-for-byte comparison is used instead, so a
-/// line-ending-only save is still reported). Pure, so a resume or
+/// (empty when no file's line-ending-normalised text differs and no file
+/// moved into or out of an import: a CRLF-only save is not an edit). Pure, so a resume or
 /// `/relaunch` (a fresh discovery of unchanged files) is testable: it must
 /// report nothing. `nestedChanged` is the held read's `nestedChanged()`,
 /// `cwdName` how a new working directory is shown.
@@ -806,14 +804,6 @@ Reload reloadOf(Option!ProjectInstructions heldRead, string heldDir, Option!Proj
         r.changes = heldRead.match!(
             old => freshRead.match!(f => old.changesTo(f), () => old.allFiles(false)),
             () => freshRead.match!(f => f.allFiles(true), () => Change[].init));
-    // The prompt carries the files' raw text, so a save that only changed
-    // line endings (or trailing blank lines) rebuilds it while the
-    // normalised comparison sees nothing. Report those files too, so every
-    // rebuild is shown and logged.
-    if (r.rebuild && !r.changes.length)
-        r.changes = heldRead.match!(
-            old => freshRead.match!(f => old.changesTo(f, true), () => Change[].init),
-            () => Change[].init);
     return r;
 }
 
@@ -1507,7 +1497,7 @@ unittest // a resume or /relaunch of unchanged files reports no change (issue #5
     assert(moved.rebuild && moved.changes == [Change(ChangeKind.workingDirectory, "~/repo")]);
 }
 
-unittest // a save that only changes line endings and rebuilds the prompt is still reported
+unittest // a save that only changes line endings reports no edit
 {
     import std.file : rmdirRecurse;
     auto base = testDir("eol-only");
@@ -1518,8 +1508,8 @@ unittest // a save that only changes line endings and rebuilds the prompt is sti
     auto held = some(find(root));
     put(buildPath(root, "AGENTS.md"), "one\r\ntwo\r\n");
     auto r = reloadOf(held, root, some(find(root)), root, false, root);
-    assert(r.rebuild && r.changes == [Change(ChangeKind.edited, "AGENTS.md")]);
-    // An on-demand rule's line-ending-only save swaps without a rebuild: nothing to report.
+    assert(!r.changes.length);
+    // An on-demand rule's line-ending-only save: nothing to report either.
     auto held2 = some(find(root));
     put(buildPath(root, ".claude/rules/r.md"), "---\r\npaths: \"r/**\"\r\n---\r\nrule\r\nbody\r\n");
     auto q = reloadOf(held2, root, some(find(root)), root, false, root);
