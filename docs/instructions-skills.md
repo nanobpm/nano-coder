@@ -39,7 +39,9 @@ they add to the system prompt has changed (a file was edited, added or removed),
 prompt is rebuilt and a dim line names what changed, for example
 `[instructions reloaded: AGENTS.md edited, docs/AGENTS.md added]`,
 `[instructions reloaded: working directory changed to ~/workspace/foo]` (at
-most three names, then "+N more"). So there's no
+most three names, then "+N more"). The session log records each such reload as an
+`instructions_reloaded` entry with the changed paths and their change kind (never file
+contents), so a notice can be explained afterwards. So there's no
 need to restart and lose the conversation. Resuming a session (`--resume`) also rebuilds it
 from the current files. The provider's prompt cache misses once, on the turn after a change.
 Edits to rules scoped with `paths:` and the files they import are picked up too, as are edits

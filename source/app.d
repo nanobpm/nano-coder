@@ -5488,34 +5488,22 @@ int runMain(string[] args)
     // a rule or nested file may attach once more, but never stays stale.
     string reloadInstructions()
     {
-        import nano.instructions : Change, ChangeKind, describe;
-        static string text(Option!ProjectInstructions i) { return i.match!(pi => pi.render, () => string.init); }
+        import nano.instructions : describe, reloadOf;
+        import nano.paths : tildePath;
         auto fresh = discoverInstructions(cfg, cwd);
-        // Same files read (texts, imports, rules), and the nested directories
-        // searched for tool calls still read the same: nothing to do.
-        const sameFiles = instructionsDir == cwd && instructions.match!(
-            old => fresh.match!(f => old.sameFiles(f), () => false),
-            () => fresh.match!(f => false, () => true));
-        if (sameFiles && !instructions.match!(pi => pi.nestedChanged, () => false)) return null;
-        const sameText = instructionsDir == cwd && text(fresh) == text(instructions);
-        // Name what changed, for the notice (computed before the swap).
-        Change[] changed;
-        if (instructionsDir != cwd)
-        {
-            import nano.paths : tildePath;
-            changed = [Change(ChangeKind.workingDirectory, tildePath(cwd, environment.get("HOME", "")))];
-        }
-        else if (!sameText)
-            changed = instructions.match!(
-                old => fresh.match!(f => old.changesTo(f), () => old.allFiles(false)),
-                () => fresh.match!(f => f.allFiles(true), () => Change[].init));
+        auto r = reloadOf(instructions, instructionsDir, fresh, cwd,
+            instructions.match!(pi => pi.nestedChanged, () => false), tildePath(cwd, environment.get("HOME", "")));
+        if (!r.swap) return null;
         instructionsDir = cwd;
         instructions = fresh;
         agent.instructions = fresh;
-        if (sameText) return null;
+        if (!r.rebuild) return null;
         agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-        // No notice unless a file's content (normalised) actually differs.
-        return changed.length ? describe(changed) : null;
+        if (!r.changes.length) return null;
+        // Record the reload (paths and change kinds, no contents) so a
+        // notice can be explained from the session log afterwards.
+        agent.log.ifSome((SessionLog l) { l.instructionsReloaded(r.changes); });
+        return describe(r.changes);
     }
 
     // `h.cfg` points at runMain's `cfg`, which outlives every settings
