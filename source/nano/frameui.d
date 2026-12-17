@@ -142,7 +142,10 @@ struct FrameUi
     /// frame thread that stopped draining it. Best effort.
     void emergencyNote(string line)
     {
-        writeFd(tty, "\r\n" ~ line ~ "\r\n");
+        import nano.safeio : writeBoundedFd, forcedExitWriteWaitMs;
+        // Bounded even before forced exit: the key reader that writes this
+        // must stay free to read the next Ctrl-C (issue #499).
+        writeBoundedFd(tty, "\r\n" ~ line ~ "\r\n", forcedExitWriteWaitMs);
     }
 
     /// Hands the real terminal to a child (a pager) until `resume`.

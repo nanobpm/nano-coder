@@ -444,7 +444,12 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     {
         import nano.control : cancelRequested;
         if (cancelRequested()) end = WalkEnd.cancelled;
-        else if (denied is null || !denied(root)) searchFile(baseName(root));
+        else if (denied is null || !denied(root))
+        {
+            searchFile(baseName(root));
+            // A cancel that landed during the scan still marks it unfinished.
+            if (cancelRequested()) end = WalkEnd.cancelled;
+        }
     }
     else end = walkFiles(root, denied, &searchFile, visited, maxEntries);
     auto note = walkNote(end, visited);
@@ -452,9 +457,6 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     // finish, so the absence of hits proves nothing (issue #499).
     if (end == WalkEnd.cancelled) return note ~ out_.data;
     if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
-    // A cancelled search leads with the note, so partial results never read
-    // as a completed search.
-    if (end == WalkEnd.cancelled) return note ~ out_.data;
     if (capped) out_.put(format("[limit of %s reached; narrow the search or raise limit]\n", limit));
     out_.put(note);
     return out_.data;

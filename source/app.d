@@ -709,9 +709,11 @@ string takeLine(Chan!string inbox)
 /// the key reader before the next Ctrl-C reaches the forced exit.
 private void stuckNote(string line)
 {
-    import nano.safeio : writeAllFd;
+    import nano.safeio : writeBoundedFd, forcedExitWriteWaitMs;
     if (gFrame) gFrame.emergencyNote(line);
-    else writeAllFd(2, line ~ "\n"); // raw fd: bounded after beginForcedExit
+    // Bounded even before forced exit: the key reader writes this and must
+    // stay free to read the next Ctrl-C (issue #499).
+    else writeBoundedFd(2, line ~ "\n", forcedExitWriteWaitMs);
 }
 
 /// What a Ctrl-C does once the turn was already cancelled but has not
@@ -1121,7 +1123,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
                 if (!gControl.isCancelled)
                 {
                     gControl.cancel();
-                    stdErr.writeln(console.dim("[cancelling...]"));
+                    stuckNote(console.dim("[cancelling...]"));
                 }
                 else if (r.outcome == Outcome.interrupt)
                 {

@@ -960,36 +960,49 @@ void beginForcedExit() nothrow @nogc
     atomicStore(forcedExit_, true);
 }
 
-/// Writes `s` to `fd` without blocking past `waitMs`: the fd is switched to
-/// non-blocking for the write (its flags are restored after), and a full
-/// buffer is waited on with `poll` for at most `waitMs`. Returns the bytes
-/// written; fewer than `s.length` means the fd did not drain in time.
+/// Writes `s` to `fd` without blocking past `waitMs` in total: before each
+/// small chunk it `poll`s for writability against ONE monotonic deadline
+/// (retries, short writes and `EINTR` never restart the budget). The fd's
+/// flags are never changed, so a concurrent writer sharing the descriptor
+/// cannot be switched back to blocking underneath this write. Returns the
+/// bytes written; fewer than `s.length` means the fd did not drain in time.
+/// Async-signal-safe.
 size_t writeBoundedFd(int fd, scope const(char)[] s, int waitMs) @trusted nothrow @nogc
 {
     import core.sys.posix.unistd : write;
-    import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
     import core.sys.posix.poll : poll, pollfd, POLLOUT;
-    import core.stdc.errno : errno, EAGAIN, EWOULDBLOCK, EINTR;
-    // fcntl/write/poll on a caller-owned fd with a pointer into the live
-    // slice `s`; no D memory is retained.
-    immutable flags = fcntl(fd, F_GETFL);
-    if (flags < 0) return 0;
-    if (!(flags & O_NONBLOCK)) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    scope (exit) if (!(flags & O_NONBLOCK)) fcntl(fd, F_SETFL, flags);
+    import core.stdc.errno : errno, EINTR;
+    // poll/write/clock_gettime on a caller-owned fd with a pointer into the
+    // live slice `s`; no D memory is retained.
+    // A chunk no larger than the smallest PIPE_BUF (512): once poll reports
+    // POLLOUT, a write this small fits without blocking.
+    enum size_t chunk = 256;
+    immutable deadline = monoMs() + (waitMs > 0 ? waitMs : 0);
     size_t done;
     while (done < s.length)
     {
-        auto n = write(fd, s.ptr + done, s.length - done);
+        immutable now = monoMs();
+        immutable left = deadline > now ? cast(int)(deadline - now) : 0;
+        pollfd p = pollfd(fd, POLLOUT, 0);
+        immutable r = poll(&p, 1, left);
+        if (r < 0 && errno == EINTR) { if (left == 0) break; continue; }
+        if (r <= 0 || !(p.revents & POLLOUT)) break;
+        immutable len = s.length - done < chunk ? s.length - done : chunk;
+        auto n = write(fd, s.ptr + done, len);
         if (n > 0) { done += n; continue; }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && waitMs > 0)
-        {
-            pollfd p = pollfd(fd, POLLOUT, 0);
-            if (poll(&p, 1, waitMs) > 0) continue;
-        }
+        if (n < 0 && errno == EINTR && left > 0) continue;
         break;
     }
     return done;
+}
+
+/// Monotonic milliseconds for `writeBoundedFd`'s deadline. Read straight
+/// from `MonoTime` (a clock syscall, no allocation or lock), not the faked
+/// `nano.clock`, because a signal handler calls this.
+private long monoMs() nothrow @nogc
+{
+    import core.time : MonoTime;
+    return MonoTime.currTime.ticks / (MonoTime.ticksPerSecond / 1000);
 }
 
 /// `write(2)` all of `s`, retrying short writes; stops at the first error.
@@ -1188,6 +1201,16 @@ unittest
     immutable n = writeBoundedFd(p[1], big, 1);
     assert(n > 0 && n < big.length);
     assert(writeBoundedFd(p[1], "y", 0) == 0);
+    // One deadline for the whole write: a full pipe costs about waitMs, not
+    // waitMs per retry.
+    import core.time : MonoTime, msecs;
+    immutable t0 = MonoTime.currTime;
+    assert(writeBoundedFd(p[1], big, 50) == 0);
+    assert(MonoTime.currTime - t0 < 1000.msecs);
+    // The fd's flags are untouched (a shared descriptor stays as it was).
+    import core.sys.posix.fcntl : fcntl, F_GETFL, O_NONBLOCK;
+    // fcntl F_GETFL only reads the flags of the test's own pipe fd.
+    assert(!((() @trusted => fcntl(p[1], F_GETFL))() & O_NONBLOCK));
 }
 
 unittest
