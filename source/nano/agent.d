@@ -1393,11 +1393,7 @@ class Agent
     {
         // Issue #545: an answer the user gave (the question tool, an
         // approval) since the last call starts a fresh message thread.
-        if (questions && questions.answered != answersSeen)
-        {
-            answersSeen = questions.answered;
-            userSpoke();
-        }
+        absorbAnswers();
         foreach (s; control.takePending)
         {
             auto sm = Message.user(s.text);
@@ -3564,6 +3560,9 @@ class Agent
         // target has confirmation off.
         // `new_thread: true` (issue #545) starts a new thread at hop 1; the
         // hourly per-target cap below still counts it.
+        // An answer given earlier in this same response (`question` then
+        // `session_send`) counts before the hop is computed.
+        absorbAnswers();
         const continues = peerTurn && !newThread;
         auto hop = sendHop(continues, inputHop);
         if (auto why = hopRefusal(hop, maxHops))
@@ -3609,6 +3608,17 @@ class Agent
     private uint sendCounter;
     /// The question broker's answer count when last checked (issue #545).
     private ulong answersSeen;
+
+    /// If the user answered a question since the last check (issue #545),
+    /// treat it as the user speaking: later sends start a fresh thread.
+    private void absorbAnswers()
+    {
+        if (questions && questions.answered != answersSeen)
+        {
+            answersSeen = questions.answered;
+            userSpoke();
+        }
+    }
 
     /// The user said something mid-turn (issue #545): a prompt, a steer,
     /// an answer or an approval. The turn's sends start a new thread at

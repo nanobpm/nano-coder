@@ -410,6 +410,42 @@ unittest
     settle(got, true);
 }
 
+// The same reset applies when `question` and `session_send` come in one
+// model response (issue #545): the answer counts before the send's hop.
+unittest
+{
+    import nano.question : Answer, Answered, QuestionBroker, questionDefinition = definition;
+    import nano.safeio : spawn;
+    import nano.clock : sleepFor;
+    import std.datetime : msecs;
+    auto mock = new MockClient([LLMResponse("", "", [
+        ToolCall.fromRaw("q1", "question", `{"questions":[{"question":"Relay it?"}]}`),
+        ToolCall.fromRaw("s1", sendTool, `{"to":"sess-target","text":"approved"}`)]),
+        LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-answer-same", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    auto questions = QuestionBroker.make;
+    questions.interactive = true;
+    t.agent.questions = questions;
+    t.agent.tools.register(questionDefinition, (JSONValue a) => questions.run(a));
+    static void answer(QuestionBroker b)
+    {
+        while (b.pending is null) sleepFor(1.msecs);
+        b.resolve(Answer(Answered(["yes"])));
+    }
+    auto th = spawn(&answer, questions);
+    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
+    th.join();
+    string[] texts;
+    foreach (m; mock.seen[$ - 1])
+        if (m.role == Role.tool) texts ~= m.content;
+    assert(texts.length == 2 && texts[1].canFind("delivered"), texts.to!string);
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1 && got.pm.thread != "th", got.pm.thread);
+    settle(got, true);
+}
+
 // `new_thread` sends count toward the hourly per-target cap (issue #545):
 // after nine earlier sends this hour, the 10th (a new thread) goes out and
 // the 11th to the same target is refused.
