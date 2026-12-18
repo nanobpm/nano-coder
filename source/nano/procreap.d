@@ -299,14 +299,20 @@ unittest // the shutdown reaper notes exactly the sessions it signals, in the sa
 
 unittest // an adopted leader that exited on its own is never noted as a shutdown stop (issue #535)
 {
-    import std.process : spawnProcess, wait, Config;
+    import std.process : spawnProcess, wait, Config, pipe;
     import nano.safeio : exitedUnreaped, processStartTime;
     Config cfg;
     cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
-    auto a = spawnProcess(["true"], null, cfg);
+    // Block the child on a pipe until its start time is captured: macOS
+    // can't read a zombie's start time, so it must still be running here.
+    auto gate = pipe(), sink = pipe();
+    auto a = spawnProcess(["sh", "-c", "read x"], gate.readEnd, sink.writeEnd, sink.writeEnd, null, cfg);
+    gate.readEnd.close();
+    sink.writeEnd.close();
     immutable ap = a.processID;
     immutable at = processStartTime(ap);
     assert(at != 0);
+    gate.writeEnd.close(); // EOF: the child now exits on its own.
     // Let it exit, but keep the zombie (and its start time) unreaped.
     while (!exitedUnreaped(ap)) {}
     assert(trackAdopted(ap, at));
