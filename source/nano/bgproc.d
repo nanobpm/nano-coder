@@ -2367,8 +2367,12 @@ unittest // an exited adopted process that is not our child is not reported runn
     import std.string : strip;
     import nano.safeio : processStartTime, processIsZombie;
     // The background sleep's parent execs into a sleep that never reaps it:
-    // once it exits it stays a zombie no wait of ours can collect.
-    auto sh = pipeProcess(["sh", "-c", "sleep 0.05 & echo $!; exec sleep 5"], Redirect.stdout);
+    // once it exits it stays a zombie no wait of ours can collect. The
+    // background subshell exits only once its parent has become that sleep,
+    // so the shell can never reap it first.
+    auto sh = pipeProcess(["sh", "-c",
+        "p=$$; (until ps -o comm= -p $p | grep -q sleep; do sleep 0.01; done) & echo $!; exec sleep 5"],
+        Redirect.stdout);
     scope (exit) { killPid(sh.pid.processID, 9); wait(sh.pid); }
     immutable g = sh.stdout.readln.strip.to!int;
     BgProcess b;
