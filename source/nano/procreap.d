@@ -146,8 +146,14 @@ private void killLiveImpl(bool note) nothrow @nogc
             if (note && !processExitedRaw(s)) atomicStore(gShutdownReaped[i], s);
             killPid(-s, SIGKILL);
         }
-    killAdopted(note);
-    sweepLiveMembers();
+    // Verify adopted sessions before killing their leaders: a leader reaped
+    // by its parent right after the kill loses its start-time evidence, and
+    // the sweep must still reach its surviving members.
+    int[maxLive] owned;
+    foreach (i; 0 .. maxLive)
+        if (adoptedSessionOwned(i, atomicLoad(gAdoptedPid[i]))) owned[i] = atomicLoad(gAdoptedPid[i]);
+    killAdopted(owned, note);
+    sweepLiveMembers(owned);
     atomicOp!"-="(gReaders, 1);
 }
 
@@ -155,7 +161,7 @@ private void killLiveImpl(bool note) nothrow @nogc
 /// group (a `set -m` job, `timeout`'s child): killing the group alone leaves
 /// them running once nano-coder is gone (issue #442). A few rounds, since a
 /// member may fork as it dies. Async-signal-safe, like `killLive`.
-private void sweepLiveMembers() nothrow @nogc
+private void sweepLiveMembers(ref const int[maxLive] owned) nothrow @nogc
 {
     import nano.safeio : forEachPidRaw, killIfInSession, sessionOf;
     foreach (round; 0 .. 3)
@@ -166,7 +172,7 @@ private void sweepLiveMembers() nothrow @nogc
             immutable sid = sessionOf(p);
             if (sid <= 1 || sid == p) return;
             foreach (i; 0 .. maxLive)
-                if (atomicLoad(gLive[i]) == sid || adoptedSessionOwned(i, sid))
+                if (atomicLoad(gLive[i]) == sid || (owned[i] > 1 && owned[i] == sid))
                 {
                     // Re-checks the session on a pinned pid: `p` may
                     // have exited and been reused since sessionOf.
@@ -236,28 +242,25 @@ private bool adoptedSessionOwned(size_t i, int sid) nothrow @nogc
     return t != 0 && processStartTimeRaw(sid) == t;
 }
 
-/// SIGKILL the group of every adopted session whose leader still has its
-/// recorded start time. Async-signal-safe.
-private void killAdopted(bool note) nothrow @nogc
+/// SIGKILL the group of every adopted session in `owned` (those whose
+/// leader had its recorded start time when checked), noting each for
+/// shutdown attribution when `note`. Async-signal-safe.
+private void killAdopted(ref const int[maxLive] owned, bool note) nothrow @nogc
 {
     import core.atomic : atomicStore;
     import core.sys.posix.signal : SIGKILL;
-    import nano.safeio : killPid, processExitedRaw, processStartTimeRaw;
-    foreach (i; 0 .. maxLive)
+    import nano.safeio : killPid, processExitedRaw;
+    foreach (i, s; owned)
     {
-        immutable s = atomicLoad(gAdoptedPid[i]);
-        immutable t = atomicLoad(gAdoptedStart[i]);
-        if (s > 1 && t != 0 && processStartTimeRaw(s) == t)
+        if (s <= 1) continue;
+        // A leader that already exited (an unreaped zombie keeps its
+        // start time) ended on its own: never attribute it to shutdown.
+        if (note && !processExitedRaw(s))
         {
-            // A leader that already exited (an unreaped zombie keeps its
-            // start time) ended on its own: never attribute it to shutdown.
-            if (note && !processExitedRaw(s))
-            {
-                atomicStore(gShutdownAdoptedStart[i], t);
-                atomicStore(gShutdownAdoptedPid[i], s);
-            }
-            killPid(-s, SIGKILL);
+            atomicStore(gShutdownAdoptedStart[i], atomicLoad(gAdoptedStart[i]));
+            atomicStore(gShutdownAdoptedPid[i], s);
         }
+        killPid(-s, SIGKILL);
     }
 }
 
@@ -399,22 +402,28 @@ bool sessionHasMembers(int sid)
 /// processes are stopped through the session's cleanup, which logs
 /// `process_cleanup` and prints the kept-process notice. Unarmed (a turn is
 /// running, or no prompt can be woken) the signal kills at once, as before.
-private shared int gOrderlyArmed;
-/// ditto: the signal that asked for an orderly shutdown, 0 for none.
-private shared int gShutdownSig;
+///
+/// One atomic state, so arming, disarming and accepting a request can't
+/// interleave: `orderlyUnarmed`, `orderlyArmed`, or the (positive) signal
+/// that asked for an orderly shutdown. A request is accepted only by the
+/// armed -> signal transition, so once disarmed no handler can still
+/// suppress a fatal signal after the prompt's last shutdown check.
+private shared int gOrderly;
+private enum int orderlyUnarmed = 0, orderlyArmed = -1;
 
 /// Arm (true) or disarm orderly shutdown around an idle wait that polls
-/// `shutdownRequested`.
+/// `shutdownRequested`. Never clears an accepted request.
 void armOrderlyShutdown(bool on) nothrow @nogc
 {
-    import core.atomic : atomicStore;
-    atomicStore(gOrderlyArmed, on ? 1 : 0);
+    if (on) cas(&gOrderly, orderlyUnarmed, orderlyArmed);
+    else cas(&gOrderly, orderlyArmed, orderlyUnarmed);
 }
 
 /// The signal that asked for an orderly shutdown, or 0.
 int shutdownRequested() nothrow @nogc
 {
-    return atomicLoad(gShutdownSig);
+    immutable v = atomicLoad(gOrderly);
+    return v > 0 ? v : 0;
 }
 
 /// Ask for an orderly shutdown by `sig` if one is armed and none is pending.
@@ -422,8 +431,7 @@ int shutdownRequested() nothrow @nogc
 /// second signal after the first (the user insists). Async-signal-safe.
 bool requestOrderlyShutdown(int sig) nothrow @nogc
 {
-    if (atomicLoad(gOrderlyArmed) == 0) return false;
-    return cas(&gShutdownSig, 0, sig);
+    return sig > 0 && cas(&gOrderly, orderlyArmed, sig);
 }
 
 /// Die of `sig` as if unhandled, after killing the tracked processes:
@@ -450,12 +458,18 @@ unittest // an orderly shutdown is taken only while armed, and only once
 {
     import core.atomic : atomicStore;
     import core.sys.posix.signal : SIGTERM, SIGHUP;
-    scope (exit) { armOrderlyShutdown(false); atomicStore(gShutdownSig, 0); }
+    scope (exit) atomicStore(gOrderly, orderlyUnarmed);
     assert(!requestOrderlyShutdown(SIGTERM) && shutdownRequested() == 0);
     armOrderlyShutdown(true);
     assert(requestOrderlyShutdown(SIGTERM) && shutdownRequested() == SIGTERM);
     assert(!requestOrderlyShutdown(SIGHUP), "a second signal takes the immediate path");
     assert(shutdownRequested() == SIGTERM);
+    armOrderlyShutdown(false);
+    assert(shutdownRequested() == SIGTERM, "disarming keeps an accepted request");
+    atomicStore(gOrderly, orderlyUnarmed);
+    armOrderlyShutdown(true);
+    armOrderlyShutdown(false);
+    assert(!requestOrderlyShutdown(SIGTERM), "a request after disarming takes the immediate path");
 }
 
 unittest // killLive sweeps an adopted session's members outside its group (issue #531)

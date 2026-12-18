@@ -717,7 +717,9 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
         // An explicit null marks the end: `tryTake` can't tell a closed
         // channel from an empty one, and the background poll uses it.
         if (line is null) { inbox.put(null); inbox.close(); return; }
-        auto text = line.strip;
+        // A copy, not a slice: the slice would keep the whole line (say
+        // padding of 1 MiB) alive while charging only its trimmed bytes.
+        auto text = line.strip.idup;
         void enqueue(string t) { imported!"core.atomic".atomicOp!"+="(gStdinQueued, queuedCost(t)); inbox.put(t); }
         if (!steer) enqueue(text);
         else if (atomicLoad(gTurnRunning) && text.length
