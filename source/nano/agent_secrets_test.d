@@ -493,5 +493,10 @@ unittest // review round 9 (issue #473): short keyed values and outcome repeats 
     agent.run("go", new NullEvents);
     auto text = readText(log.path);
     assert(!text.canFind(v), text);
-    assert(agent.messages[2].content == "using " ~ v, agent.messages[2].content);
+    assert(agent.messages[2].content == "using " ~ v, agent.messages[2].content);    // The runner folds these into the mask of the report it returns.
+    assert(agent.outcomeSecretValues == [v], "outcome values kept for the sub-agent report");
+    import nano.secretmask : maskSecrets, KnownSecret, recordLocalPrefix;
+    auto mo = agent.secretMask;
+    foreach (x; agent.outcomeSecretValues) mo.known ~= KnownSecret(recordLocalPrefix ~ "secret", x);
+    assert(!maskSecrets("set to " ~ v, mo).text.canFind(v));
 }

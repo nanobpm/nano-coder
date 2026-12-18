@@ -937,6 +937,11 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
             childMask = a.secretMask;
             foreach (k; a.secretMask.known)
                 if (k.name.startsWith(learnedPrefix) || k.name.startsWith(seedPrefix)) learnedHere ~= k.value;
+            // The outcome's own secret-named values may be too short to
+            // learn, or past the budget: mask them in the report anyway.
+            import nano.secretmask : KnownSecret, recordLocalPrefix;
+            foreach (v; a.outcomeSecretValues)
+                childMask.known ~= KnownSecret(recordLocalPrefix ~ "secret", v);
         }
         auto r = maskSecrets(res.report, childMask);
         auto t = maskSecrets(res.truncatedReason, childMask);

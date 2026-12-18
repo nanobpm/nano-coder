@@ -635,6 +635,11 @@ class Agent
     /// (turn end and the final message) whatever the learning budget.
     private string[] outcomeSecrets;
 
+    /// The secret-named values of this turn's accepted `report_outcome`,
+    /// so a sub-agent's runner masks them in the report it hands back to
+    /// the parent, whatever this agent's learning budget (issue #473).
+    const(string)[] outcomeSecretValues() const pure nothrow @nogc { return outcomeSecrets; }
+
     /// `v` with every string in it masked by `maskedReply`: a tool call's
     /// arguments or a `report_outcome` result, masked leaf by leaf so the
     /// JSON stays valid. Returns `v` itself when nothing is masked.

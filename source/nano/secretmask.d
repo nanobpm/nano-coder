@@ -369,10 +369,17 @@ private struct DecoIndex
 {
     private string text;
     private bool built;
-    /// Up to two line-start offsets per candidate path prefix.
-    private size_t[][string] starts;
+    /// Up to two line-start offsets per candidate path prefix, keyed by the
+    /// prefix's length and a hash built one byte at a time, so a long line
+    /// with many separators costs linear work; a hit is verified exactly.
+    private size_t[][ulong[2]] starts;
 
     this(string text) pure nothrow { this.text = text; }
+
+    private static ulong step(ulong h, char c) pure nothrow @nogc
+    {
+        return (h ^ c) * 0x100000001b3UL;
+    }
 
     private void build() pure
     {
@@ -382,16 +389,22 @@ private struct DecoIndex
         {
             size_t e = p;
             while (e < text.length && text[e] != '\n') ++e;
-            foreach (i; p + 1 .. e)
+            ulong h = 0xcbf29ce484222325UL;
+            foreach (i; p .. e)
             {
-                if (text[i] != ':' && text[i] != '-') continue;
-                size_t j = i + 1;
-                while (j < e && text[j] >= '0' && text[j] <= '9') ++j;
-                if (j == i + 1 || j >= e || (text[j] != ':' && text[j] != '-')) continue;
-                auto key = text[p .. i];
-                auto l = key in starts;
-                if (l is null) starts[key] = [p];
-                else if (l.length < 2 && (*l)[$ - 1] != p) *l ~= p;
+                if (i > p && (text[i] == ':' || text[i] == '-'))
+                {
+                    size_t j = i + 1;
+                    while (j < e && text[j] >= '0' && text[j] <= '9') ++j;
+                    if (j != i + 1 && j < e && (text[j] == ':' || text[j] == '-'))
+                    {
+                        immutable ulong[2] key = [i - p, h];
+                        auto l = key in starts;
+                        if (l is null) starts[key] = [p];
+                        else if (l.length < 2 && (*l)[$ - 1] != p) *l ~= p;
+                    }
+                }
+                h = step(h, text[i]);
             }
             p = e + 1;
         }
@@ -408,9 +421,13 @@ private struct DecoIndex
         auto pm = matchFirst(deco, re(`^(.*?)(?::[0-9]+[:\-]|-[0-9]+-)$`));
         if (pm.empty || !pm[1].length) return false;
         if (!built) build();
-        auto l = pm[1] in starts;
+        ulong h = 0xcbf29ce484222325UL;
+        foreach (c; pm[1]) h = step(h, c);
+        immutable ulong[2] key = [pm[1].length, h];
+        auto l = key in starts;
         if (l is null) return false;
-        foreach (p; *l) if (p != at) return true;
+        foreach (p; *l)
+            if (p != at && p + pm[1].length <= text.length && text[p .. p + pm[1].length] == pm[1]) return true;
         return false;
     }
 }
@@ -547,7 +564,7 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
         int inBlock = -1;
         string kind;
         size_t at = s, pemTo;
-        bool sawBody;
+        bool sawBody, sawTable;
         lines: foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
         {
             auto body_ = line.chomp;
@@ -568,10 +585,21 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
                 continue;
             }
             if (!rest.strip.length) continue;
+            // A TOML table header (`[service]`) is visible structure: what
+            // follows it is assignments, not a padded closing line.
+            if (!matchFirst(rest.strip, re(`^\[\[?[A-Za-z0-9_.\- "']+\]\]?$`)).empty)
+            {
+                sawTable = true;
+                pemOk = false;
+                prevColon = false;
+                continue;
+            }
             // The next omission marker ends this segment unclosed.
             if (rest.startsWith("[... ") && rest.canFind(" characters omitted ")) break;
-            // An armor line (its first `-` may have been read as a diff marker).
-            if (rest.startsWith("----"))
+            // An armor line (its first `-` may have been read as a diff
+            // marker). Only a real BEGIN/END line ends the scan: a dashed
+            // separator inside a TOML body is content.
+            if (rest.startsWith("----") && !matchFirst(rest.stripRight, re(`^-{4,}(?:BEGIN|END) [^-]*-{5}$`)).empty)
             {
                 if (pemOk && pemSpans.length && rest.stripLeft("-").startsWith("END ") && rest.canFind("PRIVATE KEY-----"))
                 {
@@ -600,7 +628,7 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
                     // A lone token ending in a single `=` after body lines
                     // is base64 padding on the closing line, not `key =`.
                     auto before = rest[0 .. q].strip;
-                    immutable bool padded = sawBody && before.length > 1 && before[$ - 1] == '='
+                    immutable bool padded = sawBody && !sawTable && before.length > 1 && before[$ - 1] == '='
                         && before[$ - 2] != '=' && !spaced(before) && base64Chars(before);
                     immutable bool opener = !padded && opensValue(rest[0 .. q]);
                     if (!opener) q += run - 3;
@@ -641,9 +669,10 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
             // mark), after an encrypted key's RFC 1421 headers.
             if (pemOk)
             {
-                if (pemHeaderLine(body_)) {}
-                else if (!base64Chars(withoutMarks(rest.stripRight))) pemOk = false;
-                else pemSpans ~= [off, off + rest.stripRight.length];
+                // A valid body line counts before the header check, so a
+                // file name holding `DEK-Info:` cannot hide key material.
+                if (base64Chars(withoutMarks(rest.stripRight))) pemSpans ~= [off, off + rest.stripRight.length];
+                else if (!pemHeaderLine(body_)) pemOk = false;
             }
             // Trailing blanks stay outside the mark and do not make a
             // one-token line look like prose.
@@ -677,6 +706,28 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
     if (!done) return;
     out_ ~= m.text[done .. $];
     m.text = out_.data;
+}
+
+unittest // review round 10 (issue #473): dashed TOML lines, decorated PEM bodies, table headers, long numeric lines
+{
+    import std.algorithm.searching : canFind;
+    import std.array : replicate;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // A dashed separator inside a TOML body does not stop the scan.
+    auto a = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr\n----------\nAq8Zr2LmNpXwV7\"\"\"\n", o).text;
+    assert(!a.canFind("Kq8Zr2LmNpXw") && !a.canFind("Aq8Zr2LmNpXw"), a);
+    // A grep file name holding a PEM header label does not hide body lines.
+    auto b = maskSecrets(cut ~ "DEK-Info:x-3-MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nDEK-Info:x-4-Aq8Zr2LmNpXwV7Tq8Zr2Lm\nDEK-Info:x-5------END PRIVATE KEY-----\n", o).text;
+    assert(!b.canFind("MIIEvQIBADAN") && !b.canFind("Aq8Zr2LmNpXw"), b);
+    // A compact assignment after a table header opens a whole string.
+    auto c = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr\n[service]\ndescription=\"\"\"\nhello\n\"\"\"\n", o).text;
+    assert(c.canFind("[service]\ndescription=\"\"\""), c);
+    // Many numeric separators on one long line stay cheap and correct.
+    auto line = "a:1:".replicate(20_000);
+    auto d = maskSecrets(cut ~ line ~ "\n", o).text;
+    assert(d.canFind(line), "no false match");
 }
 
 unittest // review round 7 (issue #473): uncorroborated block-tail prefixes and trailing blanks
