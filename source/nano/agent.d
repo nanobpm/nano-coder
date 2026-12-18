@@ -599,10 +599,26 @@ class Agent
         if (systemPrompt.length) push(Message.system(systemPrompt));
     }
 
+    /// Mask the agent's own replies before they reach the session log (a
+    /// sub-agent: its report goes to the parent masked, so its log must not
+    /// keep the unmasked copy either; issue #473).
+    bool maskOwnReplies;
+
+    /// `text` masked with `secretMask` when `maskOwnReplies` is set.
+    private string maskedReply(string text)
+    {
+        if (!maskOwnReplies || !secretMask.enabled || !text.length) return text;
+        import nano.secretmask : maskSecrets;
+        auto m = maskSecrets(text, secretMask);
+        secretMask.learn(m.learned);
+        return m.text;
+    }
+
     void push(Message m)
     {
         import nano.session : nowStamp;
         if (!m.timestamp.length) m.timestamp = nowStamp();
+        if (m.role == Role.assistant) m.content = maskedReply(m.content);
         log.ifSome((SessionLog l) { m.logLine = l.append(m); });
         messages ~= m;
     }
@@ -703,7 +719,7 @@ class Agent
             throw e;
         }
         log.ifSome((SessionLog l) {
-            l.turnEnd(inputId, response, lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
+            l.turnEnd(inputId, maskedReply(response), lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
                 turnHistoryCalls, heapStats);
             indexTurn(l, from);
         });

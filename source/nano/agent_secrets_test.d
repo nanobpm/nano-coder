@@ -335,3 +335,40 @@ unittest
     assert(text.canFind("/opt/[redacted:MY_KEY]/ps"), text);
     assert(res[0].reminders.canFind("setuid_blocked"), imported!"std.conv".to!string(res[0].reminders));
 }
+
+unittest // a sub-agent's reply is masked before its session log keeps it (issue #473)
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-reply");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("the key is Zk3pQ9vLm2Xw")]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Zk3pQ9vLm2Xw") && text.canFind("[redacted:MY_KEY]"), text);
+}
+
+unittest // without maskOwnReplies (the main agent) its replies are logged as written
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-own-reply");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("plain words")]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    assert(readText(log.path).canFind("plain words"));
+}

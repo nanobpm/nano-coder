@@ -4525,6 +4525,9 @@ int runMain(string[] args)
     // Set once the agent's secret mask exists; web_fetch masks a page
     // before paging it (issue #463).
     string delegate(string) @safe webMask;
+    // Set with webMask: registers a Brave key resolved lazily (by
+    // `api_key_command`) as a known secret (issue #473).
+    void delegate(string) @safe webKey;
     {
         import nano.tools.web : webOffer, fetchDefault, FetchDefault, Approval, registerWeb = register;
         auto offer = webOffer(cfg.web, o.web, o.acp);
@@ -4555,7 +4558,8 @@ int runMain(string[] args)
         }, (JSONValue args) @safe {
             return built.match!(a => a.policy.checkIn("web_fetch", args, getcwd()),
                 () => policy.checkIn("web_fetch", args, getcwd()));
-        }, null, (string s) @safe => webMask is null ? s : webMask(s));
+        }, null, (string s) @safe => webMask is null ? s : webMask(s),
+        (string key) @safe { if (webKey !is null) webKey(key); });
     }
 
     // The prompt editor: none in -p/piped runs, and while a turn lends it to
@@ -4885,6 +4889,7 @@ int runMain(string[] args)
             agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
+        webKey = (string key) @safe { agent.secretMask.addKnown("web:api_key", key); };
         {
             // wait_for masks a check's output before cutting it (issue #489).
             import nano.tools.waitfor : waitOutputMask = outputMask;

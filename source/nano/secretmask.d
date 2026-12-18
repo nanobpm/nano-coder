@@ -256,6 +256,7 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     maskShapes(m, o);
     maskKeyNames(m, o);
     maskOrphanJsonValues(m, o);
+    maskOrphanBlockTails(m, o);
     // A known value inside a longer secret was already replaced, so what
     // the detectors captured holds a marker, not the credential. Learn
     // from the original text instead (issue #467); the masking stays.
@@ -301,8 +302,10 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     foreach (s; starts)
     {
         // The opening quote may survive the cut (`"q8Zr…",`) or not; blank
-        // lines and grep `path:20:` decorations may come first.
-        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*\r?\n)*(?:[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
+        // (or diff-marked blank) lines and grep `path:20:` decorations may
+        // come first. A bare `20:`/`20-` (grep on one file) is tried before
+        // a path, so a value holding `-2-` is not read as one (issue #473).
+        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*[+\-]?[ \t]*\r?\n)*(?:[0-9]+[:\-]|[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[0-9]+[:\-]|[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -315,6 +318,136 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     if (!done) return;
     all ~= m.text[done .. $];
     m.text = all.data;
+}
+
+/// A line's tool decoration: a bare grep `20:`/`20-` (one file), a
+/// `path:20:` whose path has a `.` or `/`, then a diff marker and indent.
+private enum lineDecoration = `^(?:[0-9]+[:\-]|[^\s"]*[./][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*`;
+
+/// The body of a multi-line value whose opening line a cut dropped, at the
+/// start of a tail or page (issue #473): the key detectors never see its
+/// key, and the body need not be indented. Two kinds are recognised by
+/// what closes them:
+/// $(UL
+///   $(LI a TOML multi-line string: lines up to the first triple quote
+///     (never a later one, which would open the next value), each one token
+///     that is not ordinary text, so a cut docstring's prose is kept;)
+///   $(LI a PEM private key: base64 lines up to `-----END … PRIVATE KEY-----`
+///     with no other `-----` line before it.))
+private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
+{
+    import std.string : indexOf, lineSplitter, KeepTerminator, strip, stripRight, stripLeft;
+    import std.algorithm : all;
+    if (!m.text.canFind(`"""`) && !m.text.canFind(`'''`) && !m.text.canFind("-----END ")) return;
+    auto deco = re(lineDecoration);
+    static bool base64Line(const(char)[] t) pure
+    {
+        import std.ascii : isAlphaNum;
+        return t.length >= 16 && t.all!(c => isAlphaNum(c) || c == '+' || c == '/' || c == '=');
+    }
+    static bool spaced(const(char)[] t) pure { return t.canFind!(ch => ch == ' ' || ch == '\t'); }
+    Appender!string out_;
+    size_t done;
+    foreach (s; cutResumes(m.text))
+    {
+        if (s < done) continue;
+        // [start, end) spans of content to mask, kept only when the closer
+        // that proves the tail is such a body is found.
+        size_t[2][] spans;
+        string kind;
+        size_t at = s;
+        bool closed;
+        foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
+        {
+            import std.string : chomp;
+            auto body_ = line.chomp;
+            auto c = matchFirst(body_, deco);
+            immutable off = at + c.hit.length;
+            auto rest = body_[c.hit.length .. $];
+            at += line.length;
+            if (!rest.strip.length) continue;
+            // An armor line (its first `-` may have been read as a diff marker).
+            if (rest.startsWith("----"))
+            {
+                closed = kind == "private_key" && rest.stripLeft("-").startsWith("END ") && rest.canFind("PRIVATE KEY-----");
+                break;
+            }
+            if (kind != "private_key")
+            {
+                ptrdiff_t q = -1;
+                foreach (d; [`"""`, `'''`])
+                {
+                    auto i = rest.indexOf(d);
+                    if (i >= 0 && (q < 0 || i < q)) q = i;
+                }
+                if (q >= 0)
+                {
+                    auto v = rest[0 .. q].stripRight;
+                    if (v.length && !spaced(v) && !ordinaryValue(v, true) && !o.allow.canFind(v))
+                        spans ~= [off, off + v.length];
+                    kind = "truncated_value";
+                    closed = true;
+                    break;
+                }
+            }
+            if (!kind.length && base64Line(rest)) kind = "private_key";
+            if (kind == "private_key")
+            {
+                if (!base64Line(rest)) break;
+                spans ~= [off, off + rest.length];
+                continue;
+            }
+            kind = "truncated_value";
+            // Prose in a cut string is kept; the closer still ends it.
+            if (spaced(rest) || ordinaryValue(rest, true) || o.allow.canFind(rest)) continue;
+            spans ~= [off, off + rest.length];
+        }
+        if (!closed || !spans.length) continue;
+        foreach (sp; spans)
+        {
+            out_ ~= m.text[done .. sp[0]];
+            out_ ~= mark(kind);
+            noteLearned(m, m.text[sp[0] .. sp[1]], false);
+            done = sp[1];
+        }
+        m.redactions ~= Redaction("key_name", kind);
+    }
+    if (!done) return;
+    out_ ~= m.text[done .. $];
+    m.text = out_.data;
+}
+
+unittest // issue #473: cut multi-line bodies, bare grep numbers, diff-marked blank lines
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // A bare grep `20:` before an orphan JSON value holding `-2-`.
+    auto a = maskSecrets("20:Xq8Zr-2-LmNpXwV7\", \"user\": \"bob\"}", o).text;
+    assert(a == "20:[redacted:truncated_value]\", \"user\": \"bob\"}", a);
+    // A bare `21-` continuation before the closer.
+    foreach (t; ["20-Xq8Zr-2-LmNpXwV7\"\n21-}\n", "Xq8Zr2LmNpXwV7\"\n21-}\n"])
+        assert(!maskSecrets(t, o).text.canFind("LmNpXw"), maskSecrets(t, o).text);
+    // A diff-marked blank line before the value.
+    auto d = maskSecrets("+\n+Xq8Zr2LmNpXwV7\",\n+\"u\":1}", o).text;
+    assert(d == "+\n+[redacted:truncated_value]\",\n+\"u\":1}", d);
+    // An unindented TOML multi-line body: masked up to the first closer only.
+    auto t = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr\nAq8Zr2LmNpXwV7\"\"\"\nname = \"Kq8Zr2Lm\"\n", o).text;
+    assert(!t.canFind("LmNpXw") && t.canFind("[redacted:truncated_value]\n[redacted:truncated_value]\"\"\"\nname"), t);
+    auto first = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7 \"\"\"\nmore = \"\"\"\nplain words\n\"\"\"\n", o).text;
+    assert(!first.canFind("LmNpXw") && first.canFind("more = \"\"\"\nplain words"), first);
+    // An unindented PEM body, grep-decorated or not.
+    foreach (pre; ["", "key.pem-3-", "+"])
+    {
+        auto p = maskSecrets(cut ~ pre ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\n" ~ pre ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7ab==\n"
+            ~ pre ~ "-----END PRIVATE KEY-----\n", o).text;
+        assert(!p.canFind("LmNpXw") && p.canFind(pre ~ "[redacted:private_key]\n") && p.canFind("-----END PRIVATE KEY"), p);
+    }
+    // Ordinary text is kept: a cut docstring, a public certificate tail, a TOML file.
+    foreach (k; [cut ~ "    Returns the value.\n    \"\"\"\n", cut ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\n-----END CERTIFICATE-----\n",
+        cut ~ "name = \"x\"\ndoc = \"\"\"\nhello there\n\"\"\"\n", "plain\n\"\"\"\n"])
+        assert(maskSecrets(k, o).text == k, maskSecrets(k, o).text);
 }
 
 /// Whether unquoted `v` is a call in code (`os.getenv("X")`,

@@ -990,6 +990,8 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.reminderKinds = spec.reminderKinds;
         agent.secretMask = spec.secretMask.mutableCopy;
         agent.secretMask.addKnown(keyName, key);
+        // The report is masked before it leaves; its log copy too (issue #473).
+        agent.maskOwnReplies = true;
         {
             import nano.secretseed : SeedWatch;
             agent.secretSeeds = SeedWatch(spec.seedPaths.dup, spec.seedKeys.dup);
