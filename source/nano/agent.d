@@ -608,11 +608,27 @@ class Agent
     private string maskedReply(string text)
     {
         if (!maskOwnReplies || !secretMask.enabled || !text.length) return text;
-        import nano.secretmask : maskSecrets;
-        auto m = maskSecrets(text, secretMask);
+        import nano.secretmask : maskSecrets, KnownSecret, learnedPrefix;
+        if (!recordSecrets.length)
+        {
+            auto m = maskSecrets(text, secretMask);
+            secretMask.learn(m.learned);
+            return m.text;
+        }
+        // The record's own secret-named values are masked whether or not
+        // the session-wide learning budget still has room for them.
+        auto opts = secretMask;
+        KnownSecret[] extra;
+        foreach (v; recordSecrets) extra ~= KnownSecret(learnedPrefix ~ "secret", v);
+        opts.known = secretMask.known ~ extra;
+        auto m = maskSecrets(text, opts);
         secretMask.learn(m.learned);
         return m.text;
     }
+
+    /// Secret-named argument values of the record `loggedCopy` is masking,
+    /// kept for that record only, outside the learning budget (issue #473).
+    private string[] recordSecrets;
 
     /// `v` with every string in it masked by `maskedReply`: a tool call's
     /// arguments or a `report_outcome` result, masked leaf by leaf so the
@@ -630,13 +646,22 @@ class Agent
                 return JSONValue(a);
             case JSONType.object:
                 JSONValue[string] o;
-                foreach (k, e; v.objectNoRef)
+                foreach (k0, e; v.objectNoRef)
                 {
+                    // A member name can be a credential too (a map keyed by
+                    // a token): mask it, keeping masked names distinct.
+                    string k = maskedReply(k0);
+                    if (k != k0)
+                    {
+                        import std.conv : to;
+                        immutable base = k;
+                        for (size_t n = 2; k in o || k in v.objectNoRef; ++n) k = base ~ "#" ~ n.to!string;
+                    }
                     // A string under a secret-looking key (`password`,
                     // `api_key`) is masked by name, as the masker does for
                     // `key = value` text, unless allow-listed.
                     import nano.secretmask : keyedFieldMark;
-                    string byName = e.type == JSONType.string ? keyedFieldMark(k, e.str, secretMask) : null;
+                    string byName = e.type == JSONType.string ? keyedFieldMark(k0, e.str, secretMask) : null;
                     if (byName.length) secretMask.learn([e.str]);
                     o[k] = byName.length ? JSONValue(byName) : maskedJson(e);
                 }
@@ -657,7 +682,10 @@ class Agent
             foreach (k, e; v.objectNoRef)
             {
                 if (e.type == JSONType.string && keyedFieldMark(k, e.str, secretMask).length)
+                {
                     secretMask.learn([e.str]);
+                    recordSecrets ~= e.str;
+                }
                 else learnKeyedArgs(e);
             }
     }
@@ -672,6 +700,8 @@ class Agent
         // Learn every secret-named argument first, so a copy of the same
         // value in the reply text, the reasoning or an earlier argument is
         // masked too, whatever order the fields are visited in.
+        recordSecrets = null;
+        scope (exit) recordSecrets = null;
         foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
         m.content = maskedReply(m.content);
         m.thinking = maskedReply(m.thinking);

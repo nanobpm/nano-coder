@@ -474,6 +474,8 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
     import std.algorithm : all;
     if (!m.text.canFind(`"""`) && !m.text.canFind(`'''`) && !m.text.canFind("-----END ")) return;
     auto deco = re(lineDecoration);
+    auto decoRe = re(`^` ~ decorationAlt);
+    auto plainDeco = re(`^[+\-]?[ \t]*`);
     static bool base64Chars(const(char)[] t) pure
     {
         import std.ascii : isAlphaNum;
@@ -510,6 +512,11 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
         {
             auto body_ = line.chomp;
             auto c = matchFirst(body_, deco);
+            // A path prefix is kept only when corroborated, as for orphan
+            // JSON values: otherwise it may be part of the value.
+            auto dm = matchFirst(body_, decoRe);
+            if (!dm.empty && !trustedDecoration(dm.hit, m.text, at))
+                c = matchFirst(body_, plainDeco);
             immutable off = at + c.hit.length;
             auto rest = body_[c.hit.length .. $];
             at += line.length;
@@ -587,8 +594,11 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
                 else if (!base64Chars(withoutMarks(rest.stripRight))) pemOk = false;
                 else pemSpans ~= [off, off + rest.stripRight.length];
             }
-            if (tomlOk && !(spaced(rest) || ordinaryValue(rest, true) || o.allow.canFind(rest)))
-                tomlSpans ~= [off, off + rest.length];
+            // Trailing blanks stay outside the mark and do not make a
+            // one-token line look like prose.
+            auto tv = rest.stripRight;
+            if (tomlOk && !(spaced(tv) || ordinaryValue(tv, true) || o.allow.canFind(tv)))
+                tomlSpans ~= [off, off + tv.length];
             if (!pemOk && !tomlOk) break;
         }
         if (!kind.length) continue;
@@ -613,6 +623,20 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
     if (!done) return;
     out_ ~= m.text[done .. $];
     m.text = out_.data;
+}
+
+unittest // review round 7 (issue #473): uncorroborated block-tail prefixes and trailing blanks
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // An unnumbered TOML tail that looks like `path:3:` is masked in full.
+    auto a = maskSecrets(cut ~ "Kq8Zr2Lm:3:NpXwV7Tq8Zr\"\"\"\nname = 1\n", o).text;
+    assert(!a.canFind("Kq8Zr2Lm") && !a.canFind("NpXwV7"), a);
+    // A trailing-blank body line before the closer line is masked too.
+    auto b = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr \t\nAq8Zr2LmNpXwV7\"\"\"\n", o).text;
+    assert(!b.canFind("Kq8Zr2LmNpXw") && b.canFind("[redacted:truncated_value] \t\n"), b);
 }
 
 unittest // issue #473: cut multi-line bodies, bare grep numbers, diff-marked blank lines

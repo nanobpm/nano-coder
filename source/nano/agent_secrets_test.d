@@ -447,3 +447,28 @@ unittest // review round 5 (issue #473): a secret-named argument's value is mask
     auto text = readText(log.path);
     assert(!text.canFind("Hq7tLm2Zx9Wv"), text);
 }
+
+unittest // review round 7 (issue #473): a full learning budget still masks the record's own keyed values; member names are masked
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    import nano.secretmask : maxLearnedBytes;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-budget");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Qw7Rt" ~ "Yu9Pk3Lz";
+    auto mock = new MockClient([LLMResponse("using " ~ v, "try " ~ v, [ToolCall.fromRaw("o1", "report_outcome",
+        `{"a_note":"` ~ v ~ `","status":"completed","summary":"ok","password":"` ~ v ~ `","map":{"Hj4Kx8Mn2Bv6":"a","Hj4Kx8Mn2Bv6Q":"b"}}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    agent.secretMask.known = [KnownSecret("K1", "Hj4Kx8Mn2Bv6"), KnownSecret("K2", "Hj4Kx8Mn2Bv6Q")];
+    agent.secretMask.learnedBytes = maxLearnedBytes;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(!text.canFind("Hj4Kx8Mn2Bv6"), text);
+}
