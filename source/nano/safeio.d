@@ -170,8 +170,9 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
     // Walk with O_PATH on Linux: a lookup needs only search permission,
     // not read, so an ancestor a Landlock sandbox lets us traverse but not
     // list (`/`, `/home` in a worker sandbox, issue #543) is still reached.
-    // The last directory is reopened O_RDONLY below so callers can fchmod
-    // it and use it as a dirfd.
+    // The last component is opened O_RDONLY from its parent (fchmod and
+    // getdents refuse O_PATH) without needing search permission on it, so a
+    // 0600 log directory can still be repaired to 0700.
     version (linux)
     {
         import core.sys.posix.fcntl : O_DIRECTORY;
@@ -180,9 +181,26 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
         // requiring a directory makes it fail ENOTDIR so the ownership check
         // below still decides whether to follow it.
         enum flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
+        enum lastFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
     }
     else
+    {
         enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+        enum lastFlags = flags;
+    }
+    // End of the last real component: it is opened with lastFlags.
+    size_t lastEnd = 0;
+    {
+        size_t f = 0;
+        foreach (j; 0 .. dir.length + 1)
+        {
+            if (j < dir.length && dir[j] != '/') continue;
+            auto c = dir[f .. j];
+            f = j + 1;
+            if (c.length != 0 && c != ".") lastEnd = j;
+        }
+    }
+    bool walked = false;
     int fd = open("/", flags);
     if (fd < 0) return -1;
     size_t from = 0;
@@ -194,11 +212,12 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
         if (c.length == 0 || c == ".") continue;
         if (c == "..") { close(fd); errno = EINVAL; return -1; }
         auto cz = c.toStringz;
-        int next = openat(fd, cz, flags);
+        immutable fl = j == lastEnd ? lastFlags : flags;
+        int next = openat(fd, cz, fl);
         if (next < 0 && errno == ENOENT && create)
         {
             if (mkdirat(fd, cz, octal!700) != 0 && errno != EEXIST) { close(fd); return -1; }
-            next = openat(fd, cz, flags);
+            next = openat(fd, cz, fl);
         }
         if (next < 0 && (errno == ELOOP || errno == ENOTDIR))
         {
@@ -208,16 +227,17 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
             import core.sys.posix.unistd : geteuid;
             stat_t pst;
             if (geteuid() != 0 && fstat(fd, &pst) == 0 && pst.st_uid == 0 && (pst.st_mode & octal!22) == 0)
-                next = openat(fd, cz, (flags & ~O_NOFOLLOW) | O_NONBLOCK);
+                next = openat(fd, cz, (fl & ~O_NOFOLLOW) | O_NONBLOCK);
         }
         close(fd);
         if (next < 0) return -1;
         fd = next;
+        walked = true;
     }
-    version (linux)
+    version (linux) if (!walked)
     {
-        // Reopen the O_PATH fd for real (fchmod and getdents refuse O_PATH):
-        // "." relative to it is the same directory, no other path is walked.
+        // `dir` is "/": reopen the O_PATH fd for real (fchmod and getdents
+        // refuse O_PATH); "." relative to it is the same directory.
         immutable ro = openat(fd, ".", O_RDONLY | O_NONBLOCK);
         if (ro < 0)
         {
@@ -321,6 +341,27 @@ version (linux) unittest
     assert(makeLogDirNoFollow(buildPath(mid, "inner")) == 0, "an existing directory below it");
     chmodPath(mid, octal!700);
     assert(isDir(buildPath(mid, "inner", "logs")));
+}
+
+/// A 0600 log directory (no search bit, issue #543 review) is still opened
+/// and repaired to 0700 by its non-root owner.
+version (linux) unittest
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, getAttributes;
+    import std.path : buildPath, absolutePath;
+    import std.process : thisProcessID;
+    import std.format : format;
+    import std.conv : octal;
+    import core.sys.posix.unistd : geteuid;
+    if (geteuid() == 0) return; // root bypasses the search bit: nothing to check
+    auto top = buildPath(tempDir, format("nano-safeio-nosearch-%s", thisProcessID)).absolutePath;
+    auto logs = buildPath(top, "logs");
+    mkdirRecurse(logs);
+    scope (exit) { chmodPath(logs, octal!700); rmdirRecurse(top); }
+    chmodPath(top, octal!700);
+    chmodPath(logs, octal!600);
+    assert(makeLogDirNoFollow(logs) == 0, "a 0600 directory is repaired");
+    assert((getAttributes(logs) & octal!777) == octal!700);
 }
 
 /// Open `path` read-only for a log reader that runs outside the sandbox
@@ -1232,8 +1273,6 @@ bool makePrivateDirNoFollow(string path, uint uid) @trusted nothrow
     // Walk with O_PATH on Linux: a lookup needs only search permission,
     // not read, so an ancestor a Landlock sandbox lets us traverse but not
     // list (`/`, `/home` in a worker sandbox, issue #543) is still reached.
-    // The last directory is reopened O_RDONLY below so callers can fchmod
-    // it and use it as a dirfd.
     version (linux)
     {
         import core.sys.posix.fcntl : O_DIRECTORY;
