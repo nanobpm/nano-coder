@@ -215,6 +215,65 @@ ToolDefinition definition(bool allowKeep) pure
         }`));
 }
 
+/// How a word in command position affects `nohup` detection.
+enum CommandWord
+{
+    nohup,  /// the word is `nohup`: the command runs detached
+    prefix, /// an assignment, keyword or wrapper: the next word is still in command position
+    other,  /// any other command: the following words are its arguments
+}
+
+/// Classify the unquoted word starting at `command[i]` (a word in command
+/// position) and set `end` to just past it. Assignments (`A=1`), keywords
+/// (`then`, `do`, `!`, `{`, …), wrappers (`sudo`, `env`, `time`, `exec`,
+/// `command`, `builtin`) and their `-flags` keep the next word in command
+/// position, so `FOO=1 nohup x` and `then nohup x` are found while
+/// `grep nohup file` is not. A word with quotes or escapes is `other`.
+CommandWord classifyCommandWord(string command, size_t i, out size_t end) pure nothrow @nogc
+{
+    size_t j = i;
+    while (j < command.length)
+    {
+        immutable c = command[j];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '|' || c == '&'
+            || c == '(' || c == ')' || c == '<' || c == '>')
+            break;
+        if (c == '\'' || c == '"' || c == '\\' || c == '`' || c == '$') { end = i; return CommandWord.other; }
+        j++;
+    }
+    end = j;
+    immutable w = command[i .. j];
+    if (w == "nohup") return CommandWord.nohup;
+    if (w.length == 0) return CommandWord.other;
+    switch (w)
+    {
+        case "then", "do", "else", "elif", "if", "while", "until", "!", "{",
+            "sudo", "env", "time", "exec", "command", "builtin":
+            return CommandWord.prefix;
+        default:
+            break;
+    }
+    if (w[0] == '-') return CommandWord.prefix;
+    foreach (k, c; w)
+    {
+        if (c == '=') return k > 0 ? CommandWord.prefix : CommandWord.other;
+        if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (k > 0 && c >= '0' && c <= '9')))
+            return CommandWord.other;
+    }
+    return CommandWord.other;
+}
+
+unittest
+{
+    size_t e;
+    assert(classifyCommandWord("nohup x", 0, e) == CommandWord.nohup && e == 5);
+    assert(classifyCommandWord("FOO=1 x", 0, e) == CommandWord.prefix && e == 5);
+    assert(classifyCommandWord("nohupx", 0, e) == CommandWord.other);
+    assert(classifyCommandWord("=x", 0, e) == CommandWord.other);
+    assert(classifyCommandWord("'nohup'", 0, e) == CommandWord.other && e == 0);
+    assert(classifyCommandWord("grep nohup", 0, e) == CommandWord.other && e == 4);
+}
+
 /// Whether a bash command backgrounds something the session won't own: a
 /// lone trailing `&` or a `nohup`. Text inside quotes is ignored; `&&` and
 /// redirections (`2>&1`, `&>`) are not backgrounding.
@@ -243,9 +302,16 @@ bool backgrounds(string command) pure nothrow
             while (i < command.length && command[i] != '\n') i++;
             continue;
         }
-        if (c == 'n' && cmdStart && i + 5 <= command.length && command[i .. i + 5] == "nohup"
-            && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
-            return true;
+        if (cmdStart && c != ' ' && c != '\t' && c != '\n' && c != '\r')
+        {
+            size_t end;
+            final switch (classifyCommandWord(command, i, end))
+            {
+                case CommandWord.nohup: return true;
+                case CommandWord.prefix: i = end; trailingAmp = false; continue;
+                case CommandWord.other: break;
+            }
+        }
         if (c == '&')
         {
             bool dbl = i + 1 < command.length && command[i + 1] == '&';
@@ -278,6 +344,11 @@ unittest
     assert(!backgrounds("echo 'a &'"));
     assert(!backgrounds(`echo "nohup x &"`));
     assert(!backgrounds("grep nohupx file"));
+    assert(!backgrounds("grep -r nohup src") && !backgrounds("rg 'nohup' .") && !backgrounds("git log --grep nohup"));
+    assert(!backgrounds("FOO=nohup make") && !backgrounds("cat nohup.out"));
+    assert(backgrounds("FOO=1 nohup ./s") && backgrounds("sudo nohup ./s") && backgrounds("env -i nohup ./s"));
+    assert(backgrounds("if true; then nohup ./s; fi") && backgrounds("for f in a; do nohup ./s; done"));
+    assert(backgrounds("{ nohup ./s; }") && backgrounds("x || nohup ./s"));
     assert(!backgrounds("ls # run it with &"));
     assert(!backgrounds("sleep 1 & wait"));
 }

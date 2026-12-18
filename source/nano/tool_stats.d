@@ -373,9 +373,17 @@ bool backgrounds(string command) pure
             case ';', '|', '(', '\n': cmdStart = true; break;
             case ' ', '\t': break;
             default:
-                if (cmdStart && command[i .. $].startsWith("nohup")
-                    && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
-                    return true;
+                if (cmdStart)
+                {
+                    import nano.bgproc : classifyCommandWord, CommandWord;
+                    size_t end;
+                    final switch (classifyCommandWord(command, i, end))
+                    {
+                        case CommandWord.nohup: return true;
+                        case CommandWord.prefix: i = end - 1; continue;
+                        case CommandWord.other: break;
+                    }
+                }
                 cmdStart = false;
                 break;
         }
@@ -390,6 +398,10 @@ unittest
     assert(!backgrounds(`printf '%s\n' 'nohup server &'`) && !backgrounds(`printf '%s\n' done \&`));
     assert(!backgrounds("echo nohup x") && !backgrounds("cmd 2>&1 | tee log") && !backgrounds("cmd &> log"));
     assert(backgrounds("cd x && nohup ./s > log") && backgrounds("./s & echo started") && backgrounds("(sleep 9; x) &"));
+    // `nohup` as an argument is not a nohup invocation (#504).
+    assert(!backgrounds("grep nohup file") && !backgrounds("grep -r nohup src") && !backgrounds("cat nohup.out"));
+    assert(!backgrounds("FOO=nohup make") && !backgrounds("git log --grep nohup"));
+    assert(backgrounds("FOO=1 nohup ./s") && backgrounds("sudo nohup ./s") && backgrounds("then nohup ./s"));
 }
 
 /// The first unsigned number before `word` in `s` (`1234 tokens`), or -1.
