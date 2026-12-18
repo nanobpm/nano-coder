@@ -257,7 +257,7 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         scope (exit) if (trace) stdErr.writefln("test end %s", all[i].name);
         const start = monoNow;
         const statStart = schedStat();
-        const procStart = processWaitNs();
+        const procStart = processWaitNs(currentWatchdogTid);
         bool ok = true;
         string reason;
         {
@@ -283,7 +283,7 @@ void runQueue(immutable(TestEntry)[] all, imported!"nano.safeio".Chan!size_t que
         // Sample the counters before the wall-time endpoint, so the wait
         // and CPU time deducted stay inside the measured interval.
         const statEnd = schedStat();
-        const procEnd = processWaitNs();
+        const procEnd = processWaitNs(currentWatchdogTid);
         const took = since(start).total!"msecs";
         const d = schedDelta(statStart, statEnd, took);
         // Over its plain budget: measure the load now, while whatever slowed
@@ -389,12 +389,33 @@ unittest
 void watchdog(imported!"nano.safeio".Shared!(immutable(Running)[]) running, imported!"nano.safeio".Shared!bool stop)
 {
     import core.time : msecs;
+    import core.atomic : atomicLoad, atomicStore;
     import nano.clock : sleepFor;
+    // Published so the other-thread wait credit leaves this thread out
+    // (issue #522): its own run-queue wait is not a worker the module waits on.
+    const previous = atomicLoad(watchdogTid);
+    atomicStore(watchdogTid, ownTid());
+    // A test's extra watchdog hands the id back to the suite's.
+    scope (exit) atomicStore(watchdogTid, previous);
     while (!stop.get)
     {
         sleepFor(250.msecs);
         watchdogTick(running, monoNow, (Running r) => failHung(r));
     }
+}
+
+/// The running watchdog's thread id (its `/proc/self/task` entry name);
+/// empty when none runs or the id is unknown.
+private shared string watchdogTid;
+
+/// The calling thread's id as named in `/proc/self/task` (Linux); empty
+/// elsewhere.
+string ownTid()
+{
+    import std.path : baseName;
+    import nano.paths : readLink;
+    const target = readLink("/proc/thread-self");
+    return target.length ? target.baseName : "";
 }
 
 /// One watchdog check at `now`: calls `hung` with the first overdue running
@@ -696,23 +717,66 @@ unittest
     assert(parseSchedStat("") == SchedStat.init && parseSchedStat("1 x 2") == SchedStat.init);
 }
 
+/// The watchdog's thread id, read once per sample.
+private string currentWatchdogTid() nothrow @nogc
+{
+    import core.atomic : atomicLoad;
+    return atomicLoad(watchdogTid);
+}
+
 /// Run-queue wait summed over the process's live threads (Linux
-/// `/proc/self/task/*/schedstat`); not `sampled` where unavailable.
-SchedStat processWaitNs()
+/// `/proc/self/task/*/schedstat`), leaving out the thread named `exclude`
+/// (the watchdog: its wait is no worker the module blocks on, so it must
+/// not excuse the module's blocked time, issue #522); not `sampled` where
+/// unavailable.
+SchedStat processWaitNs(string exclude = "")
 {
     import std.file : dirEntries, FileException, readText, SpanMode;
+    import std.path : baseName;
     SchedStat total;
     try
     {
-        SchedStat[] samples;
+        ThreadSample[] samples;
         foreach (e; dirEntries("/proc/self/task", SpanMode.shallow))
         {
-            try samples ~= parseSchedStat(readText(e.name ~ "/schedstat"));
-            catch (FileException) samples ~= SchedStat.init; // exited or unreadable: sumThreadWaits fails closed
+            SchedStat st;
+            try st = parseSchedStat(readText(e.name ~ "/schedstat"));
+            catch (FileException) st = SchedStat.init; // exited or unreadable: sumThreadWaits fails closed
+            samples ~= ThreadSample(e.name.baseName, st);
         }
-        return sumThreadWaits(samples);
+        return sumThreadWaitsExcept(samples, exclude);
     }
     catch (FileException) return SchedStat.init; // no procfs (macOS): nothing is excused
+}
+
+/// One thread's scheduler counters, keyed by its `/proc/self/task` name.
+struct ThreadSample
+{
+    string tid; /// the thread's `/proc/self/task` entry name
+    SchedStat stat; /// its counters
+}
+
+/// The summed wait of `samples` leaving out the thread named `exclude` (the
+/// watchdog, issue #522); fails closed like `sumThreadWaits`.
+SchedStat sumThreadWaitsExcept(const ThreadSample[] samples, string exclude) pure nothrow
+{
+    SchedStat[] kept;
+    foreach (s; samples)
+        if (!exclude.length || s.tid != exclude) kept ~= s.stat;
+    return sumThreadWaits(kept);
+}
+
+unittest // the watchdog's wait is left out of the other-thread credit (issue #522)
+{
+    const worker = SchedStat(0, 1_000, true);
+    const dog = SchedStat(0, 50_000_000, true);
+    const samples = [ThreadSample("10", worker), ThreadSample("11", dog), ThreadSample("12", worker)];
+    assert(sumThreadWaitsExcept(samples, "11") == SchedStat(0, 2_000, true));
+    assert(sumThreadWaitsExcept(samples, "") == SchedStat(0, 50_002_000, true));
+    assert(sumThreadWaitsExcept(samples, "99") == SchedStat(0, 50_002_000, true));
+    // An unreadable watchdog entry is excluded, not failed closed on.
+    assert(sumThreadWaitsExcept([ThreadSample("10", worker), ThreadSample("11", SchedStat.init)], "11").sampled);
+    assert(!sumThreadWaitsExcept([ThreadSample("10", SchedStat.init), ThreadSample("11", dog)], "11").sampled);
 }
 
 /// The summed wait of `samples`, or not `sampled` if any failed: a thread
@@ -936,4 +1000,35 @@ string[string] listedModules(string file)
         r[parts[0]] = parts[2].strip;
     }
     return r;
+}
+
+unittest // the watchdog publishes its thread id for the credit to leave out (issue #522)
+{
+    import core.atomic : atomicLoad;
+    import core.time : msecs;
+    import nano.clock : sleepFor;
+    import nano.safeio : Shared, spawn;
+    // The suite's watchdog (or this one) publishes its id; outside Linux
+    // there is none and nothing is credited anyway.
+    auto stop = Shared!bool.make(false);
+    auto running = Shared!(immutable(Running)[]).make;
+    const before = atomicLoad(watchdogTid);
+    auto t = spawn(&watchdog, running, stop);
+    {
+        scope (exit) { stop.update((ref bool b) { b = true; }); t.join(); }
+        foreach (_; 0 .. 200)
+        {
+            if (atomicLoad(watchdogTid) != before) break;
+            sleepFor(1.msecs);
+        }
+        const tid = atomicLoad(watchdogTid);
+        if (tid.length)
+        {
+            assert(tid != ownTid());
+            // Its entry is left out of the process total.
+            const all = processWaitNs();
+            const without = processWaitNs(tid);
+            assert(!all.sampled || without.sampled);
+        }
+    }
 }
