@@ -1496,9 +1496,10 @@ imported!"nano.llm".ToolDefinition sendDefinition() pure
         ~ "queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target "
         ~ "has messages off or declined), not running. Whether the target's user confirms is the target's setting "
         ~ "(or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past "
-        ~ "session_messages_max_hops, and past session_messages_max_per_hour sends to one target, the send is refused: "
-        ~ "then stop or ask your user.",
-        parseJSON(`{"type":"object","properties":{"to":{"type":"string","description":"The target session: a handle, an id, a unique id prefix, or a title from sessions_list"},"text":{"type":"string","description":"The message text"},"confirm":{"type":"boolean","description":"Ask the target's user to accept even when their confirm setting is off (default false)"}},"required":["to","text"]}`));
+        ~ "session_messages_max_hops the send is refused: if the exchange still makes progress, resend with "
+        ~ "new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads "
+        ~ "included) it is refused: then stop or ask your user.",
+        parseJSON(`{"type":"object","properties":{"to":{"type":"string","description":"The target session: a handle, an id, a unique id prefix, or a title from sessions_list"},"text":{"type":"string","description":"The message text"},"confirm":{"type":"boolean","description":"Ask the target's user to accept even when their confirm setting is off (default false)"},"new_thread":{"type":"boolean","description":"Start a new thread at hop 1 instead of continuing the one this turn is on (default false)"}},"required":["to","text"]}`));
 }
 
 // ---------------------------------------------------------------------------

@@ -213,6 +213,9 @@ struct QuestionBroker
     {
         immutable(Question)[] pending;
         bool waiting, resolved, interactive;
+        // How many asks the user answered (issue #545): the agent resets
+        // its message-thread hop count when this moves.
+        ulong answered;
         // A one-element slice, not an `Answer` field: assigning over a
         // SumType that holds references is not @safe, replacing a slice is.
         immutable(Answer)[] answer;
@@ -258,8 +261,13 @@ struct QuestionBroker
             if (!s.waiting || s.resolved) return;
             s.answer = boxed;
             s.resolved = true;
+            if (boxed[0].match!((ref const Answered _) => true, _ => false)) s.answered++;
         });
     }
+
+    /// How many questions the user has answered so far (issue #545): a
+    /// change between two reads means the user spoke in between.
+    ulong answered() { return state ? state.get.answered : 0; }
 
     /// The tool handler.
     string run(JSONValue args)

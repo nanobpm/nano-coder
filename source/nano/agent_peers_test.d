@@ -171,17 +171,22 @@ unittest
     settle(fresh, true);
 }
 
-// The hop limit (issue #350): a turn started by a hop-4 message can't send
-// hop 5 (default limit 4); nothing reaches the target.
+// The hop limit (issues #350, #545): a turn started by a hop-6 message can't
+// send hop 7 (default limit 6); the refusal points at `new_thread`, and
+// nothing reaches the target.
 unittest
 {
-    auto mock = new MockClient([call("s1", sendTool, `{"to":"sess-target","text":"hop five"}`), LLMResponse("done")]);
+    import nano.config : Config;
+    assert(Config.init.sessionMessagesMaxHops == 6);
+    auto mock = new MockClient([call("s1", sendTool, `{"to":"sess-target","text":"hop seven"}`), LLMResponse("done")]);
     auto t = TwoSessions.make("nd-ap-hops", mock);
     scope (exit) t.cleanup();
     t.targetRouter.confirm(false);
-    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 4, "th");
+    assert(t.agent.maxHops == 6, "the agent's default limit is 6");
+    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
     auto result = lastToolResult(mock);
-    assert(result.canFind("thread hop limit reached") && result.canFind("ask your user"), result);
+    assert(result.canFind("thread hop limit reached") && result.canFind("new_thread: true"), result);
+    assert(!result.canFind("ask your user"), result);
     Inbound none_;
     assert(!t.targetRouter.takeWaiting(none_), "a refused send never reaches the target");
 }
@@ -338,4 +343,96 @@ unittest
     assert(t.targetRouter.takeWaiting(c));
     settle(c, true);
     assert(t.agent.recordedSendCount == 1);
+}
+
+// `new_thread: true` at the cap (issue #545): the same hop-6 turn sends at
+// hop 1 on a new thread (a new contextId).
+unittest
+{
+    auto mock = new MockClient([call("s1", sendTool, `{"to":"sess-target","text":"go on","new_thread":true}`),
+        LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-newthread", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
+    assert(lastToolResult(mock).canFind("delivered"), lastToolResult(mock));
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1, "a new thread starts at hop 1");
+    assert(got.pm.thread != "th" && got.pm.thread.canFind("sess-sender/"), got.pm.thread);
+    settle(got, true);
+}
+
+// A user steer mid-turn (issue #545) resets the hop count of a hop-6 peer
+// turn: the next send goes out at hop 1 without `new_thread`.
+unittest
+{
+    auto mock = new MockClient([call("s1", sendTool, `{"to":"sess-target","text":"approved"}`), LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-steer-reset", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    t.agent.control.startTurn();
+    t.agent.control.steer("yes, go ahead and tell it");
+    t.agent.run("[from session abcd1234] reply", new NullEvents, false, null, true, "abcd1234-full-id", 6, "th");
+    assert(lastToolResult(mock).canFind("delivered"), lastToolResult(mock));
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1 && got.pm.thread != "th", got.pm.thread);
+    settle(got, true);
+}
+
+// An answer to the `question` tool mid-turn (issue #545) resets the hop
+// count of a hop-6 peer turn too.
+unittest
+{
+    import nano.question : Answer, Answered, QuestionBroker, questionDefinition = definition;
+    import nano.safeio : spawn;
+    import nano.clock : sleepFor;
+    import std.datetime : msecs;
+    auto mock = new MockClient([call("q1", "question", `{"questions":[{"question":"Relay it?"}]}`),
+        call("s1", sendTool, `{"to":"sess-target","text":"approved"}`), LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-answer-reset", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    auto questions = QuestionBroker.make;
+    questions.interactive = true;
+    t.agent.questions = questions;
+    t.agent.tools.register(questionDefinition, (JSONValue a) => questions.run(a));
+    static void answer(QuestionBroker b)
+    {
+        while (b.pending is null) sleepFor(1.msecs);
+        b.resolve(Answer(Answered(["yes"])));
+    }
+    auto th = spawn(&answer, questions);
+    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
+    th.join();
+    assert(lastToolResult(mock).canFind("delivered"), lastToolResult(mock));
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1 && got.pm.thread != "th", got.pm.thread);
+    settle(got, true);
+}
+
+// `new_thread` sends count toward the hourly per-target cap (issue #545):
+// after nine earlier sends this hour, the 10th (a new thread) goes out and
+// the 11th to the same target is refused.
+unittest
+{
+    import nano.clock : stdTimeNow;
+    auto mock = new MockClient([LLMResponse("", "", [
+        ToolCall.fromRaw("s1", sendTool, `{"to":"sess-target","text":"ten","new_thread":true}`),
+        ToolCall.fromRaw("s2", sendTool, `{"to":"sess-target","text":"eleven","new_thread":true}`)]),
+        LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-newthread-rate", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    t.agent.maxSendsPerHour = 10;
+    foreach (i; 0 .. 9) t.agent.recentSends[Agent.sendKey("sess-sender", "sess-target")] ~= stdTimeNow;
+    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
+    string[] texts;
+    foreach (m; mock.seen[$ - 1])
+        if (m.role == Role.tool) texts ~= m.content;
+    assert(texts.length == 2, texts.length.to!string);
+    assert(texts[0].canFind("delivered"), texts[0]);
+    assert(texts[1].canFind("rate limit reached") && texts[1].canFind("ask your user"), texts[1]);
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1);
+    settle(got, true);
 }
