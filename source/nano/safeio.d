@@ -167,7 +167,40 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
     import std.string : toStringz;
     import std.conv : octal;
     if (dir.length == 0 || dir[0] != '/') { errno = EINVAL; return -1; }
-    enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+    // Walk with O_PATH on Linux: a lookup needs only search permission,
+    // not read, so an ancestor a Landlock sandbox lets us traverse but not
+    // list (`/`, `/home` in a worker sandbox, issue #543) is still reached.
+    // The last component is opened O_RDONLY from its parent (fchmod and
+    // getdents refuse O_PATH) without needing search permission on it, so a
+    // 0600 log directory can still be repaired to 0700.
+    version (linux)
+    {
+        import core.sys.posix.fcntl : O_DIRECTORY;
+        enum int O_PATH = 0x200000; // x86_64, aarch64 and most Linux ABIs
+        // O_DIRECTORY: O_PATH | O_NOFOLLOW would open a symlink itself;
+        // requiring a directory makes it fail ENOTDIR so the ownership check
+        // below still decides whether to follow it.
+        enum flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
+        enum lastFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
+    }
+    else
+    {
+        enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+        enum lastFlags = flags;
+    }
+    // End of the last real component: it is opened with lastFlags.
+    size_t lastEnd = 0;
+    {
+        size_t f = 0;
+        foreach (j; 0 .. dir.length + 1)
+        {
+            if (j < dir.length && dir[j] != '/') continue;
+            auto c = dir[f .. j];
+            f = j + 1;
+            if (c.length != 0 && c != ".") lastEnd = j;
+        }
+    }
+    bool walked = false;
     int fd = open("/", flags);
     if (fd < 0) return -1;
     size_t from = 0;
@@ -179,11 +212,12 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
         if (c.length == 0 || c == ".") continue;
         if (c == "..") { close(fd); errno = EINVAL; return -1; }
         auto cz = c.toStringz;
-        int next = openat(fd, cz, flags);
+        immutable fl = j == lastEnd ? lastFlags : flags;
+        int next = openat(fd, cz, fl);
         if (next < 0 && errno == ENOENT && create)
         {
             if (mkdirat(fd, cz, octal!700) != 0 && errno != EEXIST) { close(fd); return -1; }
-            next = openat(fd, cz, flags);
+            next = openat(fd, cz, fl);
         }
         if (next < 0 && (errno == ELOOP || errno == ENOTDIR))
         {
@@ -193,11 +227,25 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
             import core.sys.posix.unistd : geteuid;
             stat_t pst;
             if (geteuid() != 0 && fstat(fd, &pst) == 0 && pst.st_uid == 0 && (pst.st_mode & octal!22) == 0)
-                next = openat(fd, cz, O_RDONLY | O_NONBLOCK);
+                next = openat(fd, cz, (fl & ~O_NOFOLLOW) | O_NONBLOCK);
         }
         close(fd);
         if (next < 0) return -1;
         fd = next;
+        walked = true;
+    }
+    version (linux) if (!walked)
+    {
+        // `dir` is "/": reopen the O_PATH fd for real (fchmod and getdents
+        // refuse O_PATH); "." relative to it is the same directory.
+        immutable ro = openat(fd, ".", O_RDONLY | O_NONBLOCK);
+        if (ro < 0)
+        {
+            close(fd);
+            return -1;
+        }
+        close(fd);
+        fd = ro;
     }
     setCloexec(fd);
     stat_t st;
@@ -270,6 +318,50 @@ int makeLogDirNoFollow(string dir) @trusted nothrow
     if (fstat(fd, &st) != 0) return -1;
     if (st.st_uid != getuid()) { errno = EPERM; return -1; }
     return fchmod(fd, octal!700);
+}
+
+// issue #543: an ancestor that may be searched but not listed (as an outer
+// Landlock sandbox leaves `/` and `/home`) doesn't stop the walk on Linux.
+version (linux) unittest
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, isDir;
+    import std.path : buildPath, absolutePath;
+    import std.process : thisProcessID;
+    import std.format : format;
+    import std.conv : octal;
+    import core.sys.posix.unistd : geteuid;
+    if (geteuid() == 0) return; // root may read a 0111 directory anyway: nothing to check
+    auto top = buildPath(tempDir, format("nano-safeio-searchonly-%s", thisProcessID)).absolutePath;
+    auto mid = buildPath(top, "searchonly");
+    mkdirRecurse(buildPath(mid, "inner"));
+    scope (exit) { chmodPath(mid, octal!700); rmdirRecurse(top); }
+    chmodPath(top, octal!700);
+    chmodPath(mid, octal!111);
+    assert(makeLogDirNoFollow(buildPath(mid, "inner", "logs")) == 0);
+    assert(makeLogDirNoFollow(buildPath(mid, "inner")) == 0, "an existing directory below it");
+    chmodPath(mid, octal!700);
+    assert(isDir(buildPath(mid, "inner", "logs")));
+}
+
+/// A 0600 log directory (no search bit, issue #543 review) is still opened
+/// and repaired to 0700 by its non-root owner.
+version (linux) unittest
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, getAttributes;
+    import std.path : buildPath, absolutePath;
+    import std.process : thisProcessID;
+    import std.format : format;
+    import std.conv : octal;
+    import core.sys.posix.unistd : geteuid;
+    if (geteuid() == 0) return; // root bypasses the search bit: nothing to check
+    auto top = buildPath(tempDir, format("nano-safeio-nosearch-%s", thisProcessID)).absolutePath;
+    auto logs = buildPath(top, "logs");
+    mkdirRecurse(logs);
+    scope (exit) { chmodPath(logs, octal!700); rmdirRecurse(top); }
+    chmodPath(top, octal!700);
+    chmodPath(logs, octal!600);
+    assert(makeLogDirNoFollow(logs) == 0, "a 0600 directory is repaired");
+    assert((getAttributes(logs) & octal!777) == octal!700);
 }
 
 /// Open `path` read-only for a log reader that runs outside the sandbox
@@ -770,8 +862,11 @@ string darwinUserTempDir() @trusted nothrow
     else return null;
 }
 
-/// Whether this process already runs inside a macOS sandbox (seatbelt), where
-/// a nested `sandbox-exec` can't apply. Always false elsewhere.
+/// Whether this process already runs inside an OS sandbox where a nested one
+/// can't apply. macOS: a seatbelt sandbox (a nested `sandbox-exec` fails).
+/// Linux: an outer sandbox (Landlock, as in a Nano Workforce worker) denies
+/// listing `/`, which every system makes world-readable; a nested Landlock
+/// sandbox then can't enumerate the read rules it needs (issue #543).
 bool processIsSandboxed() @trusted nothrow @nogc
 {
     version (OSX)
@@ -780,6 +875,17 @@ bool processIsSandboxed() @trusted nothrow @nogc
         // A null operation with SANDBOX_FILTER_NONE (0) only asks whether the
         // process is sandboxed; nothing is read or written through a pointer.
         return sandbox_check(getpid(), null, 0) != 0;
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : close;
+        import core.stdc.errno : errno, EACCES;
+        // A literal path and no buffers: nothing is read through a pointer.
+        // `/` is always a directory, so plain O_RDONLY tests read access.
+        immutable fd = open("/", O_RDONLY);
+        if (fd >= 0) { close(fd); return false; }
+        return errno == EACCES;
     }
     else return false;
 }
@@ -797,6 +903,15 @@ unittest
         immutable r = execute(["/usr/bin/sandbox-exec", "-p",
             "(version 1)(allow default)", "/usr/bin/true"]);
         assert(processIsSandboxed() == (r.status != 0), r.output);
+    }
+    else version (linux)
+    {
+        // The same effect the answer predicts: `/` can be listed exactly
+        // when we are not confined by an outer sandbox.
+        import std.file : dirEntries, SpanMode;
+        import std.exception : collectException;
+        immutable listed = collectException({ foreach (e; dirEntries("/", SpanMode.shallow, false)) break; }()) is null;
+        assert(processIsSandboxed() == !listed);
     }
     else assert(!processIsSandboxed());
 }
@@ -1155,7 +1270,20 @@ bool makePrivateDirNoFollow(string path, uint uid) @trusted nothrow
     foreach (c; parts) if (c == "." || c == "..") return false;
     // O_NONBLOCK: a FIFO planted in the path must not hang the open; a
     // non-directory fails the next openat (ENOTDIR) or the final S_IFDIR check.
-    enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+    // Walk with O_PATH on Linux: a lookup needs only search permission,
+    // not read, so an ancestor a Landlock sandbox lets us traverse but not
+    // list (`/`, `/home` in a worker sandbox, issue #543) is still reached.
+    version (linux)
+    {
+        import core.sys.posix.fcntl : O_DIRECTORY;
+        enum int O_PATH = 0x200000; // x86_64, aarch64 and most Linux ABIs
+        // O_DIRECTORY: O_PATH | O_NOFOLLOW would open a symlink itself;
+        // requiring a directory makes it fail ENOTDIR so the ownership check
+        // below still decides whether to follow it.
+        enum flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
+    }
+    else
+        enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
     int fd = open("/", flags);
     if (fd < 0) return false;
     foreach (i, c; parts)
