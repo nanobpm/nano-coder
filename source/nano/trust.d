@@ -320,6 +320,14 @@ ProjectFile[] readProjectFiles(string root)
     return files;
 }
 
+/// `readProjectFiles` only when the project's hooks can load (issue #526):
+/// with hooks disabled, project hooks disabled or the repository untrusted
+/// the snapshot is unused, so nothing is read and nothing is kept.
+ProjectFile[] readProjectFilesIfUsed(string root, bool used)
+{
+    return used ? readProjectFiles(root) : null;
+}
+
 /// `hookItems` for one settings file's text (`name` labels its lines).
 string[] hookItemsOf(string name, string text)
 {
@@ -1150,4 +1158,12 @@ unittest
     assert(hookConsentLabels[$ - 1] == "No");
     ptrdiff_t enter(string q, const string[] labels) @safe { return labels.length - 1; }
     assert(askHookConsent("q", &enter, null) == HookConsent.no);
+}
+
+unittest // issue #526: unused project settings are not read
+{
+    auto root = freshRoot("hooks-unused");
+    setHook(root, "x");
+    assert(readProjectFilesIfUsed(root, false).length == 0);
+    assert(readProjectFilesIfUsed(root, true).length == 1);
 }
