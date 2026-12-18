@@ -171,6 +171,13 @@ struct KnownSecret
 /// The shortest known value masked: shorter ones would match ordinary text.
 enum size_t minKnownLength = 8;
 
+/// The name prefix of a known value confirmed by a secret field name in the
+/// record being masked (`password: "s3cr3t"`): masked down to
+/// `minRecordLength` bytes for that record only, never learned (issue #473).
+enum recordLocalPrefix = "record:";
+/// The shortest record-local value masked.
+enum size_t minRecordLength = 6;
+
 /// The most bytes of values `MaskOptions.learn` remembers in a session.
 enum size_t maxLearnedBytes = 64 * 1024;
 
@@ -278,8 +285,9 @@ Masked maskSecrets(string text, const ref MaskOptions o)
     const knownHit = m.text !is text;
     maskShapes(m, o);
     maskKeyNames(m, o);
-    maskOrphanJsonValues(m, o);
-    maskOrphanBlockTails(m, o);
+    auto decos = DecoIndex(m.text);
+    maskOrphanJsonValues(m, o, decos);
+    maskOrphanBlockTails(m, o, decos);
     // A known value inside a longer secret was already replaced, so what
     // the detectors captured holds a marker, not the credential. Learn
     // from the original text instead (issue #467); the masking stays.
@@ -316,8 +324,10 @@ private size_t[] cutResumes(string text) pure
 /// detector never sees its key, so the fragment is masked on its shape, a
 /// run of non-blank text closed by a quote that a JSON `,`, `}` or `]`
 /// follows (issue #476).
-private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
+private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o, ref DecoIndex decos)
 {
+    // The index is of the text as it stood: rebuilt if an earlier pass changed it.
+    if (decos.text !is m.text) decos = DecoIndex(m.text);
     if (!m.text.canFind('"')) return;
     auto starts = cutResumes(m.text);
     Appender!string all;
@@ -336,7 +346,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
         // greedy `x-2-` inside it), so the value is masked from where the
         // decoration starts (issue #473).
         size_t keep = c[1].length;
-        if (c[3].length && !trustedDecoration(c[3], m.text, s + c[2].length))
+        if (c[3].length && !decos.trusted(c[3], s + c[2].length))
         {
             keep = c[2].length;
             v = c[1][keep .. $] ~ v;
@@ -353,30 +363,58 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
     m.text = all.data;
 }
 
-/// Whether the tool decoration `deco` (at `at` in `text`) is surely one:
-/// a `read_file` number or a bare grep `N:`/`N-` is, and a `path:N:` or
-/// `path-N-` is only when another line of `text` starts with the same path
-/// and a line number, since a cut value can itself hold `:3:` or `-2-`.
-private bool trustedDecoration(string deco, string text, size_t at)
+/// The `path:N:` / `path-N-` prefixes found at line starts of a text,
+/// indexed once so checking many decorations stays linear (issue #473).
+private struct DecoIndex
 {
-    import std.string : indexOf;
-    if (!matchFirst(deco, re(`^(?:[ \t]*[0-9]+\t|[0-9]+[:\-])$`)).empty) return true;
-    auto pm = matchFirst(deco, re(`^(.*?)(?::[0-9]+[:\-]|-[0-9]+-)$`));
-    if (pm.empty || !pm[1].length) return false;
-    auto path = pm[1];
-    size_t from;
-    while (true)
+    private string text;
+    private bool built;
+    /// Up to two line-start offsets per candidate path prefix.
+    private size_t[][string] starts;
+
+    this(string text) pure nothrow { this.text = text; }
+
+    private void build() pure
     {
-        auto i = text[from .. $].indexOf(path);
-        if (i < 0) return false;
-        auto p = from + i;
-        from = p + 1;
-        if (p == at) continue;
-        if (p && text[p - 1] != '\n') continue;
-        auto after = text[p + path.length .. $];
-        if (!matchFirst(after, re(`^[:\-][0-9]+[:\-]`)).empty) return true;
+        built = true;
+        size_t p;
+        while (p < text.length)
+        {
+            size_t e = p;
+            while (e < text.length && text[e] != '\n') ++e;
+            foreach (i; p + 1 .. e)
+            {
+                if (text[i] != ':' && text[i] != '-') continue;
+                size_t j = i + 1;
+                while (j < e && text[j] >= '0' && text[j] <= '9') ++j;
+                if (j == i + 1 || j >= e || (text[j] != ':' && text[j] != '-')) continue;
+                auto key = text[p .. i];
+                auto l = key in starts;
+                if (l is null) starts[key] = [p];
+                else if (l.length < 2 && (*l)[$ - 1] != p) *l ~= p;
+            }
+            p = e + 1;
+        }
+    }
+
+    /// Whether the tool decoration `deco` (at `at` in the text) is surely
+    /// one: a `read_file` number or a bare grep `N:`/`N-` is, and a
+    /// `path:N:` or `path-N-` is only when another line starts with the
+    /// same path and a line number, since a cut value can itself hold
+    /// `:3:` or `-2-`.
+    bool trusted(string deco, size_t at)
+    {
+        if (!matchFirst(deco, re(`^(?:[ \t]*[0-9]+\t|[0-9]+[:\-])$`)).empty) return true;
+        auto pm = matchFirst(deco, re(`^(.*?)(?::[0-9]+[:\-]|-[0-9]+-)$`));
+        if (pm.empty || !pm[1].length) return false;
+        if (!built) build();
+        auto l = pm[1] in starts;
+        if (l is null) return false;
+        foreach (p; *l) if (p != at) return true;
+        return false;
     }
 }
+
 
 /// A line's tool decoration: a bare grep `20:`/`20-` (one file), a
 /// `path:20:` (any file name, spaces included, as the grep tool prints it),
@@ -468,8 +506,9 @@ private bool opensValue(const(char)[] before)
 ///     with no other `-----` line before it, the last one possibly short.))
 /// Each scan stops at the next omission marker, so a closer past a cut never
 /// claims lines before it. An allow-listed PEM tail is kept.
-private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
+private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref DecoIndex decos)
 {
+    if (decos.text !is m.text) decos = DecoIndex(m.text);
     import std.string : lineSplitter, KeepTerminator, strip, stripRight, stripLeft, chomp;
     import std.algorithm : all;
     if (!m.text.canFind(`"""`) && !m.text.canFind(`'''`) && !m.text.canFind("-----END ")) return;
@@ -508,14 +547,15 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
         int inBlock = -1;
         string kind;
         size_t at = s, pemTo;
-        foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
+        bool sawBody;
+        lines: foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
         {
             auto body_ = line.chomp;
             auto c = matchFirst(body_, deco);
             // A path prefix is kept only when corroborated, as for orphan
             // JSON values: otherwise it may be part of the value.
             auto dm = matchFirst(body_, decoRe);
-            if (!dm.empty && !trustedDecoration(dm.hit, m.text, at))
+            if (!dm.empty && !decos.trusted(dm.hit, at))
                 c = matchFirst(body_, plainDeco);
             immutable off = at + c.hit.length;
             auto rest = body_[c.hit.length .. $];
@@ -542,16 +582,27 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
             }
             if (tomlOk)
             {
-                auto q = tomlCloser(rest);
-                if (q >= 0)
+                import std.string : indexOf;
+                // Each quote style's first triple on the line is checked,
+                // the earlier one first: a run of the other style before
+                // the real closer must not hide it.
+                ptrdiff_t[2] firsts = [tomlCloser(rest, '"'), tomlCloser(rest, '\'')];
+                immutable int firstStyle = firsts[0] >= 0 && (firsts[1] < 0 || firsts[0] < firsts[1]) ? 0 : 1;
+                foreach (pass; 0 .. 2)
                 {
-                    import std.string : indexOf;
-                    immutable si = rest[q] == '"' ? 0 : 1;
+                    immutable si = pass ? 1 - firstStyle : firstStyle;
+                    auto q = firsts[si];
+                    if (q < 0) continue;
                     // TOML allows one or two quotes of content right before
                     // the closer: the delimiter is the last three of the run.
                     size_t run = 3;
                     while (run < 5 && q + run < rest.length && rest[q + run] == rest[q]) ++run;
-                    immutable bool opener = opensValue(rest[0 .. q]);
+                    // A lone token ending in a single `=` after body lines
+                    // is base64 padding on the closing line, not `key =`.
+                    auto before = rest[0 .. q].strip;
+                    immutable bool padded = sawBody && before.length > 1 && before[$ - 1] == '='
+                        && before[$ - 2] != '=' && !spaced(before) && base64Chars(before);
+                    immutable bool opener = !padded && opensValue(rest[0 .. q]);
                     if (!opener) q += run - 3;
                     // Only a line that ends in the delimiter (a `#` comment
                     // aside) closes: a delimiter followed by text opens a
@@ -568,8 +619,8 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
                         // content is skipped; unclosed, it may be content of
                         // an orphan of the other style, so only its own
                         // style is ruled out.
-                        if (tomlCloser(rest[q + 3 .. $], rest[q]) >= 0) { prevColon = false; continue; }
-                        if (hasCloserAfter(m.text, at, rest[q])) { inBlock = si; prevColon = false; continue; }
+                        if (tomlCloser(rest[q + 3 .. $], rest[q]) >= 0) { prevColon = false; continue lines; }
+                        if (hasCloserAfter(m.text, at, rest[q])) { inBlock = si; prevColon = false; continue lines; }
                     }
                     if (!opener && closes)
                     {
@@ -577,11 +628,11 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
                         if (v.length && !spaced(v) && !ordinaryValue(v, true) && !o.allow.canFind(v))
                             tomlSpans ~= [off, off + v.length];
                         kind = "truncated_value";
-                        break;
+                        break lines;
                     }
                     styleDead[si] = true;
-                    if (styleDead[0] && styleDead[1]) tomlOk = false;
                 }
+                if (styleDead[0] && styleDead[1]) tomlOk = false;
             }
             // Only a Python block header opens a docstring; any other line
             // ending in `:` may be secret text.
@@ -598,7 +649,10 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
             // one-token line look like prose.
             auto tv = rest.stripRight;
             if (tomlOk && !(spaced(tv) || ordinaryValue(tv, true) || o.allow.canFind(tv)))
+            {
                 tomlSpans ~= [off, off + tv.length];
+                sawBody = true;
+            }
             if (!pemOk && !tomlOk) break;
         }
         if (!kind.length) continue;
@@ -786,8 +840,9 @@ string[] detectSecrets(string text, const ref MaskOptions o)
     if (!o.enabled || !text.length) return null;
     maskShapes(raw, o);
     maskKeyNames(raw, o);
-    maskOrphanJsonValues(raw, o);
-    maskOrphanBlockTails(raw, o);
+    auto decos = DecoIndex(raw.text);
+    maskOrphanJsonValues(raw, o, decos);
+    maskOrphanBlockTails(raw, o, decos);
     return raw.learned;
 }
 
@@ -1009,7 +1064,8 @@ private void maskKnown(ref Masked m, const ref MaskOptions o)
     const boundaries = truncationBoundaries(m.text);
     foreach (ref k; o.known)
     {
-        if (k.value.length < minKnownLength || o.allow.canFind(k.value)) continue;
+        immutable minLen = k.name.startsWith(recordLocalPrefix) ? minRecordLength : minKnownLength;
+        if (k.value.length < minLen || o.allow.canFind(k.value)) continue;
         string[] forms = [k.value];
         forms ~= Base64.encode(k.value.representation).idup;
         auto url = encodeComponent(k.value);
@@ -1783,7 +1839,8 @@ string keyedFieldMark(string key, string value, const ref MaskOptions o) pure
 {
     if (!o.enabled || !namesSecret(key, o.extraKeys)) return null;
     if (ordinaryValue(value, true) || o.allow.canFind(value) || isRedactionMark(value)) return null;
-    return mark(slug(key));
+    // A fixed label: the member name itself may hold a credential.
+    return mark("secret_field");
 }
 
 unittest // issue #473 review: a temporary copy is promoted, a declared one kept
@@ -2735,4 +2792,20 @@ unittest // issue #473 review round 5: ambiguous grep prefixes, TOML closer edge
     // A complete string's opposite-style triple quote is content, not a closer.
     auto whole = cut ~ "notes = \"\"\"\nKq8Zr2LmNpXwV7Tq8Zr\n'''\n\"\"\"\nname = 1\n";
     assert(maskSecrets(whole, o).text == whole, maskSecrets(whole, o).text);
+}
+
+unittest // issue #473 review round 9: other-style runs before a closer, single padding, field labels
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // Literal triple single quotes before the real closer don't hide it.
+    auto mixed = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr\nWv9'\'\'Tq8LmNp\"\"\"\nname = 1\n", o).text;
+    assert(!mixed.canFind("Kq8Zr2") && !mixed.canFind("Tq8LmNp") && mixed.canFind("name = 1"), mixed);
+    // A single-padded base64 last line right before the closer.
+    auto pad = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr\nLmNpXwV7abcQ=\"\"\"\nname = 1\n", o).text;
+    assert(!pad.canFind("Kq8Zr2") && !pad.canFind("LmNpXwV7abcQ") && pad.canFind("name = 1"), pad);
+    // A structured field's mark never echoes its member name.
+    assert(keyedFieldMark("password_q8Zr2LmNpXwV7", "hunter2Xq9!zz", o) == "[redacted:secret_field]");
 }

@@ -608,7 +608,7 @@ class Agent
     private string maskedReply(string text)
     {
         if (!maskOwnReplies || !secretMask.enabled || !text.length) return text;
-        import nano.secretmask : maskSecrets, KnownSecret, learnedPrefix;
+        import nano.secretmask : maskSecrets, KnownSecret, recordLocalPrefix;
         if (!recordSecrets.length)
         {
             auto m = maskSecrets(text, secretMask);
@@ -619,7 +619,7 @@ class Agent
         // the session-wide learning budget still has room for them.
         auto opts = secretMask;
         KnownSecret[] extra;
-        foreach (v; recordSecrets) extra ~= KnownSecret(learnedPrefix ~ "secret", v);
+        foreach (v; recordSecrets) extra ~= KnownSecret(recordLocalPrefix ~ "secret", v);
         opts.known = secretMask.known ~ extra;
         auto m = maskSecrets(text, opts);
         secretMask.learn(m.learned);
@@ -629,6 +629,11 @@ class Agent
     /// Secret-named argument values of the record `loggedCopy` is masking,
     /// kept for that record only, outside the learning budget (issue #473).
     private string[] recordSecrets;
+
+    /// Secret-named argument values of this turn's accepted
+    /// `report_outcome` call, masked in every log write of the outcome
+    /// (turn end and the final message) whatever the learning budget.
+    private string[] outcomeSecrets;
 
     /// `v` with every string in it masked by `maskedReply`: a tool call's
     /// arguments or a `report_outcome` result, masked leaf by leaf so the
@@ -700,7 +705,9 @@ class Agent
         // Learn every secret-named argument first, so a copy of the same
         // value in the reply text, the reasoning or an earlier argument is
         // masked too, whatever order the fields are visited in.
-        recordSecrets = null;
+        // The accepted outcome's secret-named values cover the final
+        // message that repeats its summary.
+        recordSecrets = outcomeSecrets.dup;
         scope (exit) recordSecrets = null;
         foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
         m.content = maskedReply(m.content);
@@ -736,7 +743,8 @@ class Agent
     {
         import nano.session : nowStamp;
         if (!m.timestamp.length) m.timestamp = nowStamp();
-        if (m.role == Role.assistant) m.content = maskedReply(m.content);
+        // Only the log copy is masked: the live history keeps the reply as
+        // produced, so the provider sees it unchanged on the next call.
         auto logged = loggedCopy(m);
         log.ifSome((SessionLog l) { m.logLine = l.append(logged); });
         messages ~= m;
@@ -821,6 +829,7 @@ class Agent
         if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, inputSender); });
         turnHistoryCalls = 0;
         turnSerial++;
+        outcomeSecrets = null;
         scope (exit) requestThinking = Option!string.init;
         string response;
         // Esc Esc stops background sub-agents too (issue #266), wherever
@@ -838,6 +847,8 @@ class Agent
             throw e;
         }
         log.ifSome((SessionLog l) {
+            recordSecrets = outcomeSecrets.dup;
+            scope (exit) recordSecrets = null;
             l.turnEnd(inputId, maskedReply(response), lastStop, hasOutcome ? maskedJson(lastOutcome.toJSON) : JSONValue.init,
                 turnHistoryCalls, heapStats);
             indexTurn(l, from);
@@ -3399,6 +3410,14 @@ class Agent
                 out_ = format("Recorded outcome: %s. Your turn ends now.", o.toJSON["status"].str);
                 reported = o;
                 hasReported = true;
+                if (maskOwnReplies && secretMask.enabled)
+                {
+                    auto outer = recordSecrets;
+                    recordSecrets = null;
+                    learnKeyedArgs(args);
+                    outcomeSecrets = recordSecrets;
+                    recordSecrets = outer;
+                }
             }
             else if (isHistory)
             {

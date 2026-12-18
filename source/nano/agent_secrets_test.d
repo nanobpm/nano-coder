@@ -7,7 +7,7 @@ module nano.agent_secrets_test;
 version (unittest):
 
 import std.algorithm : canFind, filter;
-import std.array : array;
+import std.array : array, split;
 import std.json : JSONValue, parseJSON;
 import nano.agent;
 import nano.llm;
@@ -471,4 +471,27 @@ unittest // review round 7 (issue #473): a full learning budget still masks the 
     auto text = readText(log.path);
     assert(!text.canFind(v), text);
     assert(!text.canFind("Hj4Kx8Mn2Bv6"), text);
+}
+
+unittest // review round 9 (issue #473): short keyed values and outcome repeats are masked in the log; the live reply is kept
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-short");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Zp4" ~ "Rm8q"; // seven bytes: below the session-wide minimum
+    auto mock = new MockClient([LLMResponse("using " ~ v, "try " ~ v, [ToolCall.fromRaw("o1", "report_outcome",
+        `{"status":"completed","summary":"set to ` ~ v ~ `","password":"` ~ v ~ `"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    agent.secretMask.learnedBytes = size_t.max / 2; // the learning budget is full
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(agent.messages[2].content == "using " ~ v, agent.messages[2].content);
 }
