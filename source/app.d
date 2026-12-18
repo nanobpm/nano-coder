@@ -661,7 +661,11 @@ extern (C) void onInterrupt(int) nothrow @nogc @system
     }
     else
     {
-        import nano.procreap : killLive;
+        // An idle prompt that can be woken ends the session the normal way,
+        // stopping its background processes with a record (issue #531).
+        import nano.procreap : killLive, requestOrderlyShutdown;
+        import core.sys.posix.signal : SIGINT;
+        if (requestOrderlyShutdown(SIGINT)) return;
         import nano.safeio : beginForcedExit;
         beginForcedExit();
         killLive();
@@ -669,11 +673,34 @@ extern (C) void onInterrupt(int) nothrow @nogc @system
     }
 }
 
-/// Piped stdin (no line editor): read lines on a thread. Text typed during a
-/// turn steers it; everything else (and `/commands`) goes to `inbox` for the
-/// main loop. `color` styles the notes. Runs via `spawn`: it reaches only
-/// its arguments and `shared` globals.
-void readStdinLines(Chan!string inbox, bool color)
+/// How long an orderly signal shutdown (issue #531) may take before
+/// `relayShutdown` kills everything and exits anyway.
+enum orderlyShutdownDeadline = 30.seconds;
+
+/// Waits for an orderly shutdown request from a signal handler (which can
+/// only set a flag), wakes the plain prompt's `inbox` (none: the editor's
+/// idle poll sees the flag itself), then, as a backstop for a cleanup that
+/// hangs, dies of the signal after `orderlyShutdownDeadline`. Runs via
+/// `spawnDaemon`.
+void relayShutdown(Chan!string inbox)
+{
+    import nano.procreap : shutdownRequested, dieOfSignal;
+    import nano.clock : sleepFor;
+    import core.time : msecs;
+    while (!shutdownRequested()) sleepFor(50.msecs);
+    // First in line: a queued prompt must not run a turn before the exit.
+    if (inbox) inbox.put(null, true);
+    sleepFor(orderlyShutdownDeadline);
+    dieOfSignal(shutdownRequested());
+}
+
+/// Plain stdin (no line editor): read lines on a thread, so an idle prompt
+/// can be woken by an orderly signal shutdown (issue #531). With `steer`
+/// (stdin is a terminal) text typed during a turn steers it; everything
+/// else (and `/commands`, and every line of a non-terminal stdin) goes to
+/// `inbox` for the main loop. `color` styles the notes. Runs via `spawn`:
+/// it reaches only its arguments and `shared` globals.
+void readStdinLines(Chan!string inbox, bool color, bool steer)
 {
     string dim(string s) { return color ? "\x1b[2m" ~ s ~ "\x1b[0m" : s; }
     // Not readln: see FdLineReader (a blocked readln deadlocks spawnProcess).
@@ -685,7 +712,8 @@ void readStdinLines(Chan!string inbox, bool color)
         // channel from an empty one, and the background poll uses it.
         if (line is null) { inbox.put(null); inbox.close(); return; }
         auto text = line.strip;
-        if (atomicLoad(gTurnRunning) && text.length
+        if (!steer) inbox.put(text);
+        else if (atomicLoad(gTurnRunning) && text.length
             && (!text.startsWith("/") || (!isCommand(text) && unescapePrompt(text) is null)))
         {
             gControl.steer(text);
@@ -4166,6 +4194,13 @@ int appMain(string[] args)
     import nano.procreap : reapOnSignals;
     reapOnSignals();
     auto rc = runMain(args);
+    // An orderly signal shutdown (issue #531) has cleaned up: exit as the
+    // signal would, so a supervisor still sees how nano-coder ended.
+    if (auto sig = imported!"nano.procreap".shutdownRequested())
+    {
+        stdOut.flush();
+        imported!"nano.procreap".dieOfSignal(sig);
+    }
     import core.time : dur;
     if (mainAgent.match!(a => !a.settleTitles(dur!"seconds"(3)), () => false))
     {
@@ -6065,13 +6100,15 @@ int runMain(string[] args)
     scope (exit) if (gFrame) { gFrame.uninstall(); gFrame = FrameUi.init; }
     // Before the frame goes: the report is written through it.
     scope (exit) nano.progstatus.clear();
-    if (interactive && editor.isNone)
+    if (editor.isNone)
     {
-        import core.thread : Thread;
         inbox = Chan!string.make;
         bool color = console.color;
-        spawnDaemon(&readStdinLines, inbox, color);
+        spawnDaemon(&readStdinLines, inbox, color, interactive);
     }
+    // A SIGTERM, SIGHUP or Ctrl-C at the idle prompt ends the session through
+    // its normal cleanup (issue #531); `appMain` then dies of the signal.
+    spawnDaemon(&relayShutdown, inbox);
     if (interactive)
     {
         // The startup banner, as Rust's (one stamped block).
@@ -6333,7 +6370,14 @@ int runMain(string[] args)
                 || idleNow()
                 || (updateHints && updateHints.tryTake(updateHint))
                 || (releaseNotice && releaseNotice.tryTake(fetchedNotice));
-            auto r = ed.readLine(.stamp(false) ~ "› ", liveStamp(console.color) ~ glyphMark ~ " ", false, lapse);
+            auto r = () {
+                import nano.procreap : armOrderlyShutdown;
+                armOrderlyShutdown(true);
+                scope (exit) armOrderlyShutdown(false);
+                return ed.readLine(.stamp(false) ~ "› ", liveStamp(console.color) ~ glyphMark ~ " ", false,
+                    () @safe => lapse() || imported!"nano.procreap".shutdownRequested() != 0);
+            }();
+            if (imported!"nano.procreap".shutdownRequested()) break;
             ed.restyle = null;
             syncRuntimeSettings(); // Shift-Tab at the prompt switched the mode
             ed.onIdleEscEsc = null;
@@ -6431,7 +6475,15 @@ int runMain(string[] args)
         else if (line is null)
         {
             if (interactive) { write("\n" ~ console.stamp() ~ console.bold("› ")); stdOut.flush(); }
-            line = inbox ? plainLine() : stdinLine();
+            if (inbox)
+            {
+                import nano.procreap : armOrderlyShutdown, shutdownRequested;
+                armOrderlyShutdown(true);
+                line = plainLine();
+                armOrderlyShutdown(false);
+                if (shutdownRequested()) break;
+            }
+            else line = stdinLine();
             // Headless --wait-timers: input is done, but pending timers still
             // run, each as the next prompt, until none are left (#150).
             if (line is null && suppressEofForTimers(o.waitTimers, interactive))

@@ -520,6 +520,11 @@ extern (C) private int setsid() nothrow @nogc;
 /// sends the group SIGTERM, then SIGKILL after `grace`, so a command that
 /// ignores SIGTERM is still stopped. It exits on its own when the command's
 /// main process is gone, so a finished command leaves no watchdog behind.
+/// Both signals also reach the command's descendants outside its group (a
+/// `set -m` job, `timeout`'s child; issue #531): those found by walking the
+/// parent links down from the main process, and on Linux every member of its
+/// session (`ps -o sid`). The list is taken before each signal, so a child
+/// orphaned by the SIGTERM is still killed by the SIGKILL.
 /// The watchdog runs unconfined, so nothing in the inherited environment
 /// may pick its code: `/bin/bash -p` skips `BASH_ENV`/`ENV` and exported
 /// functions, and its subshell searches only `/usr/bin:/bin`. The command
@@ -535,7 +540,10 @@ string[] ownerWatchArgv(int owner, Duration poll, Duration grace, string[] argv)
     enum script = `o=$1; p=$2; g=$3; shift 3; m=$$; `
         ~ `( PATH=/usr/bin:/bin; alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || { kill -0 "$1" 2>/dev/null; return; }; case $s in *Z*) return 1;; esac; }; `
         ~ `while alive "$o"; do kill -0 "$m" 2>/dev/null || exit 0; sleep "$p"; done; `
-        ~ `trap '' TERM; kill -TERM -- -"$m" 2>/dev/null; sleep "$g"; kill -KILL -- -"$m" 2>/dev/null ) `
+        ~ `d() { ps -A -o pid= -o ppid= 2>/dev/null | awk -v r="$m" -v w="$w" '{c[NR]=$1; q[NR]=$2} `
+        ~ `END { s[r]=1; do { n=0; for (i=1; i<=NR; i++) if ((q[i] in s) && !(c[i] in s) && c[i]!=w) { s[c[i]]=1; n=1 } } while (n); `
+        ~ `for (k in s) if (k!=r) print k }'; ps -A -o pid= -o sid= 2>/dev/null | awk -v r="$m" -v w="$w" '$2==r && $1!=r && $1!=w {print $1}'; }; `
+        ~ `w=$BASHPID; trap '' TERM; a=$(d); kill -TERM -- -"$m" $a 2>/dev/null; sleep "$g"; b=$(d); kill -KILL $a $b 2>/dev/null; kill -KILL -- -"$m" 2>/dev/null ) `
         ~ `</dev/null >/dev/null 2>&1 & exec "$@"`;
     return ["/bin/bash", "-p", "-c", script, "nano-owner-watch", owner.to!string, secs(poll), secs(grace)] ~ argv;
 }

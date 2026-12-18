@@ -1538,6 +1538,15 @@ void onSignal(int sig, SignalHandler handler) @trusted nothrow @nogc
     sigaction(sig, &sa, null);
 }
 
+/// Restore `sig`'s default action and raise it: die of the signal as if it
+/// had never been handled. Async-signal-safe.
+void raiseDefault(int sig) @trusted nothrow @nogc
+{
+    import core.sys.posix.signal : raise, signal, SIG_DFL;
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 /// An `atexit(3)` handler.
 alias ExitHandler = extern (C) void function() nothrow @system;
 

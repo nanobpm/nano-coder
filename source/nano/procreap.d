@@ -166,7 +166,7 @@ private void sweepLiveMembers() nothrow @nogc
             immutable sid = sessionOf(p);
             if (sid <= 1 || sid == p) return;
             foreach (i; 0 .. maxLive)
-                if (atomicLoad(gLive[i]) == sid)
+                if (atomicLoad(gLive[i]) == sid || adoptedSessionOwned(i, sid))
                 {
                     // Re-checks the session on a pinned pid: `p` may
                     // have exited and been reused since sessionOf.
@@ -221,6 +221,21 @@ int[] liveAdopted() nothrow
     foreach (i; 0 .. maxLive)
         if (auto s = atomicLoad(gAdoptedPid[i])) r ~= s;
     return r;
+}
+
+/// Whether adopted slot `i` holds session `sid` and it is still the one
+/// adopted (issue #531): its leader has the recorded start time, or the
+/// leader is gone, in which case a live member keeps the id reserved (a pid
+/// is never reused while it names a session), so the member is from the
+/// adopted session. Async-signal-safe.
+private bool adoptedSessionOwned(size_t i, int sid) nothrow @nogc
+{
+    import nano.safeio : killPid, processStartTimeRaw;
+    if (atomicLoad(gAdoptedPid[i]) != sid) return false;
+    immutable t = atomicLoad(gAdoptedStart[i]);
+    if (t == 0) return false;
+    if (killPid(sid, 0) != 0) return true;
+    return processStartTimeRaw(sid) == t;
 }
 
 /// SIGKILL the group of every adopted session whose leader still has its
@@ -380,13 +395,100 @@ bool sessionHasMembers(int sid)
     return false;
 }
 
-/// Kill the tracked command groups, then die of `sig` as if unhandled.
+/// Orderly shutdown (issue #531). While the main loop waits idle at its
+/// prompt it arms this; a SIGTERM, SIGHUP or (idle) SIGINT then only records
+/// the signal, and the loop ends the session the normal way: background
+/// processes are stopped through the session's cleanup, which logs
+/// `process_cleanup` and prints the kept-process notice. Unarmed (a turn is
+/// running, or no prompt can be woken) the signal kills at once, as before.
+private shared int gOrderlyArmed;
+/// ditto: the signal that asked for an orderly shutdown, 0 for none.
+private shared int gShutdownSig;
+
+/// Arm (true) or disarm orderly shutdown around an idle wait that polls
+/// `shutdownRequested`.
+void armOrderlyShutdown(bool on) nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    atomicStore(gOrderlyArmed, on ? 1 : 0);
+}
+
+/// The signal that asked for an orderly shutdown, or 0.
+int shutdownRequested() nothrow @nogc
+{
+    return atomicLoad(gShutdownSig);
+}
+
+/// Ask for an orderly shutdown by `sig` if one is armed and none is pending.
+/// False means the caller should take the immediate path: unarmed, or a
+/// second signal after the first (the user insists). Async-signal-safe.
+bool requestOrderlyShutdown(int sig) nothrow @nogc
+{
+    if (atomicLoad(gOrderlyArmed) == 0) return false;
+    return cas(&gShutdownSig, 0, sig);
+}
+
+/// Die of `sig` as if unhandled, after killing the tracked processes:
+/// the immediate path, and the end of an orderly shutdown (so the exit
+/// status still says which signal ended nano-coder).
+void dieOfSignal(int sig) nothrow @nogc
+{
+    import nano.safeio : raiseDefault;
+    killLive();
+    raiseDefault(sig);
+}
+
+/// Kill the tracked command groups, then die of `sig` as if unhandled,
+/// unless an armed idle prompt takes it as an orderly shutdown.
 private extern (C) void onFatalSignal(int sig) nothrow @nogc @system
 {
-    import core.sys.posix.signal : raise, signal, SIG_DFL;
+    import core.sys.posix.signal : SIGPIPE;
+    // SIGPIPE means our output is gone: nothing orderly can reach it.
+    if (sig != SIGPIPE && requestOrderlyShutdown(sig)) return;
+    dieOfSignal(sig);
+}
+
+unittest // an orderly shutdown is taken only while armed, and only once
+{
+    import core.atomic : atomicStore;
+    import core.sys.posix.signal : SIGTERM, SIGHUP;
+    scope (exit) { armOrderlyShutdown(false); atomicStore(gShutdownSig, 0); }
+    assert(!requestOrderlyShutdown(SIGTERM) && shutdownRequested() == 0);
+    armOrderlyShutdown(true);
+    assert(requestOrderlyShutdown(SIGTERM) && shutdownRequested() == SIGTERM);
+    assert(!requestOrderlyShutdown(SIGHUP), "a second signal takes the immediate path");
+    assert(shutdownRequested() == SIGTERM);
+}
+
+unittest // killLive sweeps an adopted session's members outside its group (issue #531)
+{
+    import std.process : pipeProcess, Config, wait, Redirect;
+    import std.string : strip;
+    import std.conv : to;
+    import nano.safeio : killPid, processStartTime;
+    import nano.clock : sleepFor;
+    import core.time : msecs;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
+    auto p = pipeProcess(["bash", "-c", "set -m; sleep 30 & echo $!; wait"], Redirect.stdout, null, cfg);
+    immutable job = p.stdout.readln.strip.to!int;
+    immutable leader = p.pid.processID;
+    assert(trackAdopted(leader, processStartTime(leader)));
     killLive();
-    signal(sig, SIG_DFL);
-    raise(sig);
+    untrackAdopted(leader);
+    wait(p.pid);
+    bool gone;
+    foreach (_; 0 .. 100)
+    {
+        import std.process : execute;
+        if (killPid(job, 0) != 0) { gone = true; break; }
+        auto ps = execute(["ps", "-o", "stat=", "-p", job.to!string]);
+        auto st = ps.output.strip;
+        if (ps.status != 0 || (st.length && st[0] == 'Z')) { gone = true; break; }
+        sleepFor(10.msecs);
+    }
+    if (!gone) killPid(job, 9);
+    assert(gone, "an adopted session's member in another group must die too");
 }
 
 /// Kill running bash commands when nano-coder gets SIGTERM, SIGHUP, SIGINT

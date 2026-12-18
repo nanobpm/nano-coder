@@ -448,3 +448,41 @@ unittest // a kept child that exits before adoption has its handle retired (issu
     assert(b.orphanPids.length == 0, "the reaped child's stale handle is retired, so a reused pid's status is never consumed");
     assert(b.freshSession().orphanPids.length == 0, "and never handed on");
 }
+
+unittest // the owner watchdog also stops descendants that left the group (issue #531)
+{
+    import std.process : spawnProcess, wait;
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    import std.string : strip;
+    import std.conv : to;
+    import nano.safeio : killPid;
+    auto dir = tmpDir("owner-desc");
+    scope (exit) rmDir(dir);
+    auto ownerPid = spawnProcess(["sleep", "30"]);
+    auto t = table(dir);
+    t.owner = ownerPid.processID;
+    t.ownerPoll = 50.msecs;
+    t.ownerKillGrace = 200.msecs;
+    auto f = buildPath(dir, "job.pid");
+    // `set -m` gives the job a process group of its own: signalling the
+    // command's group alone would miss it.
+    t.execute(parseJSON(`{"action":"start","command":"bash -c 'set -m; sleep 30 & echo $! > ` ~ f ~ `; wait'","name":"svc"}`), dir);
+    foreach (_; 0 .. 200)
+    {
+        if (exists(f) && readText(f).strip.length) break;
+        sleepFor(10.msecs);
+    }
+    immutable job = readText(f).strip.to!int;
+    killPid(ownerPid.processID, 9);
+    bool gone;
+    foreach (_; 0 .. 150)
+    {
+        if (!groupHasLive(job)) { gone = true; break; }
+        sleepFor(10.msecs);
+    }
+    wait(ownerPid);
+    if (!gone) killPid(-job, 9);
+    t.endSession();
+    assert(gone, "a descendant in another group outlived the owner");
+}
