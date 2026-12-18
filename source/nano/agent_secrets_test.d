@@ -7,7 +7,7 @@ module nano.agent_secrets_test;
 version (unittest):
 
 import std.algorithm : canFind, filter;
-import std.array : array;
+import std.array : array, split;
 import std.json : JSONValue, parseJSON;
 import nano.agent;
 import nano.llm;
@@ -334,4 +334,223 @@ unittest
     assert(!text.canFind("Zk3pQ9vLm2Xw"), text);
     assert(text.canFind("/opt/[redacted:MY_KEY]/ps"), text);
     assert(res[0].reminders.canFind("setuid_blocked"), imported!"std.conv".to!string(res[0].reminders));
+}
+
+unittest // a sub-agent's reply is masked before its session log keeps it (issue #473)
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-reply");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("the key is Zk3pQ9vLm2Xw")]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Zk3pQ9vLm2Xw") && text.canFind("[redacted:MY_KEY]"), text);
+}
+
+unittest // without maskOwnReplies (the main agent) its replies are logged as written
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-own-reply");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("plain words")]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    assert(readText(log.path).canFind("plain words"));
+}
+
+unittest // a sub-agent's tool arguments, reasoning and outcome are masked in its log, not live (issue #473)
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-outcome");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("", "thinking of Zk3pQ9vLm2Xw", [ToolCall.fromRaw("o1", "report_outcome",
+        `{"status":"completed","summary":"the key is Zk3pQ9vLm2Xw"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Zk3pQ9vLm2Xw") && text.canFind("[redacted:MY_KEY]"), text);
+    // The live call keeps its exact arguments and reasoning for the provider.
+    auto live = agent.messages.filter!(m => m.toolCalls.length).array;
+    assert(live.length && live[0].toolCalls[0].arguments["summary"].str.canFind("Zk3pQ9vLm2Xw"));
+    assert(live[0].thinking.canFind("Zk3pQ9vLm2Xw"));
+}
+
+unittest // review round 3 (issue #473): secret-named argument fields and replay blocks stay out of a child's log
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import std.json : JSONValue;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-keyed");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto r = LLMResponse("", "plain thought", [ToolCall.fromRaw("o1", "report_outcome",
+        `{"status":"completed","summary":"ok","password":"Ux7qPz9wLm2Kr"}`)]);
+    r.thinkingBlocks = [JSONValue(["thinking": "Zk3pQ9vLm2Xw", "signature": "sig"])];
+    auto mock = new MockClient([r]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Ux7qPz9wLm2Kr"), text);
+    assert(!text.canFind("Zk3pQ9vLm2Xw"), text);
+    auto live = agent.messages.filter!(m => m.toolCalls.length).array;
+    assert(live.length && live[0].thinkingBlocks.length, "live replay blocks kept");
+    assert(live[0].toolCalls[0].arguments["password"].str == "Ux7qPz9wLm2Kr");
+}
+
+unittest // review round 5 (issue #473): a secret-named argument's value is masked in every field of the log copy
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-repeat");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    // The value appears in the text, the reasoning and an argument visited
+    // before the secret-named one.
+    auto mock = new MockClient([LLMResponse("using Hq7tLm2Zx9Wv", "try Hq7tLm2Zx9Wv", [ToolCall.fromRaw("o1", "report_outcome",
+        `{"a_note":"Hq7tLm2Zx9Wv","status":"completed","summary":"ok","password":"Hq7tLm2Zx9Wv"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Hq7tLm2Zx9Wv"), text);
+}
+
+unittest // review round 7 (issue #473): a full learning budget still masks the record's own keyed values; member names are masked
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    import nano.secretmask : maxLearnedBytes;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-budget");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Qw7Rt" ~ "Yu9Pk3Lz";
+    auto mock = new MockClient([LLMResponse("using " ~ v, "try " ~ v, [ToolCall.fromRaw("o1", "report_outcome",
+        `{"a_note":"` ~ v ~ `","status":"completed","summary":"ok","password":"` ~ v ~ `","map":{"Hj4Kx8Mn2Bv6":"a","Hj4Kx8Mn2Bv6Q":"b"}}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    agent.secretMask.known = [KnownSecret("K1", "Hj4Kx8Mn2Bv6"), KnownSecret("K2", "Hj4Kx8Mn2Bv6Q")];
+    agent.secretMask.learnedBytes = maxLearnedBytes;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(!text.canFind("Hj4Kx8Mn2Bv6"), text);
+}
+
+unittest // review round 9 (issue #473): short keyed values and outcome repeats are masked in the log; the live reply is kept
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-short");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Zp4" ~ "Rm8q"; // seven bytes: below the session-wide minimum
+    auto mock = new MockClient([LLMResponse("using " ~ v, "try " ~ v, [ToolCall.fromRaw("o1", "report_outcome",
+        `{"status":"completed","summary":"set to ` ~ v ~ `","password":"` ~ v ~ `"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    agent.secretMask.learnedBytes = size_t.max / 2; // the learning budget is full
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(agent.messages[2].content == "using " ~ v, agent.messages[2].content);    // The runner folds these into the mask of the report it returns.
+    assert(agent.outcomeSecretValues == [v], "outcome values kept for the sub-agent report");
+    import nano.secretmask : maskSecrets, KnownSecret, recordLocalPrefix;
+    auto mo = agent.secretMask;
+    foreach (x; agent.outcomeSecretValues) mo.known ~= KnownSecret(recordLocalPrefix ~ "secret", x);
+    assert(!maskSecrets("set to " ~ v, mo).text.canFind(v));
+}
+
+unittest // review round 11 (issue #473): a secret in an unknown tool's name and a reply-local value repeated by the outcome
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-round11");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Qw7" ~ "Ty3k";
+    enum tool = "tool_" ~ v;
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("t1", "cat", `{"path":"x","password":"` ~ v ~ `"}`),
+            ToolCall.fromRaw("t2", tool, `{}`),
+            ToolCall.fromRaw("o1", "report_outcome", `{"status":"completed","summary":"used ` ~ v ~ `"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(agent.messages[2].toolCalls[1].name == tool, "the live name is kept");
+}
+
+unittest // review round 12 (issue #473): a tool result quoting a value the reply's record-local mask covered
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-round12");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Hj5" ~ "Nb2w"; // below the session-wide minimum: masked only record-locally
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("t1", "cat", `{"path":"` ~ v ~ `","password":"` ~ v ~ `"}`)]),
+        LLMResponse("done")]);
+    auto reg = new ToolRegistry;
+    reg.register(ToolDefinition("cat", "cat", parseJSON(`{"type":"object"}`)),
+        (JSONValue a) => "no such file: " ~ a["path"].str);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    import std.algorithm.searching : canFind;
+    bool liveHas;
+    foreach (ref m; agent.messages) liveHas |= m.content.canFind(v);
+    assert(liveHas, "the live result is kept unmasked");
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
 }

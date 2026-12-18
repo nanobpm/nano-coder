@@ -309,13 +309,18 @@ config.json`) too.
 
 Masking is best-effort, not a guarantee: it recognises common formats and token shapes, so
 a secret in an unusual layout (for example split across lines or encoded) can get through.
-Don't rely on it to keep a secret out of a session; known gaps are tracked in
-[issue #473](https://github.com/nanobpm/nano-coder/issues/473).
+Don't rely on it to keep a secret out of a session; report a gap as an
+[issue](https://github.com/nanobpm/nano-coder/issues).
 
 Where a long output is cut, the kept tail starts after any orphaned value: indented block
 lines (diff `+`/`-` lines included), and an unindented TOML multi-line string or PEM key body
 whose opening line was cut off, are dropped (the full output stays in the spill file). A JSON
-string value whose key was cut off is masked as `[redacted:truncated_value]`. An unquoted
+string value whose key was cut off is masked as `[redacted:truncated_value]`, also behind a
+bare `grep` line number (`20:`) or diff-marked blank lines. Where a tail or page starts inside
+an unindented TOML multi-line string (up to its first closing triple quote) or a PEM private
+key body (up to its `-----END … PRIVATE KEY-----` line), the body's lines are masked too. A
+sub-agent's reply is masked before its own session log stores it, not only in the report the
+parent gets. An unquoted
 value containing `(` is treated as code only when it reads as a call (`os.getenv("X")`);
 other values with `(` are masked like any other.
 
@@ -324,7 +329,7 @@ Three detectors find secrets:
 | Detector | Masks | Example |
 |---|---|---|
 | `key_name` | the value of a key that names a secret, whatever the value looks like: `token`, `secret`, `password`/`passwd`/`pwd`, `api_key`/`apiKey`, `auth`/`authorization`, `credential(s)`, `private_key`, `client_secret`, `access_key`, `session_key`, and UPPER_CASE names ending in `_KEY`. In JSON (nested or minified), YAML (including `key: |` block scalars, whose indented lines are masked; a `read_file` page or a `grep` hit that starts inside such a block shows the block's key line first, so its lines are masked too; likewise a JSON value on the line after its `"token":` key, and `grep` shows the line that closes such a block), `.env`/INI/TOML (including inline tables, `db = { password = "…" }`)/shell (`export X=…`, `X=… cmd` for a common program such as `gh` or `git`, `--password=…`; a shell, `.env` or flag value is masked whatever it looks like, unless it is a `$VAR`/`${…}` reference or a call), HTTP headers (`Authorization: Bearer …`, `Cookie:`) and URLs (`https://user:pass@host`) | `"token": "[redacted:token]"` |
-| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys nano-coder uses (`api_key`, `api_key_env`, and keys from `api_key_command`, including those of a provider switched to later or used only by a sub-agent), the secret values in credential files (see below), and every value `key_name` or `token_shape` masked earlier in the session; and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
+| `known_value` | the exact values of secret-named environment variables in nano-coder's environment and of the provider keys nano-coder uses (`api_key`, `api_key_env`, and keys from `api_key_command`, including those of a provider switched to later or used only by a sub-agent), the `[web]` search key (`api_key`, `api_key_env`, or `api_key_command` once it resolves on the first search), the secret values in credential files (see below), and every value `key_name` or `token_shape` masked earlier in the session; and their base64 and URL-encoded forms; values shorter than 8 characters are skipped | `[redacted:GITHUB_TOKEN]` |
 | `token_shape` | credentials with a recognisable shape: GitHub (`ghp_…`, `github_pat_…`), GitLab, AWS key ids, Slack, Stripe, `sk-…` API keys, Google API keys, JWTs and PEM private-key blocks (the same patterns the memory guard refuses) | `[redacted:github_token]` |
 
 To keep false positives low, ordinary values are left alone: values shorter than 6 characters,

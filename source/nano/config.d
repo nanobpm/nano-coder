@@ -654,7 +654,8 @@ struct Config
 
     /// The masking options for this config (issue #463): the `[secrets]`
     /// settings, and as known values the provider keys set in the config or
-    /// named by `api_key_env`, and every secret-named variable in `env`.
+    /// named by `api_key_env`, the `[web]` search key, and every
+    /// secret-named variable in `env`.
     imported!"nano.secretmask".MaskOptions maskOptions(const string[string] env) const pure
     {
         import nano.secretmask : MaskOptions, KnownSecret, envSecrets, minKnownLength;
@@ -671,6 +672,12 @@ struct Config
                 if (auto v = p.apiKeyEnv in env)
                     if (v.length >= minKnownLength) o.known ~= KnownSecret(p.apiKeyEnv, *v);
         }
+        // The Brave search key (issue #473); one from `api_key_command` is
+        // registered when it resolves, on the first search.
+        if (web.apiKey.length >= minKnownLength) o.addKnown("web:api_key", web.apiKey);
+        if (web.apiKeyEnv.length)
+            if (auto v = web.apiKeyEnv in env)
+                if ((*v).strip.length >= minKnownLength) o.addKnown(web.apiKeyEnv, (*v).strip);
         return o;
     }
 
@@ -1124,6 +1131,17 @@ unittest
     assert(Config.init.compactionMode == "smart");
     auto a = resolve(c, "anthropic");
     assert(a.model == "c9" && a.config.baseUrl == "https://api.anthropic.com/v1");
+}
+
+unittest // the [web] search key is a known secret (issue #473)
+{
+    import std.algorithm : canFind;
+    Config c;
+    c.web.apiKey = "BSA-config-0123456789abcdef";
+    c.web.apiKeyEnv = "MY_SEARCH";
+    auto o = c.maskOptions(["MY_SEARCH": " BSA-env-0123456789abcdef\n"]);
+    assert(o.known.canFind!(k => k.value == "BSA-config-0123456789abcdef"));
+    assert(o.known.canFind!(k => k.name == "MY_SEARCH" && k.value == "BSA-env-0123456789abcdef"));
 }
 
 unittest // [secrets]: mask on by default; mask_keys and allow (issue #463)

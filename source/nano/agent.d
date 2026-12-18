@@ -599,11 +599,196 @@ class Agent
         if (systemPrompt.length) push(Message.system(systemPrompt));
     }
 
+    /// Mask the agent's own replies before they reach the session log (a
+    /// sub-agent: its report goes to the parent masked, so its log must not
+    /// keep the unmasked copy either; issue #473).
+    bool maskOwnReplies;
+
+    /// `text` masked with `secretMask` when `maskOwnReplies` is set.
+    private string maskedReply(string text)
+    {
+        if (!maskOwnReplies || !secretMask.enabled || !text.length) return text;
+        import nano.secretmask : maskSecrets, KnownSecret, recordLocalPrefix;
+        if (!recordSecrets.length)
+        {
+            auto m = maskSecrets(text, secretMask);
+            secretMask.learn(m.learned);
+            return m.text;
+        }
+        // The record's own secret-named values are masked whether or not
+        // the session-wide learning budget still has room for them.
+        auto opts = secretMask;
+        KnownSecret[] extra;
+        foreach (v; recordSecrets) extra ~= KnownSecret(recordLocalPrefix ~ "secret", v);
+        opts.known = secretMask.known ~ extra;
+        auto m = maskSecrets(text, opts);
+        secretMask.learn(m.learned);
+        return m.text;
+    }
+
+    /// Secret-named argument values of the record `loggedCopy` is masking,
+    /// kept for that record only, outside the learning budget (issue #473).
+    private string[] recordSecrets;
+
+    /// Secret-named argument values of this turn's accepted
+    /// `report_outcome` call, masked in every log write of the outcome
+    /// (turn end and the final message) whatever the learning budget.
+    private string[] outcomeSecrets;
+
+    /// The secret-named values of this turn's accepted `report_outcome`,
+    /// so a sub-agent's runner masks them in the report it hands back to
+    /// the parent, whatever this agent's learning budget (issue #473).
+    const(string)[] outcomeSecretValues() const pure nothrow @nogc { return outcomeSecrets; }
+
+    /// The record-local secret-named values of the last assistant reply the
+    /// log copied, so a `report_outcome` in that reply masks a value another
+    /// call of the same reply carried (issue #473). Replaced per reply.
+    private string[] replySecrets;
+
+    /// Tool names the last assistant reply's log copy masked (live name,
+    /// masked name), so the refusal of an unknown tool is masked the same
+    /// way in its result's log copy (issue #473). Replaced per reply.
+    private string[2][] maskedToolNames;
+
+    /// `v` with every string in it masked by `maskedReply`: a tool call's
+    /// arguments or a `report_outcome` result, masked leaf by leaf so the
+    /// JSON stays valid. Returns `v` itself when nothing is masked.
+    private JSONValue maskedJson(JSONValue v)
+    {
+        if (!maskOwnReplies || !secretMask.enabled) return v;
+        final switch (v.type)
+        {
+            case JSONType.string:
+                return JSONValue(maskedReply(v.str));
+            case JSONType.array:
+                JSONValue[] a;
+                foreach (e; v.arrayNoRef) a ~= maskedJson(e);
+                return JSONValue(a);
+            case JSONType.object:
+                JSONValue[string] o;
+                foreach (k0, e; v.objectNoRef)
+                {
+                    // A member name can be a credential too (a map keyed by
+                    // a token): mask it, keeping masked names distinct.
+                    string k = maskedReply(k0);
+                    if (k != k0)
+                    {
+                        import std.conv : to;
+                        immutable base = k;
+                        for (size_t n = 2; k in o || k in v.objectNoRef; ++n) k = base ~ "#" ~ n.to!string;
+                    }
+                    // A string under a secret-looking key (`password`,
+                    // `api_key`) is masked by name, as the masker does for
+                    // `key = value` text, unless allow-listed.
+                    import nano.secretmask : keyedFieldMark;
+                    string byName = e.type == JSONType.string ? keyedFieldMark(k0, e.str, secretMask) : null;
+                    if (byName.length) secretMask.learn([e.str]);
+                    o[k] = byName.length ? JSONValue(byName) : maskedJson(e);
+                }
+                return JSONValue(o);
+            case JSONType.null_, JSONType.integer, JSONType.uinteger, JSONType.float_, JSONType.true_, JSONType.false_:
+                return v;
+        }
+    }
+
+    /// Learn the value of every string under a secret-looking key in `v`
+    /// (as `maskedJson` masks it by name), without masking anything.
+    private void learnKeyedArgs(JSONValue v)
+    {
+        import nano.secretmask : keyedFieldMark;
+        if (v.type == JSONType.array)
+            foreach (e; v.arrayNoRef) learnKeyedArgs(e);
+        else if (v.type == JSONType.object)
+            foreach (k, e; v.objectNoRef)
+            {
+                if (e.type == JSONType.string && keyedFieldMark(k, e.str, secretMask).length)
+                {
+                    secretMask.learn([e.str]);
+                    recordSecrets ~= e.str;
+                }
+                else learnKeyedArgs(e);
+            }
+    }
+
+    /// The copy of assistant message `m` the session log keeps: its text,
+    /// reasoning and tool-call arguments masked when `maskOwnReplies` is
+    /// set (issue #473). The live message is untouched, so the provider
+    /// still gets the exact arguments and signed reasoning it produced.
+    private Message loggedCopy(Message m)
+    {
+        if (!maskOwnReplies || !secretMask.enabled) return m;
+        if (m.role == Role.tool)
+        {
+            // A refused unknown tool's result repeats its (masked) name.
+            import std.array : replace;
+            foreach (p; maskedToolNames)
+            {
+                m.content = m.content.replace(p[0], p[1]);
+                if (m.toolName == p[0]) m.toolName = p[1];
+            }
+            // A result (a malformed-argument error, say) can quote a value
+            // the originating reply's record-local mask covered: the log
+            // copy masks those too; the live result is untouched.
+            if (replySecrets.length)
+            {
+                recordSecrets = replySecrets.dup;
+                scope (exit) recordSecrets = null;
+                m.content = maskedReply(m.content);
+            }
+            return m;
+        }
+        if (m.role != Role.assistant) return m;
+        // Learn every secret-named argument first, so a copy of the same
+        // value in the reply text, the reasoning or an earlier argument is
+        // masked too, whatever order the fields are visited in.
+        // The accepted outcome's secret-named values cover the final
+        // message that repeats its summary.
+        recordSecrets = outcomeSecrets.dup;
+        scope (exit) recordSecrets = null;
+        foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
+        replySecrets = recordSecrets.dup;
+        maskedToolNames = null;
+        m.content = maskedReply(m.content);
+        m.thinking = maskedReply(m.thinking);
+        // The signed replay blocks repeat the reasoning verbatim; the log
+        // copy drops them, the live message keeps them for the provider.
+        m.thinkingBlocks = null;
+        if (m.toolCalls.length)
+        {
+            auto calls = m.toolCalls.dup;
+            foreach (ref c; calls)
+            {
+                c.arguments = maskedJson(c.arguments);
+                // The name too (an unknown tool's name may hold a secret);
+                // the call id stays, so the result still pairs with it.
+                immutable n = maskedReply(c.name);
+                if (n != c.name) { maskedToolNames ~= [c.name, n]; c.name = n; }
+                c.invalidArguments = maskedReply(c.invalidArguments);
+            }
+            m.toolCalls = calls;
+        }
+        return m;
+    }
+
+    /// `ms` as the session log keeps them (`loggedCopy`); `ms` itself when
+    /// replies are not masked.
+    private Message[] loggedCopies(Message[] ms)
+    {
+        if (!maskOwnReplies || !secretMask.enabled) return ms;
+        Message[] r;
+        r.reserve(ms.length);
+        foreach (ref m; ms) r ~= loggedCopy(m);
+        return r;
+    }
+
     void push(Message m)
     {
         import nano.session : nowStamp;
         if (!m.timestamp.length) m.timestamp = nowStamp();
-        log.ifSome((SessionLog l) { m.logLine = l.append(m); });
+        // Only the log copy is masked: the live history keeps the reply as
+        // produced, so the provider sees it unchanged on the next call.
+        auto logged = loggedCopy(m);
+        log.ifSome((SessionLog l) { m.logLine = l.append(logged); });
         messages ~= m;
     }
 
@@ -686,6 +871,7 @@ class Agent
         if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, inputSender); });
         turnHistoryCalls = 0;
         turnSerial++;
+        outcomeSecrets = null;
         scope (exit) requestThinking = Option!string.init;
         string response;
         // Esc Esc stops background sub-agents too (issue #266), wherever
@@ -695,7 +881,7 @@ class Agent
         catch (Exception e)
         {
             log.ifSome((SessionLog l) {
-                l.turnEnd(inputId, "Error: " ~ e.msg, "end_turn", JSONValue.init, 0, heapStats);
+                l.turnEnd(inputId, maskedReply("Error: " ~ e.msg), "end_turn", JSONValue.init, 0, heapStats);
                 indexTurn(l, from);
             });
             // A failed turn leaves garbage too, and the session may go on.
@@ -703,7 +889,9 @@ class Agent
             throw e;
         }
         log.ifSome((SessionLog l) {
-            l.turnEnd(inputId, response, lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
+            recordSecrets = outcomeSecrets.dup;
+            scope (exit) recordSecrets = null;
+            l.turnEnd(inputId, maskedReply(response), lastStop, hasOutcome ? maskedJson(lastOutcome.toJSON) : JSONValue.init,
                 turnHistoryCalls, heapStats);
             indexTurn(l, from);
         });
@@ -2868,9 +3056,23 @@ class Agent
         }
         log.ifSome((SessionLog l) {
             import std.conv : to;
-            l.replace(messages, first, last, ctx.modeName(m), client.providerName ~ "/" ~ client.modelName, pinnedNew,
-                hasPending ? &pending : null, folded, extendsStash ? some(stashBase) : Option!size_t.init, replayRestated,
-                pinnedBase, trigger.to!string, newNodes);
+            // The generated summary, its DAG nodes and a carried partial
+            // answer can quote credentials too: the log gets masked copies,
+            // the live state keeps the originals (issue #473).
+            auto loggedMessages = loggedCopies(messages);
+            auto loggedNodes = newNodes;
+            auto loggedPending = pending;
+            if (maskOwnReplies && secretMask.enabled)
+            {
+                if (bodyStart < loggedMessages.length)
+                    loggedMessages[bodyStart].content = maskedReply(loggedMessages[bodyStart].content);
+                loggedNodes = newNodes.dup;
+                foreach (ref nn; loggedNodes) nn.text = maskedReply(nn.text);
+                loggedPending.answer = maskedReply(pending.answer);
+            }
+            l.replace(loggedMessages, first, last, ctx.modeName(m), client.providerName ~ "/" ~ client.modelName,
+                loggedCopies(pinnedNew), hasPending ? &loggedPending : null, loggedCopies(folded), extendsStash ? some(stashBase) : Option!size_t.init, replayRestated,
+                pinnedBase, trigger.to!string, loggedNodes);
         });
         // The replace record is durable: the live state now matches the log,
         // so nothing past this point may roll it back.
@@ -3250,6 +3452,19 @@ class Agent
                 out_ = format("Recorded outcome: %s. Your turn ends now.", o.toJSON["status"].str);
                 reported = o;
                 hasReported = true;
+                if (maskOwnReplies && secretMask.enabled)
+                {
+                    auto outer = recordSecrets;
+                    recordSecrets = null;
+                    learnKeyedArgs(args);
+                    // Values another call of the same reply carried are
+                    // masked in the outcome's log writes too.
+                    outcomeSecrets = recordSecrets;
+                    import std.algorithm.searching : canFind;
+                    foreach (x; replySecrets)
+                        if (!outcomeSecrets.canFind(x)) outcomeSecrets ~= x;
+                    recordSecrets = outer;
+                }
             }
             else if (isHistory)
             {

@@ -189,6 +189,34 @@ string resolveBraveKey(const WebConfig c)
     throw new ToolError("web_search: no Brave API key; set [web] api_key_command or api_key_env");
 }
 
+/// `resolveBraveKey(c)` run once, on the first call, then cached; the key
+/// is kept out of every message and handed to `onKey` (the secret masker)
+/// when it resolves (issue #473).
+string delegate() @safe cachedBraveKey(const WebConfig c, void delegate(string) @safe onKey)
+{
+    string key;
+    return () {
+        if (!key.length)
+        {
+            key = resolveBraveKey(c);
+            if (onKey !is null) onKey(key);
+        }
+        return key;
+    };
+}
+
+unittest // a lazily resolved Brave key reaches the masker once (issue #473)
+{
+    WebConfig c;
+    c.apiKeyCommand = "printf BSA-lazy-0123456789abcdef";
+    string[] seen;
+    auto k = cachedBraveKey(c, (string v) { seen ~= v; });
+    assert(seen.length == 0); // nothing runs before the first search
+    assert(k() == "BSA-lazy-0123456789abcdef");
+    assert(k() == "BSA-lazy-0123456789abcdef"); // cached: the command doesn't run again
+    assert(seen == ["BSA-lazy-0123456789abcdef"], "registered once");
+}
+
 /// Asks whether a fetch may go ahead, given the call's arguments with
 /// `url` set to the (hop's) target, so argument-scoped allow rules still
 /// see the other fields.
@@ -577,17 +605,16 @@ private string hostKey(string host) pure
 /// to every redirect target.
 ///
 /// `mask` masks secrets in a fetched page before it is paged (issue #463).
+/// `onKey` receives the Brave key once it resolves (lazily, on the first
+/// search), so the caller can register it with the secret masker: a key
+/// printed without its name would otherwise reach the model (issue #473).
 void register(ToolRegistry tools, WebConfig c, WebOffer offer, Approve approve, PolicyCheck hop = null,
-    Resolver resolve = null, string delegate(string) @safe mask = null)
+    Resolver resolve = null, string delegate(string) @safe mask = null, void delegate(string) @safe onKey = null)
 {
     if (resolve is null) resolve = (string h) => systemResolve(h, c.timeoutSecs.seconds);
     if (offer.search)
     {
-        string key; // resolved once, on the first search, and kept out of every message
-        withBackend(c, () {
-            if (!key.length) key = resolveBraveKey(c);
-            return key;
-        }, (Backend b) {
+        withBackend(c, cachedBraveKey(c, onKey), (Backend b) {
             tools.register(searchDefinition(), (JSONValue a) =>
                 search(b, c, requireString(a, "query", "web_search"), optInt(a, "count", 5)));
         });
