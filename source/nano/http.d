@@ -1062,7 +1062,14 @@ private void holdStalledListener(imported!"nano.safeio".Chan!ushort portOut, imp
     l.listen(4);
     import std.conv : to;
     portOut.put(l.localAddress.toPortString.to!ushort);
-    l.accept().close();
+    // Not `l.accept()`: a client that already left makes it abandon a
+    // `Socket` whose GC finalizer later closes a reused fd number of another
+    // thread, e.g. a test server's listener (issues #388, #393).
+    import nano.safeio : acceptFd, closeFd;
+    import std.socket : socket_t;
+    int acceptErr;
+    immutable fd = acceptFd(l.handle, acceptErr);
+    if (fd != socket_t.init) closeFd(fd);
     bool v;
     done.take(v); // until the test is finished with it
 }
