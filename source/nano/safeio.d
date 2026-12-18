@@ -2741,8 +2741,8 @@ void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted not
         int[] buf = fallback[];
         int mine = -1;
         foreach (i; 0 .. 2)
-            if (cas(&gRawPidBusy[i], false, true)) { mine = i; buf = gRawPidBuf[i][]; break; }
-        scope (exit) if (mine >= 0) atomicStore(gRawPidBusy[mine], false);
+            if (cas(gRawPidBusy.ptr + i, false, true)) { mine = i; buf = gRawPidBuf[i][]; break; }
+        scope (exit) if (mine >= 0) atomicStore(*(gRawPidBusy.ptr + mine), false);
         // proc_listallpids writes at most buffersize bytes into buf.
         immutable n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
         if (n <= 0) return;
