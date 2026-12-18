@@ -614,12 +614,69 @@ class Agent
         return m.text;
     }
 
+    /// `v` with every string in it masked by `maskedReply`: a tool call's
+    /// arguments or a `report_outcome` result, masked leaf by leaf so the
+    /// JSON stays valid. Returns `v` itself when nothing is masked.
+    private JSONValue maskedJson(JSONValue v)
+    {
+        if (!maskOwnReplies || !secretMask.enabled) return v;
+        final switch (v.type)
+        {
+            case JSONType.string:
+                return JSONValue(maskedReply(v.str));
+            case JSONType.array:
+                JSONValue[] a;
+                foreach (e; v.arrayNoRef) a ~= maskedJson(e);
+                return JSONValue(a);
+            case JSONType.object:
+                JSONValue[string] o;
+                foreach (k, e; v.objectNoRef) o[k] = maskedJson(e);
+                return JSONValue(o);
+            case JSONType.null_, JSONType.integer, JSONType.uinteger, JSONType.float_, JSONType.true_, JSONType.false_:
+                return v;
+        }
+    }
+
+    /// The copy of assistant message `m` the session log keeps: its text,
+    /// reasoning and tool-call arguments masked when `maskOwnReplies` is
+    /// set (issue #473). The live message is untouched, so the provider
+    /// still gets the exact arguments and signed reasoning it produced.
+    private Message loggedCopy(Message m)
+    {
+        if (!maskOwnReplies || !secretMask.enabled || m.role != Role.assistant) return m;
+        m.content = maskedReply(m.content);
+        m.thinking = maskedReply(m.thinking);
+        if (m.toolCalls.length)
+        {
+            auto calls = m.toolCalls.dup;
+            foreach (ref c; calls)
+            {
+                c.arguments = maskedJson(c.arguments);
+                c.invalidArguments = maskedReply(c.invalidArguments);
+            }
+            m.toolCalls = calls;
+        }
+        return m;
+    }
+
+    /// `ms` as the session log keeps them (`loggedCopy`); `ms` itself when
+    /// replies are not masked.
+    private Message[] loggedCopies(Message[] ms)
+    {
+        if (!maskOwnReplies || !secretMask.enabled) return ms;
+        Message[] r;
+        r.reserve(ms.length);
+        foreach (ref m; ms) r ~= loggedCopy(m);
+        return r;
+    }
+
     void push(Message m)
     {
         import nano.session : nowStamp;
         if (!m.timestamp.length) m.timestamp = nowStamp();
         if (m.role == Role.assistant) m.content = maskedReply(m.content);
-        log.ifSome((SessionLog l) { m.logLine = l.append(m); });
+        auto logged = loggedCopy(m);
+        log.ifSome((SessionLog l) { m.logLine = l.append(logged); });
         messages ~= m;
     }
 
@@ -719,7 +776,7 @@ class Agent
             throw e;
         }
         log.ifSome((SessionLog l) {
-            l.turnEnd(inputId, maskedReply(response), lastStop, hasOutcome ? lastOutcome.toJSON : JSONValue.init,
+            l.turnEnd(inputId, maskedReply(response), lastStop, hasOutcome ? maskedJson(lastOutcome.toJSON) : JSONValue.init,
                 turnHistoryCalls, heapStats);
             indexTurn(l, from);
         });
@@ -2884,8 +2941,8 @@ class Agent
         }
         log.ifSome((SessionLog l) {
             import std.conv : to;
-            l.replace(messages, first, last, ctx.modeName(m), client.providerName ~ "/" ~ client.modelName, pinnedNew,
-                hasPending ? &pending : null, folded, extendsStash ? some(stashBase) : Option!size_t.init, replayRestated,
+            l.replace(loggedCopies(messages), first, last, ctx.modeName(m), client.providerName ~ "/" ~ client.modelName,
+                loggedCopies(pinnedNew), hasPending ? &pending : null, loggedCopies(folded), extendsStash ? some(stashBase) : Option!size_t.init, replayRestated,
                 pinnedBase, trigger.to!string, newNodes);
         });
         // The replace record is durable: the live state now matches the log,

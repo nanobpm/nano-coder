@@ -372,3 +372,28 @@ unittest // without maskOwnReplies (the main agent) its replies are logged as wr
     agent.run("go", new NullEvents);
     assert(readText(log.path).canFind("plain words"));
 }
+
+unittest // a sub-agent's tool arguments, reasoning and outcome are masked in its log, not live (issue #473)
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-outcome");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("", "thinking of Zk3pQ9vLm2Xw", [ToolCall.fromRaw("o1", "report_outcome",
+        `{"status":"completed","summary":"the key is Zk3pQ9vLm2Xw"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Zk3pQ9vLm2Xw") && text.canFind("[redacted:MY_KEY]"), text);
+    // The live call keeps its exact arguments and reasoning for the provider.
+    auto live = agent.messages.filter!(m => m.toolCalls.length).array;
+    assert(live.length && live[0].toolCalls[0].arguments["summary"].str.canFind("Zk3pQ9vLm2Xw"));
+    assert(live[0].thinking.canFind("Zk3pQ9vLm2Xw"));
+}

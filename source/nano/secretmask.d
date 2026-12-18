@@ -321,29 +321,63 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
 }
 
 /// A line's tool decoration: a bare grep `20:`/`20-` (one file), a
-/// `path:20:` whose path has a `.` or `/`, then a diff marker and indent.
-private enum lineDecoration = `^(?:[0-9]+[:\-]|[^\s"]*[./][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*`;
+/// `path:20:` (any file name, spaces included, as the grep tool prints it),
+/// then a diff marker and indent.
+private enum lineDecoration = `^(?:[0-9]+[:\-]|[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*`;
+
+/// The first TOML multi-line string delimiter in `line` that is not escaped
+/// (`\"""` in a basic string is a quote, then two more), or -1.
+private ptrdiff_t tomlCloser(const(char)[] line) pure nothrow @nogc
+{
+    foreach (i; 0 .. line.length)
+    {
+        if (i + 3 > line.length) break;
+        const d = line[i];
+        if ((d != '"' && d != '\'') || line[i + 1] != d || line[i + 2] != d) continue;
+        if (d == '"')
+        {
+            size_t bs;
+            for (size_t j = i; j > 0 && line[j - 1] == '\\'; --j) ++bs;
+            if (bs % 2) continue;
+        }
+        return i;
+    }
+    return -1;
+}
+
+/// Whether the text before a delimiter opens a value (`key = `, `key: `,
+/// `x("""`): then the delimiter opens a string, it does not close one.
+private bool opensValue(const(char)[] before) pure
+{
+    import std.string : stripRight;
+    auto t = before.stripRight;
+    return t.length && (t[$ - 1] == '=' || t[$ - 1] == ':' || t[$ - 1] == '(' || t[$ - 1] == ',' || t[$ - 1] == '[');
+}
 
 /// The body of a multi-line value whose opening line a cut dropped, at the
 /// start of a tail or page (issue #473): the key detectors never see its
 /// key, and the body need not be indented. Two kinds are recognised by
-/// what closes them:
+/// what closes them, and a body stays a candidate for both until its
+/// closer says which it is:
 /// $(UL
-///   $(LI a TOML multi-line string: lines up to the first triple quote
-///     (never a later one, which would open the next value), each one token
-///     that is not ordinary text, so a cut docstring's prose is kept;)
+///   $(LI a TOML multi-line string: lines up to the first unescaped triple
+///     quote that closes (not one after `key =`, which opens a value), each
+///     one token that is not ordinary text, so a cut docstring's prose is
+///     kept;)
 ///   $(LI a PEM private key: base64 lines up to `-----END … PRIVATE KEY-----`
-///     with no other `-----` line before it.))
+///     with no other `-----` line before it, the last one possibly short.))
+/// Each scan stops at the next omission marker, so a closer past a cut never
+/// claims lines before it. An allow-listed PEM tail is kept.
 private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
 {
-    import std.string : indexOf, lineSplitter, KeepTerminator, strip, stripRight, stripLeft;
+    import std.string : lineSplitter, KeepTerminator, strip, stripRight, stripLeft, chomp;
     import std.algorithm : all;
     if (!m.text.canFind(`"""`) && !m.text.canFind(`'''`) && !m.text.canFind("-----END ")) return;
     auto deco = re(lineDecoration);
-    static bool base64Line(const(char)[] t) pure
+    static bool base64Chars(const(char)[] t) pure
     {
         import std.ascii : isAlphaNum;
-        return t.length >= 16 && t.all!(c => isAlphaNum(c) || c == '+' || c == '/' || c == '=');
+        return t.length && t.all!(c => isAlphaNum(c) || c == '+' || c == '/' || c == '=');
     }
     static bool spaced(const(char)[] t) pure { return t.canFind!(ch => ch == ' ' || ch == '\t'); }
     Appender!string out_;
@@ -351,58 +385,67 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
     foreach (s; cutResumes(m.text))
     {
         if (s < done) continue;
-        // [start, end) spans of content to mask, kept only when the closer
-        // that proves the tail is such a body is found.
-        size_t[2][] spans;
+        // [start, end) spans of content to mask under each reading, kept
+        // only when the closer that proves the tail is such a body is found.
+        size_t[2][] pemSpans, tomlSpans;
+        bool pemOk = true, tomlOk = true, pemShort;
         string kind;
-        size_t at = s;
-        bool closed;
+        size_t at = s, pemTo;
         foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
         {
-            import std.string : chomp;
             auto body_ = line.chomp;
             auto c = matchFirst(body_, deco);
             immutable off = at + c.hit.length;
             auto rest = body_[c.hit.length .. $];
             at += line.length;
             if (!rest.strip.length) continue;
+            // The next omission marker ends this segment unclosed.
+            if (rest.startsWith("[... ") && rest.canFind(" characters omitted ")) break;
             // An armor line (its first `-` may have been read as a diff marker).
             if (rest.startsWith("----"))
             {
-                closed = kind == "private_key" && rest.stripLeft("-").startsWith("END ") && rest.canFind("PRIVATE KEY-----");
+                if (pemOk && pemSpans.length && rest.stripLeft("-").startsWith("END ") && rest.canFind("PRIVATE KEY-----"))
+                {
+                    kind = "private_key";
+                    pemTo = off + rest.length;
+                }
                 break;
             }
-            if (kind != "private_key")
+            if (tomlOk)
             {
-                ptrdiff_t q = -1;
-                foreach (d; [`"""`, `'''`])
-                {
-                    auto i = rest.indexOf(d);
-                    if (i >= 0 && (q < 0 || i < q)) q = i;
-                }
+                const q = tomlCloser(rest);
                 if (q >= 0)
                 {
+                    if (opensValue(rest[0 .. q])) break;
                     auto v = rest[0 .. q].stripRight;
                     if (v.length && !spaced(v) && !ordinaryValue(v, true) && !o.allow.canFind(v))
-                        spans ~= [off, off + v.length];
+                        tomlSpans ~= [off, off + v.length];
                     kind = "truncated_value";
-                    closed = true;
                     break;
                 }
             }
-            if (!kind.length && base64Line(rest)) kind = "private_key";
-            if (kind == "private_key")
+            // A PEM body: full-length base64 lines, only the last one short.
+            if (pemOk)
             {
-                if (!base64Line(rest)) break;
-                spans ~= [off, off + rest.length];
-                continue;
+                if (pemShort || !base64Chars(rest)) pemOk = false;
+                else
+                {
+                    if (rest.length < 16) pemShort = true;
+                    pemSpans ~= [off, off + rest.length];
+                }
             }
-            kind = "truncated_value";
-            // Prose in a cut string is kept; the closer still ends it.
-            if (spaced(rest) || ordinaryValue(rest, true) || o.allow.canFind(rest)) continue;
-            spans ~= [off, off + rest.length];
+            if (tomlOk && !(spaced(rest) || ordinaryValue(rest, true) || o.allow.canFind(rest)))
+                tomlSpans ~= [off, off + rest.length];
+            if (!pemOk && !tomlOk) break;
         }
-        if (!closed || !spans.length) continue;
+        if (!kind.length) continue;
+        auto spans = kind == "private_key" ? pemSpans : tomlSpans;
+        if (!spans.length) continue;
+        if (kind == "private_key")
+        {
+            auto block = m.text[spans[0][0] .. pemTo];
+            if (o.allow.canFind(block) || o.allow.canFind(block.strip)) continue;
+        }
         foreach (sp; spans)
         {
             out_ ~= m.text[done .. sp[0]];
@@ -448,6 +491,44 @@ unittest // issue #473: cut multi-line bodies, bare grep numbers, diff-marked bl
     foreach (k; [cut ~ "    Returns the value.\n    \"\"\"\n", cut ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\n-----END CERTIFICATE-----\n",
         cut ~ "name = \"x\"\ndoc = \"\"\"\nhello there\n\"\"\"\n", "plain\n\"\"\"\n"])
         assert(maskSecrets(k, o).text == k, maskSecrets(k, o).text);
+}
+
+unittest // issue #473 review: escapes, openers, mixed readings, cut bounds, grep names, allow, learning
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // An escaped triple quote does not close the TOML body.
+    auto e = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7\\\"\"\"x\nAq8Zr2LmNpXwV8\n\"\"\"\n", o).text;
+    assert(!e.canFind("LmNpXwV8"), e);
+    // An opener (`key = """`) is not a closer: earlier lines are kept.
+    auto op = cut ~ "[section]\nKq8Zr2LmNpXwV7Tq\ndescription = \"\"\"\nhello\n\"\"\"\n";
+    assert(maskSecrets(op, o).text == op, maskSecrets(op, o).text);
+    // A long alphanumeric TOML line is still closed by its quote.
+    auto tl = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7\"\"\"\nname = \"x\"\n", o).text;
+    assert(!tl.canFind("LmNpXw"), tl);
+    // A PEM tail whose last base64 line is short.
+    auto ps = maskSecrets(cut ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\nAb==\n-----END PRIVATE KEY-----\n", o).text;
+    assert(!ps.canFind("LmNpXw") && !ps.canFind("Ab=="), ps);
+    // A grep name without `.` or `/`, with a space too.
+    foreach (pre; ["id_rsa:20:", "keys dir/id_rsa-20-"])
+    {
+        auto g = maskSecrets(cut ~ pre ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\n" ~ pre ~ "-----END PRIVATE KEY-----\n", o).text;
+        assert(!g.canFind("LmNpXw") && g.canFind(pre ~ "[redacted:private_key]"), g);
+    }
+    // A closer past the next cut does not claim lines before it.
+    auto two = "Kq8Zr2LmNpXwV7Tq\n" ~ cut ~ "plain words\n\"\"\"\n";
+    assert(maskSecrets(two, o).text == two, maskSecrets(two, o).text);
+    // An allow-listed PEM tail is kept.
+    o.allow = ["MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\n-----END PRIVATE KEY-----"];
+    auto al = cut ~ "MIIEq8Zr2LmNpXwV7Tq8Zr2LmNpXwV7abc\n-----END PRIVATE KEY-----\n";
+    assert(maskSecrets(al, o).text == al, maskSecrets(al, o).text);
+    o.allow = null;
+    // With a known hit too, the orphan body is still learned.
+    o.known = [KnownSecret("K", "Zk3pQ9vLm2Xw")];
+    auto k = maskSecrets("Zk3pQ9vLm2Xw\n" ~ cut ~ "Kq8Zr2LmNpXwV7Tq\n\"\"\"\n", o);
+    assert(k.learned.canFind("Kq8Zr2LmNpXwV7Tq"), k.text);
 }
 
 /// Whether unquoted `v` is a call in code (`os.getenv("X")`,
@@ -527,6 +608,7 @@ string[] detectSecrets(string text, const ref MaskOptions o)
     maskShapes(raw, o);
     maskKeyNames(raw, o);
     maskOrphanJsonValues(raw, o);
+    maskOrphanBlockTails(raw, o);
     return raw.learned;
 }
 
