@@ -43,7 +43,7 @@ case "$issuer" in
     *varlock*) echo "ok: proxy intercepts TLS ($issuer)" ;;
     *) echo "FAIL: proxy did not intercept openrouter.ai: ${issuer:-no issuer}"; fail=1 ;;
 esac
-if OPENROUTER_API_KEY=x "$bin" --list-models "$model" > "$work/with.out" 2>&1 \
+if env -u NANO_CODER_CA_BUNDLE OPENROUTER_API_KEY=x "$bin" --list-models "$model" > "$work/with.out" 2>&1 \
     && grep -q '^openrouter/' "$work/with.out"; then
     echo "ok: nano-coder trusts the proxy CA ($(grep -c '^openrouter/' "$work/with.out") models listed)"
 else
@@ -61,6 +61,7 @@ exit $fail
 EOF
 
 # varlock keeps its session records under the config directory; point it at the
-# scratch directory so the check needs no writable ~/.config.
-XDG_CONFIG_HOME="$work/xdg" npx -y varlock proxy run --new --path "$work/.env.schema" \
+# scratch directory so the check needs no writable ~/.config. Unset
+# NANO_CODER_CONFIG so nano-coder reads the scratch config too, not the user's.
+env -u NANO_CODER_CONFIG XDG_CONFIG_HOME="$work/xdg" npx -y varlock proxy run --new --path "$work/.env.schema" \
     -- sh "$work/inner.sh" "$bin" "$work"
