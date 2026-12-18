@@ -26,6 +26,9 @@ Record times and each message's `timestamp` are RFC 3339 with the local UTC offs
   and only once the heap grew by 4 MB since the last collection or 10 minutes passed.
   The `turn_end` record's `gc` field holds the heap's `used` (live or not yet collected)
   and `free` (held, unused) bytes when the turn ended, before that collection.
+  `scripts/measure-footprint.py BINARY` drives a real process over ACP (offline, with the
+  `mock` model) through many turns, a large tool output and a resume, and prints its
+  resident footprint and GC heap after each step. Run it on two builds to compare.
 - An unsupported format version is an explicit error on resume.
 - Only records ending in a newline count as committed. A half-written last line from a
   crash is discarded and truncated before the next write.
