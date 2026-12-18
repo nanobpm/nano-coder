@@ -5497,7 +5497,12 @@ class Agent
     /// `process_cleanup`. Kept processes are reported in `takeProcessNotes`.
     void endSessionProcesses()
     {
-        if (!processes.items.length) return;
+        if (!processes.items.length)
+        {
+            // Kept children of earlier sessions may still need reaping.
+            processes.reapKept();
+            return;
+        }
         auto done = processes.endSession();
         log.ifSome((SessionLog l) {
             // The processes are stopped either way; only the record is lost.

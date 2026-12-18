@@ -359,6 +359,16 @@ struct ProcessTable
     Duration ownerKillGrace = 2.seconds;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
+    /// Reap-only handles of kept children from earlier sessions (issue
+    /// #534): after `/restart` or `/resume` of another session a kept
+    /// process is still our child, so its exit is waited for here, or its
+    /// zombie would stay until nano-coder exits. Bounded by the kept
+    /// processes still running; an adopted entry takes its pid over.
+    private Pid[] orphans;
+    /// Handles of `orphans` taken over by adopted entries (by pid): the
+    /// entry reaps its own former child while it runs (`sameProcess`), and
+    /// the next transition hands a still-running one back to `orphans`.
+    private Pid[int] adoptedHandles;
 
     /// A table for a new session: no entries, the same configuration
     /// (sandbox, keep policy, grace, mask, env exclusions). One place
@@ -374,6 +384,16 @@ struct ProcessTable
         t.owner = owner;
         t.ownerPoll = ownerPoll;
         t.ownerKillGrace = ownerKillGrace;
+        // The children left here are kept ones still running: the new
+        // session can't list them, but must still reap them.
+        t.orphans = orphans.dup;
+        foreach (c; children.byValue) t.orphans ~= c;
+        // An adopted kept child still running is ours to reap again; a
+        // finished one was reaped by its entry, so its handle is stale.
+        foreach (ref p; items)
+            if (p.adopted && p.state == ProcState.running)
+                if (auto h = p.pid in adoptedHandles) t.orphans ~= *h;
+        t.reapOrphans();
         return t;
     }
 
@@ -600,6 +620,7 @@ struct ProcessTable
     void refresh()
     {
         import nano.safeio : processExists, processStartTime;
+        reapOrphans();
         foreach (ref p; items)
         {
             if (p.state != ProcState.running) continue;
@@ -619,6 +640,60 @@ struct ProcessTable
         }
         // Finished entries too: their last output may have crossed the cap.
         foreach (ref p; items) rotate(p.logPath, logCap);
+    }
+
+    /// Stop reap-only tracking of `pid` (an adopted entry owns it now).
+    private void dropOrphan(int pid)
+    {
+        Pid[] rest;
+        foreach (c; orphans)
+        {
+            if (c.osHandle != pid) rest ~= c;
+            else adoptedHandles[pid] = c;
+        }
+        orphans = rest;
+    }
+
+    /// Forget the reap-only handle of `pid`: its child was already reaped.
+    private void retireOrphan(int pid)
+    {
+        Pid[] rest;
+        foreach (c; orphans)
+            if (c.osHandle != pid) rest ~= c;
+        orphans = rest;
+        adoptedHandles.remove(pid);
+    }
+
+    /// Reap the kept children of earlier sessions that have exited, even
+    /// when this table has no entries (an orphan-only session ending).
+    void reapKept()
+    {
+        reapOrphans();
+    }
+
+    /// Reap the kept children of earlier sessions that have exited.
+    private void reapOrphans()
+    {
+        import std.process : tryWait;
+        Pid[] live;
+        foreach (c; orphans)
+        {
+            try
+            {
+                if (!tryWait(c).terminated) live ~= c;
+            }
+            // Already reaped elsewhere (ECHILD): nothing left to wait for.
+            catch (ProcessException) {}
+        }
+        orphans = live;
+    }
+
+    /// The pids of the reap-only handles (for tests).
+    int[] orphanPids()
+    {
+        int[] r;
+        foreach (c; orphans) r ~= c.osHandle;
+        return r;
     }
 
     /// If child `p` has exited, sweep its session and untrack it while its
@@ -898,6 +973,9 @@ struct ProcessTable
     {
         items = null;
         children = null;
+        // Handles adopted by the replaced entries go back to reap-only.
+        foreach (c; adoptedHandles.byValue) orphans ~= c;
+        adoptedHandles = null;
         lastId = 0;
         string[] alive;
         if (saved.type != JSONType.object) return null;
@@ -937,13 +1015,22 @@ struct ProcessTable
                 // leader) count only while their start time still matches.
                 import nano.safeio : processExists, processStartTime;
                 auto prior = liveMembers(savedMembers(j));
-                if (p.startTime != 0 && processExists(p.pid) && processStartTime(p.pid) == p.startTime)
+                immutable verified = p.startTime != 0 && processExists(p.pid)
+                    && processStartTime(p.pid) == p.startTime;
+                if (verified)
                     p.members = noteMembers(prior, p.pid);
                 else
                     p.members = prior;
+                // One check: it may reap the leader, so a second would see it gone.
+                immutable leaderLive = p.startTime != 0 && sameProcess(p);
+                // A verified leader that is gone now was reaped by that
+                // check: its handle is stale, and a later reaper could
+                // consume a reused pid's status. An identity mismatch keeps
+                // the handle (the pid may still be our kept child).
+                if (verified && !leaderLive) retireOrphan(p.pid);
                 // A leader that already exited stays running while members
                 // live, so the next refresh or cleanup kills them.
-                if (p.startTime == 0 || (!sameProcess(p) && !p.members.length))
+                if (p.startTime == 0 || (!leaderLive && !p.members.length))
                 {
                     p.adopted = false;
                     p.state = ProcState.exited;
@@ -954,7 +1041,10 @@ struct ProcessTable
                 // whose leader already exited can't be checked that way, so
                 // its surviving members are stopped only by `endSession` and
                 // the next refresh, never at a fatal exit.
-                else if (!p.keep && sameProcess(p)) imported!"nano.procreap".trackAdopted(p.pid, p.startTime);
+                else if (!p.keep && leaderLive) imported!"nano.procreap".trackAdopted(p.pid, p.startTime);
+                // The adopted entry reaps its own former child now
+                // (`sameProcess`): a second reaper could reap a reused pid.
+                if (p.state == ProcState.running && leaderLive) dropOrphan(p.pid);
             }
             if (p.id > lastId) lastId = p.id;
             // A finished entry may be dropped to stay under the caps, but a
