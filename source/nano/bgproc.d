@@ -1019,6 +1019,7 @@ struct ProcessTable
         // Identity first: a reused pid may be another child of ours, whose
         // status its owner must still be able to wait for.
         if (t == 0 || t != p.startTime) return false;
+        if (!p.adopted) return true;
         // An adopted entry may still be our child (a kept one after
         // `/resume` or `/relaunch`): reap it once it exits, or its zombie
         // would pass for a running process.
@@ -1392,6 +1393,16 @@ private Member[] liveMembers(const Member[] old)
     Member[] m;
     foreach (o; old) if (memberLive(o)) m ~= o;
     return m;
+}
+
+/// Whether member `o` is still the same, running process: its pid exists
+/// with the noted start time and is not a zombie (an exited member that
+/// its parent hasn't reaped would otherwise keep its session's entry
+/// running).
+private bool memberLives(const Member o)
+{
+    import nano.safeio : processRunning, processStartTime;
+    return processRunning(o.pid) && processStartTime(o.pid) == o.startTime;
 }
 
 /// SIGKILL every noted member that is still the same process.
@@ -2347,6 +2358,32 @@ version (linux) unittest // fresh session enumeration skips zombie members
     immutable sid = f[0].to!int, z = f[1].to!int;
     assert(awaitZombie(z), "the fixture child must become a zombie");
     foreach (m; noteMembers(null, sid)) assert(m.pid != z, "a zombie member must not be noted");
+}
+
+unittest // an exited adopted process that is not our child is not reported running
+{
+    import std.process : pipeProcess, Redirect, wait;
+    import nano.safeio : killPid;
+    import std.string : strip;
+    import nano.safeio : processStartTime, processIsZombie;
+    // The background sleep's parent execs into a sleep that never reaps it:
+    // once it exits it stays a zombie no wait of ours can collect.
+    auto sh = pipeProcess(["sh", "-c", "sleep 0.05 & echo $!; exec sleep 5"], Redirect.stdout);
+    scope (exit) { killPid(sh.pid.processID, 9); wait(sh.pid); }
+    immutable g = sh.stdout.readln.strip.to!int;
+    BgProcess b;
+    b.pid = g;
+    b.startTime = processStartTime(g);
+    b.adopted = true;
+    assert(b.startTime != 0);
+    immutable deadline = monoNow + 3.seconds;
+    while (!processIsZombie(g))
+    {
+        assert(monoNow < deadline, "the grandchild never exited");
+        sleepFor(5.msecs);
+    }
+    assert(!ProcessTable.sameProcess(b), "a foreign zombie must not pass for running");
+    assert(!memberLive(Member(g, b.startTime)), "nor keep its session's entry running");
 }
 
 unittest // a whole log is never cut as a tail; a cut head or tail stops at a safe line boundary
