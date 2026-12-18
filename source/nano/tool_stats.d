@@ -352,6 +352,8 @@ bool backgrounds(string command) pure
 {
     char quote = 0; // char.init is 0xFF, not "no quote"
     bool cmdStart = true; // the next word is in command position
+    import nano.bgproc : classifyCommandWord, CommandWord, CommandState;
+    CommandState st;
     for (size_t i = 0; i < command.length; ++i)
     {
         immutable ch = command[i];
@@ -361,23 +363,29 @@ bool backgrounds(string command) pure
             else if (ch == quote) quote = 0;
             continue;
         }
+        if (cmdStart && st.operand && (ch == '\\' || ch == '\'' || ch == '"'))
+        {
+            size_t end; // a quoted option operand: skip the whole word
+            classifyCommandWord(command, i, end, st);
+            i = end - 1;
+            continue;
+        }
         switch (ch)
         {
             case '\\': ++i; cmdStart = false; break;
             case '\'', '"': quote = ch; cmdStart = false; break;
             case '&':
                 immutable prev = i ? command[i - 1] : ' ', next = i + 1 < command.length ? command[i + 1] : ' ';
-                if (next == '&') { ++i; cmdStart = true; break; }
+                if (next == '&') { ++i; cmdStart = true; st = CommandState.init; break; }
                 if (prev == '>' || prev == '<' || prev == '|' || next == '>') break;
                 return true;
-            case ';', '|', '(', '\n': cmdStart = true; break;
+            case ';', '|', '(', '\n': cmdStart = true; st = CommandState.init; break;
             case ' ', '\t': break;
             default:
                 if (cmdStart)
                 {
-                    import nano.bgproc : classifyCommandWord, CommandWord;
                     size_t end;
-                    final switch (classifyCommandWord(command, i, end))
+                    final switch (classifyCommandWord(command, i, end, st))
                     {
                         case CommandWord.nohup: return true;
                         case CommandWord.prefix: i = end - 1; continue;
@@ -402,6 +410,10 @@ unittest
     assert(!backgrounds("grep nohup file") && !backgrounds("grep -r nohup src") && !backgrounds("cat nohup.out"));
     assert(!backgrounds("FOO=nohup make") && !backgrounds("git log --grep nohup"));
     assert(backgrounds("FOO=1 nohup ./s") && backgrounds("sudo nohup ./s") && backgrounds("then nohup ./s"));
+    // wrapper options: lookups and option operands (both consumers)
+    assert(!backgrounds("command -v nohup") && !backgrounds("command -V nohup") && !backgrounds("exec -a nohup sleep 1"));
+    assert(backgrounds("exec -a worker nohup ./s") && backgrounds("sudo -u bob nohup ./s") && backgrounds("exec -a 'my w' nohup ./s"));
+    assert(backgrounds("command nohup ./s") && backgrounds("env -u X nohup ./s") && !backgrounds("env -u nohup ls"));
 }
 
 /// The first unsigned number before `word` in `s` (`1234 tokens`), or -1.

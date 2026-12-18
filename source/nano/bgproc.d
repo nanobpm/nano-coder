@@ -223,13 +223,40 @@ enum CommandWord
     other,  /// any other command: the following words are its arguments
 }
 
+/// What the words already scanned in command position imply for the next one.
+/// Reset it (`= CommandState.init`) whenever a new command starts.
+struct CommandState
+{
+    /// The wrapper whose options are being read (`exec`, `sudo`, …), or empty.
+    string wrapper;
+    /// The next word is the operand of a wrapper option (`exec -a NAME`).
+    bool operand;
+}
+
+/// Whether option `opt` of `wrapper` takes the following word as its operand.
+private bool takesOperand(string wrapper, string opt) pure nothrow @nogc
+{
+    switch (wrapper)
+    {
+        case "exec": return opt == "-a";
+        case "sudo": return opt == "-u" || opt == "-g" || opt == "-C" || opt == "-D" || opt == "-h"
+            || opt == "-p" || opt == "-r" || opt == "-t" || opt == "-U" || opt == "-T";
+        case "env": return opt == "-u" || opt == "-C" || opt == "-S";
+        case "time": return opt == "-f" || opt == "-o";
+        default: return false;
+    }
+}
+
 /// Classify the unquoted word starting at `command[i]` (a word in command
 /// position) and set `end` to just past it. Assignments (`A=1`), keywords
-/// (`then`, `do`, `!`, `{`, …), wrappers (`sudo`, `env`, `time`, `exec`,
-/// `command`, `builtin`) and their `-flags` keep the next word in command
-/// position, so `FOO=1 nohup x` and `then nohup x` are found while
-/// `grep nohup file` is not. A word with quotes or escapes is `other`.
-CommandWord classifyCommandWord(string command, size_t i, out size_t end) pure nothrow @nogc
+/// (`then`, `do`, `!`, `{`, …) and wrappers (`sudo`, `env`, `time`, `exec`,
+/// `command`, `builtin`) keep the next word in command position, so
+/// `FOO=1 nohup x` and `then nohup x` are found while `grep nohup file` is
+/// not. Options only count after a wrapper; an option that takes an operand
+/// (`exec -a NAME`, `sudo -u USER`) skips that operand too, and `command -v`
+/// / `-V` only looks a name up, so what follows is not run. `st` carries this
+/// across the words of one command. A word with quotes or escapes is `other`.
+CommandWord classifyCommandWord(string command, size_t i, out size_t end, ref CommandState st) pure nothrow @nogc
 {
     size_t j = i;
     while (j < command.length)
@@ -238,22 +265,41 @@ CommandWord classifyCommandWord(string command, size_t i, out size_t end) pure n
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '|' || c == '&'
             || c == '(' || c == ')' || c == '<' || c == '>')
             break;
-        if (c == '\'' || c == '"' || c == '\\' || c == '`' || c == '$') { end = i; return CommandWord.other; }
+        if (c == '\'' || c == '"' || c == '\\' || c == '`' || c == '$')
+        {
+            if (st.operand) // an option operand may be quoted: skip the word
+            {
+                st.operand = false;
+                return skipWord(command, i, end);
+            }
+            end = i;
+            return CommandWord.other;
+        }
         j++;
     }
     end = j;
     immutable w = command[i .. j];
-    if (w == "nohup") return CommandWord.nohup;
     if (w.length == 0) return CommandWord.other;
+    if (st.operand) { st.operand = false; return CommandWord.prefix; }
+    if (st.wrapper.length && w[0] == '-' && w != "-")
+    {
+        if (st.wrapper == "command" && (w == "-v" || w == "-V" || w == "-pv" || w == "-pV"))
+            return CommandWord.other;
+        st.operand = takesOperand(st.wrapper, w);
+        return CommandWord.prefix;
+    }
+    if (w == "nohup") return CommandWord.nohup;
     switch (w)
     {
-        case "then", "do", "else", "elif", "if", "while", "until", "!", "{",
-            "sudo", "env", "time", "exec", "command", "builtin":
+        case "sudo", "env", "time", "exec", "command", "builtin":
+            st.wrapper = w;
+            return CommandWord.prefix;
+        case "then", "do", "else", "elif", "if", "while", "until", "!", "{":
+            st = CommandState.init;
             return CommandWord.prefix;
         default:
             break;
     }
-    if (w[0] == '-') return CommandWord.prefix;
     foreach (k, c; w)
     {
         if (c == '=') return k > 0 ? CommandWord.prefix : CommandWord.other;
@@ -263,15 +309,42 @@ CommandWord classifyCommandWord(string command, size_t i, out size_t end) pure n
     return CommandWord.other;
 }
 
+/// Skip a (possibly quoted) word starting at `command[i]`; it is a prefix.
+private CommandWord skipWord(string command, size_t i, out size_t end) pure nothrow @nogc
+{
+    char quote = 0;
+    size_t j = i;
+    for (; j < command.length; j++)
+    {
+        immutable c = command[j];
+        if (quote)
+        {
+            if (c == '\\' && quote == '"' && j + 1 < command.length) j++;
+            else if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '\\') { j++; continue; }
+        if (c == '\'' || c == '"') { quote = c; continue; }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '|' || c == '&'
+            || c == '(' || c == ')' || c == '<' || c == '>')
+            break;
+    }
+    end = j > command.length ? command.length : j;
+    return CommandWord.prefix;
+}
+
 unittest
 {
     size_t e;
-    assert(classifyCommandWord("nohup x", 0, e) == CommandWord.nohup && e == 5);
-    assert(classifyCommandWord("FOO=1 x", 0, e) == CommandWord.prefix && e == 5);
-    assert(classifyCommandWord("nohupx", 0, e) == CommandWord.other);
-    assert(classifyCommandWord("=x", 0, e) == CommandWord.other);
-    assert(classifyCommandWord("'nohup'", 0, e) == CommandWord.other && e == 0);
-    assert(classifyCommandWord("grep nohup", 0, e) == CommandWord.other && e == 4);
+    CommandState st;
+    assert(classifyCommandWord("nohup x", 0, e, st) == CommandWord.nohup && e == 5);
+    assert(classifyCommandWord("FOO=1 x", 0, e, st) == CommandWord.prefix && e == 5);
+    assert(classifyCommandWord("nohupx", 0, e, st) == CommandWord.other);
+    assert(classifyCommandWord("=x", 0, e, st) == CommandWord.other);
+    assert(classifyCommandWord("'nohup'", 0, e, st) == CommandWord.other && e == 0);
+    assert(classifyCommandWord("grep nohup", 0, e, st) == CommandWord.other && e == 4);
+    st = CommandState.init;
+    assert(classifyCommandWord("-x", 0, e, st) == CommandWord.other); // no wrapper: not an option
 }
 
 /// Whether a bash command backgrounds something the session won't own: a
@@ -284,6 +357,7 @@ bool backgrounds(string command) pure nothrow
     bool trailingAmp;
     bool lastWasAmp;
     bool cmdStart = true; // the next word is in command position
+    CommandState st;
     size_t i;
     while (i < command.length)
     {
@@ -295,8 +369,9 @@ bool backgrounds(string command) pure nothrow
             i++;
             continue;
         }
-        if (c == '\\') { i += 2; trailingAmp = false; cmdStart = false; continue; }
-        if (c == '\'' || c == '"') { quote = c; trailingAmp = false; cmdStart = false; i++; continue; }
+        immutable operand = cmdStart && st.operand; // a quoted option operand is skipped below
+        if (c == '\\' && !operand) { i += 2; trailingAmp = false; cmdStart = false; continue; }
+        if ((c == '\'' || c == '"') && !operand) { quote = c; trailingAmp = false; cmdStart = false; i++; continue; }
         if (c == '#' && (i == 0 || command[i - 1] == ' ' || command[i - 1] == '\t' || command[i - 1] == '\n'))
         {
             while (i < command.length && command[i] != '\n') i++;
@@ -305,7 +380,7 @@ bool backgrounds(string command) pure nothrow
         if (cmdStart && c != ' ' && c != '\t' && c != '\n' && c != '\r')
         {
             size_t end;
-            final switch (classifyCommandWord(command, i, end))
+            final switch (classifyCommandWord(command, i, end, st))
             {
                 case CommandWord.nohup: return true;
                 case CommandWord.prefix: i = end; trailingAmp = false; continue;
@@ -317,12 +392,12 @@ bool backgrounds(string command) pure nothrow
             bool dbl = i + 1 < command.length && command[i + 1] == '&';
             bool redirect = (i > 0 && (command[i - 1] == '>' || command[i - 1] == '<'))
                 || (i + 1 < command.length && command[i + 1] == '>');
-            if (dbl) { i += 2; trailingAmp = false; cmdStart = true; continue; }
-            if (!redirect) { trailingAmp = true; lastWasAmp = true; cmdStart = true; i++; continue; }
+            if (dbl) { i += 2; trailingAmp = false; cmdStart = true; st = CommandState.init; continue; }
+            if (!redirect) { trailingAmp = true; lastWasAmp = true; cmdStart = true; st = CommandState.init; i++; continue; }
         }
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ';')
             trailingAmp = false;
-        if (c == ';' || c == '|' || c == '(' || c == '\n') cmdStart = true;
+        if (c == ';' || c == '|' || c == '(' || c == '\n') { cmdStart = true; st = CommandState.init; }
         else if (c != ' ' && c != '\t' && c != '\r') cmdStart = false;
         i++;
     }
@@ -349,6 +424,10 @@ unittest
     assert(backgrounds("FOO=1 nohup ./s") && backgrounds("sudo nohup ./s") && backgrounds("env -i nohup ./s"));
     assert(backgrounds("if true; then nohup ./s; fi") && backgrounds("for f in a; do nohup ./s; done"));
     assert(backgrounds("{ nohup ./s; }") && backgrounds("x || nohup ./s"));
+    // wrapper options: lookups and option operands (both consumers)
+    assert(!backgrounds("command -v nohup") && !backgrounds("command -V nohup") && !backgrounds("exec -a nohup sleep 1"));
+    assert(backgrounds("exec -a worker nohup ./s") && backgrounds("sudo -u bob nohup ./s") && backgrounds("exec -a 'my w' nohup ./s"));
+    assert(backgrounds("command nohup ./s") && backgrounds("env -u X nohup ./s") && !backgrounds("env -u nohup ls"));
     assert(!backgrounds("ls # run it with &"));
     assert(!backgrounds("sleep 1 & wait"));
 }
