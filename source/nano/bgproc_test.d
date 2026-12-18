@@ -320,3 +320,30 @@ unittest // an adopted kept child is handed back for reaping at the next transit
     }
     assert(!d.orphanPids.length && !processExists(pid), "the exited adopted child was reaped");
 }
+
+unittest // a kept child that exits before adoption has its handle retired (issue #534)
+{
+    import nano.safeio : killPid, exitedUnreaped, processExists;
+    auto dir = tmpDir("orphan-exit-adopt");
+    scope (exit) rmDir(dir);
+    ProcessTable a;
+    a.allowKeep = true;
+    a.peek = 10.msecs;
+    a.logDir = dir;
+    a.start("sleep 30", "kept", dir, true);
+    auto pid = a.items[0].pid;
+    auto saved = a.toJSON();
+    auto b = a.freshSession();
+    assert(b.orphanPids == [pid]);
+    killPid(-pid, 9);
+    foreach (_; 0 .. 200)
+    {
+        if (exitedUnreaped(pid)) break;
+        sleepFor(5.msecs);
+    }
+    b.adopt(saved);
+    assert(b.items.length == 1 && b.items[0].state == ProcState.exited, "the exited leader is not reported running");
+    assert(!processExists(pid), "adoption reaped it");
+    assert(b.orphanPids.length == 0, "the reaped child's stale handle is retired, so a reused pid's status is never consumed");
+    assert(b.freshSession().orphanPids.length == 0, "and never handed on");
+}
