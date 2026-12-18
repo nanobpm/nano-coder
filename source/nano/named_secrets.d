@@ -436,6 +436,28 @@ unittest // a value with a NUL byte is refused: the exported variable would be c
     assert(resolve(s[0]).unwrapErr("has a NUL").canFind("NUL byte"));
 }
 
+version (unittest) private bool killedOrGone(string pid)
+{
+    import std.algorithm : canFind, startsWith;
+    import std.conv : to;
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    import std.string : lineSplitter, strip;
+    auto dir = buildPath("/proc", pid);
+    // Read each file once; a read failing because the process went away
+    // in between counts as gone.
+    string stat, status;
+    import std.exception : collectException;
+    if (collectException(stat = readText(buildPath(dir, "stat"))) !is null
+            || collectException(status = readText(buildPath(dir, "status"))) !is null)
+        return !dir.exists;
+    if (stat.canFind(") Z") || stat.canFind(") X")) return true;
+    foreach (l; status.lineSplitter)
+        if (l.startsWith("ShdPnd:") || l.startsWith("SigPnd:"))
+            if (l["SigPnd:".length .. $].strip.to!ulong(16) & (1UL << 8)) return true;
+    return false;
+}
+
 unittest // a source's descendants are killed when it prints too much; a cancel stops it at once
 {
     import std.conv : to;
@@ -450,16 +472,11 @@ unittest // a source's descendants are killed when it prints too much; a cancel 
         ~ "; head -c 200000 /dev/zero | tr '\\\\0' a; wait\"\n");
     assert(resolve(s[0]).isErr);
     auto child = mark.readText.strip;
-    // swept before resolve returned: SIGKILL was sent, but the kernel tears the
-    // process down asynchronously, so allow it a bounded moment to die (at
-    // most a zombie of init's) instead of asserting the instant kill returns.
-    import core.time : msecs;
-    import nano.clock : monoNow, sleepFor;
-    auto stat = buildPath("/proc", child, "stat");
-    bool dead() { return !stat.exists || readText(stat).canFind(") Z"); }
-    immutable until = monoNow + 500.msecs;
-    while (!dead() && monoNow < until) sleepFor(1.msecs);
-    assert(dead(), child);
+    // Swept before resolve returned: SIGKILL was sent. The kernel tears the
+    // process down asynchronously, so it is gone, a zombie, or still has
+    // SIGKILL pending (`ShdPnd`/`SigPnd` bit 8). All three are checked at
+    // once, with no wait: the outcome never depends on timing (issue #502).
+    assert(killedOrGone(child), child);
     auto hit = new shared bool;
     atomicStore(*hit, true);
     pushCancelScope(hit);

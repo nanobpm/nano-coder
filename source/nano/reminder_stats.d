@@ -177,15 +177,17 @@ struct SessionTally
         // The call that carried this result, in the step just taken.
         auto idx = m.toolCallId in callIndex;
         const Step* last = idx && steps.length ? &steps[$ - 1] : null;
-        foreach (r; m.redactions)
+        foreach (i, r; m.redactions)
         {
             import std.string : indexOf;
             auto slash = r.indexOf('/');
-            ++secretDetectors[slash < 0 ? r : r[0 .. slash]];
-            ++secretKinds[slash < 0 ? "" : r[slash + 1 .. $]];
+            // An aggregated tag counts every copy it stands for (issue #502).
+            immutable n = m.redactionCount(i);
+            secretDetectors[slash < 0 ? r : r[0 .. slash]] += n;
+            secretKinds[slash < 0 ? "" : r[slash + 1 .. $]] += n;
             auto tool = m.toolName.length ? m.toolName : "?";
             if (last !is null && last.commands[*idx] !is null) tool = "bash: " ~ programOf(last.commands[*idx]);
-            ++secretTools[tool];
+            secretTools[tool] += n;
         }
         foreach (k; EnumMembers!ReminderKind)
         {
@@ -673,6 +675,18 @@ unittest // masked secrets are counted by detector, kind and tool; a bash call b
     auto text = st.toText;
     assert(text.canFind("secrets: 3 values masked") && text.canFind("bash: ssh"), text);
     assert(st.toJson["secrets"]["by_detector"]["key_name"].uinteger == 2);
+}
+
+unittest // issue #502: an aggregated tag counts every copy it stands for
+{
+    auto r = Message.toolResult("1", "bash", "x");
+    r.redactions = ["known_value/provider:openai", "key_name/token"];
+    r.redactionCounts = [1000, 1];
+    ReminderStats st;
+    st.addSession([call("1", "bash"), r]);
+    assert(st.secretDetectors == ["known_value": size_t(1000), "key_name": 1]);
+    assert(st.secretKinds["provider:openai"] == 1000);
+    assert(st.secretTools["bash"] == 1001);
 }
 
 unittest // counts tagged and untagged reminders, bytes and follow-ups against a baseline

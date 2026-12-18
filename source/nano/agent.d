@@ -1847,10 +1847,12 @@ class Agent
         Attachment[] attachments;
         string[] tags; // reminder kinds appended to this result (issue #449)
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
+        size_t[] redactionCounts; // copies each tag stands for (issue #502)
         size_t declaredHits; // copies of declared secret values masked (issue #491)
         void noteRedaction(const imported!"nano.secretmask".Redaction r)
         {
             redactions ~= r.tag;
+            redactionCounts ~= r.count ? r.count : 1;
             if (r.detector == "known_value" && imported!"std.algorithm".startsWith(r.kind, declaredSecretPrefix))
                 declaredHits += r.count;
         }
@@ -1991,6 +1993,7 @@ class Agent
         msg.reminders = tags;
         msg.remindersTagged = true;
         msg.redactions = redactions;
+        msg.redactionCounts = redactionCounts;
         // Declared secrets by name, and masker hits on their values (issue #491).
         if (auto used = call.id in secretsUsedBy)
         {
