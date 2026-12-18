@@ -89,6 +89,7 @@ def scan(path, since=None):
     last_tool = None
     echo_next = False  # a report_outcome result: the next text-only reply is the harness echo
     inherited = 0
+    turn_open, credited = False, set()  # a genuine turn counts once per group that answers it
     with open_log(path) as f:
         for index, line in enumerate(f):
             copied = index < inherited
@@ -125,10 +126,11 @@ def scan(path, since=None):
                 echo_next = False
                 last_tool = None
                 if not is_summary(data) and not any(data.get(k) is True for k in SYNTHETIC_USER_FLAGS):
-                    stats["user_turns"] += 1
+                    turn_open, credited = True, set()
             elif role == "tool":
                 last_tool = parse_time(data.get("timestamp"))
-                if data.get("name") == "report_outcome":
+                # A failed report_outcome lets the model go on: its next reply is genuine.
+                if data.get("name") == "report_outcome" and data.get("is_error") is not True:
                     echo_next = True
             elif role == "assistant":
                 calls = len(data.get("tool_calls") or [])
@@ -137,6 +139,9 @@ def scan(path, since=None):
                     last_tool = None
                     continue
                 echo_next = False
+                if turn_open and (model, hint) not in credited:
+                    credited.add((model, hint))
+                    stats["user_turns"] += 1
                 stats["replies"] += 1
                 if calls:
                     stats["tool_replies"] += 1
@@ -229,7 +234,12 @@ def self_test():
                 msg(role="user", content="hook", hook_context=True),
                 msg(role="assistant", tool_calls=[{"name": "report_outcome"}]),
                 msg(role="tool", name="report_outcome", content="ok"),
-                msg(role="assistant", content="echo")]
+                msg(role="assistant", content="echo"),
+                msg(role="user", content="mixed"), msg(role="assistant", tool_calls=[{"name": "a"}]),
+                json.dumps({"type": "settings", "data": {"model": "m3"}}),
+                msg(role="assistant", tool_calls=[{"name": "report_outcome"}]),
+                msg(role="tool", name="report_outcome", content="bad", is_error=True),
+                msg(role="assistant", content="genuine")]
         with gzip.open(d / "c.jsonl.gz", "wt", encoding="utf-8") as g:
             g.write("\n".join(rows) + "\n")
         fork = json.dumps({"type": "session", "data": {"model": "m1", "forked_from": {"at": 4}}})
@@ -237,9 +247,12 @@ def self_test():
                                                                      msg(role="assistant", content="hi")]) + "\n")
         g2 = collect(session_files([str(d)]))
     m1, m2 = g2[("m1", False)], g2[("m2", False)]
+    m3 = g2[("m3", False)]
     # c: m1 1 reply 1 turn; f: inherited 3 lines skipped, then 1 turn 1 reply.
     assert (m1["replies"], m1["user_turns"], m1["sessions"]) == (2, 2, 2), m1
-    assert (m2["replies"], m2["user_turns"], m2["multi"]) == (2, 1, 1), m2
+    # m2: "again" + "mixed" turns; m3 answers "mixed" too, and the reply after a failed outcome counts.
+    assert (m2["replies"], m2["user_turns"], m2["multi"]) == (3, 2, 1), m2
+    assert (m3["replies"], m3["user_turns"]) == (2, 1), m3
     text = report(groups)
     assert "100.0%" in text and "0.0%" in text and "4.00" in text, text
     print("tool-batching-stats self-test: ok")
