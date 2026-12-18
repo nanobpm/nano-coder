@@ -1,5 +1,10 @@
 {
   "releases": [
+    {"version": "1.66.0", "date": "2026-12-19", "items": [
+      {"type":"feat","scope":"scripts","title":"add tool-batching-stats to measure the batch-tool-calls hint","pr":568},
+      {"type":"fix","scope":"sockets","title":"stop Socket.accept() closing other threads' fds on macOS","pr":559},
+      {"type":"fix","scope":"safeio","title":"restore the macOS build and rule out the macOS unit-test hang","pr":552}
+    ]},
     {"version": "1.65.3", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"timers","title":"cut notes on a UTF-8 boundary and answer a failed turn's tool calls","pr":576}
     ]},
@@ -301,9 +306,6 @@
     ]},
     {"version": "1.22.6", "date": "2026-11-24", "items": [
       {"type":"perf","scope":"tools","title":"stream read_file in chunks instead of reading whole files","pr":318}
-    ]},
-    {"version": "1.22.5", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"http","title":"stop buffering full SSE response bodies in http.perform","pr":314}
     ]}
   ]
 }
