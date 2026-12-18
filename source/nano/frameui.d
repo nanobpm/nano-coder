@@ -476,3 +476,31 @@ unittest
     assert(!serveRequests(f, requests));
     assert(outs.length == 1);
 }
+
+unittest // the framed path stamps the live prompt with the (fake) clock while the agent works (#481)
+{
+    import std.algorithm : canFind;
+    import std.datetime.systime : SysTime;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : LocalTime;
+    import core.time : seconds;
+    import nano.clock : FakeClock;
+    auto clock = FakeClock.install(SysTime(DateTime(2026, 1, 2, 3, 4, 5), LocalTime()));
+    string[] outs;
+    auto f = new FrameState(new FrameRenderer((string s) { outs ~= s; }));
+    auto requests = Chan!Request.make;
+    requests.put(Request(Busy(true)));
+    requests.put(Request(Draw([stampSlot ~ glyphMark ~ " x"])));
+    assert(!serveRequests(f, requests));
+    assert(outs.length == 1 && outs[$ - 1].canFind("03:04:05") && !outs[$ - 1].canFind(stampMark));
+    // The turn runs on: the spinner tick redraws the stamp at the new time.
+    clock.advance(2.seconds);
+    f.tick();
+    assert(outs.length == 2 && outs[$ - 1].canFind("03:04:07"), "the busy prompt's stamp follows the clock");
+    // Enter commits the line with the time it was sent, not a placeholder.
+    clock.advance(1.seconds);
+    auto c = Commit(stampSlot ~ glyphMark ~ " x", Chan!bool.make);
+    requests.put(Request(c));
+    assert(!serveRequests(f, requests));
+    assert(f.transcript.lines.canFind!(l => l.canFind("03:04:08")));
+}
