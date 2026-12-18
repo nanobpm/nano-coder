@@ -266,3 +266,28 @@ unittest // a non-kept process's group is stopped when its owner is SIGKILLed (i
     t.endSession();
     assert(gone, "the group outlived its owner");
 }
+
+unittest // a kept child is reaped after a session transition (issue #534)
+{
+    import nano.safeio : killPid, processExists;
+    auto dir = tmpDir("orphan");
+    scope (exit) rmDir(dir);
+    ProcessTable t;
+    t.allowKeep = true;
+    t.peek = 10.msecs;
+    t.logDir = dir;
+    t.start("sleep 30", "kept", dir, true);
+    auto pid = t.items[0].pid;
+    // `endSession` leaves a kept child running (and scans its ports, which
+    // is slow); the transition itself is `freshSession`.
+    auto next = t.freshSession();
+    assert(next.items.length == 0 && next.orphanPids == [pid], "the kept child is still tracked for reaping");
+    killPid(-pid, 9);
+    foreach (_; 0 .. 200)
+    {
+        next.refresh();
+        if (!next.orphanPids.length) break;
+        sleepFor(5.msecs);
+    }
+    assert(!next.orphanPids.length && !processExists(pid), "the exited kept child was reaped, not left a zombie");
+}
