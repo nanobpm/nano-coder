@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.65.3", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"timers","title":"cut notes on a UTF-8 boundary and answer a failed turn's tool calls","pr":576}
+    ]},
     {"version": "1.65.2", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"secrets","title":"close the remaining masker edge cases","pr":550}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.22.5", "date": "2026-11-24", "items": [
       {"type":"perf","scope":"http","title":"stop buffering full SSE response bodies in http.perform","pr":314}
-    ]},
-    {"version": "1.22.4", "date": "2026-11-23", "items": [
-      {"type":"perf","scope":"session","title":"bound resume memory: stream log reads, smaller GC growth","pr":319}
     ]}
   ]
 }
