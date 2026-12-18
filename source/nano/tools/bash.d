@@ -683,6 +683,30 @@ unittest // #492: the setuid scan reads both ends of a raw file; its hint is mas
     assert(m == "see /opt/[redacted:declared:k]/ps", m);
 }
 
+version (OSX) unittest // #532: end to end on a real Mac, a sandboxed `ps` gets the setuid hint, `id` doesn't
+{
+    import std.string : indexOf;
+    import nano.sandbox : SandboxMode, setuidHint;
+    import nano.safeio : processIsSandboxed, stdErr;
+    // A nested sandbox-exec can't apply; CI's macOS runners run this unsandboxed.
+    if (processIsSandboxed())
+    {
+        stdErr.writeln("note: skipped the setuid hint test: this process already runs inside an OS sandbox, which can't nest");
+        return;
+    }
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
+    // If /bin/ps starts running here, macOS lifted the limit: update
+    // docs/permissions-sandbox.md#macos-limits and drop the hint.
+    auto text = execute(parseJSON(`{"command":"/bin/ps -o comm= -p $$"}`), defaultTimeoutSecs, c);
+    assert(text.indexOf("Exit code: ") > 0, text);
+    assert(text.indexOf("\n\n" ~ setuidHint("/bin/ps")) > 0, text);
+    auto ok = execute(parseJSON(`{"command":"/usr/bin/id -u"}`), defaultTimeoutSecs, c);
+    assert(ok.indexOf("Exit code") < 0 && ok.indexOf("setuid") < 0, ok);
+    // A non-setuid failure gets no hint.
+    auto plain = execute(parseJSON(`{"command":"/bin/ls /nonexistent-532"}`), defaultTimeoutSecs, c);
+    assert(plain.indexOf("Exit code: ") > 0 && plain.indexOf("setuid") < 0, plain);
+}
+
 /// The same, for values already labelled with their masker name (e.g.
 /// `declared:gw`, `env:TOKEN`, `provider:openai`): every value the masker
 /// knows is merged in one pass, so a declared value that is a prefix of a
