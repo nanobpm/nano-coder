@@ -37,19 +37,24 @@ cat > "$work/inner.sh" <<'EOF'
 #!/bin/sh
 set -u
 bin=$1 work=$2 fail=0
+# Startup migrates preview sessions and compresses old logs, so point every
+# place nano-coder finds session storage at the scratch directory: the probes
+# must never touch the caller's real history.
+mkdir -p "$work/home" "$work/data" "$work/sessions"
+iso="HOME=$work/home XDG_DATA_HOME=$work/data NANO_CODER_SESSIONS=$work/sessions"
 model=openrouter/openai/gpt-4o-mini
 issuer=$(curl -sv -o /dev/null https://openrouter.ai/api/v1/models 2>&1 | grep -i 'issuer:' || true)
 case "$issuer" in
     *varlock*) echo "ok: proxy intercepts TLS ($issuer)" ;;
     *) echo "FAIL: proxy did not intercept openrouter.ai: ${issuer:-no issuer}"; fail=1 ;;
 esac
-if env -u NANO_CODER_CA_BUNDLE OPENROUTER_API_KEY=x "$bin" --list-models "$model" > "$work/with.out" 2>&1 \
+if env -u NANO_CODER_CA_BUNDLE $iso OPENROUTER_API_KEY=x "$bin" --list-models "$model" > "$work/with.out" 2>&1 \
     && grep -q '^openrouter/' "$work/with.out"; then
     echo "ok: nano-coder trusts the proxy CA ($(grep -c '^openrouter/' "$work/with.out") models listed)"
 else
     echo "FAIL: nano-coder under the proxy:"; head -5 "$work/with.out"; fail=1
 fi
-if env -u SSL_CERT_FILE -u CURL_CA_BUNDLE -u NANO_CODER_CA_BUNDLE OPENROUTER_API_KEY=x \
+if env -u SSL_CERT_FILE -u CURL_CA_BUNDLE -u NANO_CODER_CA_BUNDLE $iso OPENROUTER_API_KEY=x \
     "$bin" --list-models "$model" > "$work/without.out" 2>&1; then
     echo "FAIL: nano-coder succeeded without a CA bundle; the check proves nothing"; fail=1
 elif grep -qi 'certificate' "$work/without.out"; then
