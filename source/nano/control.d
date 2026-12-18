@@ -192,6 +192,16 @@ unittest
     assert(!cancelRequested, "no scope leaks onto the parent thread");
 }
 
+private shared ulong arrivals;
+
+/// The next stamp on the process-wide arrival clock (issue #545): steers
+/// and question answers take one so a turn can apply them in arrival order.
+ulong nextArrival() nothrow @nogc
+{
+    import core.atomic : atomicOp;
+    return atomicOp!"+="(arrivals, 1);
+}
+
 /// A steering message. `tag` is the ACP request id that sent it, if any. It is
 /// kept as JSON text so a `Steer` holds no mutable references and can cross
 /// threads.
@@ -213,6 +223,9 @@ struct Steer
     uint hop;
     /// ditto
     string thread;
+    /// When it arrived on the shared arrival clock (`nextArrival`), so a
+    /// turn can order it against question answers (issue #545).
+    ulong seq;
 
     this(string text, JSONValue tag = JSONValue.init)
     {
@@ -296,7 +309,20 @@ final class TurnControl
     void steer(string text) shared { steer(Steer(text)); }
 
     /// ditto
-    void steer(Steer m) shared { state.update((ref State s) { s.steers ~= m; }); }
+    void steer(Steer m) shared
+    {
+        if (!m.seq) m.seq = nextArrival();
+        state.update((ref State s) { s.steers ~= m; });
+    }
+
+    /// Whether a steer from the user (not a peer) is waiting (issue #545):
+    /// the user spoke, even if the turn hasn't read it yet.
+    bool hasUserSteer() shared
+    {
+        foreach (m; state.get.steers)
+            if (!m.fromPeer) return true;
+        return false;
+    }
 
     /// Queue a steer carrying a `/queue` id, so it can be edited or
     /// withdrawn until the agent reads it.
@@ -427,7 +453,9 @@ unittest
     assert(!c.isCancelled && !c.hasSteers);
     c.steer("a");
     c.steer("b");
-    assert(c.takePending == [Steer("a"), Steer("b")] && !c.hasSteers);
+    auto got = c.takePending;
+    assert(got.length == 2 && got[0].text == "a" && got[1].text == "b" && !c.hasSteers);
+    assert(got[0].seq && got[0].seq < got[1].seq, "steers are stamped in arrival order");
     c.cancel();
     assert(cancelRequested);
     c.startTurn();

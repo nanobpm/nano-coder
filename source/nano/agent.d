@@ -1393,9 +1393,11 @@ class Agent
     {
         // Issue #545: an answer the user gave (the question tool, an
         // approval) since the last call starts a fresh message thread.
-        absorbAnswers();
+        // Answers and steers apply in arrival order: an answer resets the
+        // hops of any peer steer that arrived before it, not of later ones.
         foreach (s; control.takePending)
         {
+            absorbAnswers(s.seq);
             auto sm = Message.user(s.text);
             sm.steered = true;
             sm.fromSession = s.sender;
@@ -1419,6 +1421,7 @@ class Agent
             }
             control.absorbed(s);
         }
+        absorbAnswers();
         fireDueTimers(ev);
         deliverBackground(ev);
         // Publish finished probes first: one can lower the window, which
@@ -3561,8 +3564,12 @@ class Agent
         // `new_thread: true` (issue #545) starts a new thread at hop 1; the
         // hourly per-target cap below still counts it.
         // An answer given earlier in this same response (`question` then
-        // `session_send`) counts before the hop is computed.
+        // `session_send`) counts before the hop is computed, and so does a
+        // user steer queued during the model call or tool batch, though the
+        // turn reads its text only at the next call. Peer steers still
+        // waiting arrived later and don't govern this send yet.
         absorbAnswers();
+        if (control.hasUserSteer) userSpoke();
         const continues = peerTurn && !newThread;
         auto hop = sendHop(continues, inputHop);
         if (auto why = hopRefusal(hop, maxHops))
@@ -3611,9 +3618,11 @@ class Agent
 
     /// If the user answered a question since the last check (issue #545),
     /// treat it as the user speaking: later sends start a fresh thread.
-    private void absorbAnswers()
+    /// Only an answer that arrived before `before` counts (0: any).
+    private void absorbAnswers(ulong before = 0)
     {
-        if (questions && questions.answered != answersSeen)
+        if (questions && questions.answered != answersSeen
+            && (!before || questions.answeredSeq < before))
         {
             answersSeen = questions.answered;
             userSpoke();

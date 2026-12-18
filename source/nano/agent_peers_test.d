@@ -446,6 +446,63 @@ unittest
     settle(got, true);
 }
 
+// Answers and peer steers apply in arrival order (issue #545): a hop-6
+// peer steer queued while `question` waits, then the user's answer, leaves
+// the turn reset, so the next send goes out at hop 1.
+unittest
+{
+    import nano.question : Answer, Answered, QuestionBroker, questionDefinition = definition;
+    import nano.safeio : spawn;
+    import nano.clock : sleepFor;
+    import std.datetime : msecs;
+    auto mock = new MockClient([call("q1", "question", `{"questions":[{"question":"Relay it?"}]}`),
+        call("s1", sendTool, `{"to":"sess-target","text":"approved"}`), LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-answer-order", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    auto questions = QuestionBroker.make;
+    questions.interactive = true;
+    t.agent.questions = questions;
+    t.agent.tools.register(questionDefinition, (JSONValue a) => questions.run(a));
+    static void answer(QuestionBroker b, shared TurnControl c)
+    {
+        while (b.pending is null) sleepFor(1.msecs);
+        c.steerWithId("[from session abcd1234] more", 1, true, "abcd1234-full-id", 6, "th");
+        b.resolve(Answer(Answered(["yes"])));
+    }
+    auto th = spawn(&answer, questions, t.agent.control.nonNull);
+    t.agent.run("relay to the target", new NullEvents);
+    th.join();
+    assert(lastToolResult(mock).canFind("delivered"), lastToolResult(mock));
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1 && got.pm.thread != "th", got.pm.thread);
+    settle(got, true);
+}
+
+// A user steer queued during a tool batch (issue #545) resets the hop of a
+// later `session_send` in the same batch, before the turn reads its text.
+unittest
+{
+    auto mock = new MockClient([LLMResponse("", "", [
+        ToolCall.fromRaw("p1", "poke", `{}`),
+        ToolCall.fromRaw("s1", sendTool, `{"to":"sess-target","text":"approved"}`)]),
+        LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-steer-batch", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    auto control = t.agent.control;
+    t.agent.tools.register(ToolDefinition("poke", "queue a user steer", parseJSON(`{"type":"object"}`)),
+        (JSONValue _) { control.steer("yes, tell it"); return "ok"; });
+    t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
+    string[] texts;
+    foreach (m; mock.seen[$ - 1])
+        if (m.role == Role.tool) texts ~= m.content;
+    assert(texts.length == 2 && texts[1].canFind("delivered"), texts.to!string);
+    Inbound got;
+    assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1 && got.pm.thread != "th", got.pm.thread);
+    settle(got, true);
+}
+
 // `new_thread` sends count toward the hourly per-target cap (issue #545):
 // after nine earlier sends this hour, the 10th (a new thread) goes out and
 // the 11th to the same target is refused.
