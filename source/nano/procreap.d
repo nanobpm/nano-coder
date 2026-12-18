@@ -146,26 +146,31 @@ private void killLiveImpl(bool note) nothrow @nogc
             if (note && !processExitedRaw(s)) atomicStore(gShutdownReaped[i], s);
             killPid(-s, SIGKILL);
         }
-    // Verify adopted sessions before killing their leaders: a leader reaped
-    // by its parent right after the kill loses its start-time evidence, and
-    // the sweep must still reach its surviving members.
+    // Adopted sessions are no children of ours, so their ids stay ours only
+    // while their verified leader lives (a live leader keeps the id from
+    // being reused). Sweep their members first, re-verifying the leader
+    // before every round, then kill the leader's group last: once it is
+    // gone the id may name an unrelated session, so nothing is carried
+    // past that point.
     int[maxLive] owned;
-    foreach (i; 0 .. maxLive)
-        if (adoptedSessionOwned(i, atomicLoad(gAdoptedPid[i]))) owned[i] = atomicLoad(gAdoptedPid[i]);
-    killAdopted(owned, note);
     sweepLiveMembers(owned);
+    reverifyAdopted(owned);
+    killAdopted(owned, note);
     atomicOp!"-="(gReaders, 1);
 }
 
 /// SIGKILL every process left in a tracked command's session outside its
 /// group (a `set -m` job, `timeout`'s child): killing the group alone leaves
 /// them running once nano-coder is gone (issue #442). A few rounds, since a
-/// member may fork as it dies. Async-signal-safe, like `killLive`.
-private void sweepLiveMembers(ref const int[maxLive] owned) nothrow @nogc
+/// member may fork as it dies. Fills `owned` with the adopted sessions whose
+/// leader is still verified, re-checked before each round. Async-signal-safe.
+private void sweepLiveMembers(ref int[maxLive] owned) nothrow @nogc
 {
     import nano.safeio : forEachPidRaw, killIfInSession, sessionOf;
+    foreach (i; 0 .. maxLive) owned[i] = atomicLoad(gAdoptedPid[i]);
     foreach (round; 0 .. 3)
     {
+        reverifyAdopted(owned);
         bool found;
         forEachPidRaw((int p) {
             if (p <= 1) return;
@@ -240,6 +245,15 @@ private bool adoptedSessionOwned(size_t i, int sid) nothrow @nogc
     if (atomicLoad(gAdoptedPid[i]) != sid) return false;
     immutable t = atomicLoad(gAdoptedStart[i]);
     return t != 0 && processStartTimeRaw(sid) == t;
+}
+
+/// Drop from `owned` every adopted session whose leader no longer has its
+/// recorded start time (issue #531): its id may since name another session.
+/// Async-signal-safe.
+private void reverifyAdopted(ref int[maxLive] owned) nothrow @nogc
+{
+    foreach (i; 0 .. maxLive)
+        if (owned[i] > 1 && !adoptedSessionOwned(i, owned[i])) owned[i] = 0;
 }
 
 /// SIGKILL the group of every adopted session in `owned` (those whose
@@ -507,6 +521,28 @@ unittest // killLive sweeps an adopted session's members outside its group (issu
     }
     if (!gone) killPid(job, 9);
     assert(gone, "an adopted session's member in another group must die too");
+}
+
+unittest // an adopted session whose leader can't be verified keeps its members (issue #531)
+{
+    import std.process : pipeProcess, Config, wait, Redirect;
+    import std.string : strip;
+    import std.conv : to;
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid, processStartTime;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
+    auto p = pipeProcess(["bash", "-c", "set -m; sleep 30 & echo $!; wait"], Redirect.stdout, null, cfg);
+    immutable job = p.stdout.readln.strip.to!int;
+    immutable leader = p.pid.processID;
+    scope (exit) { killPid(job, SIGKILL); killPid(-leader, SIGKILL); wait(p.pid); }
+    // A mismatched start time stands for a session id reused by an
+    // unrelated session: neither its members nor its group are signalled.
+    assert(trackAdopted(leader, processStartTime(leader) + 1));
+    killLive();
+    untrackAdopted(leader);
+    assert(killPid(job, 0) == 0, "an unverified session's member must not be killed");
+    assert(killPid(leader, 0) == 0, "an unverified session's leader must not be killed");
 }
 
 /// Kill running bash commands when nano-coder gets SIGTERM, SIGHUP, SIGINT
