@@ -280,8 +280,10 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
     // A cancel that landed after the last poll (during a deny check or a
     // skipped entry) still marks the walk unfinished: a completed walk is
     // only reported when no cancel is pending at its end (issue #499).
-    // A pending cancel also outranks an exhausted entry budget.
-    if ((end == WalkEnd.done || end == WalkEnd.budget) && cancelRequested()) end = WalkEnd.cancelled;
+    // A pending cancel also outranks an exhausted entry budget and a visitor
+    // stop at the result limit (issue #536): the caller still shows the hits
+    // and its limit note, plus the cancellation note.
+    if (end != WalkEnd.cancelled && cancelRequested()) end = WalkEnd.cancelled;
     // On budget, report the listed count: that is what the budget caps.
     visited = budgetHit ? listed : seen;
     // A visitor stop after the budget was hit still reports the budget, so
@@ -458,9 +460,9 @@ string grep(JSONValue args, Denied denied, size_t maxEntries, out size_t visited
     auto note = walkNote(end, visited);
     // A cancelled search is never reported as "(no matches)": it did not
     // finish, so the absence of hits proves nothing (issue #499).
+    if (capped) out_.put(format("[limit of %s reached; narrow the search or raise limit]\n", limit));
     if (end == WalkEnd.cancelled) return note ~ out_.data;
     if (results == 0) return note.length ? "(no matches)\n" ~ note : "(no matches)";
-    if (capped) out_.put(format("[limit of %s reached; narrow the search or raise limit]\n", limit));
     out_.put(note);
     return out_.data;
 }
@@ -1110,6 +1112,16 @@ unittest
     atomicStore(*flag, false);
     auto bb = glob(parseJSON(`{"pattern":"*.txt","path":` ~ rootJ ~ `}`), cancelling, 1, v);
     assert(bb.canFind("[cancelled") && !bb.canFind("(no matches)"), bb);
+    // Issue #536: a cancel that lands as the result limit stops the walk
+    // (here during the deny check of the file past the limit) reports both
+    // the limit and the cancellation, for grep and glob.
+    Denied lateCancel = (string p) { if (p.canFind("two")) atomicStore(*flag, true); return false; };
+    atomicStore(*flag, false);
+    auto gl = grep(parseJSON(`{"pattern":"hit","limit":1,"path":` ~ rootJ ~ `}`), lateCancel);
+    assert(gl.canFind("only.txt") && gl.canFind("[limit of 1 reached") && gl.canFind("[cancelled"), gl);
+    atomicStore(*flag, false);
+    auto ml = glob(parseJSON(`{"pattern":"*.txt","limit":1,"path":` ~ rootJ ~ `}`), lateCancel);
+    assert(ml.canFind("only.txt") && ml.canFind("[limit of 1 reached") && ml.canFind("[cancelled"), ml);
 }
 
 // The lazy walk visits files in full-path byte order, as the tools promise:
