@@ -355,7 +355,29 @@ private bool present(const Read r) { return r.text !is null && r.refused is null
 
 /// A file's text across a read, the names it is reached by, and whether it
 /// is reached only as an import (no rule or project/user entry of its own).
-private struct Entry { string text; bool importedOnly; string[] names; }
+private struct Entry
+{
+    string text;
+    bool importedOnly;
+    string[] names;
+    /// An unscoped rule's own read (its stripped body), kept apart from
+    /// `text` (its other reads, such as the full source as an import).
+    string rule;
+    bool hasRule;
+    /// Every distinct read, sorted and joined.
+    string all;
+}
+
+/// Whether `x` and `y` say the same. For an unscoped rule in both, its own
+/// read decides, and its other reads only when both have them: an import of
+/// an unchanged rule appearing or going is no edit, a front-matter edit
+/// seen through an import still is.
+private bool sameText(const Entry x, const Entry y)
+{
+    if (!x.hasRule || !y.hasRule)
+        return x.all == y.all;
+    return x.rule == y.rule && (!x.text.length || !y.text.length || x.text == y.text);
+}
 
 /// Each present file's text by canonical path (`real_`, else the path):
 /// graph reads and rule sources together, so a file reached at several
@@ -365,12 +387,16 @@ private struct Entry { string text; bool importedOnly; string[] names; }
 private Entry[string] textsByFile(const Startup st, string root, string home)
 {
     import std.algorithm : canFind, sort;
-    import std.array : join;
+    import std.algorithm : uniq;
+    import std.array : array, join;
     // A file read under several keys (an unscoped rule's stripped body and
     // its full source as an import) keeps each distinct read, sorted and
     // joined, so the comparison is deterministic, sees an edit to either,
     // and ignores the same text reached at more or fewer import depths.
-    string[][string] reads, names;
+    // An unscoped rule is in the graph as its stripped body (`Kind.rule`)
+    // and, when imported, as its full source: the rule's own read is the one
+    // compared, so an import added or dropped to an unchanged rule is no edit.
+    string[][string] reads, ruleReads, names;
     bool[string] own;
     void name(string id, string path)
     {
@@ -385,18 +411,31 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
         if (path is null) continue;
         const id = r.real_.length ? r.real_ : path;
         name(id, path);
-        auto t = &reads.require(id, null);
+        auto t = &(r.kind == Kind.rule ? ruleReads : reads).require(id, null);
         const n = normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
         if (r.kind != Kind.imported) own[id] = true;
     }
     Entry[string] out_;
     foreach (id, ts; reads) { ts.sort(); out_[id] = Entry(ts.join("\0"), !(id in own)); }
+    foreach (id, ref e; out_) e.all = e.text;
+    foreach (id, ts; ruleReads)
+    {
+        ts.sort();
+        auto every = reads.get(id, null) ~ ts;
+        every.sort();
+        auto e = &out_.require(id, Entry(null, false));
+        e.rule = ts.join("\0");
+        e.hasRule = true;
+        e.importedOnly = false;
+        e.all = every.uniq.array.join("\0");
+    }
     foreach (r; st.rules)
     {
         const id = r.real_.length ? r.real_ : r.path;
         name(id, r.path);
         out_[id] = Entry(normalised(r.source), false);
+        out_[id].all = out_[id].text;
     }
     foreach (id, ref e; out_) { auto ns = names[id].dup; ns.sort(); e.names = ns; }
     return out_;
@@ -437,21 +476,35 @@ Change[] changes(const Startup old, const Startup fresh)
     struct Pair { Entry x, y; bool hasX, hasY; }
     Pair[] pairs;
     bool[string] taken;
+    string[] loose;
     foreach (id, e; a)
         if (auto y = id in b) { pairs ~= Pair(e, *y, true, true); taken[id] = true; }
-        else pairs ~= Pair(e, Entry.init, true, false);
-    foreach (ref p; pairs)
+        else loose ~= id;
+    // The rest pair by shared name as a maximum matching (augmenting paths
+    // over sorted ids), so the result never depends on hash order and pairs
+    // as many as can be: a split or merge of aliases is no add plus remove.
+    string[] free;
+    foreach (id, y; b) if (!(id in a)) free ~= id;
+    loose.sort();
+    free.sort();
+    string[string] owner; // fresh id -> old id
+    bool shares(string x, string y) { return b[y].names.canFind!(n => a[x].names.canFind(n)); }
+    bool augment(string x, ref bool[string] seen)
     {
-        if (p.hasY) continue;
-        foreach (id, y; b)
-            if (!(id in taken) && !(id in a) && y.names.canFind!(n => p.x.names.canFind(n)))
+        foreach (y; free)
+            if (!(y in seen) && shares(x, y))
             {
-                p.y = y;
-                p.hasY = true;
-                taken[id] = true;
-                break;
+                seen[y] = true;
+                if (!(y in owner) || augment(owner[y], seen)) { owner[y] = x; return true; }
             }
+        return false;
     }
+    foreach (x; loose) { bool[string] seen; augment(x, seen); }
+    string[string] partner;
+    foreach (y, x; owner) partner[x] = y;
+    foreach (x; loose)
+        if (auto y = x in partner) { pairs ~= Pair(a[x], b[*y], true, true); taken[*y] = true; }
+        else pairs ~= Pair(a[x], Entry.init, true, false);
     foreach (id, y; b) if (!(id in taken)) pairs ~= Pair(Entry.init, y, false, true);
     Change[] out_;
     foreach (p; pairs)
@@ -460,7 +513,7 @@ Change[] changes(const Startup old, const Startup fresh)
         const n = (p.hasY ? p.y : p.x).names[0];
         if (p.hasX && p.hasY)
         {
-            if (p.x.text != p.y.text) out_ ~= Change(ChangeKind.edited, n);
+            if (!sameText(p.x, p.y)) out_ ~= Change(ChangeKind.edited, n);
             else if (p.x.importedOnly != p.y.importedOnly)
                 out_ ~= Change(p.y.importedOnly ? ChangeKind.imported : ChangeKind.unimported, n);
         }
@@ -827,6 +880,37 @@ unittest // describe: working directory and the cap
     auto many = [Change(ChangeKind.added, "a"), Change(ChangeKind.added, "b"), Change(ChangeKind.added, "c"),
         Change(ChangeKind.added, "d"), Change(ChangeKind.edited, "e")];
     assert(describe(many) == "[instructions reloaded: a added, b added, c added, +2 more]");
+}
+
+unittest // changes: an aliased import of an unchanged unscoped rule is no edit
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    a.sources = [Source("/r", file(a.graph, "/r/CLAUDE.md", "top"))];
+    a.graph["/r/rules/u.md"] = Read("/r/rules/u.md", "/r/rules/u.md", "body", Kind.rule, false, null, null);
+    b = a;
+    b.graph = null;
+    foreach (k, v; a.graph) b.graph[k] = v;
+    // Added: the full source, front matter included, through an alias.
+    b.graph["/r/CLAUDE.md"].imports = ["/r/alias.md"];
+    b.graph["/r/alias.md"] = Read("/r/alias.md", "/r/rules/u.md", "---\nx: 1\n---\nbody", Kind.imported, false, null, null);
+    assert(changes(a, b) is null && changes(b, a) is null);
+    // A real edit to the rule still shows.
+    b.graph["/r/rules/u.md"].text = "body2";
+    const c = changes(a, b);
+    assert(c.length == 1 && c[0].kind == ChangeKind.edited, "one edit, under either name");
+}
+
+unittest // changes: shared-name pairing is a maximum matching, not greedy
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    void at(ref Startup st, string path, string real_)
+    { st.graph[path] = Read(path, real_, "same", Kind.project, false, null, null); }
+    // Old A:{x,y}, B:{z}; fresh C:{x,z}, D:{y}: A-D and B-C pair everything.
+    at(a, "/r/x.md", "/A"); at(a, "/r/y.md", "/A"); at(a, "/r/z.md", "/B");
+    at(b, "/r/x.md", "/C"); at(b, "/r/z.md", "/C"); at(b, "/r/y.md", "/D");
+    assert(changes(a, b) is null && changes(b, a) is null);
 }
 
 unittest // changes: aliased paths and rule imports are one file, one change
