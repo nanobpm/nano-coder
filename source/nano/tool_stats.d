@@ -365,8 +365,8 @@ bool backgrounds(string command) pure
         }
         if (cmdStart && st.operand && (ch == '\\' || ch == '\'' || ch == '"'))
         {
-            size_t end; // a quoted option operand: skip the whole word
-            classifyCommandWord(command, i, end, st);
+            size_t end; // a quoted option operand: skip the whole word (an `env -S` string may run nohup)
+            if (classifyCommandWord(command, i, end, st) == CommandWord.nohup) return true;
             i = end - 1;
             continue;
         }
@@ -414,6 +414,13 @@ unittest
     assert(!backgrounds("command -v nohup") && !backgrounds("command -V nohup") && !backgrounds("exec -a nohup sleep 1"));
     assert(backgrounds("exec -a worker nohup ./s") && backgrounds("sudo -u bob nohup ./s") && backgrounds("exec -a 'my w' nohup ./s"));
     assert(backgrounds("command nohup ./s") && backgrounds("env -u X nohup ./s") && !backgrounds("env -u nohup ls"));
+    // env long options, quoted assignments, env -S, assignment contexts (both consumers)
+    assert(!backgrounds("env --unset nohup /bin/true") && backgrounds("env --unset X nohup /bin/true"));
+    assert(backgrounds("env --chdir /tmp nohup ./s") && !backgrounds("env --chdir nohup ls"));
+    assert(backgrounds(`FOO="a b" nohup ./s`) && backgrounds("FOO='a b' BAR=1 nohup ./s") && !backgrounds(`FOO="a b" ls nohup`));
+    assert(backgrounds("env -S 'nohup ./server'") && backgrounds(`env -S "nohup ./server"`) && backgrounds("env -S nohup ./s"));
+    assert(!backgrounds("env -S 'ls -l' nohup") && backgrounds("env -S 'A=1' nohup ./s"));
+    assert(!backgrounds("command FOO=1 nohup true") && !backgrounds("exec FOO=1 nohup true") && backgrounds("env FOO=1 nohup true"));
 }
 
 /// The first unsigned number before `word` in `s` (`1234 tokens`), or -1.
