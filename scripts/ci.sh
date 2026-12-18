@@ -181,6 +181,9 @@ case "${1:-all}" in
     test) test_ ;;
     quick) quick ;;
     all) lint; test_ ;;
-    *) echo "usage: scripts/ci.sh [all|lint|test|quick]" >&2; exit 2 ;;
+    # Opt-in, needs network and npx: nano-coder under `varlock proxy run`
+    # trusts the proxy CA from SSL_CERT_FILE/CURL_CA_BUNDLE (issue #498).
+    varlock) step "varlock proxy CA smoke"; ./scripts/smoke-varlock-ca.sh "${2:-./nano-coder}" ;;
+    *) echo "usage: scripts/ci.sh [all|lint|test|quick|varlock [BIN]]" >&2; exit 2 ;;
 esac
 step "ok"

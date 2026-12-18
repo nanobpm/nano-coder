@@ -273,7 +273,12 @@ for every request, model calls and `web_fetch` alike:
 This lets nano-coder run behind a TLS-intercepting proxy such as
 [varlock's credential proxy](https://varlock.dev/guides/proxy/)
 (`varlock proxy run -- nano-coder`), which sets `SSL_CERT_FILE` and
-`CURL_CA_BUNDLE` to its CA.
+`CURL_CA_BUNDLE` to its CA. This is verified end to end on macOS (the system
+curl, Secure Transport and LibreSSL): `scripts/ci.sh varlock` runs nano-coder
+under `varlock proxy run` with the proxy intercepting a model provider's host,
+and checks that requests succeed with the proxy's CA variables and fail
+certificate verification without them. It needs network access and `npx`, so it
+is not part of `scripts/ci.sh all`.
 
 The bundle **replaces** the default trust store, it is not added to it. It must
 also contain the public roots for any host reached without the proxy (for
