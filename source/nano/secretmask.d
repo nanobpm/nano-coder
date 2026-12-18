@@ -335,10 +335,10 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o, ref Dec
     foreach (s; starts)
     {
         // The opening quote may survive the cut (`"q8Zr…",`) or not; blank
-        // (or diff-marked blank) lines and grep `path:20:` decorations may
+        // (or diff-marked, possibly line-numbered, blank) lines and grep `path:20:` decorations may
         // come first. A bare `20:`/`20-` (grep on one file) is tried before
         // a path, so a value holding `-2-` is not read as one (issue #473).
-        auto c = matchFirst(m.text[s .. $], re(`^(((?:[ \t]*[+\-]?[ \t]*\r?\n)*)(` ~ decorationAlt ~ `)?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n` ~ decorationAlt ~ `?[+\-]?)*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^(((?:` ~ decorationAlt ~ `?[ \t]*[+\-]?[ \t]*\r?\n)*)(` ~ decorationAlt ~ `)?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n` ~ decorationAlt ~ `?[+\-]?)*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[4];
         // A path prefix is kept only when another line carries the same
@@ -368,47 +368,15 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o, ref Dec
 private struct DecoIndex
 {
     private string text;
-    private bool built;
-    /// Up to two line-start offsets per candidate path prefix, keyed by the
-    /// prefix's length and a hash built one byte at a time, so a long line
-    /// with many separators costs linear work; a hit is verified exactly.
-    private size_t[][ulong[2]] starts;
+    /// The answers for the path prefixes checked so far: only prefixes a
+    /// decoration actually names are looked up, so memory stays bounded by
+    /// the lookups, not by the text's separators (issue #473).
+    private bool[string] seen;
+    /// Uncached lookups left: each scans the text once, so beyond this many
+    /// a prefix is not trusted and is masked with the value (fail closed).
+    private size_t scansLeft = 16;
 
     this(string text) pure nothrow { this.text = text; }
-
-    private static ulong step(ulong h, char c) pure nothrow @nogc
-    {
-        return (h ^ c) * 0x100000001b3UL;
-    }
-
-    private void build() pure
-    {
-        built = true;
-        size_t p;
-        while (p < text.length)
-        {
-            size_t e = p;
-            while (e < text.length && text[e] != '\n') ++e;
-            ulong h = 0xcbf29ce484222325UL;
-            foreach (i; p .. e)
-            {
-                if (i > p && (text[i] == ':' || text[i] == '-'))
-                {
-                    size_t j = i + 1;
-                    while (j < e && text[j] >= '0' && text[j] <= '9') ++j;
-                    if (j != i + 1 && j < e && (text[j] == ':' || text[j] == '-'))
-                    {
-                        immutable ulong[2] key = [i - p, h];
-                        auto l = key in starts;
-                        if (l is null) starts[key] = [p];
-                        else if (l.length < 2 && (*l)[$ - 1] != p) *l ~= p;
-                    }
-                }
-                h = step(h, text[i]);
-            }
-            p = e + 1;
-        }
-    }
 
     /// Whether the tool decoration `deco` (at `at` in the text) is surely
     /// one: a `read_file` number or a bare grep `N:`/`N-` is, and a
@@ -420,15 +388,32 @@ private struct DecoIndex
         if (!matchFirst(deco, re(`^(?:[ \t]*[0-9]+\t|[0-9]+[:\-])$`)).empty) return true;
         auto pm = matchFirst(deco, re(`^(.*?)(?::[0-9]+[:\-]|-[0-9]+-)$`));
         if (pm.empty || !pm[1].length) return false;
-        if (!built) build();
-        ulong h = 0xcbf29ce484222325UL;
-        foreach (c; pm[1]) h = step(h, c);
-        immutable ulong[2] key = [pm[1].length, h];
-        auto l = key in starts;
-        if (l is null) return false;
-        foreach (p; *l)
-            if (p != at && p + pm[1].length <= text.length && text[p .. p + pm[1].length] == pm[1]) return true;
-        return false;
+        immutable pre = pm[1];
+        if (auto hit = pre in seen) return *hit;
+        if (!scansLeft) return false;
+        --scansLeft;
+        import std.string : indexOf;
+        bool found;
+        for (size_t p = 0; p < text.length && !found;)
+        {
+            if (p != at && text[p .. $].startsWith(pre))
+            {
+                auto q = p + pre.length;
+                if (q < text.length && (text[q] == ':' || text[q] == '-'))
+                {
+                    immutable sep = text[q];
+                    size_t j = q + 1;
+                    while (j < text.length && text[j] >= '0' && text[j] <= '9') ++j;
+                    found = j != q + 1 && j < text.length && (text[j] == ':' || text[j] == '-')
+                        && (sep == ':' || text[j] == '-');
+                }
+            }
+            auto n = text[p .. $].indexOf('\n');
+            if (n < 0) break;
+            p += n + 1;
+        }
+        seen[pre.idup] = found;
+        return found;
     }
 }
 
@@ -525,6 +510,7 @@ private bool opensValue(const(char)[] before)
 /// claims lines before it. An allow-listed PEM tail is kept.
 private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref DecoIndex decos)
 {
+    enum maxBodyLines = 1024;
     if (decos.text !is m.text) decos = DecoIndex(m.text);
     import std.string : lineSplitter, KeepTerminator, strip, stripRight, stripLeft, chomp;
     import std.algorithm : all;
@@ -594,6 +580,15 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
                 prevColon = false;
                 continue;
             }
+            // A complete assignment (`project="example"`) is visible
+            // structure too, as a table header is.
+            if (!matchFirst(rest.strip, re(`^[A-Za-z0-9_.\-]+[ \t]*=[ \t]*(?:"[^"\\]*"|'[^']*'|[0-9.]+|true|false)$`)).empty)
+            {
+                sawTable = true;
+                pemOk = false;
+                prevColon = false;
+                continue;
+            }
             // The next omission marker ends this segment unclosed.
             if (rest.startsWith("[... ") && rest.canFind(" characters omitted ")) break;
             // An armor line (its first `-` may have been read as a diff
@@ -639,7 +634,8 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
                     auto after = rest[q + 3 .. $];
                     immutable hash = after.indexOf('#');
                     immutable closes = !styleDead[si] && !prevColon
-                        && (hash >= 0 ? after[0 .. hash] : after).strip.length == 0;
+                        // TOML array punctuation may follow an element's closer.
+                        && (hash >= 0 ? after[0 .. hash] : after).all!(ch => ch == ',' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r');
                     if (opener && !styleDead[si])
                     {
                         // A visible opener: the block is whole if its closer
@@ -682,6 +678,10 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
                 tomlSpans ~= [off, off + tv.length];
                 sawBody = true;
             }
+            // Bounded: a body this long is no credential, and its spans
+            // must not grow with a 64 MiB spill (issue #473).
+            if (pemSpans.length > maxBodyLines) pemOk = false;
+            if (tomlSpans.length > maxBodyLines) tomlOk = false;
             if (!pemOk && !tomlOk) break;
         }
         if (!kind.length) continue;
@@ -706,6 +706,30 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
     if (!done) return;
     out_ ~= m.text[done .. $];
     m.text = out_.data;
+}
+
+unittest // review round 11 (issue #473): numbered blank lines, TOML array closers, compact assignments, bounded decoration lookups
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // A grep-numbered, diff-marked blank line before an orphan JSON value.
+    auto a = maskSecrets(cut ~ "12-+\n13:+Kq8Zr2LmNpXwV7Tq8Zr\",\n", o).text;
+    assert(!a.canFind("Kq8Zr2LmNpXw"), a);
+    // A TOML array element's closer followed by `,` or `]`.
+    foreach (p; [",", "]", " ],"])
+    {
+        auto b = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr\nAq8Zr2LmNpXwV7\"\"\"" ~ p ~ "\n", o).text;
+        assert(!b.canFind("Kq8Zr2LmNpXw") && !b.canFind("Aq8Zr2LmNpXw"), b);
+    }
+    // A compact assignment before an opener is structure, not padding.
+    auto c = maskSecrets(cut ~ "project=\"example\"\ndescription=\"\"\"\nhello\n\"\"\"\n", o).text;
+    assert(c.canFind("project=\"example\"") && c.canFind("description="), c);
+    // Many distinct decorated prefixes: lookups stay bounded and fail closed.
+    DecoIndex d = DecoIndex("x");
+    foreach (i; 0 .. 40) { import std.conv : to; d.trusted("p" ~ i.to!string ~ ":3:", 0); }
+    assert(d.seen.length <= 16);
 }
 
 unittest // review round 10 (issue #473): dashed TOML lines, decorated PEM bodies, table headers, long numeric lines

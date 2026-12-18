@@ -640,6 +640,16 @@ class Agent
     /// the parent, whatever this agent's learning budget (issue #473).
     const(string)[] outcomeSecretValues() const pure nothrow @nogc { return outcomeSecrets; }
 
+    /// The record-local secret-named values of the last assistant reply the
+    /// log copied, so a `report_outcome` in that reply masks a value another
+    /// call of the same reply carried (issue #473). Replaced per reply.
+    private string[] replySecrets;
+
+    /// Tool names the last assistant reply's log copy masked (live name,
+    /// masked name), so the refusal of an unknown tool is masked the same
+    /// way in its result's log copy (issue #473). Replaced per reply.
+    private string[2][] maskedToolNames;
+
     /// `v` with every string in it masked by `maskedReply`: a tool call's
     /// arguments or a `report_outcome` result, masked leaf by leaf so the
     /// JSON stays valid. Returns `v` itself when nothing is masked.
@@ -706,7 +716,19 @@ class Agent
     /// still gets the exact arguments and signed reasoning it produced.
     private Message loggedCopy(Message m)
     {
-        if (!maskOwnReplies || !secretMask.enabled || m.role != Role.assistant) return m;
+        if (!maskOwnReplies || !secretMask.enabled) return m;
+        if (m.role == Role.tool)
+        {
+            // A refused unknown tool's result repeats its (masked) name.
+            import std.array : replace;
+            foreach (p; maskedToolNames)
+            {
+                m.content = m.content.replace(p[0], p[1]);
+                if (m.toolName == p[0]) m.toolName = p[1];
+            }
+            return m;
+        }
+        if (m.role != Role.assistant) return m;
         // Learn every secret-named argument first, so a copy of the same
         // value in the reply text, the reasoning or an earlier argument is
         // masked too, whatever order the fields are visited in.
@@ -715,6 +737,8 @@ class Agent
         recordSecrets = outcomeSecrets.dup;
         scope (exit) recordSecrets = null;
         foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
+        replySecrets = recordSecrets.dup;
+        maskedToolNames = null;
         m.content = maskedReply(m.content);
         m.thinking = maskedReply(m.thinking);
         // The signed replay blocks repeat the reasoning verbatim; the log
@@ -726,6 +750,10 @@ class Agent
             foreach (ref c; calls)
             {
                 c.arguments = maskedJson(c.arguments);
+                // The name too (an unknown tool's name may hold a secret);
+                // the call id stays, so the result still pairs with it.
+                immutable n = maskedReply(c.name);
+                if (n != c.name) { maskedToolNames ~= [c.name, n]; c.name = n; }
                 c.invalidArguments = maskedReply(c.invalidArguments);
             }
             m.toolCalls = calls;
@@ -3420,7 +3448,12 @@ class Agent
                     auto outer = recordSecrets;
                     recordSecrets = null;
                     learnKeyedArgs(args);
+                    // Values another call of the same reply carried are
+                    // masked in the outcome's log writes too.
                     outcomeSecrets = recordSecrets;
+                    import std.algorithm.searching : canFind;
+                    foreach (x; replySecrets)
+                        if (!outcomeSecrets.canFind(x)) outcomeSecrets ~= x;
                     recordSecrets = outer;
                 }
             }

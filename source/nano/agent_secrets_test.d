@@ -500,3 +500,28 @@ unittest // review round 9 (issue #473): short keyed values and outcome repeats 
     foreach (x; agent.outcomeSecretValues) mo.known ~= KnownSecret(recordLocalPrefix ~ "secret", x);
     assert(!maskSecrets("set to " ~ v, mo).text.canFind(v));
 }
+
+unittest // review round 11 (issue #473): a secret in an unknown tool's name and a reply-local value repeated by the outcome
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-round11");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Qw7" ~ "Ty3k";
+    enum tool = "tool_" ~ v;
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("t1", "cat", `{"path":"x","password":"` ~ v ~ `"}`),
+            ToolCall.fromRaw("t2", tool, `{}`),
+            ToolCall.fromRaw("o1", "report_outcome", `{"status":"completed","summary":"used ` ~ v ~ `"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(agent.messages[2].toolCalls[1].name == tool, "the live name is kept");
+}
