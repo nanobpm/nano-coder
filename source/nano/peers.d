@@ -1920,7 +1920,7 @@ unittest
     auto client = new Socket(AddressFamily.UNIX, SocketType.STREAM);
     scope (exit) client.close();
     client.connect(new UnixAddress(buildPath(root, "x.sock")));
-    auto conn = server.accept();
+    auto conn = acceptedSocket(server); // not accept(): issue #393
     scope (exit) conn.close();
     assert(socketPeerUid(conn.handle) == long(getuid()), "our own peer is recognized");
 }
@@ -2228,6 +2228,24 @@ unittest
     assert(error.length && pid == 0);
 }
 
+version (unittest)
+{
+    /// Accept one connection on `l` as a `Socket`, through
+    /// `nano.safeio.acceptFd`, with close-on-exec cleared like a connection
+    /// `serve()` has not flagged yet. Not `l.accept()`: on macOS it can
+    /// abandon a `Socket` whose finalizer closes another thread's fd (#393).
+    private imported!"std.socket".Socket acceptedSocket(imported!"std.socket".Socket l)
+    {
+        import std.socket : Socket, socket_t;
+        import nano.safeio : acceptFd, clearCloexec;
+        int err;
+        immutable fd = acceptFd(l.handle, err);
+        assert(fd != socket_t.init, "accept failed");
+        clearCloexec(fd);
+        return new Socket(fd, l.addressFamily);
+    }
+}
+
 @("issue #349: listen closes this process's orphaned listener and rebinds")
 unittest
 {
@@ -2291,7 +2309,7 @@ unittest
     auto c = unixSocket();
     scope (exit) c.close();
     c.connect(new UnixAddress(path));
-    auto conn = l.accept(); // not close-on-exec yet, like serve() before setCloexec
+    auto conn = acceptedSocket(l); // not close-on-exec yet, like serve() before setCloexec
     scope (exit) conn.close();
     assert(!hasCloexec(cast(int) conn.handle) && unixSocketPathOf(cast(int) conn.handle) == path);
     assert(!isListeningSocket(cast(int) conn.handle) && isListeningSocket(cast(int) l.handle));
@@ -2342,7 +2360,7 @@ unittest
     l.listen(4);
     auto c = unixSocket();
     c.connect(new UnixAddress(path));
-    auto conn = l.accept(); // not close-on-exec yet, like serve() before setCloexec
+    auto conn = acceptedSocket(l); // not close-on-exec yet, like serve() before setCloexec
     scope (exit) conn.close();
     c.close(); // the client hangs up: on macOS the fd now reads as a listener
     immutable fd = cast(int) conn.handle;

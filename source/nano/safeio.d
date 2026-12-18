@@ -656,6 +656,16 @@ bool setCloexec(int fd) nothrow @nogc
     return addFdFlag(fd, F_GETFD, F_SETFD, FD_CLOEXEC);
 }
 
+/// Clear `fd`'s close-on-exec flag. Tests use it to make an accepted
+/// connection look like one `serve()` has not flagged yet (issue #349).
+/// Returns false if fcntl fails.
+bool clearCloexec(int fd) nothrow @nogc
+{
+    import core.sys.posix.fcntl : F_GETFD, F_SETFD, FD_CLOEXEC;
+    immutable flags = fcntlInt(fd, F_GETFD, 0);
+    return flags >= 0 && fcntlInt(fd, F_SETFD, flags & ~FD_CLOEXEC) == 0;
+}
+
 /// Whether `fd` has FD_CLOEXEC set (false if fcntl fails). An fd without it
 /// that names a peer socket was inherited across exec (issue #349).
 bool hasCloexec(int fd) nothrow @nogc

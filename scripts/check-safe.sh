@@ -38,6 +38,14 @@ if code '\b__gshared\b|(^|[^[:alnum:]_])union\b' >&2; then
     echo "Error: \`__gshared\` and unions are only allowed in safeio.d; use \`shared\` with Locked/atomics, or std.sumtype" >&2
     status=1
 fi
+# Sockets: no `Socket.accept()`. On macOS it abandons a `Socket` when
+# SO_NOSIGPIPE fails for a peer that already left; its GC finalizer later
+# closes the reused fd number of another thread (issues #388, #393). Use
+# nano.safeio.acceptFd.
+if code '\.accept\(\)' >&2; then
+    echo "Error: don't call Socket.accept(); use nano.safeio.acceptFd (see issue #393)" >&2
+    status=1
+fi
 # Time: only nano/clock.d reads the clock or sleeps. Everything else calls
 # wallNow/stdTimeNow/monoNow/since/sleepFor, so a test can run any
 # time-dependent path under a FakeClock (instant sleeps, chosen "now").
