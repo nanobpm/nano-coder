@@ -720,7 +720,7 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
         // A copy, not a slice: the slice would keep the whole line (say
         // padding of 1 MiB) alive while charging only its trimmed bytes.
         auto text = copyStdinLine(line);
-        void enqueue(string t) { imported!"core.atomic".atomicOp!"+="(gStdinQueued, queuedCost(t)); inbox.put(t); }
+        void enqueue(string t) { enqueueCharged(inbox, t); }
         if (!steer) enqueue(text);
         else if (atomicLoad(gTurnRunning) && text.length
             && (!text.startsWith("/") || (!isCommand(text) && unescapePrompt(text) is null)))
@@ -798,6 +798,29 @@ unittest // the stdin queue is bounded by bytes and never goes negative
     dequeued("ab");
     dequeued(null);
     assert(atomicLoad(gStdinQueued) == 7);
+}
+
+/// Puts `line` on `inbox` (at the front when `front`) and charges it to
+/// `gStdinQueued`, so the `dequeued` refund when it is taken matches a charge.
+void enqueueCharged(Chan!string inbox, string line, bool front = false)
+{
+    import core.atomic : atomicOp;
+    atomicOp!"+="(gStdinQueued, queuedCost(line));
+    inbox.put(line, front);
+}
+
+unittest // a requeued late steer is charged, so taking it refunds exactly
+{
+    import core.atomic : atomicStore;
+    scope (exit) atomicStore(gStdinQueued, size_t(0));
+    atomicStore(gStdinQueued, size_t(5));
+    auto inbox = Chan!string.make;
+    enqueueCharged(inbox, "line");
+    enqueueCharged(inbox, "steer", true);
+    assert(atomicLoad(gStdinQueued) == 5 + 5 + 6);
+    assert(takeLine(inbox) == "steer");
+    assert(takeLine(inbox) == "line");
+    assert(atomicLoad(gStdinQueued) == 5);
 }
 
 /// The next line from `inbox`, or null at end of input.
@@ -5971,7 +5994,7 @@ int runMain(string[] args)
             late = null;
         }
         if (inbox)
-            foreach_reverse (t; late) inbox.put(t.text, true);
+            foreach_reverse (t; late) enqueueCharged(inbox, t.text, true);
         // Keyed on the reader, not on `editor` (which `stopKeys` has handed back).
         if (keysStarted)
         {
