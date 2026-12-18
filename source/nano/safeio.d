@@ -888,6 +888,69 @@ long processStartTimeRaw(int pid) @trusted nothrow @nogc
     else return 0;
 }
 
+/// Whether `pid` has exited but is not yet reaped (a zombie), without
+/// allocating or throwing, for a signal handler (async-signal-safe, like
+/// `processStartTimeRaw`). A zombie keeps its start time, so a caller that
+/// pins a pid by start time uses this to tell a natural exit from a live
+/// process (issue #535). False when the state is unknown.
+bool processExitedRaw(int pid) @trusted nothrow @nogc
+{
+    if (pid <= 0) return false;
+    version (OSX)
+    {
+        // proc_bsdinfo: pbi_status (u32) at offset 4; SZOMB is 5. At most
+        // buf.length bytes are written.
+        ubyte[136] buf;
+        if (procPidinfo(pid, 3, 0, buf.ptr, cast(int) buf.length) != cast(int) buf.length) return false;
+        immutable st = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24);
+        return st == 5;
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : read, close;
+        char[32] path = 0;
+        enum pre = "/proc/";
+        size_t n = pre.length;
+        path[0 .. n] = pre;
+        char[12] digits;
+        size_t d;
+        for (uint q = cast(uint) pid; q; q /= 10) digits[d++] = cast(char)('0' + q % 10);
+        while (d) path[n++] = digits[--d];
+        enum suf = "/stat";
+        path[n .. n + suf.length] = suf;
+        immutable fd = open(path.ptr, O_RDONLY);
+        if (fd < 0) return false;
+        ubyte[1024] buf;
+        // read writes at most buf.length bytes into buf.
+        immutable got = read(fd, buf.ptr, buf.length);
+        close(fd);
+        if (got <= 0) return false;
+        const s = buf[0 .. got];
+        size_t i = s.length;
+        while (i > 0 && s[i - 1] != ')') i--;
+        // Field 3 (state) follows ") ".
+        if (i == 0 || i + 1 >= s.length) return false;
+        return s[i + 1] == 'Z' || s[i + 1] == 'X';
+    }
+    else return false;
+}
+
+unittest // a running process is not exited; an unreaped one is (issue #535)
+{
+    import std.process : spawnProcess, wait, thisProcessID;
+    assert(!processExitedRaw(thisProcessID));
+    assert(!processExitedRaw(-1));
+    auto pid = spawnProcess(["true"]);
+    // Wait for the exit but leave the zombie unreaped.
+    while (!exitedUnreaped(pid.processID)) {}
+    // macOS can't read a zombie's info at all, so its start time is
+    // unknown (0) and it never matches a pinned start time either way.
+    assert(processExitedRaw(pid.processID) || processStartTimeRaw(pid.processID) == 0);
+    version (linux) assert(processExitedRaw(pid.processID));
+    wait(pid);
+}
+
 unittest // the signal-safe start time agrees with processStartTime
 {
     import std.process : thisProcessID;

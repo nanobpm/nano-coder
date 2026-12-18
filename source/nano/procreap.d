@@ -229,14 +229,16 @@ private void killAdopted(bool note) nothrow @nogc
 {
     import core.atomic : atomicStore;
     import core.sys.posix.signal : SIGKILL;
-    import nano.safeio : killPid, processStartTimeRaw;
+    import nano.safeio : killPid, processExitedRaw, processStartTimeRaw;
     foreach (i; 0 .. maxLive)
     {
         immutable s = atomicLoad(gAdoptedPid[i]);
         immutable t = atomicLoad(gAdoptedStart[i]);
         if (s > 1 && t != 0 && processStartTimeRaw(s) == t)
         {
-            if (note)
+            // A leader that already exited (an unreaped zombie keeps its
+            // start time) ended on its own: never attribute it to shutdown.
+            if (note && !processExitedRaw(s))
             {
                 atomicStore(gShutdownAdoptedStart[i], t);
                 atomicStore(gShutdownAdoptedPid[i], s);
@@ -293,6 +295,26 @@ unittest // the shutdown reaper notes exactly the sessions it signals, in the sa
     assert(shutdownReaped(cp), "a signalled child must be noted");
     assert(shutdownReapedAdopted(ap, at), "a signalled adopted session must be noted");
     assert(!shutdownReapedAdopted(ap, at + 1), "a reused pid is never attributed");
+}
+
+unittest // an adopted leader that exited on its own is never noted as a shutdown stop (issue #535)
+{
+    import std.process : spawnProcess, wait, Config;
+    import nano.safeio : exitedUnreaped, processStartTime;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
+    auto a = spawnProcess(["true"], null, cfg);
+    immutable ap = a.processID;
+    immutable at = processStartTime(ap);
+    assert(at != 0);
+    // Let it exit, but keep the zombie (and its start time) unreaped.
+    while (!exitedUnreaped(ap)) {}
+    assert(trackAdopted(ap, at));
+    scope (exit) noteShutdownReapedAdopted(ap, at, false);
+    killLiveAtShutdown();
+    untrackAdopted(ap);
+    wait(a);
+    assert(!shutdownReapedAdopted(ap, at), "a natural exit must not count as session_end");
 }
 
 extern (C) private int setsid() nothrow @nogc;
