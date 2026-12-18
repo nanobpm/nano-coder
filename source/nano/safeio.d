@@ -717,16 +717,14 @@ bool processExists(int pid)
 /// When process `pid` started, in seconds since the epoch on macOS or clock
 /// ticks since boot on Linux; 0 when unknown. Paired with the pid, it tells
 /// a live owner from an unrelated process that reused the pid (issue #349).
-long processStartTime(int pid) @trusted
+long processStartTime(int pid)
 {
     if (pid <= 0) return 0;
     version (OSX)
     {
-        // proc_pidinfo(PROC_PIDTBSDINFO) fills a 136-byte proc_bsdinfo whose
-        // pbi_start_tvsec is the u64 at offset 120; it writes at most the
-        // buffer size passed.
+        // proc_bsdinfo's pbi_start_tvsec is the u64 at offset 120.
         ubyte[136] buf;
-        if (procPidinfo(pid, 3, 0, buf.ptr, cast(int) buf.length) != cast(int) buf.length) return 0;
+        if (!bsdInfo(pid, buf)) return 0;
         ulong v;
         foreach_reverse (i; 0 .. 8) v = (v << 8) | buf[120 + i];
         return cast(long) v;
@@ -762,6 +760,7 @@ long processStartTime(int pid) @trusted
     else return 0;
 }
 
+<<<<<<< HEAD
 /// The scheduler state letter of a `/proc/<pid>/stat` line (field 3, after
 /// the last ')'), or 0 when the line is malformed. Pure so it can be tested
 /// without a process.
@@ -828,6 +827,80 @@ unittest // an exited, unwaited child is a zombie; a live process is not
     wait(pid);
 }
 
+=======
+version (OSX)
+/// Process `pid`'s 136-byte proc_bsdinfo into `buf`; false when unreadable.
+private bool bsdInfo(int pid, ref ubyte[136] buf) @trusted nothrow @nogc
+{
+    // proc_pidinfo(PROC_PIDTBSDINFO) writes at most the buffer size passed.
+    return procPidinfo(pid, 3, 0, buf.ptr, cast(int) buf.length) == cast(int) buf.length;
+}
+
+/// Whether process `pid` is a zombie: exited but not yet reaped by its
+/// parent. `kill(pid, 0)` still finds a zombie, so a check for a running
+/// process needs this too: an adopted process (not our child) that exits
+/// stays a zombie until its own parent reaps it, which may be never.
+/// False when the state can't be read.
+bool processIsZombie(int pid)
+{
+    if (pid <= 0) return false;
+    version (OSX)
+    {
+        // proc_bsdinfo: pbi_status is the u32 at offset 4; SZOMB is 5.
+        ubyte[136] buf;
+        if (!bsdInfo(pid, buf)) return false;
+        return (buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24)) == 5;
+    }
+    else version (linux)
+    {
+        import std.file : read, FileException;
+        import std.format : format;
+        const(ubyte)[] s;
+        try s = cast(const(ubyte)[]) read(format("/proc/%d/stat", pid));
+        catch (FileException) return false; // gone or unreadable: not a zombie we can see
+        return statIsZombie(s);
+    }
+    else return false;
+}
+
+/// Whether a `/proc/<pid>/stat` line has state `Z` (field 3, after the
+/// last ')' since the command name may hold any bytes).
+bool statIsZombie(scope const(ubyte)[] s) pure nothrow @nogc
+{
+    size_t i = s.length;
+    while (i > 0 && s[i - 1] != ')') i--;
+    if (i == 0) return false;
+    while (i < s.length && s[i] == ' ') i++;
+    return i < s.length && s[i] == 'Z';
+}
+
+unittest // the state field is read after the last ')'
+{
+    assert(statIsZombie(cast(const(ubyte)[]) "12 (a) S) Z 1 2"));
+    assert(!statIsZombie(cast(const(ubyte)[]) "12 (a) Z) S 1 2"));
+    assert(statIsZombie(cast(const(ubyte)[]) "12 (sh) Z 1 2"));
+    assert(!statIsZombie(cast(const(ubyte)[]) "12 (Z) S 1 2"));
+    assert(!statIsZombie(cast(const(ubyte)[]) "garbage"));
+}
+
+unittest // a running process is no zombie; an exited unreaped child is
+{
+    import std.process : spawnProcess, thisProcessID, wait;
+    assert(!processIsZombie(thisProcessID));
+    auto pid = spawnProcess(["true"]);
+    immutable p = pid.processID;
+    while (!exitedUnreaped(p)) {}
+    assert(processIsZombie(p));
+    wait(pid);
+}
+
+/// Whether `pid` exists and is not a zombie: still running.
+bool processRunning(int pid)
+{
+    return processExists(pid) && !processIsZombie(pid);
+}
+
+>>>>>>> ac7f9fd (fix(proc): treat exited adopted processes that are not our children as exited)
 /// `processStartTime` without allocating or throwing, for a signal handler
 /// (async-signal-safe: proc_pidinfo on macOS; open/read/close of
 /// `/proc/<pid>/stat` into a stack buffer on Linux). 0 when unknown.
