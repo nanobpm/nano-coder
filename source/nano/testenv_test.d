@@ -511,10 +511,13 @@ enum defaultBudgetMs = 1000;
 /// scheduler counters exist, only the on-CPU time is scaled, by the larger
 /// of the calibration and load-average factors (so by at most
 /// `maxLoadFactor`), and blocking time such as a sleep is never excused;
-/// without them (macOS) the whole time is judged against the limit times
-/// the calibration factor.
+/// on a platform without them (macOS, `countersExist` false) the whole
+/// time is judged against the limit times the larger of the calibration and
+/// load-average factors (issue #445); where they exist but a sample failed,
+/// against the limit times the calibration factor alone.
 void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long startLoad = 0,
-    long delegate() @safe nowLoad = null, double delegate() @safe hostLoad = null)
+    long delegate() @safe nowLoad = null, double delegate() @safe hostLoad = null,
+    bool countersExist = schedCountersExist)
 {
     import std.array : split;
     import std.conv : to;
@@ -544,7 +547,14 @@ void checkBudgets(ModuleRun[] runs, double scale, bool report = true, long start
                     ~ "load average per core %.2f)", load, startLoad > now ? startLoad : now, calibrationIdleMs, host);
         }
         const calib = r.loadMs > 0 && loadFactor(r.loadMs) > load ? loadFactor(r.loadMs) : load;
-        long judged = own, limit = cast(long)(base * calib);
+        // Without scheduler counters on this platform (macOS) the whole wall
+        // time is judged, against the limit times the larger of the
+        // calibration and the load-average factors: one 40 ms calibration
+        // sample alone saw 1.7x where modules ran 2-3x slower (issue #445).
+        // Where the counters exist but a sample failed, only the calibration
+        // scales it (fail-safe, issue #471).
+        const wallFactor = !countersExist && host > calib ? host : calib;
+        long judged = own, limit = cast(long)(base * wallFactor);
         if (r.sampled)
         {
             // Scheduler counters split the time: only on-CPU time is scaled,
@@ -600,6 +610,11 @@ enum calibrationIdleMs = 40;
 /// there and only there (issue #406). An idle host still gets factor 1.
 enum maxLoadFactor = 8.0;
 
+/// Whether this platform has per-thread scheduler counters (Linux
+/// schedstat): where it doesn't, the load average also scales wall time.
+version (linux) enum schedCountersExist = true;
+else enum schedCountersExist = false;
+
 /// The limit multiplier for a calibration that took `msecs`: 1 at or below
 /// the idle time, growing with it, capped at `maxLoadFactor`.
 double loadFactor(long msecs) pure nothrow @nogc
@@ -641,8 +656,9 @@ unittest
     assert(parseLoadAvg("").isNaN && parseLoadAvg("x y").isNaN);
 }
 
-/// `loadAvgFactor` for this host now; 1 where `/proc/loadavg` is missing
-/// (macOS: the calibration sample decides there).
+/// `loadAvgFactor` for this host now: from `/proc/loadavg` on Linux, from
+/// `sysctl vm.loadavg` elsewhere (macOS, where every failure in issue #445 was
+/// judged on a single calibration sample alone); 1 when neither reads.
 double hostLoadFactor()
 {
     import std.file : FileException, readText;
@@ -650,9 +666,44 @@ double hostLoadFactor()
     import std.parallelism : totalCPUs;
     string text;
     try text = readText("/proc/loadavg");
-    catch (FileException) return 1; // no procfs: the calibration alone decides
+    catch (FileException) text = sysctlLoadAvg(); // no procfs (macOS)
     const l = parseLoadAvg(text);
     return l.isNaN ? 1 : loadAvgFactor(l, totalCPUs);
+}
+
+/// `sysctl -n vm.loadavg` (macOS: `{ 2.31 1.98 1.75 }`) reshaped like
+/// `/proc/loadavg`, its 1-minute average first; null when it can't run.
+/// Called only once a module is over its plain limit, so the process costs
+/// nothing on a passing run.
+private string sysctlLoadAvg()
+{
+    import std.process : execute, ProcessException;
+    try
+    {
+        const r = execute(["sysctl", "-n", "vm.loadavg"]);
+        return r.status == 0 ? sysctlLoadAvgText(r.output) : null;
+    }
+    catch (ProcessException) return null; // no sysctl: the calibration alone decides
+}
+
+/// `sysctl -n vm.loadavg` output without its braces: `{ 2.31 1.98 1.75 }`
+/// becomes `2.31 1.98 1.75`.
+string sysctlLoadAvgText(string output) pure
+{
+    import std.string : strip;
+    auto t = output.strip;
+    if (t.length && t[0] == '{') t = t[1 .. $];
+    if (t.length && t[$ - 1] == '}') t = t[0 .. $ - 1];
+    return t.strip;
+}
+
+unittest
+{
+    // macOS's sysctl form parses like /proc/loadavg, and the factor stays in range.
+    assert(parseLoadAvg(sysctlLoadAvgText("{ 2.31 1.98 1.75 }\n")) == 2.31);
+    assert(sysctlLoadAvgText("") == "");
+    const f = hostLoadFactor();
+    assert(f >= 1 && f <= maxLoadFactor);
 }
 
 /// A thread's scheduler counters, in nanoseconds: time on a CPU and time
@@ -914,6 +965,24 @@ unittest
         ModuleRun("nano.nonesuch2", defaultBudgetMs * 3, true)];
     checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2, () => 1.0);
     assert(runs[0].passed && !runs[1].passed);
+    // Without scheduler counters (macOS) the load average counts too: a
+    // calibration that saw 1.7x does not fail a module 2x over its limit on
+    // a host whose load average per core is 3 (issue #445).
+    const mild = calibrationIdleMs * 17 / 10;
+    runs = [ModuleRun("nano.nonesuch", defaultBudgetMs * 2, true)];
+    checkBudgets(runs, 1.0, false, 0, () => mild, () => 1.0, false);
+    assert(!runs[0].passed, "the calibration alone fails it");
+    runs = [ModuleRun("nano.nonesuch", defaultBudgetMs * 2, true)];
+    checkBudgets(runs, 1.0, false, 0, () => mild, () => 3.0, false);
+    assert(runs[0].passed, runs[0].reason);
+    // Where the counters exist, an unsampled run is not excused by it (#471).
+    runs = [ModuleRun("nano.nonesuch", defaultBudgetMs * 2, true)];
+    checkBudgets(runs, 1.0, false, 0, () => mild, () => 3.0, true);
+    assert(!runs[0].passed);
+    // The factor is still capped: far over the cap fails at any load.
+    runs = [ModuleRun("nano.nonesuch", cast(long)(defaultBudgetMs * maxLoadFactor) + 1, true)];
+    checkBudgets(runs, 1.0, false, 0, () => mild, () => maxLoadFactor, false);
+    assert(!runs[0].passed);
 }
 
 unittest // run-queue wait and the load average excuse contention, never a sleep (issue #468)
@@ -922,64 +991,64 @@ unittest // run-queue wait and the load average excuse contention, never a sleep
     if (!"scripts/slow-tests".exists) return;
     // 3 s of wall time, 2.2 s of it waiting for a CPU: the tests took 800 ms.
     auto runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 2200, 0, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(runs[0].passed, runs[0].reason);
     // The same wall time without run-queue wait is a sleep: it fails idle...
     runs = [ModuleRun("nano.nonesuch", 3000, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(!runs[0].passed && runs[0].reason == "time limit 3000/1000 ms", runs[0].reason);
     // ...and a module over by its own time reports both parts.
     runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 500, 0, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(runs[0].reason == "time limit 2500/1000 ms (3000 ms wall, 500 ms waiting for a CPU, 0 ms on a CPU)", runs[0].reason);
     // A load average 3.4x the cores excuses CPU time though the sample was idle...
     runs = [ModuleRun("nano.nonesuch", 3300, true, null, 0, 0, 3300, true),
         ModuleRun("nano.nonesuch2", 3500, true, null, 0, 0, 3500, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8), true);
     assert(runs[0].passed && !runs[1].passed);
     // ...but never a sleep: no CPU time, so the loaded host doesn't lift it.
     runs = [ModuleRun("nano.nonesuch", 3000, true), ModuleRun("nano.nonesuch2", 1100, true, null, 0, 0, 100, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8));
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => loadAvgFactor(27, 8), true);
     assert(!runs[0].passed && !runs[1].passed, runs[0].reason);
     // Calibration and load average don't multiply: the larger one, capped, scales CPU time.
     runs = [ModuleRun("nano.nonesuch", 9000, true, null, 0, 0, 9000, true),
         ModuleRun("nano.nonesuch2", 8000, true, null, 0, 0, 8000, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 2L, () => maxLoadFactor);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 2L, () => maxLoadFactor, true);
     assert(!runs[0].passed && runs[1].passed, runs[0].reason);
     // A slow calibration doesn't excuse a sleep either when the counters exist.
     runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 0, 1, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0, true);
     assert(!runs[0].passed, runs[0].reason);
     // Even when both deltas truncate to 0 ms: sampled counters, not nonzero deltas, decide.
     runs = [ModuleRun("nano.nonesuch", 1100, true, null, 0, 0, 0, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0, true);
     assert(!runs[0].passed, runs[0].reason);
     // A failed sample (issue #471): its stray wait is ignored, wall time is judged.
     runs = [ModuleRun("nano.nonesuch", 3000, true, null, 0, 2500, 0, false)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(!runs[0].passed && runs[0].reason == "time limit 3000/1000 ms", runs[0].reason);
     // A contended worker (issue #471): the module thread blocks on it, so
     // its own counters show no wait; the calibration taken right after the
     // module saw the contention and scales the blocked time.
     runs = [ModuleRun("nano.nonesuch", 2500, true, null, calibrationIdleMs * 3L, 0, 100, true, 2000)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(runs[0].passed, runs[0].reason);
     // A fixed sleep under a load spike (#469): no other thread waited, so
     // the post-module calibration excuses none of it.
     runs = [ModuleRun("nano.nonesuch", 3000, true, null, calibrationIdleMs * 3L, 0, 0, true, 0)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(!runs[0].passed, runs[0].reason);
     // ...and other threads' wait excuses only that much of it.
     runs = [ModuleRun("nano.nonesuch", 3000, true, null, calibrationIdleMs * 3L, 0, 0, true, 500)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(!runs[0].passed, runs[0].reason);
     // ...but the same blocked time on an idle host still fails.
     runs = [ModuleRun("nano.nonesuch", 2500, true, null, 0, 0, 100, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs / 2L, () => 1.0, true);
     assert(!runs[0].passed, runs[0].reason);
     // Without counters (macOS) the calibration still scales the whole time.
     runs = [ModuleRun("nano.nonesuch", 1100, true)];
-    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0);
+    checkBudgets(runs, 1.0, false, 0, () => calibrationIdleMs * 3L, () => 1.0, false);
     assert(runs[0].passed, runs[0].reason);
 }
 
