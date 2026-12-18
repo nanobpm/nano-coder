@@ -65,6 +65,8 @@ lint() {
     python3 scripts/check-docs.py
     step "stats-merge self-test"
     python3 scripts/stats-merge.py --self-test
+    step "tool-batching-stats self-test"
+    python3 scripts/tool-batching-stats.py --self-test
     step "ratchet tests"
     ./scripts/test-ratchets.sh
     step "dscanner"
