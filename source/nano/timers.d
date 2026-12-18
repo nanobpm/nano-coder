@@ -113,7 +113,7 @@ struct Timers
         if (args.type != JSONType.object) throw new TimerError("timer_set takes {after | at, note}");
         auto note = str(args, "note").strip;
         if (!note.length) throw new TimerError("timer_set needs a `note`: what to do when it fires, written for your future self");
-        if (note.length > maxNoteChars) note = note[0 .. maxNoteChars] ~ "…";
+        if (note.length > maxNoteChars) note = clipNote(note, maxNoteChars) ~ "…";
         auto after = str(args, "after").strip, at = str(args, "at").strip;
         if (after.length && at.length) throw new TimerError("give `after` or `at`, not both");
         if (!after.length && !at.length) throw new TimerError("timer_set needs `after` (e.g. \"30m\") or `at` (e.g. \"14:30\")");
@@ -218,7 +218,7 @@ struct Timers
             if (auto list = key in v.objectNoRef)
                 foreach (j; list.arrayNoRef)
                 {
-                    auto t = Timer(j["id"].integer.to!uint, j["set_at"].integer, j["due_at"].integer, j["note"].str);
+                    auto t = Timer(j["id"].integer.to!uint, j["set_at"].integer, j["due_at"].integer, validNote(j["note"].str));
                     if (t.id > r.lastId) r.lastId = t.id;
                     if (key == "items") r.items ~= t;
                     else r.pending ~= t;
@@ -367,6 +367,27 @@ private string oneLine(string s, size_t max) pure
     return l[0 .. i] ~ "…";
 }
 
+/// `s` cut to at most `maxBytes` bytes on a UTF-8 character boundary
+/// (issue #575): a byte cut inside a multi-byte character stored an invalid
+/// note, which later threw mid-turn and left a tool call without a result.
+private string clipNote(string s, size_t maxBytes) pure nothrow @nogc
+{
+    if (s.length <= maxBytes) return s;
+    auto n = maxBytes;
+    while (n > 0 && (s[n] & 0xC0) == 0x80) --n;
+    return s[0 .. n];
+}
+
+/// `s` with each invalid UTF-8 sequence replaced by U+FFFD, so a note an
+/// older version stored broken (issue #575) loads and renders.
+private string validNote(string s) pure
+{
+    import std.utf : byDchar, toUTF8;
+    import std.array : array;
+    // byDchar yields U+FFFD for each invalid sequence; notes are short.
+    return s.byDchar.array.toUTF8;
+}
+
 ToolDefinition[] definitions() pure
 {
     return [
@@ -478,6 +499,32 @@ unittest
     import std.uni : byGrapheme;
     import std.range : walkLength;
     assert(t.items[1].note.byGrapheme.walkLength <= maxNoteChars + 1);
+}
+
+// Issue #575: a note whose byte `maxNoteChars` falls inside a multi-byte
+// character is cut on a character boundary, so it stays valid UTF-8 and the
+// timers record, the listing and the fired message never throw.
+unittest
+{
+    import std.array : replicate;
+    import std.utf : validate;
+    import std.algorithm.searching : canFind;
+    Timers t;
+    immutable now = 1_000_000;
+    // 999 ASCII bytes, then '→' (3 bytes) straddles byte 1000.
+    auto note = "x".replicate(maxNoteChars - 1) ~ "→ tail";
+    t.apply("timer_set", JSONValue(["after": JSONValue("30m"), "note": JSONValue(note)]), now);
+    validate(t.items[0].note);
+    assert(t.items[0].note == "x".replicate(maxNoteChars - 1) ~ "…");
+    validate(t.toJSON.toString);
+    validate(firedMessage(t.items, now + 1800));
+    // A note stored broken by an older version loads as valid UTF-8.
+    auto broken = `{"last_id":1,"items":[{"id":1,"set_at":0,"due_at":60,"note":"` ~ "a\xe2\x86…" ~ `"}],"pending":[]}`;
+    auto back = Timers.fromJSON(parseJSON(broken));
+    validate(back.items[0].note);
+    // The note is valid again and keeps its text up to the broken bytes
+    // (how many replacement characters follow is the decoder's business).
+    assert(back.items[0].note[0] == 'a' && back.items[0].note.canFind("\uFFFD"));
 }
 
 // rust: timers.rs::timers_listing_sanitizes_model_controlled_notes

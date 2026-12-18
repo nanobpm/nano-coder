@@ -150,3 +150,39 @@ unittest
     assert(notice.canFind("auto-closed"), notice);
     assert(msg.canFind("auto-closed"), msg);
 }
+
+// Issue #575: a turn that fails after its tool calls were logged answers
+// each unanswered call right after them, so the next request is valid
+// instead of being rejected forever as "tool_use without tool_result".
+unittest
+{
+    import nano.providers.mock : MockClient;
+    import std.exception : collectException;
+    import std.algorithm : canFind;
+    static class ThrowingEnd : NullEvents
+    {
+        override void toolEnd(const ref ToolCall c, string res, bool err) pure
+        {
+            if (c.name == "timer_set") throw new Exception("Invalid UTF-8 sequence (at index 2)");
+        }
+    }
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("t1", "timer_set", `{"after": "30m", "note": "sweep"}`),
+            ToolCall.fromRaw("t2", "timer_list", `{}`)]),
+        LLMResponse("recovered")]);
+    auto agent = new Agent(mock, new ToolRegistry, Policy.init, "sys");
+    long clock = 1_000_000;
+    agent.now = () => clock;
+    assert(collectException(agent.run("set a timer", new ThrowingEnd)) !is null, "the turn fails");
+    auto n = agent.messages.length;
+    assert(agent.messages[n - 3].role == Role.assistant && agent.messages[n - 3].toolCalls.length == 2);
+    assert(agent.messages[n - 2].toolCallId == "t1" && agent.messages[n - 2].content == interruptedToolResult);
+    assert(agent.messages[n - 1].toolCallId == "t2" && agent.messages[n - 1].content == interruptedToolResult);
+    // The next turn's request has the results straight after the calls.
+    agent.run("go on", new NullEvents);
+    auto req = mock.seen[$ - 1];
+    foreach (i, ref m; req)
+        if (m.role == Role.assistant && m.toolCalls.length)
+            assert(req[i + 1].toolCallId == "t1" && req[i + 2].toolCallId == "t2", "results follow their calls");
+    assert(agent.messages[$ - 1].content.canFind("recovered"));
+}
