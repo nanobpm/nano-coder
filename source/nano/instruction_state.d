@@ -69,6 +69,9 @@ struct Read
     string refused;
     /// What this file imports, in order.
     string[] imports;
+    /// For an unscoped rule (`text` is its stripped body), the whole file,
+    /// so moving between a rule and an import is compared like with like.
+    string source;
 }
 
 /// Files read together, by key. Two graphs are equal when the files say
@@ -364,6 +367,8 @@ private struct Entry
     /// `text` (its other reads, such as the full source as an import).
     string rule;
     bool hasRule;
+    /// An unscoped rule's whole files (normalised, sorted and joined).
+    string ruleSource;
     /// Every distinct read, sorted and joined.
     string all;
 }
@@ -378,6 +383,13 @@ private bool sameText(const Entry x, const Entry y)
 {
     if (x.hasRule != y.hasRule && x.text.length && y.text.length)
         return x.text == y.text;
+    // A rule only on one side, an import only on the other: the rule's
+    // whole file against the import's full source.
+    if (x.hasRule != y.hasRule && x.ruleSource.length + y.ruleSource.length)
+    {
+        const r = x.hasRule ? x : y, i = x.hasRule ? y : x;
+        if (!r.text.length && i.text.length) return r.ruleSource == i.text;
+    }
     if (!x.hasRule || !y.hasRule)
         return x.all == y.all;
     return x.rule == y.rule && (!x.text.length || !y.text.length || x.text == y.text);
@@ -400,7 +412,7 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
     // An unscoped rule is in the graph as its stripped body (`Kind.rule`)
     // and, when imported, as its full source: the rule's own read is the one
     // compared, so an import added or dropped to an unchanged rule is no edit.
-    string[][string] reads, ruleReads, names;
+    string[][string] reads, ruleReads, ruleSources, names;
     bool[string] own;
     void name(string id, string path)
     {
@@ -418,6 +430,12 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
         auto t = &(r.kind == Kind.rule ? ruleReads : reads).require(id, null);
         const n = normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
+        if (r.kind == Kind.rule && r.source.length)
+        {
+            auto src = &ruleSources.require(id, null);
+            const ns = normalised(r.source);
+            if (!(*src).canFind(ns)) *src ~= ns;
+        }
         if (r.kind != Kind.imported) own[id] = true;
     }
     Entry[string] out_;
@@ -431,6 +449,9 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
         auto e = &out_.require(id, Entry(null, false));
         e.rule = ts.join("\0");
         e.hasRule = true;
+        auto srcs = ruleSources.get(id, null).dup;
+        srcs.sort();
+        e.ruleSource = srcs.join("\0");
         e.importedOnly = false;
         e.all = every.uniq.array.join("\0");
     }
@@ -979,4 +1000,21 @@ unittest // changes: a rule symlink added or removed over an imported file
     // A real edit to the source still shows.
     b.graph["/r/doc.md"].text = "---\nx: 2\n---\nbody";
     assert(changes(a, b).length == 1 && changes(a, b)[0].kind == ChangeKind.edited);
+}
+
+unittest // changes: an unscoped rule only, then the same file imported only
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    const src = "---\nx: 1\n---\nbody";
+    a.sources = [Source("/r", file(a.graph, "/r/CLAUDE.md", "top"))];
+    a.graph["/r/rules/u.md"] = Read("/r/rules/u.md", "/r/rules/u.md", "body", Kind.rule, false, null, null, src);
+    b.sources = [Source("/r", file(b.graph, "/r/CLAUDE.md", "top", ["/r/rules/u.md"]))];
+    b.graph["/r/rules/u.md"] = Read("/r/rules/u.md", "/r/rules/u.md", src, Kind.imported, false, null, null);
+    foreach (c; [changes(a, b), changes(b, a)])
+        foreach (ch; c) assert(ch.kind != ChangeKind.edited, "unchanged bytes are no edit");
+    // A real front-matter edit in the same transition is one edit.
+    b.graph["/r/rules/u.md"].text = "---\nx: 2\n---\nbody";
+    foreach (c; [changes(a, b), changes(b, a)])
+        assert(c.length == 1 && c[0].kind == ChangeKind.edited);
 }

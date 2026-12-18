@@ -498,6 +498,7 @@ private struct Reader
         else if (disk !is null)
         {
             r.text = body !is null ? body : disk;
+            if (body !is null) r.source = disk;
             if (depth < maxImportDepth && expandsImports(path, kind))
                 r.imports = imports(path, r.text, user, depth);
         }
