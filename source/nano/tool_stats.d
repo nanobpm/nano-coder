@@ -1468,3 +1468,123 @@ unittest // secrets: counted from the result's metadata; older logs fall back to
     assert(o["secrets"]["secrets_used"] == 2, format("%s", o["secrets"]));
     assert(o["secrets"]["declared_secret_masked"] == 1001, format("%s", o["secrets"]));
 }
+
+unittest // failure classification: errors, refusals and interrupted calls are kept apart
+{
+    import nano.agent : interruptedToolResult;
+    ToolStats st;
+    st.addSession([
+        // A plain error: an error, not a refusal.
+        calls(tc("1", "bash", `{"command":"false"}`)), res("1", "bash", "exit 1", true),
+        // A refusal not flagged as an error: a refusal only.
+        calls(tc("2", "bash", `{"command":"x"}`)), res("2", "bash", "Blocked by the sandbox: no"),
+        // "Blocked by" past the start of the text is ordinary output.
+        calls(tc("3", "bash", `{"command":"y"}`)), res("3", "bash", "log: Blocked by upstream"),
+        // A resume's repair of an unfinished call: hung, neither error nor refusal.
+        calls(tc("4", "bash", `{"command":"z"}`)), res("4", "bash", interruptedToolResult, true),
+    ]);
+    auto b = st.all.tools["bash"];
+    assert(b.calls == 4 && b.errors == 1 && b.refusals == 1 && b.hung == 1, format("%s", b));
+    assert(st.refusals.length == 1 && "Blocked by the sandbox" in st.refusals, format("%s", st.refusals));
+}
+
+unittest // live-session accounting: a session whose process exited mid-call
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    import nano.agent : interruptedToolResult;
+    auto dir = buildPath(tempDir, "nano-d-tool-stats-exited");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    enum header = `{"type":"session","data":{"id":"s","model":"p/m","origin":"interactive","created_at":"2026-12-01T00:00:00Z"}}` ~ "\n";
+    enum call = `{"type":"message","data":{"role":"assistant","content":"","tool_calls":[{"id":"1","name":"bash","arguments":{"command":"sleep 9"}}]}}` ~ "\n";
+    // The process died while the call ran: no result, and a torn last record.
+    write(buildPath(dir, "s.jsonl"), header ~ call ~ `{"type":"message","data":{"role":"tool","tool_c`);
+    auto st = collect([dir]);
+    auto b = st.all.tools["bash"];
+    assert(st.unreadable == 0 && st.all.sessions == 1 && st.byAudience["interactive"].sessions == 1);
+    assert(b.calls == 1 && b.hung == 1 && b.errors == 0, format("%s", b));
+    // Resumed later: the repair closes the same call, which is still one hung call.
+    write(buildPath(dir, "s.jsonl"), header ~ call
+        ~ `{"type":"message","data":{"role":"tool","tool_call_id":"1","name":"bash","is_error":true,"content":`
+        ~ JSONValue(interruptedToolResult).toString ~ `}}` ~ "\n"
+        ~ `{"type":"message","data":{"role":"user","content":"again"}}` ~ "\n");
+    st = collect([dir]);
+    b = st.all.tools["bash"];
+    assert(st.all.sessions == 1 && b.calls == 1 && b.hung == 1 && b.errors == 0, format("%s", b));
+}
+
+unittest // fork origins: a fork of a fork counts only its own records and keeps the origin
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, append;
+    import std.path : buildPath;
+    import nano.session : forkSession;
+    auto dir = buildPath(tempDir, "nano-d-tool-stats-fork2");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    string step(string id)
+    {
+        return `{"type":"message","data":{"role":"assistant","content":"","tool_calls":[{"id":"` ~ id
+            ~ `","name":"read_file","arguments":{}}]}}` ~ "\n"
+            ~ `{"type":"message","data":{"role":"tool","tool_call_id":"` ~ id ~ `","name":"read_file","content":"x"}}` ~ "\n";
+    }
+    auto src = buildPath(dir, "src.jsonl");
+    append(src, `{"type":"session","data":{"id":"src","model":"p/m","origin":"interactive","created_at":"2026-12-01T00:00:00Z"}}` ~ "\n" ~ step("a"));
+    auto f1 = buildPath(dir, forkSession(src, dir, 0, "f1") ~ ".jsonl");
+    append(f1, step("b"));
+    auto f2 = buildPath(dir, forkSession(f1, dir, 0, "f2") ~ ".jsonl");
+    append(f2, step("c") ~ step("d"));
+    foreach (p, want; [src: 1, f1: 1, f2: 2])
+    {
+        auto t = logTally(p);
+        assert(t.tools["read_file"].calls == want && t.turns == want, format("%s: %s", p, t.tools));
+        assert(t.origin == "interactive", p);
+    }
+    auto st = collect([dir]);
+    assert(st.all.sessions == 3 && st.all.tools["read_file"].calls == 4 && st.all.turns == 4);
+}
+
+unittest // timer outcomes: one still pending when the session ends, one fired only in a fork
+{
+    auto fire = Message.user("Timer 1, set at 9:00, fired: x");
+    fire.timer = true;
+    ToolStats st;
+    // Set and never handled before the session ended.
+    st.addSession([calls(tc("1", "timer_set", `{"after":"1h"}`)), res("1", "timer_set", "Timer 1 set for 10:00 (in 1h).")]);
+    assert(st.outcomes["timer_set"]["never_handled"] == 1 && "fired" !in st.outcomes["timer_set"]);
+    // A firing whose timer this session never set (it was set before a fork,
+    // or the firing landed after its session ended): not counted.
+    st.addSession([fire]);
+    assert("fired" !in st.outcomes["timer_set"] && st.outcomes["timer_set"]["never_handled"] == 1);
+    // A tally fed after it ended starts afresh: the ended timer is not live.
+    SessionTally t;
+    auto c = calls(tc("1", "timer_set", `{"after":"1h"}`));
+    t.add(c);
+    auto r = res("1", "timer_set", "Timer 1 set for 10:00 (in 1h).");
+    t.add(r);
+    t.end();
+    t.add(fire);
+    assert(t.timersLive.length == 0 && t.timersFired == 0);
+}
+
+unittest // a log with a record over the byte cap is unreadable; the other logs still count
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    import nano.session : maxRecordBytes;
+    auto dir = buildPath(tempDir, "nano-d-tool-stats-oversized");
+    if (dir.exists) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    enum header = `{"type":"session","data":{"id":"s","model":"p/m"}}` ~ "\n";
+    enum call = `{"type":"message","data":{"role":"assistant","content":"","tool_calls":[{"id":"1","name":"read_file","arguments":{}}]}}` ~ "\n";
+    write(buildPath(dir, "big.jsonl"), header ~ call ~ `{"type":"message","data":{"role":"tool","tool_call_id":"1","name":"read_file","content":"`
+        ~ "y".replicate(maxRecordBytes) ~ `"}}` ~ "\n");
+    write(buildPath(dir, "ok.jsonl"), header ~ call ~ `{"type":"message","data":{"role":"tool","tool_call_id":"1","name":"read_file","content":"x"}}` ~ "\n");
+    auto st = collect([dir]);
+    assert(st.unreadable == 1 && st.lastError.canFind("too large"), st.lastError);
+    assert(st.all.sessions == 1 && st.all.tools["read_file"].calls == 1 && st.all.tools["read_file"].hung == 0);
+}
