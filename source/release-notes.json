@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.64.6", "date": "2026-12-19", "items": [
+      {"type":"perf","scope":"startup","title":"skip reading project settings when project hooks can't load","pr":562}
+    ]},
     {"version": "1.64.5", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"search","title":"report a cancel that coincides with the result limit","pr":547}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.20.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"subagents","title":"/subagents lists, shows and stops sub-agents","pr":287}
-    ]},
-    {"version": "1.19.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"agent","title":"report the nano-coder version in session_settings get","pr":296}
     ]}
   ]
 }
