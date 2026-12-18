@@ -352,6 +352,8 @@ bool backgrounds(string command) pure
 {
     char quote = 0; // char.init is 0xFF, not "no quote"
     bool cmdStart = true; // the next word is in command position
+    import nano.bgproc : classifyCommandWord, CommandWord, CommandState;
+    CommandState st;
     for (size_t i = 0; i < command.length; ++i)
     {
         immutable ch = command[i];
@@ -361,21 +363,35 @@ bool backgrounds(string command) pure
             else if (ch == quote) quote = 0;
             continue;
         }
+        if (cmdStart && st.operand && (ch == '\\' || ch == '\'' || ch == '"'))
+        {
+            size_t end; // a quoted option operand: skip the whole word (an `env -S` string may run nohup)
+            if (classifyCommandWord(command, i, end, st) == CommandWord.nohup) return true;
+            i = end - 1;
+            continue;
+        }
         switch (ch)
         {
             case '\\': ++i; cmdStart = false; break;
             case '\'', '"': quote = ch; cmdStart = false; break;
             case '&':
                 immutable prev = i ? command[i - 1] : ' ', next = i + 1 < command.length ? command[i + 1] : ' ';
-                if (next == '&') { ++i; cmdStart = true; break; }
+                if (next == '&') { ++i; cmdStart = true; st = CommandState.init; break; }
                 if (prev == '>' || prev == '<' || prev == '|' || next == '>') break;
                 return true;
-            case ';', '|', '(', '\n': cmdStart = true; break;
+            case ';', '|', '(', '\n': cmdStart = true; st = CommandState.init; break;
             case ' ', '\t': break;
             default:
-                if (cmdStart && command[i .. $].startsWith("nohup")
-                    && (i + 5 == command.length || command[i + 5] == ' ' || command[i + 5] == '\t'))
-                    return true;
+                if (cmdStart)
+                {
+                    size_t end;
+                    final switch (classifyCommandWord(command, i, end, st))
+                    {
+                        case CommandWord.nohup: return true;
+                        case CommandWord.prefix: i = end - 1; continue;
+                        case CommandWord.other: break;
+                    }
+                }
                 cmdStart = false;
                 break;
         }
@@ -390,6 +406,21 @@ unittest
     assert(!backgrounds(`printf '%s\n' 'nohup server &'`) && !backgrounds(`printf '%s\n' done \&`));
     assert(!backgrounds("echo nohup x") && !backgrounds("cmd 2>&1 | tee log") && !backgrounds("cmd &> log"));
     assert(backgrounds("cd x && nohup ./s > log") && backgrounds("./s & echo started") && backgrounds("(sleep 9; x) &"));
+    // `nohup` as an argument is not a nohup invocation (#504).
+    assert(!backgrounds("grep nohup file") && !backgrounds("grep -r nohup src") && !backgrounds("cat nohup.out"));
+    assert(!backgrounds("FOO=nohup make") && !backgrounds("git log --grep nohup"));
+    assert(backgrounds("FOO=1 nohup ./s") && backgrounds("sudo nohup ./s") && backgrounds("then nohup ./s"));
+    // wrapper options: lookups and option operands (both consumers)
+    assert(!backgrounds("command -v nohup") && !backgrounds("command -V nohup") && !backgrounds("exec -a nohup sleep 1"));
+    assert(backgrounds("exec -a worker nohup ./s") && backgrounds("sudo -u bob nohup ./s") && backgrounds("exec -a 'my w' nohup ./s"));
+    assert(backgrounds("command nohup ./s") && backgrounds("env -u X nohup ./s") && !backgrounds("env -u nohup ls"));
+    // env long options, quoted assignments, env -S, assignment contexts (both consumers)
+    assert(!backgrounds("env --unset nohup /bin/true") && backgrounds("env --unset X nohup /bin/true"));
+    assert(backgrounds("env --chdir /tmp nohup ./s") && !backgrounds("env --chdir nohup ls"));
+    assert(backgrounds(`FOO="a b" nohup ./s`) && backgrounds("FOO='a b' BAR=1 nohup ./s") && !backgrounds(`FOO="a b" ls nohup`));
+    assert(backgrounds("env -S 'nohup ./server'") && backgrounds(`env -S "nohup ./server"`) && backgrounds("env -S nohup ./s"));
+    assert(!backgrounds("env -S 'ls -l' nohup") && backgrounds("env -S 'A=1' nohup ./s"));
+    assert(!backgrounds("command FOO=1 nohup true") && !backgrounds("exec FOO=1 nohup true") && backgrounds("env FOO=1 nohup true"));
 }
 
 /// The first unsigned number before `word` in `s` (`1234 tokens`), or -1.
