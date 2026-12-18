@@ -719,7 +719,7 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
         if (line is null) { inbox.put(null); inbox.close(); return; }
         // A copy, not a slice: the slice would keep the whole line (say
         // padding of 1 MiB) alive while charging only its trimmed bytes.
-        auto text = line.strip.idup;
+        auto text = copyStdinLine(line);
         void enqueue(string t) { imported!"core.atomic".atomicOp!"+="(gStdinQueued, queuedCost(t)); inbox.put(t); }
         if (!steer) enqueue(text);
         else if (atomicLoad(gTurnRunning) && text.length
@@ -735,6 +735,24 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
             enqueue(text);
         }
     }
+}
+
+/// A trimmed, owned copy of a stdin `line` that is never null: `idup` of an
+/// empty slice is null, and null is the inbox's EOF marker, so a blank line
+/// must become `""` or the main loop would stop at it.
+string copyStdinLine(const(char)[] line) pure nothrow
+{
+    import std.string : strip;
+    auto s = line.strip;
+    return s.length ? s.idup : "";
+}
+
+unittest
+{
+    assert(copyStdinLine("") !is null);
+    assert(copyStdinLine("   \t") !is null);
+    assert(copyStdinLine("   \t").length == 0);
+    assert(copyStdinLine("  hi ") == "hi");
 }
 
 /// Bytes of stdin lines `readStdinLines` has queued in the inbox and the
