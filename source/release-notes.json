@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.64.8", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"process-registry","title":"don't count adopted zombie processes as running","pr":566}
+    ]},
     {"version": "1.64.7", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"io","title":"honour cancellation at entry-budget limits and stop write retries at the deadline","pr":556}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.22.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"memory","title":"recall by entity, ranked and capped","pr":288}
-    ]},
-    {"version": "1.21.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"providers","title":"remove the unofficial Meta Muse Code provider","pr":299}
     ]}
   ]
 }
