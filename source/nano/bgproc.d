@@ -365,6 +365,10 @@ struct ProcessTable
     /// zombie would stay until nano-coder exits. Bounded by the kept
     /// processes still running; an adopted entry takes its pid over.
     private Pid[] orphans;
+    /// Handles of `orphans` taken over by adopted entries (by pid): the
+    /// entry reaps its own former child while it runs (`sameProcess`), and
+    /// the next transition hands a still-running one back to `orphans`.
+    private Pid[int] adoptedHandles;
 
     /// A table for a new session: no entries, the same configuration
     /// (sandbox, keep policy, grace, mask, env exclusions). One place
@@ -384,6 +388,11 @@ struct ProcessTable
         // session can't list them, but must still reap them.
         t.orphans = orphans.dup;
         foreach (c; children.byValue) t.orphans ~= c;
+        // An adopted kept child still running is ours to reap again; a
+        // finished one was reaped by its entry, so its handle is stale.
+        foreach (ref p; items)
+            if (p.adopted && p.state == ProcState.running)
+                if (auto h = p.pid in adoptedHandles) t.orphans ~= *h;
         t.reapOrphans();
         return t;
     }
@@ -632,8 +641,19 @@ struct ProcessTable
     private void dropOrphan(int pid)
     {
         Pid[] rest;
-        foreach (c; orphans) if (c.osHandle != pid) rest ~= c;
+        foreach (c; orphans)
+        {
+            if (c.osHandle != pid) rest ~= c;
+            else adoptedHandles[pid] = c;
+        }
         orphans = rest;
+    }
+
+    /// Reap the kept children of earlier sessions that have exited, even
+    /// when this table has no entries (an orphan-only session ending).
+    void reapKept()
+    {
+        reapOrphans();
     }
 
     /// Reap the kept children of earlier sessions that have exited.
@@ -909,6 +929,9 @@ struct ProcessTable
     {
         items = null;
         children = null;
+        // Handles adopted by the replaced entries go back to reap-only.
+        foreach (c; adoptedHandles.byValue) orphans ~= c;
+        adoptedHandles = null;
         lastId = 0;
         string[] alive;
         if (saved.type != JSONType.object) return null;

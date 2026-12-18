@@ -291,3 +291,32 @@ unittest // a kept child is reaped after a session transition (issue #534)
     }
     assert(!next.orphanPids.length && !processExists(pid), "the exited kept child was reaped, not left a zombie");
 }
+
+unittest // an adopted kept child is handed back for reaping at the next transition (issue #534)
+{
+    import nano.safeio : killPid, processExists;
+    auto dir = tmpDir("orphan-adopt");
+    scope (exit) rmDir(dir);
+    ProcessTable a;
+    a.allowKeep = true;
+    a.peek = 10.msecs;
+    a.logDir = dir;
+    a.start("sleep 30", "kept", dir, true);
+    auto pid = a.items[0].pid;
+    auto saved = a.toJSON();
+    auto b = a.freshSession();
+    b.adopt(saved);
+    assert(b.items.length == 1 && b.orphanPids.length == 0, "the adopted entry owns the handle");
+    auto c = b.freshSession();
+    assert(c.orphanPids == [pid], "the next transition keeps reaping it");
+    auto d = c.freshSession();
+    assert(d.orphanPids == [pid], "an orphan-only transition keeps it too");
+    killPid(-pid, 9);
+    foreach (_; 0 .. 200)
+    {
+        d.reapKept();
+        if (!d.orphanPids.length) break;
+        sleepFor(5.msecs);
+    }
+    assert(!d.orphanPids.length && !processExists(pid), "the exited adopted child was reaped");
+}
