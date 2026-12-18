@@ -1835,13 +1835,14 @@ unittest
 // write to an always-writable fd stops at one chunk instead of retrying.
 unittest
 {
-    import core.sys.posix.fcntl : O_WRONLY;
-    immutable fd = openPath("/dev/null", O_WRONLY);
-    assert(fd >= 0);
-    scope (exit) closeFd(fd);
+    // An empty pipe, not /dev/null: macOS poll() reports POLLNVAL for
+    // devices, so /dev/null never looks writable there.
+    int[2] p;
+    assert(pipeFds(p) == 0);
+    scope (exit) { closeFd(p[0]); closeFd(p[1]); }
     auto big = new char[1 << 20];
     big[] = 'x';
-    assert(writeBoundedFd(fd, big, 0) == 256);
+    assert(writeBoundedFd(p[1], big, 0) == 256);
 }
 
 // Issue #499: with a registered shadow, a writer that fills the buffer
@@ -2759,7 +2760,11 @@ version (OSX)
     // Two of them, so a fatal signal arriving while another walk (ACP EOF
     // cleanup) holds one still lists every pid into the other.
     private __gshared int[100_000][2] gRawPidBuf;
-    private shared bool[2] gRawPidBusy;
+    private shared bool gRawPidBusy0, gRawPidBusy1;
+    // The busy flag of buffer i, by address: taking &gRawPidBusy[i] of a
+    // shared array is "direct access" under -preview=nosharedaccess.
+    private shared(bool)* rawPidBusy(int i) nothrow @nogc @safe
+        => i == 0 ? &gRawPidBusy0 : &gRawPidBusy1;
 }
 
 version (linux)
@@ -2820,8 +2825,8 @@ void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted not
         int[] buf = fallback[];
         int mine = -1;
         foreach (i; 0 .. 2)
-            if (cas(gRawPidBusy.ptr + i, false, true)) { mine = i; buf = gRawPidBuf[i][]; break; }
-        scope (exit) if (mine >= 0) atomicStore(*(gRawPidBusy.ptr + mine), false);
+            if (cas(rawPidBusy(i), false, true)) { mine = i; buf = gRawPidBuf[i][]; break; }
+        scope (exit) if (mine >= 0) atomicStore(*rawPidBusy(mine), false);
         // proc_listallpids writes at most buffersize bytes into buf.
         immutable n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
         if (n <= 0) return;

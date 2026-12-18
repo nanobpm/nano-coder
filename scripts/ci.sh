@@ -137,6 +137,9 @@ test_() {
     # The other OS too, so a macOS-only or Linux-only symbol fails on either.
     case "$(uname -s)" in
         Darwin) typecheck -mtriple=x86_64-linux-gnu ;;
+        # PR CI skips the macOS legs unless labelled, so a macOS-only
+        # compile error (issue #362) would otherwise first fail on main.
+        Linux) typecheck -mtriple=arm64-apple-macos ;;
     esac
     step "release build"
     dub build -q -b release
