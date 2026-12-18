@@ -860,7 +860,13 @@ struct ProcessTable
                 {
                     // The leader exited on its own: its noted descendants must not outlive it.
                     killMembers(p.members);
-                    finish(p, ProcState.exited, unknownExit, null);
+                    // An adopted leader the shutdown reaper killed was stopped
+                    // by the session's end (issue #535); it has no exit status.
+                    immutable reaped = p.adopted
+                        && imported!"nano.procreap".shutdownReapedAdopted(p.pid, p.startTime);
+                    finish(p, reaped ? ProcState.stopped : ProcState.exited, unknownExit,
+                        reaped ? "session_end" : null);
+                    if (reaped) shutdownStopped++;
                 }
             }
         }

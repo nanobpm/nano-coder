@@ -143,6 +143,35 @@ unittest // a reaped process a refresh noticed first still counts at the session
     assert(t.endSession().stopped == 0, "counted once");
 }
 
+unittest // an adopted process the shutdown reaper killed counts at the session's end (issue #535)
+{
+    import std.process : spawnProcess, wait;
+    import nano.procreap : noteShutdownReapedAdopted;
+    import nano.safeio : processStartTime;
+    auto dir = tmpDir("reapedadopted");
+    scope (exit) rmDir(dir);
+    auto pid = spawnProcess(["sleep", "30"]);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    auto t = table(dir);
+    BgProcess b;
+    b.id = 1;
+    b.pid = p;
+    b.startTime = st;
+    b.adopted = true;
+    b.state = ProcState.running;
+    t.items ~= b;
+    noteShutdownReapedAdopted(p, st, true);
+    scope (exit) noteShutdownReapedAdopted(p, st, false);
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid;
+    killPid(p, SIGKILL);
+    wait(pid);
+    t.refresh();
+    assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "session_end");
+    assert(t.endSession().stopped == 1);
+}
+
 unittest // a process that exited on its own is not counted, even after the shutdown reaper ran
 {
     import nano.procreap : noteShutdownReaped;

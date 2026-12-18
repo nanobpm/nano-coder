@@ -67,15 +67,20 @@ int[] live() nothrow
 /// `session_end` (issue #535), and not a command that exited on its own.
 private shared int[maxLive] gShutdownReaped;
 
-/// The ACP stdin-EOF reaper: note each tracked session it is about to kill,
-/// then `killLive`. `ProcessTable` counts a background process recorded
-/// here and killed by SIGKILL as stopped by `session_end`.
+/// Adopted sessions the shutdown reaper signalled, with the start time
+/// that matched when it did, so a resumed session's cleanup attributes
+/// exactly those deaths to `session_end` (issue #535).
+private shared int[maxLive] gShutdownAdoptedPid;
+/// ditto
+private shared long[maxLive] gShutdownAdoptedStart;
+
+/// The ACP stdin-EOF reaper: `killLive`, noting each session it signals in
+/// the same traversal that signals it, so a command registered meanwhile is
+/// either both noted and killed or neither. `ProcessTable` counts a
+/// background process recorded here and killed as stopped by `session_end`.
 void killLiveAtShutdown() nothrow @nogc
 {
-    import core.atomic : atomicStore;
-    foreach (i; 0 .. maxLive)
-        atomicStore(gShutdownReaped[i], atomicLoad(gLive[i]));
-    killLive();
+    killLiveImpl(true);
 }
 
 /// Record (`on`) or forget session `sid` as signalled by the shutdown
@@ -96,16 +101,52 @@ bool shutdownReaped(int sid) nothrow @nogc
     return false;
 }
 
+/// Whether the shutdown reaper signalled adopted session `sid` while its
+/// leader had start time `startTime` (never a reused pid).
+bool shutdownReapedAdopted(int sid, long startTime) nothrow @nogc
+{
+    if (sid <= 1 || startTime == 0) return false;
+    foreach (i; 0 .. maxLive)
+        if (atomicLoad(gShutdownAdoptedPid[i]) == sid && atomicLoad(gShutdownAdoptedStart[i]) == startTime)
+            return true;
+    return false;
+}
+
+/// Record (`on`) or forget adopted session `sid` started at `startTime` as
+/// signalled by the shutdown reaper: a test seam, like `noteShutdownReaped`.
+void noteShutdownReapedAdopted(int sid, long startTime, bool on) nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    foreach (i; 0 .. maxLive)
+        if (on ? casSlot(gShutdownAdoptedPid, i, 0, sid) : casSlot(gShutdownAdoptedPid, i, sid, 0))
+        {
+            atomicStore(gShutdownAdoptedStart[i], on ? startTime : 0L);
+            return;
+        }
+}
+
 /// SIGKILL the process group of every tracked command. Async-signal-safe
 /// (atomics and kill(2) only), so a signal handler may call it.
 void killLive() nothrow @nogc
 {
+    killLiveImpl(false);
+}
+
+/// `killLive`, also noting each signalled session for shutdown
+/// attribution when `note`.
+private void killLiveImpl(bool note) nothrow @nogc
+{
+    import core.atomic : atomicStore;
     import core.sys.posix.signal : SIGKILL;
     import nano.safeio : killPid;
     atomicOp!"+="(gReaders, 1);
     foreach (i; 0 .. maxLive)
-        if (auto s = atomicLoad(gLive[i])) killPid(-s, SIGKILL);
-    killAdopted();
+        if (auto s = atomicLoad(gLive[i]))
+        {
+            if (note) atomicStore(gShutdownReaped[i], s);
+            killPid(-s, SIGKILL);
+        }
+    killAdopted(note);
     sweepLiveMembers();
     atomicOp!"-="(gReaders, 1);
 }
@@ -184,15 +225,24 @@ int[] liveAdopted() nothrow
 
 /// SIGKILL the group of every adopted session whose leader still has its
 /// recorded start time. Async-signal-safe.
-private void killAdopted() nothrow @nogc
+private void killAdopted(bool note) nothrow @nogc
 {
+    import core.atomic : atomicStore;
     import core.sys.posix.signal : SIGKILL;
     import nano.safeio : killPid, processStartTimeRaw;
     foreach (i; 0 .. maxLive)
     {
         immutable s = atomicLoad(gAdoptedPid[i]);
         immutable t = atomicLoad(gAdoptedStart[i]);
-        if (s > 1 && t != 0 && processStartTimeRaw(s) == t) killPid(-s, SIGKILL);
+        if (s > 1 && t != 0 && processStartTimeRaw(s) == t)
+        {
+            if (note)
+            {
+                atomicStore(gShutdownAdoptedStart[i], t);
+                atomicStore(gShutdownAdoptedPid[i], s);
+            }
+            killPid(-s, SIGKILL);
+        }
     }
 }
 
@@ -219,6 +269,30 @@ unittest // an adopted session is killed by killLive only while its start time m
     scope (exit) untrackAdopted(p);
     killLive();
     assert(wait(pid) == -SIGKILL, "an adopted session must die at a fatal exit");
+}
+
+unittest // the shutdown reaper notes exactly the sessions it signals, in the same traversal (issue #535)
+{
+    import std.process : spawnProcess, wait, Config;
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : processStartTime;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
+    auto c = spawnProcess(["sleep", "30"], null, cfg);
+    auto a = spawnProcess(["sleep", "30"], null, cfg);
+    immutable cp = c.processID, ap = a.processID;
+    immutable at = processStartTime(ap);
+    assert(track(cp) && trackAdopted(ap, at));
+    scope (exit) { noteShutdownReaped(cp, false); noteShutdownReapedAdopted(ap, at, false); }
+    // Registered after any earlier snapshot: a plain killLive notes nothing.
+    assert(!shutdownReaped(cp) && !shutdownReapedAdopted(ap, at));
+    killLiveAtShutdown();
+    untrack(cp);
+    untrackAdopted(ap);
+    assert(wait(c) == -SIGKILL && wait(a) == -SIGKILL);
+    assert(shutdownReaped(cp), "a signalled child must be noted");
+    assert(shutdownReapedAdopted(ap, at), "a signalled adopted session must be noted");
+    assert(!shutdownReapedAdopted(ap, at + 1), "a reused pid is never attributed");
 }
 
 extern (C) private int setsid() nothrow @nogc;
