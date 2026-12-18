@@ -425,3 +425,25 @@ unittest // review round 3 (issue #473): secret-named argument fields and replay
     assert(live.length && live[0].thinkingBlocks.length, "live replay blocks kept");
     assert(live[0].toolCalls[0].arguments["password"].str == "Ux7qPz9wLm2Kr");
 }
+
+unittest // review round 5 (issue #473): a secret-named argument's value is masked in every field of the log copy
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-repeat");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    // The value appears in the text, the reasoning and an argument visited
+    // before the secret-named one.
+    auto mock = new MockClient([LLMResponse("using Hq7tLm2Zx9Wv", "try Hq7tLm2Zx9Wv", [ToolCall.fromRaw("o1", "report_outcome",
+        `{"a_note":"Hq7tLm2Zx9Wv","status":"completed","summary":"ok","password":"Hq7tLm2Zx9Wv"}`)])]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Hq7tLm2Zx9Wv"), text);
+}

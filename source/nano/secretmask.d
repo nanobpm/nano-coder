@@ -328,19 +328,54 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
         // (or diff-marked blank) lines and grep `path:20:` decorations may
         // come first. A bare `20:`/`20-` (grep on one file) is tried before
         // a path, so a value holding `-2-` is not read as one (issue #473).
-        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*[+\-]?[ \t]*\r?\n)*` ~ decorationAlt ~ `?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n` ~ decorationAlt ~ `?[+\-]?)*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^(((?:[ \t]*[+\-]?[ \t]*\r?\n)*)(` ~ decorationAlt ~ `)?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n` ~ decorationAlt ~ `?[+\-]?)*[,}\]]`));
         if (s < done || c.empty) continue;
-        auto v = c[2];
+        auto v = c[4];
+        // A path prefix is kept only when another line carries the same
+        // one: otherwise it may be part of the value (`20:ab:3:…`, or a
+        // greedy `x-2-` inside it), so the value is masked from where the
+        // decoration starts (issue #473).
+        size_t keep = c[1].length;
+        if (c[3].length && !trustedDecoration(c[3], m.text, s + c[2].length))
+        {
+            keep = c[2].length;
+            v = c[1][keep .. $] ~ v;
+        }
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
-        all ~= m.text[done .. s + c[1].length];
+        all ~= m.text[done .. s + keep];
         all ~= mark("truncated_value");
-        done = s + c[1].length + v.length;
+        done = s + c[1].length + c[4].length;
         m.redactions ~= Redaction("key_name", "truncated_value");
         noteLearned(m, v, true);
     }
     if (!done) return;
     all ~= m.text[done .. $];
     m.text = all.data;
+}
+
+/// Whether the tool decoration `deco` (at `at` in `text`) is surely one:
+/// a `read_file` number or a bare grep `N:`/`N-` is, and a `path:N:` or
+/// `path-N-` is only when another line of `text` starts with the same path
+/// and a line number, since a cut value can itself hold `:3:` or `-2-`.
+private bool trustedDecoration(string deco, string text, size_t at)
+{
+    import std.string : indexOf;
+    if (!matchFirst(deco, re(`^(?:[ \t]*[0-9]+\t|[0-9]+[:\-])$`)).empty) return true;
+    auto pm = matchFirst(deco, re(`^(.*?)(?::[0-9]+[:\-]|-[0-9]+-)$`));
+    if (pm.empty || !pm[1].length) return false;
+    auto path = pm[1];
+    size_t from;
+    while (true)
+    {
+        auto i = text[from .. $].indexOf(path);
+        if (i < 0) return false;
+        auto p = from + i;
+        from = p + 1;
+        if (p == at) continue;
+        if (p && text[p - 1] != '\n') continue;
+        auto after = text[p + path.length .. $];
+        if (!matchFirst(after, re(`^[:\-][0-9]+[:\-]`)).empty) return true;
+    }
 }
 
 /// A line's tool decoration: a bare grep `20:`/`20-` (one file), a
@@ -358,13 +393,14 @@ private enum decorationAlt = `(?:[ \t]*[0-9]+\t|[^\s"][^\t\r\n"]*?:[0-9]+[:\-]|[
 
 /// The first TOML multi-line string delimiter in `line` that is not escaped
 /// (`\"""` in a basic string is a quote, then two more), or -1.
-private ptrdiff_t tomlCloser(const(char)[] line) pure nothrow @nogc
+private ptrdiff_t tomlCloser(const(char)[] line, char only = 0) pure nothrow @nogc
 {
     foreach (i; 0 .. line.length)
     {
         if (i + 3 > line.length) break;
         const d = line[i];
         if ((d != '"' && d != '\'') || line[i + 1] != d || line[i + 2] != d) continue;
+        if (only && d != only) continue;
         if (d == '"')
         {
             size_t bs;
@@ -374,6 +410,37 @@ private ptrdiff_t tomlCloser(const(char)[] line) pure nothrow @nogc
         return i;
     }
     return -1;
+}
+
+/// Whether a `d`-style triple quote follows `from` in `text` before the
+/// next omission marker: a visible opener then starts a whole block.
+private bool hasCloserAfter(string text, size_t from, char d)
+{
+    import std.string : lineSplitter;
+    foreach (l; text[from .. $].lineSplitter)
+    {
+        if (l.canFind(" characters omitted ") && l.canFind("[... ")) return false;
+        if (tomlCloser(l, d) >= 0) return true;
+    }
+    return false;
+}
+
+/// Whether `l` is an encrypted PEM key's RFC 1421 header line
+/// (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: …`), tool decorations aside.
+bool pemHeaderLine(const(char)[] l) pure nothrow @nogc
+{
+    foreach (h; ["Proc-Type:", "DEK-Info:"])
+        foreach (p; 0 .. l.length)
+            if (l[p .. $].length >= h.length && l[p .. p + h.length] == h) return true;
+    return false;
+}
+
+/// Whether the stripped line `sl` is a Python block header (`def f():`,
+/// `class C:`), after which a triple quote opens a docstring.
+bool pythonBlockHeader(const(char)[] sl) pure nothrow @nogc
+{
+    return sl.length && sl[$ - 1] == ':'
+        && (sl.startsWith("def ") || sl.startsWith("class ") || sl.startsWith("async def "));
 }
 
 /// Whether the text before a delimiter opens a value (`key = `, `key: `,
@@ -430,12 +497,13 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
         // [start, end) spans of content to mask under each reading, kept
         // only when the closer that proves the tail is such a body is found.
         size_t[2][] pemSpans, tomlSpans;
-        bool pemOk = true, tomlOk = true, pemShort;
+        bool pemOk = true, tomlOk = true;
         // Each quote style is a reading of its own: a single-quote triple
         // inside a cut double-quote body is content, so it rules out only
         // its own style.
         bool[2] styleDead;
         bool prevColon;
+        int inBlock = -1;
         string kind;
         size_t at = s, pemTo;
         foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
@@ -445,6 +513,13 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
             immutable off = at + c.hit.length;
             auto rest = body_[c.hit.length .. $];
             at += line.length;
+            // Inside a complete string whose opener is visible: its lines
+            // are its content, not an orphan's (issue #473).
+            if (inBlock >= 0)
+            {
+                if (tomlCloser(rest, inBlock ? '\'' : '"') >= 0) inBlock = -1;
+                continue;
+            }
             if (!rest.strip.length) continue;
             // The next omission marker ends this segment unclosed.
             if (rest.startsWith("[... ") && rest.canFind(" characters omitted ")) break;
@@ -460,11 +535,17 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
             }
             if (tomlOk)
             {
-                const q = tomlCloser(rest);
+                auto q = tomlCloser(rest);
                 if (q >= 0)
                 {
                     import std.string : indexOf;
                     immutable si = rest[q] == '"' ? 0 : 1;
+                    // TOML allows one or two quotes of content right before
+                    // the closer: the delimiter is the last three of the run.
+                    size_t run = 3;
+                    while (run < 5 && q + run < rest.length && rest[q + run] == rest[q]) ++run;
+                    immutable bool opener = opensValue(rest[0 .. q]);
+                    if (!opener) q += run - 3;
                     // Only a line that ends in the delimiter (a `#` comment
                     // aside) closes: a delimiter followed by text opens a
                     // docstring, and one after a `def f():` line is a
@@ -473,7 +554,17 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
                     immutable hash = after.indexOf('#');
                     immutable closes = !styleDead[si] && !prevColon
                         && (hash >= 0 ? after[0 .. hash] : after).strip.length == 0;
-                    if (!opensValue(rest[0 .. q]) && closes)
+                    if (opener && !styleDead[si])
+                    {
+                        // A visible opener: the block is whole if its closer
+                        // follows (on this line or a later one), and its
+                        // content is skipped; unclosed, it may be content of
+                        // an orphan of the other style, so only its own
+                        // style is ruled out.
+                        if (tomlCloser(rest[q + 3 .. $], rest[q]) >= 0) { prevColon = false; continue; }
+                        if (hasCloserAfter(m.text, at, rest[q])) { inBlock = si; prevColon = false; continue; }
+                    }
+                    if (!opener && closes)
                     {
                         auto v = rest[0 .. q].stripRight;
                         if (v.length && !spaced(v) && !ordinaryValue(v, true) && !o.allow.canFind(v))
@@ -485,16 +576,16 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
                     if (styleDead[0] && styleDead[1]) tomlOk = false;
                 }
             }
-            prevColon = rest.stripRight.endsWith(":");
-            // A PEM body: full-length base64 lines, only the last one short.
+            // Only a Python block header opens a docstring; any other line
+            // ending in `:` may be secret text.
+            prevColon = pythonBlockHeader(rest.strip);
+            // A PEM body: base64 lines (trailing blanks kept outside the
+            // mark), after an encrypted key's RFC 1421 headers.
             if (pemOk)
             {
-                if (pemShort || !base64Chars(withoutMarks(rest))) pemOk = false;
-                else
-                {
-                    if (rest.length < 16) pemShort = true;
-                    pemSpans ~= [off, off + rest.length];
-                }
+                if (pemHeaderLine(body_)) {}
+                else if (!base64Chars(withoutMarks(rest.stripRight))) pemOk = false;
+                else pemSpans ~= [off, off + rest.stripRight.length];
             }
             if (tomlOk && !(spaced(rest) || ordinaryValue(rest, true) || o.allow.canFind(rest)))
                 tomlSpans ~= [off, off + rest.length];
@@ -2587,4 +2678,37 @@ unittest // issue #473 review round 3: numbered reads, grep names, quote styles,
     auto pem = maskSecrets("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nZz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp\nAbCd\n-----END PRIVATE KEY-----\n", k);
     assert(!pem.text.canFind("Zz9Yy8Xx7Ww6"), pem.text);
     assert(!pem.learned.canFind!(l => l.canFind("[redacted")), "marker learned");
+}
+
+unittest // issue #473 review round 5: ambiguous grep prefixes, TOML closer edge cases, PEM headers
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // A "path" prefix no other line carries may be part of the value.
+    foreach (t; ["Xq8Zr:3:LmNpXwV7Tq8\", \"user\": \"bob\"}", "Xq8Zr-2-LmNpXwV7Tq8\", \"user\": \"bob\"}"])
+    {
+        auto r = maskSecrets(t, o).text;
+        assert(!r.canFind("Xq8Zr") && !r.canFind("LmNpXw"), r);
+    }
+    // A corroborated path prefix is kept.
+    auto g = maskSecrets("cfg.json:20:Xq8Zr2LmNpXwV7Tq8\",\ncfg.json:21:\"u\":1}", o).text;
+    assert(g.startsWith("cfg.json:20:[redacted:truncated_value]"), g);
+    // One or two quotes of content before the closer, both styles.
+    foreach (d; ["\"", "'"])
+        foreach (extra; [d, d ~ d])
+        {
+            auto r = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr" ~ extra ~ d ~ d ~ d ~ "\nname = 1\n", o).text;
+            assert(!r.canFind("LmNpXw") && r.canFind("name = 1"), r);
+        }
+    // A body line ending in `:` that is no Python header doesn't hide the closer.
+    auto colon = maskSecrets(cut ~ "Kq8Zr2LmNpXwV7Tq8Zr:\n\"\"\"\nname = 1\n", o).text;
+    assert(!colon.canFind("LmNpXw"), colon);
+    // A legacy encrypted key with headers, trailing blanks and short wrapped lines.
+    auto pem = maskSecrets(cut ~ "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\nMIIEq8Zr2LmNpXwV7 \nTq8Zr\nLmNpXwV7abcQ==\n-----END RSA PRIVATE KEY-----\n", o).text;
+    assert(!pem.canFind("LmNpXw") && !pem.canFind("Tq8Zr") && pem.canFind("-----END RSA"), pem);
+    // A complete string's opposite-style triple quote is content, not a closer.
+    auto whole = cut ~ "notes = \"\"\"\nKq8Zr2LmNpXwV7Tq8Zr\n'''\n\"\"\"\nname = 1\n";
+    assert(maskSecrets(whole, o).text == whole, maskSecrets(whole, o).text);
 }

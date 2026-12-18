@@ -646,6 +646,22 @@ class Agent
         }
     }
 
+    /// Learn the value of every string under a secret-looking key in `v`
+    /// (as `maskedJson` masks it by name), without masking anything.
+    private void learnKeyedArgs(JSONValue v)
+    {
+        import nano.secretmask : keyedFieldMark;
+        if (v.type == JSONType.array)
+            foreach (e; v.arrayNoRef) learnKeyedArgs(e);
+        else if (v.type == JSONType.object)
+            foreach (k, e; v.objectNoRef)
+            {
+                if (e.type == JSONType.string && keyedFieldMark(k, e.str, secretMask).length)
+                    secretMask.learn([e.str]);
+                else learnKeyedArgs(e);
+            }
+    }
+
     /// The copy of assistant message `m` the session log keeps: its text,
     /// reasoning and tool-call arguments masked when `maskOwnReplies` is
     /// set (issue #473). The live message is untouched, so the provider
@@ -653,6 +669,10 @@ class Agent
     private Message loggedCopy(Message m)
     {
         if (!maskOwnReplies || !secretMask.enabled || m.role != Role.assistant) return m;
+        // Learn every secret-named argument first, so a copy of the same
+        // value in the reply text, the reasoning or an earlier argument is
+        // masked too, whatever order the fields are visited in.
+        foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
         m.content = maskedReply(m.content);
         m.thinking = maskedReply(m.thinking);
         // The signed replay blocks repeat the reasoning verbatim; the log

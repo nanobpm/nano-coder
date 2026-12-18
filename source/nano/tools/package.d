@@ -463,13 +463,7 @@ private const(char)[] stripGrepPrefix(return scope const(char)[] t) pure nothrow
 /// Whether every line of `s` is blank or base64, as a PEM key body is.
 private bool pemBody(const(char)[] s) pure nothrow @nogc
 {
-    static bool hasHeader(const(char)[] l) pure nothrow @nogc
-    {
-        foreach (h; ["Proc-Type:", "DEK-Info:"])
-            foreach (p; 0 .. l.length)
-                if (startsWith(l[p .. $], h)) return true;
-        return false;
-    }
+    import nano.secretmask : hasHeader = pemHeaderLine;
     size_t i;
     while (i < s.length)
     {
@@ -629,9 +623,8 @@ const(char)[] dropOrphanBody(return scope const(char)[] tail) pure nothrow @nogc
             const sl = stripLine(line);
             // Only a Python block header (`def f():`, `class C:`) opens a
             // docstring; any other line ending in `:` may be secret text.
-            if (sl.length) prevEndsColon = sl[$ - 1] == ':'
-                && (startsWith(sl, "def ") || startsWith(sl, "class ")
-                    || startsWith(sl, "async def "));
+            import nano.secretmask : pythonBlockHeader;
+            if (sl.length) prevEndsColon = pythonBlockHeader(sl);
         }
         i = next;
     }
