@@ -404,18 +404,30 @@ void watchdog(imported!"nano.safeio".Shared!(immutable(Running)[]) running, impo
     }
 }
 
-/// The running watchdog's thread id (its `/proc/self/task` entry name);
-/// empty when none runs or the id is unknown.
-private shared string watchdogTid;
+/// The running watchdog's thread id (its `/proc/self/task` entry); 0 when
+/// none runs or the id is unknown. An int, not a string: a 16-byte slice
+/// needs a double-width atomic on an aligned address, and a misaligned
+/// global crashed the macOS test runs (SIGBUS on arm64, SIGSEGV on x86_64).
+private shared int watchdogTid;
 
-/// The calling thread's id as named in `/proc/self/task` (Linux); empty
+/// The calling thread's id as named in `/proc/self/task` (Linux); 0
 /// elsewhere.
-string ownTid()
+int ownTid()
 {
+    import std.conv : ConvException, to;
     import std.path : baseName;
     import nano.paths : readLink;
     const target = readLink("/proc/thread-self");
-    return target.length ? target.baseName : "";
+    if (!target.length) return 0;
+    try return target.baseName.to!int;
+    catch (ConvException) return 0; // not a numeric task entry: unknown
+}
+
+/// `tid` as its `/proc/self/task` entry name; empty for 0 (unknown).
+string tidName(int tid) pure
+{
+    import std.conv : to;
+    return tid ? tid.to!string : "";
 }
 
 /// One watchdog check at `now`: calls `hung` with the first overdue running
@@ -718,10 +730,10 @@ unittest
 }
 
 /// The watchdog's thread id, read once per sample.
-private string currentWatchdogTid() nothrow @nogc
+private string currentWatchdogTid()
 {
     import core.atomic : atomicLoad;
-    return atomicLoad(watchdogTid);
+    return tidName(atomicLoad(watchdogTid));
 }
 
 /// Run-queue wait summed over the process's live threads (Linux
@@ -1022,12 +1034,12 @@ unittest // the watchdog publishes its thread id for the credit to leave out (is
             sleepFor(1.msecs);
         }
         const tid = atomicLoad(watchdogTid);
-        if (tid.length)
+        if (tid)
         {
             assert(tid != ownTid());
             // Its entry is left out of the process total.
             const all = processWaitNs();
-            const without = processWaitNs(tid);
+            const without = processWaitNs(tidName(tid));
             assert(!all.sampled || without.sampled);
         }
     }
