@@ -72,7 +72,35 @@ void killLive() nothrow @nogc
     foreach (i; 0 .. maxLive)
         if (auto s = atomicLoad(gLive[i])) killPid(-s, SIGKILL);
     killAdopted();
+    sweepLiveMembers();
     atomicOp!"-="(gReaders, 1);
+}
+
+/// SIGKILL every process left in a tracked command's session outside its
+/// group (a `set -m` job, `timeout`'s child): killing the group alone leaves
+/// them running once nano-coder is gone (issue #442). A few rounds, since a
+/// member may fork as it dies. Async-signal-safe, like `killLive`.
+private void sweepLiveMembers() nothrow @nogc
+{
+    import nano.safeio : forEachPidRaw, killIfInSession, sessionOf;
+    foreach (round; 0 .. 3)
+    {
+        bool found;
+        forEachPidRaw((int p) {
+            if (p <= 1) return;
+            immutable sid = sessionOf(p);
+            if (sid <= 1 || sid == p) return;
+            foreach (i; 0 .. maxLive)
+                if (atomicLoad(gLive[i]) == sid)
+                {
+                    // Re-checks the session on a pinned pid: `p` may
+                    // have exited and been reused since sessionOf.
+                    if (killIfInSession(p, sid)) found = true;
+                    return;
+                }
+        });
+        if (!found) break;
+    }
 }
 
 /// Adopted background processes (issue #490): sessions a resumed session
@@ -247,3 +275,46 @@ unittest
 }
 
 extern (C) private int setsid() nothrow @nogc;
+
+// `killLive` also kills a tracked session's members that left its process
+// group (a `set -m` job), as the signal handlers need (issue #442).
+unittest
+{
+    import std.process : pipeProcess, Config, wait, Redirect;
+    import std.string : strip;
+    import std.conv : to;
+    import nano.safeio : killPid;
+    import nano.clock : sleepFor;
+    import core.time : msecs;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    auto p = pipeProcess(["bash", "-c", "set -m; sleep 30 & echo $!; wait"], Redirect.stdout, null, cfg);
+    immutable job = p.stdout.readln.strip.to!int;
+    {
+        import std.process : execute;
+        auto pg = execute(["ps", "-o", "pgid=", "-p", job.to!string]);
+        assert(pg.output.strip != p.pid.processID.to!string, "the job must have a group of its own");
+    }
+    track(p.pid.processID);
+    killLive();
+    untrack(p.pid.processID);
+    wait(p.pid);
+    // Dash's `set -m` is a no-op without a terminal, so bash it is: check
+    // the job really got a group of its own, or this tests nothing new.
+    // The orphan is reparented; a PID 1 that never reaps leaves a zombie,
+    // which kill(p, 0) still finds, so count state Z as dead.
+    static bool gone(int p)
+    {
+        import std.process : execute;
+        if (killPid(p, 0) != 0) return true;
+        auto ps = execute(["ps", "-o", "stat=", "-p", p.to!string]);
+        auto st = ps.output.strip;
+        return ps.status != 0 || (st.length && st[0] == 'Z');
+    }
+    foreach (_; 0 .. 50)
+    {
+        if (gone(job)) break;
+        sleepFor(10.msecs);
+    }
+    assert(gone(job), "a member in another group must die too");
+}

@@ -2544,6 +2544,127 @@ int[] allPids() @trusted
     }
 }
 
+version (OSX)
+{
+    // forEachPidRaw's buffer: preallocated because a signal handler can't
+    // allocate, and sized past macOS's kern.maxproc limit (it can't exceed
+    // the 99998 pid space), so proc_listallpids never truncates the list.
+    // Two of them, so a fatal signal arriving while another walk (ACP EOF
+    // cleanup) holds one still lists every pid into the other.
+    private __gshared int[100_000][2] gRawPidBuf;
+    private shared bool[2] gRawPidBusy;
+}
+
+version (linux)
+{
+    extern (C) private long syscall(long number, ...) nothrow @nogc @system;
+    // The same numbers on every Linux architecture (the unified table).
+    private enum sysPidfdSendSignal = 424, sysPidfdOpen = 434;
+}
+
+/// SIGKILL `pid` only if it is still in session `sid`, without racing pid
+/// reuse where the OS allows it: on Linux the pid is pinned with a pidfd
+/// before its session is checked, and the signal goes through that pidfd,
+/// so a pid that exited and was reused in between can't be hit (issue #442).
+/// Elsewhere (or on kernels before 5.3, where pidfd_open is ENOSYS) it is
+/// check-then-kill; any other pidfd_open failure skips the pid. True when
+/// the signal was delivered. Async-signal-safe.
+bool killIfInSession(int pid, int sid) @trusted nothrow @nogc
+{
+    import core.sys.posix.signal : kill, SIGKILL;
+    import core.sys.posix.unistd : getsid;
+    version (linux)
+    {
+        import core.sys.posix.unistd : close;
+        immutable fd = cast(int) syscall(sysPidfdOpen, pid, 0);
+        if (fd >= 0)
+        {
+            scope (exit) close(fd);
+            // The pidfd pins this process: getsid now names the same one.
+            if (getsid(pid) != sid) return false;
+            return syscall(sysPidfdSendSignal, fd, SIGKILL, null, 0) == 0;
+        }
+        // Fall back only when the kernel lacks pidfd_open (before 5.3); any
+        // other failure (EMFILE, ESRCH) can't pin the pid, so skip it
+        // rather than signal one that may have been reused.
+        import core.stdc.errno : errno, ENOSYS;
+        if (errno != ENOSYS) return false;
+    }
+    return getsid(pid) == sid && kill(pid, SIGKILL) == 0;
+}
+
+version (linux) extern (C) private ptrdiff_t getdents64(int fd, void* buf, size_t n) nothrow @nogc @system;
+
+/// Call `dg` with the id of every process on the machine, without
+/// allocating: async-signal-safe (proc_listallpids on macOS; open, getdents64
+/// and close of `/proc` into a stack buffer on Linux), so a fatal-signal
+/// handler can sweep a command's session (issue #442). Best effort: lists
+/// nothing when `/proc` can't be read; on macOS the buffer covers the
+/// highest kern.maxproc the kernel allows.
+void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted nothrow @nogc
+{
+    version (OSX)
+    {
+        import core.atomic : cas, atomicStore;
+        // Preallocated buffers, larger than macOS's kern.maxproc ceiling,
+        // so a full machine is listed whole even with two walks at once.
+        // Only a third concurrent walk falls back to a small stack buffer.
+        int[1024] fallback;
+        int[] buf = fallback[];
+        int mine = -1;
+        foreach (i; 0 .. 2)
+            if (cas(&gRawPidBusy[i], false, true)) { mine = i; buf = gRawPidBuf[i][]; break; }
+        scope (exit) if (mine >= 0) atomicStore(gRawPidBusy[mine], false);
+        // proc_listallpids writes at most buffersize bytes into buf.
+        immutable n = proc_listallpids(buf.ptr, cast(int)(buf.length * int.sizeof));
+        if (n <= 0) return;
+        foreach (p; buf[0 .. n < buf.length ? n : buf.length]) dg(p);
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : close;
+        immutable fd = open("/proc", O_RDONLY);
+        if (fd < 0) return;
+        scope (exit) close(fd);
+        align(8) ubyte[8192] buf;
+        for (;;)
+        {
+            // getdents64 writes at most buf.length bytes of whole records.
+            immutable got = getdents64(fd, buf.ptr, buf.length);
+            if (got <= 0) return;
+            size_t off;
+            while (off + 19 < got)
+            {
+                // struct linux_dirent64: u64 ino, s64 off, u16 reclen, u8 type, name.
+                immutable reclen = *cast(ushort*)(buf.ptr + off + 16);
+                if (reclen <= 19 || off + reclen > got) return;
+                int pid;
+                bool digits = true, any;
+                foreach (c; buf[off + 19 .. off + reclen])
+                {
+                    if (c == 0) break;
+                    if (c < '0' || c > '9') { digits = false; break; }
+                    pid = pid * 10 + (c - '0');
+                    any = true;
+                }
+                if (digits && any) dg(pid);
+                off += reclen;
+            }
+        }
+    }
+}
+
+unittest // the signal-safe pid walk sees this process, like allPids
+{
+    import std.process : thisProcessID;
+    import std.algorithm : canFind;
+    bool seen;
+    immutable me = thisProcessID;
+    forEachPidRaw((int p) { if (p == me) seen = true; });
+    assert(seen && allPids().canFind(me));
+}
+
 /// Whether `sig` is ignored (`SIG_IGN`), e.g. SIGHUP under `nohup`; such a
 /// signal must stay ignored rather than get a handler.
 bool signalIgnored(int sig) @trusted nothrow @nogc
