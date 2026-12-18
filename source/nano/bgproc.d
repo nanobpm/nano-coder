@@ -604,13 +604,18 @@ struct ProcessTable
         {
             if (p.state != ProcState.running) continue;
             if (p.id in children) reapIfExited(p, ProcState.exited, null);
-            else if (!sameProcess(p))
+            else
             {
-                // The leader exited on its own: its noted descendants must not outlive it.
-                killMembers(p.members);
-                finish(p, ProcState.exited, unknownExit, null);
+                // Note members while the leader's identity still matches, even
+                // if it is a zombie: its session may hold a fresh descendant.
+                if (p.adopted && sameIdentity(p)) p.members = noteMembers(p.members, p.pid);
+                if (!sameProcess(p))
+                {
+                    // The leader exited on its own: its noted descendants must not outlive it.
+                    killMembers(p.members);
+                    finish(p, ProcState.exited, unknownExit, null);
+                }
             }
-            else if (p.adopted) p.members = noteMembers(p.members, p.pid);
         }
         // Finished entries too: their last output may have crossed the cap.
         foreach (ref p; items) rotate(p.logPath, logCap);
@@ -643,6 +648,26 @@ struct ProcessTable
         // adopted table instead (keyed with its start time).
         if (!p.adopted) untrack(p.pid);
         else imported!"nano.procreap".untrackAdopted(p.pid);
+    }
+
+    /// Children a shutdown handler starts join the session after the first
+    /// note: note them while the leader's identity still matches (a zombie
+    /// leader's session can still hold them).
+    private static void noteInto(ref Member[] members, ref BgProcess p)
+    {
+        members = noteMembers(members, p.pid);
+        p.members = members;
+    }
+
+    /// Whether the entry's pid still names the process it started (alive or
+    /// a zombie): its start time matches. Session members are noted while
+    /// this holds, before liveness marks the leader exited.
+    static bool sameIdentity(const ref BgProcess p)
+    {
+        import nano.safeio : processExists, processStartTime;
+        if (!processExists(p.pid)) return false;
+        auto t = processStartTime(p.pid);
+        return t != 0 && t == p.startTime;
     }
 
     /// Whether the entry's pid still names the process it started (its
@@ -750,6 +775,7 @@ struct ProcessTable
         // An adopted process is signalled only while its start time still
         // matches: its pid may have been reused since.
         // Its saved members may outlive it: finish them off first (as refresh does).
+        if (p.adopted && sameIdentity(p)) p.members = noteMembers(p.members, p.pid);
         if (p.adopted && !sameProcess(p))
         {
             killMembers(p.members);
@@ -776,18 +802,15 @@ struct ProcessTable
                     && sessionHasMembers(p.pid);
                 if (!membersLeft && reapIfExited(p, ProcState.stopped, by)) return killed;
             }
-            else if (sameProcess(p))
-            {
-                // Children its shutdown handler starts join the session after
-                // the first note: note them while the leader still lives.
-                members = noteMembers(members, p.pid);
-                p.members = members;
-            }
             else
             {
-                killMembers(members);
-                finish(p, ProcState.stopped, unknownExit, by);
-                return killed;
+                if (sameIdentity(p)) noteInto(members, p);
+                if (!sameProcess(p))
+                {
+                    killMembers(members);
+                    finish(p, ProcState.stopped, unknownExit, by);
+                    return killed;
+                }
             }
             if (monoNow >= deadline && !killed)
             {
@@ -958,11 +981,11 @@ private bool memberLive(const Member m)
 /// The members of session `sid` other than its leader.
 private Member[] sessionMembers(int sid)
 {
-    import nano.safeio : allPids, sessionOf, processStartTime;
+    import nano.safeio : allPids, sessionOf, processIsZombie, processStartTime;
     Member[] m;
     if (sid <= 1) return null;
     foreach (q; allPids())
-        if (q > 1 && q != sid && sessionOf(q) == sid)
+        if (q > 1 && q != sid && sessionOf(q) == sid && !processIsZombie(q))
             if (auto t = processStartTime(q)) m ~= Member(q, t);
     return m;
 }
@@ -1897,6 +1920,44 @@ version (linux) unittest // an adopted zombie that can't be reaped here is not r
     // memberLive is checked directly: an adopted sameProcess would reap our
     // own child first, while a real adopted non-child reaches the zombie check.
     assert(!memberLive(Member(p, st)), "a zombie member must not count as live");
+}
+
+version (linux) unittest // an adopted foreign zombie (a grandchild its parent won't reap) is not running
+{
+    import core.sys.posix.signal : SIGKILL;
+    import std.process : pipeProcess, Redirect, wait;
+    import nano.safeio : killPid;
+    import std.conv : to;
+    import std.string : strip;
+    import nano.safeio : processStartTime, processIsZombie;
+    // `sleep` inherits the backgrounded `true` and never reaps it.
+    auto pp = pipeProcess(["sh", "-c", "true & echo $!; exec sleep 5"], Redirect.stdout);
+    scope (exit) { killPid(pp.pid.processID, SIGKILL); wait(pp.pid); }
+    immutable z = pp.stdout.readln.strip.to!int;
+    while (!processIsZombie(z)) {}
+    BgProcess b;
+    b.pid = z;
+    b.startTime = processStartTime(z);
+    b.adopted = true;
+    assert(ProcessTable.sameIdentity(b), "a zombie keeps its identity for member discovery");
+    assert(!ProcessTable.sameProcess(b), "an adopted foreign zombie must not pass for running");
+}
+
+version (linux) unittest // fresh session enumeration skips zombie members
+{
+    import core.sys.posix.signal : SIGKILL;
+    import std.process : pipeProcess, Redirect, wait;
+    import nano.safeio : killPid;
+    import std.conv : to;
+    import std.string : strip;
+    import nano.safeio : processIsZombie;
+    auto pp = pipeProcess(["setsid", "sh", "-c", "true & echo $$ $!; exec sleep 5"], Redirect.stdout);
+    scope (exit) { killPid(pp.pid.processID, SIGKILL); wait(pp.pid); }
+    import std.array : split;
+    auto f = pp.stdout.readln.strip.split;
+    immutable sid = f[0].to!int, z = f[1].to!int;
+    while (!processIsZombie(z)) {}
+    foreach (m; noteMembers(null, sid)) assert(m.pid != z, "a zombie member must not be noted");
 }
 
 unittest // a whole log is never cut as a tail; a cut head or tail stops at a safe line boundary
