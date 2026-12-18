@@ -1769,13 +1769,14 @@ unittest
 // write to an always-writable fd stops at one chunk instead of retrying.
 unittest
 {
-    import core.sys.posix.fcntl : O_WRONLY;
-    immutable fd = openPath("/dev/null", O_WRONLY);
-    assert(fd >= 0);
-    scope (exit) closeFd(fd);
+    // An empty pipe, not /dev/null: macOS poll() reports POLLNVAL for
+    // devices, so /dev/null never looks writable there.
+    int[2] p;
+    assert(pipeFds(p) == 0);
+    scope (exit) { closeFd(p[0]); closeFd(p[1]); }
     auto big = new char[1 << 20];
     big[] = 'x';
-    assert(writeBoundedFd(fd, big, 0) == 256);
+    assert(writeBoundedFd(p[1], big, 0) == 256);
 }
 
 // Issue #499: with a registered shadow, a writer that fills the buffer
