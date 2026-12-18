@@ -1765,6 +1765,19 @@ unittest
     assert(!((() @trusted => fcntl(p[1], F_GETFL))() & O_NONBLOCK));
 }
 
+// Issue #525: past the deadline only the first attempt runs, so a large
+// write to an always-writable fd stops at one chunk instead of retrying.
+unittest
+{
+    import core.sys.posix.fcntl : O_WRONLY;
+    immutable fd = openPath("/dev/null", O_WRONLY);
+    assert(fd >= 0);
+    scope (exit) closeFd(fd);
+    auto big = new char[1 << 20];
+    big[] = 'x';
+    assert(writeBoundedFd(fd, big, 0) == 256);
+}
+
 // Issue #499: with a registered shadow, a writer that fills the buffer
 // (as a concurrent frame writer would, after any POLLOUT) cannot make a
 // bounded write block, and the shared fd stays blocking.
