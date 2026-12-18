@@ -685,8 +685,16 @@ struct ProcessTable
         // would pass for a running process.
         if (p.adopted && reapExitedChild(p.pid)) return false;
         // An adopted entry that is not our child can't be reaped here; its
-        // zombie must still not count as running (issue #537).
-        return !(p.adopted && processIsZombie(p.pid));
+        // zombie must still not count as running (issue #537). It may also
+        // be our child that exited after the reap above: the zombie keeps
+        // its pid (identity checked above), so retry the reap before the
+        // entry is discarded, or it would stay a zombie.
+        if (p.adopted && processIsZombie(p.pid))
+        {
+            reapExitedChild(p.pid);
+            return false;
+        }
+        return true;
     }
 
     /// `text` through `maskCommand` when one is set: commands and labels
@@ -1922,6 +1930,26 @@ version (linux) unittest // an adopted zombie that can't be reaped here is not r
     assert(!memberLive(Member(p, st)), "a zombie member must not count as live");
 }
 
+version (linux)
+{
+    /// Test fixture: prints `$$ $!` and execs `sleep`, whose background
+    /// child exits only after that exec, so it stays an unreaped zombie.
+    private enum zombieFixture = `p=$$; sh -c 'while [ "$(cat /proc/'$p'/comm)" != sleep ]; do :; done' & echo $$ $!; exec sleep 5`;
+
+    /// Test helper: waits up to 5 s for `pid` to be a zombie, so a broken
+    /// fixture fails the test instead of hanging it.
+    private bool awaitZombie(int pid)
+    {
+        import core.time : seconds;
+        import nano.clock : monoNow, since;
+        import nano.safeio : processIsZombie;
+        immutable start = monoNow;
+        while (since(start) < 5.seconds)
+            if (processIsZombie(pid)) return true;
+        return false;
+    }
+}
+
 version (linux) unittest // an adopted foreign zombie (a grandchild its parent won't reap) is not running
 {
     import core.sys.posix.signal : SIGKILL;
@@ -1931,10 +1959,13 @@ version (linux) unittest // an adopted foreign zombie (a grandchild its parent w
     import std.string : strip;
     import nano.safeio : processStartTime, processIsZombie;
     // `sleep` inherits the backgrounded `true` and never reaps it.
-    auto pp = pipeProcess(["sh", "-c", "true & echo $!; exec sleep 5"], Redirect.stdout);
+    // The child exits only once its parent has exec'd `sleep`, so `sh`
+    // can't reap it first.
+    auto pp = pipeProcess(["sh", "-c", zombieFixture], Redirect.stdout);
     scope (exit) { killPid(pp.pid.processID, SIGKILL); wait(pp.pid); }
-    immutable z = pp.stdout.readln.strip.to!int;
-    while (!processIsZombie(z)) {}
+    import std.array : split;
+    immutable z = pp.stdout.readln.strip.split[1].to!int;
+    assert(awaitZombie(z), "the fixture child must become a zombie");
     BgProcess b;
     b.pid = z;
     b.startTime = processStartTime(z);
@@ -1951,12 +1982,12 @@ version (linux) unittest // fresh session enumeration skips zombie members
     import std.conv : to;
     import std.string : strip;
     import nano.safeio : processIsZombie;
-    auto pp = pipeProcess(["setsid", "sh", "-c", "true & echo $$ $!; exec sleep 5"], Redirect.stdout);
+    auto pp = pipeProcess(["setsid", "sh", "-c", zombieFixture], Redirect.stdout);
     scope (exit) { killPid(pp.pid.processID, SIGKILL); wait(pp.pid); }
     import std.array : split;
     auto f = pp.stdout.readln.strip.split;
     immutable sid = f[0].to!int, z = f[1].to!int;
-    while (!processIsZombie(z)) {}
+    assert(awaitZombie(z), "the fixture child must become a zombie");
     foreach (m; noteMembers(null, sid)) assert(m.pid != z, "a zombie member must not be noted");
 }
 
