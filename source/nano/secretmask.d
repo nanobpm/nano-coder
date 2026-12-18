@@ -143,9 +143,16 @@ struct MaskOptions
     {
         import std.algorithm : filter;
         auto kept = known.filter!(k => !k.name.startsWith(prefix)).array;
+        // A retired value stays masked as a learned one (within its
+        // budget): history logged under it is re-masked at compaction, and
+        // must not come back in clear text after a rotation (issue #473).
+        string[] retired;
+        foreach (k; known)
+            if (k.name.startsWith(prefix) && !values.canFind!(v => v.value == k.value)) retired ~= k.value;
         foreach (v; values)
             if (v.value.length >= minKnownLength && !kept.canFind!(k => k.value == v.value)) kept ~= v;
         known = kept;
+        learn(retired);
     }
 
     /// An immutable copy, for a sub-agent's spec.
@@ -558,10 +565,18 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
             // A path prefix is kept only when corroborated, as for orphan
             // JSON values: otherwise it may be part of the value.
             auto dm = matchFirst(body_, decoRe);
+            bool untrusted;
             if (!dm.empty && !decos.trusted(dm.hit, at))
+            {
                 c = matchFirst(body_, plainDeco);
+                untrusted = true;
+            }
             immutable off = at + c.hit.length;
             auto rest = body_[c.hit.length .. $];
+            // The PEM reading parses past an unverified prefix to recognise
+            // the body and footer, but its span keeps the prefix, so what
+            // could not be verified is redacted with the key (issue #473).
+            auto pemRest = untrusted ? body_[dm.hit.length .. $] : rest;
             at += line.length;
             // Inside a complete string whose opener is visible: its lines
             // are its content, not an orphan's (issue #473).
@@ -594,9 +609,9 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
             // An armor line (its first `-` may have been read as a diff
             // marker). Only a real BEGIN/END line ends the scan: a dashed
             // separator inside a TOML body is content.
-            if (rest.startsWith("----") && !matchFirst(rest.stripRight, re(`^-{4,}(?:BEGIN|END) [^-]*-{5}$`)).empty)
+            if (pemRest.startsWith("----") && !matchFirst(pemRest.stripRight, re(`^-{4,}(?:BEGIN|END) [^-]*-{5}$`)).empty)
             {
-                if (pemOk && pemSpans.length && rest.stripLeft("-").startsWith("END ") && rest.canFind("PRIVATE KEY-----"))
+                if (pemOk && pemSpans.length && pemRest.stripLeft("-").startsWith("END ") && pemRest.canFind("PRIVATE KEY-----"))
                 {
                     kind = "private_key";
                     pemTo = off + rest.length;
@@ -667,7 +682,7 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
             {
                 // A valid body line counts before the header check, so a
                 // file name holding `DEK-Info:` cannot hide key material.
-                if (base64Chars(withoutMarks(rest.stripRight))) pemSpans ~= [off, off + rest.stripRight.length];
+                if (base64Chars(withoutMarks(pemRest.stripRight))) pemSpans ~= [off, off + rest.stripRight.length];
                 else if (!pemHeaderLine(body_)) pemOk = false;
             }
             // Trailing blanks stay outside the mark and do not make a
@@ -706,6 +721,24 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
     if (!done) return;
     out_ ~= m.text[done .. $];
     m.text = out_.data;
+}
+
+unittest // review round 12 (issue #473): a PEM tail behind unverified grep prefixes is redacted, prefix and all
+{
+    import std.algorithm.searching : canFind;
+    import std.conv : to;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    // Use up the prefix lookups first, so the key file's prefix is unverified.
+    string noise;
+    foreach (i; 0 .. 40) noise ~= "p" ~ i.to!string ~ ".txt-3-x\n";
+    enum b1 = "MIIEv" ~ "QIBADANBgkqhkiG9w0BAQEFAASC";
+    enum b2 = "Zk4v" ~ "Qm8rTx2pLw9nAbCdEf==";
+    auto t = noise ~ cut ~ "k.pem-41-" ~ b1 ~ "\nk.pem-42-" ~ b2 ~ "\nk.pem-43------END PRIVATE KEY-----\n";
+    auto r = maskSecrets(t, o).text;
+    assert(!r.canFind(b1[0 .. 12]) && !r.canFind(b2[0 .. 12]), r);
+    assert(r.canFind("[redacted:"), r);
 }
 
 unittest // review round 11 (issue #473): numbered blank lines, TOML array closers, compact assignments, bounded decoration lookups
@@ -2586,9 +2619,12 @@ unittest // issue #467: learn remembers masked values, bounded by bytes; fragmen
 unittest // issue #467: replaceKnown swaps one source's values, keeping the others
 {
     MaskOptions o;
-    o.known = [KnownSecret("ENV_TOKEN", "envvalue123"), KnownSecret("file:a", "oldvalue123")];
+    o.known = [KnownSecret("ENV_TOKEN", "envvalue123"), KnownSecret("file:a", "Ol" ~ "d7Qz9Kp2Xv4Rm8")];
     o.replaceKnown("file:", [KnownSecret("file:a", "newvalue123")]);
-    assert(o.known == [KnownSecret("ENV_TOKEN", "envvalue123"), KnownSecret("file:a", "newvalue123")]);
+    assert(o.known[0 .. 2] == [KnownSecret("ENV_TOKEN", "envvalue123"), KnownSecret("file:a", "newvalue123")]);
+    // The rotated-out value stays masked, as a learned one (issue #473).
+    assert(o.known.length == 3 && o.known[2].name.startsWith(learnedPrefix) && o.known[2].value == "Ol" ~ "d7Qz9Kp2Xv4Rm8");
+    assert(!maskSecrets("was Ol" ~ "d7Qz9Kp2Xv4Rm8", o).text.canFind("d7Qz9Kp2"));
 }
 
 unittest // review round 2 (#467): escaped literals are learned decoded; split JSON, blocks and PEM are learned

@@ -726,6 +726,15 @@ class Agent
                 m.content = m.content.replace(p[0], p[1]);
                 if (m.toolName == p[0]) m.toolName = p[1];
             }
+            // A result (a malformed-argument error, say) can quote a value
+            // the originating reply's record-local mask covered: the log
+            // copy masks those too; the live result is untouched.
+            if (replySecrets.length)
+            {
+                recordSecrets = replySecrets.dup;
+                scope (exit) recordSecrets = null;
+                m.content = maskedReply(m.content);
+            }
             return m;
         }
         if (m.role != Role.assistant) return m;

@@ -525,3 +525,32 @@ unittest // review round 11 (issue #473): a secret in an unknown tool's name and
     assert(!text.canFind(v), text);
     assert(agent.messages[2].toolCalls[1].name == tool, "the live name is kept");
 }
+
+unittest // review round 12 (issue #473): a tool result quoting a value the reply's record-local mask covered
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-round12");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Hj5" ~ "Nb2w"; // below the session-wide minimum: masked only record-locally
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("t1", "cat", `{"path":"` ~ v ~ `","password":"` ~ v ~ `"}`)]),
+        LLMResponse("done")]);
+    auto reg = new ToolRegistry;
+    reg.register(ToolDefinition("cat", "cat", parseJSON(`{"type":"object"}`)),
+        (JSONValue a) => "no such file: " ~ a["path"].str);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    import std.algorithm.searching : canFind;
+    bool liveHas;
+    foreach (ref m; agent.messages) liveHas |= m.content.canFind(v);
+    assert(liveHas, "the live result is kept unmasked");
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+}
