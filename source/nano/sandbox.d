@@ -1884,6 +1884,17 @@ version (unittest)
     bool run(const SandboxConfig c, string cwd, string script, out bool ok, out string text)
     {
         import std.process : execute, Config, environment;
+        version (linux)
+        {
+            import nano.safeio : processIsSandboxed, stdErr;
+            // An outer sandbox that hides `/` leaves a nested Landlock no
+            // read rules, so every command would fail to exec (issue #543).
+            if (processIsSandboxed())
+            {
+                stdErr.writeln("SKIP sandbox test: this process already runs inside an OS sandbox that hides /, so a nested one can't apply");
+                return false;
+            }
+        }
         auto r = execute(c.command("bash", script, cwd), null, Config.none, size_t.max, cwd);
         text = r.output;
         ok = r.status == 0;
@@ -2002,7 +2013,7 @@ version (HasOsSandbox) unittest // redirected toolchain caches are writable in t
 {
     import std.file : exists;
     import std.process : execute, Config;
-    if (skipUnderTempRoot("sandbox cache test")) return;
+    if (skipUnderTempRoot("sandbox cache test") || skipInsideOsSandbox("sandbox cache test")) return;
     auto ws = outsideDir();
     scope (exit) rmTree(ws);
     SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false };
