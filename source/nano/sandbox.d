@@ -1889,7 +1889,9 @@ version (unittest)
             import nano.safeio : processIsSandboxed, stdErr;
             // An outer sandbox that hides `/` leaves a nested Landlock no
             // read rules, so every command would fail to exec (issue #543).
-            if (processIsSandboxed())
+            // Workspace confinement builds its rules from explicit roots
+            // without listing `/`, so it still runs.
+            if (c.readConfine != ReadConfine.workspace && processIsSandboxed())
             {
                 stdErr.writeln("SKIP sandbox test: this process already runs inside an OS sandbox that hides /, so a nested one can't apply");
                 return false;

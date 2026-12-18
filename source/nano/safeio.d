@@ -174,8 +174,12 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
     // it and use it as a dirfd.
     version (linux)
     {
+        import core.sys.posix.fcntl : O_DIRECTORY;
         enum int O_PATH = 0x200000; // x86_64, aarch64 and most Linux ABIs
-        enum flags = O_PATH | O_NOFOLLOW | O_NONBLOCK;
+        // O_DIRECTORY: O_PATH | O_NOFOLLOW would open a symlink itself;
+        // requiring a directory makes it fail ENOTDIR so the ownership check
+        // below still decides whether to follow it.
+        enum flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
     }
     else
         enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
@@ -836,9 +840,9 @@ bool processIsSandboxed() @trusted nothrow @nogc
         import core.sys.posix.fcntl : open, O_RDONLY;
         import core.sys.posix.unistd : close;
         import core.stdc.errno : errno, EACCES;
-        enum int O_DIRECTORY = 0x10000; // x86_64 and aarch64
         // A literal path and no buffers: nothing is read through a pointer.
-        immutable fd = open("/", O_RDONLY | O_DIRECTORY);
+        // `/` is always a directory, so plain O_RDONLY tests read access.
+        immutable fd = open("/", O_RDONLY);
         if (fd >= 0) { close(fd); return false; }
         return errno == EACCES;
     }
@@ -1232,8 +1236,12 @@ bool makePrivateDirNoFollow(string path, uint uid) @trusted nothrow
     // it and use it as a dirfd.
     version (linux)
     {
+        import core.sys.posix.fcntl : O_DIRECTORY;
         enum int O_PATH = 0x200000; // x86_64, aarch64 and most Linux ABIs
-        enum flags = O_PATH | O_NOFOLLOW | O_NONBLOCK;
+        // O_DIRECTORY: O_PATH | O_NOFOLLOW would open a symlink itself;
+        // requiring a directory makes it fail ENOTDIR so the ownership check
+        // below still decides whether to follow it.
+        enum flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK;
     }
     else
         enum flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
