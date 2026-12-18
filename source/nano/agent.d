@@ -5723,7 +5723,7 @@ class Agent
             processes.reapKept();
             return;
         }
-        auto done = processes.endSession(imported!"nano.procreap".shutdownReaped());
+        auto done = processes.endSession();
         log.ifSome((SessionLog l) {
             // The processes are stopped either way; only the record is lost.
             import std.exception : collectException;

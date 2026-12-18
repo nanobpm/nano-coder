@@ -62,24 +62,38 @@ int[] live() nothrow
     return r;
 }
 
-/// Set once the ACP shutdown reaper ran (`killLiveAtShutdown`), so the
-/// session's later cleanup can attribute what it killed (issue #535).
-private shared bool gShutdownReaped;
+/// Session ids the ACP shutdown reaper (`killLiveAtShutdown`) signalled,
+/// so the session's later cleanup can attribute exactly those deaths to
+/// `session_end` (issue #535), and not a command that exited on its own.
+private shared int[maxLive] gShutdownReaped;
 
-/// The ACP stdin-EOF reaper: note that it ran, then `killLive`. Background
-/// processes it kills are counted by `ProcessTable.endSession` as stopped by
-/// `session_end`, not as exited on their own.
+/// The ACP stdin-EOF reaper: note each tracked session it is about to kill,
+/// then `killLive`. `ProcessTable` counts a background process recorded
+/// here and killed by SIGKILL as stopped by `session_end`.
 void killLiveAtShutdown() nothrow @nogc
 {
     import core.atomic : atomicStore;
-    atomicStore(gShutdownReaped, true);
+    foreach (i; 0 .. maxLive)
+        atomicStore(gShutdownReaped[i], atomicLoad(gLive[i]));
     killLive();
 }
 
-/// Whether `killLiveAtShutdown` ran in this process.
-bool shutdownReaped() nothrow @nogc
+/// Record (`on`) or forget session `sid` as signalled by the shutdown
+/// reaper without signalling anything: a test seam for `ProcessTable`'s
+/// attribution, which can't run the process-wide `killLiveAtShutdown`.
+void noteShutdownReaped(int sid, bool on) nothrow @nogc
 {
-    return atomicLoad(gShutdownReaped);
+    foreach (i; 0 .. maxLive)
+        if (on ? casSlot(gShutdownReaped, i, 0, sid) : casSlot(gShutdownReaped, i, sid, 0)) return;
+}
+
+/// Whether `killLiveAtShutdown` signalled session `sid`.
+bool shutdownReaped(int sid) nothrow @nogc
+{
+    if (sid <= 1) return false;
+    foreach (i; 0 .. maxLive)
+        if (atomicLoad(gShutdownReaped[i]) == sid) return true;
+    return false;
 }
 
 /// SIGKILL the process group of every tracked command. Async-signal-safe

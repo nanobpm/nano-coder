@@ -161,7 +161,7 @@ to use the process tool instead (reminder kind `background_hint`, switched off w
 `[reminders] background_hint = false`). Each `process` result is logged with
 `{"process": {"action": …, "id": …}}`, and the session's end logs
 `{"process_cleanup": {"stopped": N, "kept": M}}`. In ACP mode the processes killed when the
-client closes stdin count as stopped (by `session_end`) in that record. The cleanup summary printed at the end
+client closes stdin count as stopped (by `session_end`) in that record; one that had already exited on its own before then stays counted as exited. The cleanup summary printed at the end
 (stopped and kept processes) is not shown with `--verbosity quiet`. Ctrl-C at an idle prompt
 with piped input and SIGTERM end nano-coder immediately: they kill the processes that are not
 kept, but write no `process_cleanup` record and print no kept-process notice (tracked in #531).
