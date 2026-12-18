@@ -517,3 +517,29 @@ unittest // issue #446: ABI 6 scopes signals and abstract sockets; older ABIs ke
     assert(rightsAt(5, false, fs, net) is null && fs != 0 && net != 0);
     assert(rightsAt(3, true, fs, net) is null);
 }
+
+// Issue #523: the refusal path end to end. The real helper binary runs inside
+// a user namespace whose uid is unmapped (`unshare -U`, no map), where the
+// kernel refuses a nested user namespace, so the helper's real
+// enterPrivateShm fails after the arguments said the startup probe passed.
+// The command must not run, the helper exits 126, and the message names the
+// cause and the `shm_size = 0` opt-out. Skipped only where `unshare -U`
+// itself can't run (no util-linux, or user namespaces disabled outright).
+version (linux) unittest
+{
+    import std.algorithm.searching : canFind;
+    import std.file : thisExePath;
+    import std.process : execute;
+    // execute would throw on a missing `unshare`: probe through the shell.
+    auto canUnshare = execute(["/bin/sh", "-c", "unshare -U true"]).status == 0;
+    if (!canUnshare) return;
+    // Not /proc/self/exe: unshare would resolve that to itself.
+    auto r = execute(["unshare", "-U"] ~ helperArgs(thisExePath, false, 1 << 20, ["/nonexistent"], false, null)
+        ~ ["/bin/sh", "-c", "echo command-ran"]);
+    assert(r.status == 126, r.output);
+    assert(!r.output.canFind("command-ran"), r.output);
+    assert(r.output.canFind("sandbox: command not run (exit 126)"), r.output);
+    assert(r.output.canFind("unshare: "), r.output);
+    assert(r.output.canFind("Cause: creating the user and mount namespaces failed"), r.output);
+    assert(r.output.canFind("`shm_size = 0` under [sandbox]"), r.output);
+}

@@ -181,6 +181,33 @@ opt-out, `shm_size = 0` under `[sandbox]`. That only skips the private mount: co
 see the host's `/dev/shm` under the usual sandbox rules (no write access; reads follow your
 read confinement), and startup skips the private `/dev/shm` probe and its note.
 
+The refusal looks like this (the cause varies):
+
+```
+sandbox: command not run (exit 126): private /dev/shm unavailable for this command although the startup check passed: unshare: No space left on device. Cause: a namespace limit is reached (...)
+```
+
+To recover, by cause:
+
+- **A namespace limit is reached** (`unshare: No space left on device`): too many namespaces
+  exist at once, usually from many parallel commands. Retry once fewer commands run, or raise
+  the limits: check them with `sysctl user.max_user_namespaces user.max_mnt_namespaces` and
+  raise them, for example `sudo sysctl -w user.max_user_namespaces=65536` (persist it in a file
+  under `/etc/sysctl.d/`).
+- **Creating the user and mount namespaces failed** (`unshare: Operation not permitted`): user
+  namespaces became unavailable after startup, for example a sysctl or AppArmor policy changed,
+  or nano-coder runs inside a container or namespace that forbids nesting them. Restart
+  nano-coder so the startup check sees the new state (commands then run without a private
+  `/dev/shm`, as described below), or apply the AppArmor fix below.
+- **Mapping the user namespace IDs failed** (`uid_map`, `gid_map` or `setgroups`): a security
+  policy blocks writing the ID maps. Apply the AppArmor fix below or set `shm_size = 0`.
+- **Making the mount namespace private or mounting the tmpfs failed** (`mount: …`): mounts in
+  the namespace are blocked (for example by a seccomp or LSM policy), or `/dev/shm` is missing.
+  Set `shm_size = 0`.
+
+In every case `shm_size = 0` under `[sandbox]` is the opt-out that always works; restart
+nano-coder after changing the config. The refusal never runs the command unsandboxed.
+
 Inside the namespace, files owned by other users show as owned by 65534 (`nobody`), and your
 supplementary groups show as `nogroup`, because only your own uid and gid are mapped. This is
 display only: the kernel still checks access with your real IDs, so what you can read and
