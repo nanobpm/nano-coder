@@ -649,7 +649,7 @@ struct ProcessTable
     /// start time matches): false for a dead or reused pid.
     static bool sameProcess(const ref BgProcess p)
     {
-        import nano.safeio : processExists, processStartTime, reapExitedChild;
+        import nano.safeio : processExists, processIsZombie, processStartTime, reapExitedChild;
         if (!processExists(p.pid)) return false;
         auto t = processStartTime(p.pid);
         // Identity first: a reused pid may be another child of ours, whose
@@ -658,7 +658,10 @@ struct ProcessTable
         // An adopted entry may still be our child (a kept one after
         // `/resume` or `/relaunch`): reap it once it exits, or its zombie
         // would pass for a running process.
-        return !(p.adopted && reapExitedChild(p.pid));
+        if (p.adopted && reapExitedChild(p.pid)) return false;
+        // An adopted entry that is not our child can't be reaped here; its
+        // zombie must still not count as running (issue #537).
+        return !(p.adopted && processIsZombie(p.pid));
     }
 
     /// `text` through `maskCommand` when one is set: commands and labels
@@ -944,6 +947,14 @@ struct ProcessTable
 /// A process noted by pid and start time, signalled only while both match.
 private struct Member { int pid; long startTime; }
 
+/// Whether `m` is still the same, running process: a zombie member (exited,
+/// awaiting a parent that isn't us) must not keep its session tracked.
+private bool memberLive(const Member m)
+{
+    import nano.safeio : processExists, processIsZombie, processStartTime;
+    return processExists(m.pid) && processStartTime(m.pid) == m.startTime && !processIsZombie(m.pid);
+}
+
 /// The members of session `sid` other than its leader.
 private Member[] sessionMembers(int sid)
 {
@@ -960,13 +971,12 @@ private Member[] sessionMembers(int sid)
 /// current ones, each pid once.
 private Member[] noteMembers(const Member[] old, int sid)
 {
-    import nano.safeio : processExists, processStartTime;
     Member[] m = sessionMembers(sid);
     foreach (o; old)
     {
         bool seen;
         foreach (x; m) if (x.pid == o.pid) { seen = true; break; }
-        if (!seen && processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
+        if (!seen && memberLive(o)) m ~= o;
     }
     return m;
 }
@@ -990,9 +1000,8 @@ private Member[] savedMembers(JSONValue j)
 /// The members that are still the same process.
 private Member[] liveMembers(const Member[] old)
 {
-    import nano.safeio : processExists, processStartTime;
     Member[] m;
-    foreach (o; old) if (processExists(o.pid) && processStartTime(o.pid) == o.startTime) m ~= o;
+    foreach (o; old) if (memberLive(o)) m ~= o;
     return m;
 }
 
@@ -1868,6 +1877,26 @@ unittest // an exited former child adopted on resume is reaped, not reported run
     b.startTime = st;
     b.adopted = true;
     assert(!ProcessTable.sameProcess(b), "a zombie former child must not pass for running");
+}
+
+version (linux) unittest // an adopted zombie that can't be reaped here is not reported running
+{
+    import std.process : spawnProcess, wait;
+    import nano.safeio : processStartTime, exitedUnreaped, processIsZombie;
+    auto pid = spawnProcess(["true"]);
+    scope (exit) wait(pid);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    while (!exitedUnreaped(p)) {}
+    assert(processIsZombie(p));
+    BgProcess b;
+    b.pid = p;
+    b.startTime = st;
+    b.adopted = false; // as for a non-child: no reaping, only the zombie check
+    assert(ProcessTable.sameProcess(b), "a non-adopted entry relies on its owner's reaping");
+    // memberLive is checked directly: an adopted sameProcess would reap our
+    // own child first, while a real adopted non-child reaches the zombie check.
+    assert(!memberLive(Member(p, st)), "a zombie member must not count as live");
 }
 
 unittest // a whole log is never cut as a tail; a cut head or tail stops at a safe line boundary

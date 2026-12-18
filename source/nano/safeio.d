@@ -762,6 +762,72 @@ long processStartTime(int pid) @trusted
     else return 0;
 }
 
+/// The scheduler state letter of a `/proc/<pid>/stat` line (field 3, after
+/// the last ')'), or 0 when the line is malformed. Pure so it can be tested
+/// without a process.
+char procStatState(scope const(ubyte)[] s) pure nothrow @nogc
+{
+    size_t i = s.length;
+    while (i > 0 && s[i - 1] != ')') i--;
+    if (i == 0) return 0;
+    foreach (c; s[i .. $])
+        if (c != ' ') return c == '\n' ? 0 : cast(char) c;
+    return 0;
+}
+
+unittest
+{
+    assert(procStatState(cast(const(ubyte)[]) "12 (a) b) Z 1 2") == 'Z');
+    assert(procStatState(cast(const(ubyte)[]) "12 (sh) S 1") == 'S');
+    assert(procStatState(cast(const(ubyte)[]) "garbage") == 0);
+    assert(procStatState(cast(const(ubyte)[]) "1 (x)") == 0);
+}
+
+/// Whether `pid` is a zombie: exited but not yet waited for by its parent.
+/// `kill(pid, 0)` succeeds on a zombie, so a process that is not our child
+/// (one adopted on resume) would otherwise pass for running until its own
+/// parent reaps it (issue #537). False when unknown or the pid is gone.
+bool processIsZombie(int pid)
+{
+    if (pid <= 0) return false;
+    version (linux)
+    {
+        import std.exception : ErrnoException;
+        import std.format : format;
+        import std.stdio : File;
+        ubyte[1024] buf;
+        const(ubyte)[] s;
+        try s = File(format("/proc/%d/stat", pid), "rb").rawRead(buf[]).dup;
+        catch (ErrnoException) return false; // gone or unreadable: not known to be a zombie
+        return procStatState(s) == 'Z';
+    }
+    else
+    {
+        // No /proc: ask ps, as the detached watcher in bgproc.d does.
+        import std.algorithm : canFind;
+        import std.conv : to;
+        import std.process : execute, ProcessException;
+        import std.string : strip;
+        try
+        {
+            auto r = execute(["/bin/ps", "-o", "stat=", "-p", pid.to!string]);
+            return r.status == 0 && r.output.strip.canFind('Z');
+        }
+        catch (ProcessException) return false; // no ps: not known to be a zombie
+    }
+}
+
+unittest // an exited, unwaited child is a zombie; a live process is not
+{
+    import std.process : spawnProcess, thisProcessID, wait;
+    assert(!processIsZombie(thisProcessID));
+    assert(!processIsZombie(-1));
+    auto pid = spawnProcess(["true"]);
+    while (!exitedUnreaped(pid.processID)) {}
+    assert(processIsZombie(pid.processID));
+    wait(pid);
+}
+
 /// `processStartTime` without allocating or throwing, for a signal handler
 /// (async-signal-safe: proc_pidinfo on macOS; open/read/close of
 /// `/proc/<pid>/stat` into a stack buffer on Linux). 0 when unknown.
