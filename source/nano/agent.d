@@ -1365,6 +1365,11 @@ class Agent
     private Event runToolCalls(const ref LLMResponse r, AgentEvents ev, ref string loopStop)
     {
         loopStop = null;
+        // A turn that fails after the reply's calls were logged must still
+        // answer every call, or each later request is rejected ("tool_use
+        // without tool_result") and the session is stuck (issue #575). The
+        // results go here, straight after the calls, not at the next resume.
+        scope (failure) foreach (ref m; danglingRepairs(messages)) push(m);
         // The `agent` calls of each barrier-free stretch of the reply start
         // together (up to the concurrency cap) when the loop reaches the
         // stretch; each result is taken in order below. A child never
