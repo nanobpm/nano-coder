@@ -702,17 +702,24 @@ void relayShutdown(Chan!string inbox)
 /// it reaches only its arguments and `shared` globals.
 void readStdinLines(Chan!string inbox, bool color, bool steer)
 {
+    import nano.clock : sleepFor;
+    import core.time : msecs;
     string dim(string s) { return color ? "\x1b[2m" ~ s ~ "\x1b[0m" : s; }
     // Not readln: see FdLineReader (a blocked readln deadlocks spawnProcess).
     auto input = FdLineReader(0);
     for (;;)
     {
+        // Backpressure: a producer faster than the turns that consume its
+        // lines waits in the pipe, not in memory. The shutdown wakeup is a
+        // separate put that never waits on this.
+        while (stdinQueueFull(atomicLoad(gStdinQueued))) sleepFor(20.msecs);
         auto line = input.next();
         // An explicit null marks the end: `tryTake` can't tell a closed
         // channel from an empty one, and the background poll uses it.
         if (line is null) { inbox.put(null); inbox.close(); return; }
         auto text = line.strip;
-        if (!steer) inbox.put(text);
+        void enqueue(string t) { imported!"core.atomic".atomicOp!"+="(gStdinQueued, queuedCost(t)); inbox.put(t); }
+        if (!steer) enqueue(text);
         else if (atomicLoad(gTurnRunning) && text.length
             && (!text.startsWith("/") || (!isCommand(text) && unescapePrompt(text) is null)))
         {
@@ -723,16 +730,63 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
         {
             if (atomicLoad(gTurnRunning) && text.length)
                 stdErr.writeln(dim("[waits for the turn to finish: " ~ text ~ "]"));
-            inbox.put(text);
+            enqueue(text);
         }
     }
+}
+
+/// Bytes of stdin lines `readStdinLines` has queued in the inbox and the
+/// main loop has not taken yet; the reader stops reading while it is at
+/// `stdinQueueCap`, so a fast producer gets pipe backpressure instead of
+/// growing the inbox without bound.
+shared size_t gStdinQueued;
+
+/// The most stdin bytes queued ahead of the main loop.
+enum size_t stdinQueueCap = 1 << 20;
+
+/// What a queued line counts against `stdinQueueCap`: its bytes plus one,
+/// so empty lines count too.
+size_t queuedCost(string line) pure nothrow @nogc { return line.length + 1; }
+
+/// Whether the reader must wait before queueing another line.
+bool stdinQueueFull(size_t queued) pure nothrow @nogc { return queued >= stdinQueueCap; }
+
+/// Record that the main loop took `line` from the inbox. Never goes below
+/// zero: lines put back by others (peer messages) were never counted.
+void dequeued(string line) nothrow @nogc
+{
+    import nano.arith : saturatingSub;
+    if (line is null) return;
+    immutable c = queuedCost(line);
+    for (;;)
+    {
+        immutable q = atomicLoad(gStdinQueued);
+        if (cas(&gStdinQueued, q, saturatingSub(q, c))) return;
+    }
+}
+
+unittest // the stdin queue is bounded by bytes and never goes negative
+{
+    import core.atomic : atomicStore;
+    scope (exit) atomicStore(gStdinQueued, size_t(0));
+    assert(!stdinQueueFull(0) && stdinQueueFull(stdinQueueCap));
+    assert(queuedCost("") == 1 && queuedCost("abc") == 4);
+    atomicStore(gStdinQueued, size_t(3));
+    dequeued("abcdef");
+    assert(atomicLoad(gStdinQueued) == 0);
+    atomicStore(gStdinQueued, size_t(10));
+    dequeued("ab");
+    dequeued(null);
+    assert(atomicLoad(gStdinQueued) == 7);
 }
 
 /// The next line from `inbox`, or null at end of input.
 string takeLine(Chan!string inbox)
 {
     string l;
-    return inbox.take(l) ? l : null;
+    if (!inbox.take(l)) return null;
+    dequeued(l);
+    return l;
 }
 
 /// Prints a stuck-turn notice. With the frame UI up it goes straight to the
@@ -6032,7 +6086,7 @@ int runMain(string[] args)
         string l;
         while (agent.subagentsActive || agent.backgroundResultsReady() || peerListener.length)
         {
-            if (inbox.tryTake(l)) return l;
+            if (inbox.tryTake(l)) { dequeued(l); return l; }
             // A peer delivery wakes the prompt: an empty line just loops
             // back to the top, which confirms and runs it (issue #272).
             peerRouter.routePending(queue);

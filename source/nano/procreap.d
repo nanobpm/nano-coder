@@ -224,18 +224,16 @@ int[] liveAdopted() nothrow
 }
 
 /// Whether adopted slot `i` holds session `sid` and it is still the one
-/// adopted (issue #531): its leader has the recorded start time, or the
-/// leader is gone, in which case a live member keeps the id reserved (a pid
-/// is never reused while it names a session), so the member is from the
-/// adopted session. Async-signal-safe.
+/// adopted (issue #531): its leader is alive with the recorded start time.
+/// A gone leader proves nothing (the id may since name an unrelated session
+/// whose own leader exited), so such a session is never swept: fail closed.
+/// Async-signal-safe.
 private bool adoptedSessionOwned(size_t i, int sid) nothrow @nogc
 {
-    import nano.safeio : killPid, processStartTimeRaw;
+    import nano.safeio : processStartTimeRaw;
     if (atomicLoad(gAdoptedPid[i]) != sid) return false;
     immutable t = atomicLoad(gAdoptedStart[i]);
-    if (t == 0) return false;
-    if (killPid(sid, 0) != 0) return true;
-    return processStartTimeRaw(sid) == t;
+    return t != 0 && processStartTimeRaw(sid) == t;
 }
 
 /// SIGKILL the group of every adopted session whose leader still has its
@@ -478,12 +476,19 @@ unittest // killLive sweeps an adopted session's members outside its group (issu
     untrackAdopted(leader);
     wait(p.pid);
     bool gone;
-    // The orphaned job is reaped by its new parent once dead; a parent
-    // that never reaps leaves a zombie, which has no session to report.
+    // The orphaned job is reaped by its new parent once dead; a PID 1 that
+    // never reaps leaves a zombie, which still has its session: state Z is dead.
+    static bool dead(int p)
+    {
+        import std.process : execute;
+        if (killPid(p, 0) != 0) return true;
+        auto ps = execute(["ps", "-o", "stat=", "-p", p.to!string]);
+        auto st = ps.output.strip;
+        return ps.status != 0 || (st.length && st[0] == 'Z');
+    }
     foreach (_; 0 .. 100)
     {
-        import nano.safeio : sessionOf;
-        if (killPid(job, 0) != 0 || sessionOf(job) != leader) { gone = true; break; }
+        if (dead(job)) { gone = true; break; }
         sleepFor(10.msecs);
     }
     if (!gone) killPid(job, 9);
