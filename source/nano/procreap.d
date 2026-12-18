@@ -478,13 +478,12 @@ unittest // killLive sweeps an adopted session's members outside its group (issu
     untrackAdopted(leader);
     wait(p.pid);
     bool gone;
+    // The orphaned job is reaped by its new parent once dead; a parent
+    // that never reaps leaves a zombie, which has no session to report.
     foreach (_; 0 .. 100)
     {
-        import std.process : execute;
-        if (killPid(job, 0) != 0) { gone = true; break; }
-        auto ps = execute(["ps", "-o", "stat=", "-p", job.to!string]);
-        auto st = ps.output.strip;
-        if (ps.status != 0 || (st.length && st[0] == 'Z')) { gone = true; break; }
+        import nano.safeio : sessionOf;
+        if (killPid(job, 0) != 0 || sessionOf(job) != leader) { gone = true; break; }
         sleepFor(10.msecs);
     }
     if (!gone) killPid(job, 9);
