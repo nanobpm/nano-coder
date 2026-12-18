@@ -7356,6 +7356,72 @@ unittest // verifying a memory recalled before (no current fire) logs one use, s
     assert(!mem.isMuted([st[0] + 1, st[1]]), "the next fire does not mute it");
 }
 
+// Issue #453: suppression (muting) and its recovery through the Agent, in
+// both recall modes, and a rule that keeps firing at and past the threshold.
+unittest // a muted hint is suppressed and a verify lifts the mute, in both recall modes
+{
+    import std.algorithm : canFind;
+    import std.conv : to;
+    import nano.providers.mock : MockClient;
+    foreach (mode; [mem.RecallMode.entity, mem.RecallMode.anchor])
+    {
+        auto store = recallStore("mute-" ~ mode.to!string);
+        auto path = "/nonexistent/worker.log";
+        auto hint = store.saveWith(mem.Scope.user, "worker logs rotate daily", null, null, null, ["worker.log"], true);
+        foreach (_; 0 .. mem.recallMuteAfterFires) mem.logRecall(store, "fired", hint.id, "probe", "old");
+        assert(mem.isMuted(mem.recallStats(store)[hint.id]));
+
+        auto reg = probeTools();
+        reg.register(ToolDefinition(mem.verifyTool, "", parseJSON(`{}`)), (JSONValue a) => "verified");
+        auto verify = LLMResponse("", "", [ToolCall.fromRaw("v1", mem.verifyTool,
+            JSONValue(["id": hint.id]).jsonText)]);
+        auto agent = new Agent(new MockClient([probeCall("r1", path), LLMResponse("one"), verify,
+            LLMResponse("two"), probeCall("r2", path), LLMResponse("three")]), reg, Policy.init, "sys");
+        agent.memory = some(store);
+        agent.memoryRecallMode = mode;
+
+        agent.run("look", new NullEvents);
+        assert(!toolTexts(agent)[$ - 1].canFind(hint.id), "a muted hint is suppressed (" ~ mode.to!string ~ ")");
+        assert(mem.recallStats(store)[hint.id][0] == mem.recallMuteAfterFires, "a suppressed hint logs no fire");
+
+        agent.run("verify it", new NullEvents);
+        auto st = mem.recallStats(store)[hint.id];
+        assert(st[1] == 1 && !mem.isMuted(st), "verifying a muted hint lifts the mute");
+
+        agent.run("look again", new NullEvents);
+        assert(toolTexts(agent)[$ - 1].canFind(hint.id), "a recovered hint fires again (" ~ mode.to!string ~ ")");
+    }
+}
+
+unittest // a rule keeps firing at and beyond the mute threshold, in both recall modes
+{
+    import std.algorithm : canFind;
+    import std.conv : to;
+    import nano.providers.mock : MockClient;
+    foreach (mode; [mem.RecallMode.entity, mem.RecallMode.anchor])
+    {
+        auto store = recallStore("mute-rule-" ~ mode.to!string);
+        auto path = "/nonexistent/worker.log";
+        auto rule = store.saveWith(mem.Scope.user, "never broad-kill on this host", null, null, "rule",
+            ["worker.log"], true);
+        // One fire short of the threshold: the run crosses it, then goes past.
+        foreach (_; 1 .. mem.recallMuteAfterFires) mem.logRecall(store, "fired", rule.id, "probe", "old");
+        // One call per input: the per-input note budget (`recallNotesPerTurn`)
+        // is not what this tests.
+        auto agent = new Agent(new MockClient([probeCall("r1", path), LLMResponse("one"), probeCall("r2", path),
+            LLMResponse("two"), probeCall("r3", path), LLMResponse("three")]), probeTools(), Policy.init, "sys");
+        agent.memory = some(store);
+        agent.memoryRecallMode = mode;
+        foreach (input; ["look", "again", "and again"]) agent.run(input, new NullEvents);
+        auto texts = toolTexts(agent);
+        assert(texts.length == 3);
+        foreach (i, t; texts) assert(t.canFind(rule.id), "rule fires on call " ~ i.to!string ~ " ("
+            ~ mode.to!string ~ "): " ~ t);
+        auto st = mem.recallStats(store)[rule.id];
+        assert(st[0] == mem.recallMuteAfterFires + 2 && mem.isMuted(st), "counts are past the threshold");
+    }
+}
+
 // rust: agent.rs::memories_rendered_in_full_by_the_index_do_not_refire
 unittest // the installed index's fully rendered memories don't refire; clipped ones do
 {
