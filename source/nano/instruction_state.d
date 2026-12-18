@@ -392,7 +392,13 @@ private bool sameText(const Entry x, const Entry y)
     }
     if (!x.hasRule || !y.hasRule)
         return x.all == y.all;
-    return x.rule == y.rule && (!x.text.length || !y.text.length || x.text == y.text);
+    if (x.rule != y.rule) return false;
+    if (x.text.length && y.text.length) return x.text == y.text;
+    // An import appeared or went: the side with it has the full source,
+    // the other its rule's whole file, so a front-matter edit still shows.
+    if (x.text.length && y.ruleSource.length) return x.text == y.ruleSource;
+    if (y.text.length && x.ruleSource.length) return y.text == x.ruleSource;
+    return true;
 }
 
 /// Each present file's text by canonical path (`real_`, else the path):
@@ -1017,4 +1023,25 @@ unittest // changes: an unscoped rule only, then the same file imported only
     b.graph["/r/rules/u.md"].text = "---\nx: 2\n---\nbody";
     foreach (c; [changes(a, b), changes(b, a)])
         assert(c.length == 1 && c[0].kind == ChangeKind.edited);
+}
+
+unittest // changes: a front-matter edit while an aliased import of a rule appears or goes
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    a.sources = [Source("/r", file(a.graph, "/r/CLAUDE.md", "top"))];
+    a.graph["/r/rules/u.md"] = Read("/r/rules/u.md", "/r/rules/u.md", "body", Kind.rule, false, null, null,
+        "---\nx: 1\n---\nbody");
+    b.sources = [Source("/r", file(b.graph, "/r/CLAUDE.md", "top", ["/r/alias.md"]))];
+    b.graph["/r/rules/u.md"] = Read("/r/rules/u.md", "/r/rules/u.md", "body", Kind.rule, false, null, null,
+        "---\nx: 2\n---\nbody");
+    b.graph["/r/alias.md"] = Read("/r/alias.md", "/r/rules/u.md", "---\nx: 2\n---\nbody", Kind.imported, false, null, null);
+    // First import added (a -> b) and last import removed (b -> a).
+    foreach (c; [changes(a, b), changes(b, a)])
+        assert(c.length == 1 && c[0].kind == ChangeKind.edited, "the front-matter edit shows");
+    // Without the edit, the import appearing or going is no edit.
+    b.graph["/r/rules/u.md"].source = "---\nx: 1\n---\nbody";
+    b.graph["/r/alias.md"].text = "---\nx: 1\n---\nbody";
+    foreach (c; [changes(a, b), changes(b, a)])
+        foreach (ch; c) assert(ch.kind != ChangeKind.edited);
 }
