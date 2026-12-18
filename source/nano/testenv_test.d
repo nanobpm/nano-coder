@@ -736,16 +736,47 @@ SchedStat processWaitNs(string exclude = "")
     SchedStat total;
     try
     {
-        SchedStat[] samples;
+        ThreadSample[] samples;
         foreach (e; dirEntries("/proc/self/task", SpanMode.shallow))
         {
-            if (exclude.length && e.name.baseName == exclude) continue;
-            try samples ~= parseSchedStat(readText(e.name ~ "/schedstat"));
-            catch (FileException) samples ~= SchedStat.init; // exited or unreadable: sumThreadWaits fails closed
+            SchedStat st;
+            try st = parseSchedStat(readText(e.name ~ "/schedstat"));
+            catch (FileException) st = SchedStat.init; // exited or unreadable: sumThreadWaits fails closed
+            samples ~= ThreadSample(e.name.baseName, st);
         }
-        return sumThreadWaits(samples);
+        return sumThreadWaitsExcept(samples, exclude);
     }
     catch (FileException) return SchedStat.init; // no procfs (macOS): nothing is excused
+}
+
+/// One thread's scheduler counters, keyed by its `/proc/self/task` name.
+struct ThreadSample
+{
+    string tid; /// the thread's `/proc/self/task` entry name
+    SchedStat stat; /// its counters
+}
+
+/// The summed wait of `samples` leaving out the thread named `exclude` (the
+/// watchdog, issue #522); fails closed like `sumThreadWaits`.
+SchedStat sumThreadWaitsExcept(const ThreadSample[] samples, string exclude) pure nothrow
+{
+    SchedStat[] kept;
+    foreach (s; samples)
+        if (!exclude.length || s.tid != exclude) kept ~= s.stat;
+    return sumThreadWaits(kept);
+}
+
+unittest // the watchdog's wait is left out of the other-thread credit (issue #522)
+{
+    const worker = SchedStat(0, 1_000, true);
+    const dog = SchedStat(0, 50_000_000, true);
+    const samples = [ThreadSample("10", worker), ThreadSample("11", dog), ThreadSample("12", worker)];
+    assert(sumThreadWaitsExcept(samples, "11") == SchedStat(0, 2_000, true));
+    assert(sumThreadWaitsExcept(samples, "") == SchedStat(0, 50_002_000, true));
+    assert(sumThreadWaitsExcept(samples, "99") == SchedStat(0, 50_002_000, true));
+    // An unreadable watchdog entry is excluded, not failed closed on.
+    assert(sumThreadWaitsExcept([ThreadSample("10", worker), ThreadSample("11", SchedStat.init)], "11").sampled);
+    assert(!sumThreadWaitsExcept([ThreadSample("10", SchedStat.init), ThreadSample("11", dog)], "11").sampled);
 }
 
 /// The summed wait of `samples`, or not `sampled` if any failed: a thread
@@ -971,13 +1002,12 @@ string[string] listedModules(string file)
     return r;
 }
 
-unittest // the watchdog's own wait earns a sleeping module no credit (issue #522)
+unittest // the watchdog publishes its thread id for the credit to leave out (issue #522)
 {
     import core.atomic : atomicLoad;
     import core.time : msecs;
-    import std.file : exists;
     import nano.clock : sleepFor;
-    import nano.safeio : Chan, Shared, spawn;
+    import nano.safeio : Shared, spawn;
     // The suite's watchdog (or this one) publishes its id; outside Linux
     // there is none and nothing is credited anyway.
     auto stop = Shared!bool.make(false);
@@ -1001,27 +1031,4 @@ unittest // the watchdog's own wait earns a sleeping module no credit (issue #52
             assert(!all.sampled || without.sampled);
         }
     }
-    // A sleeping module, run while the watchdog runs, must still fail its
-    // budget even with a load spike measured right after it.
-    static void sleeper() @safe { sleepFor(30.msecs); }
-    immutable all = [immutable TestEntry("nano.sleeper", &sleeper)];
-    auto queue = Chan!size_t.make;
-    auto results = Chan!ModuleRun.make;
-    queue.put(0);
-    queue.close();
-    runQueue(all, queue, results, running, [immutable HardLimit("", 10_000, 1_000)], true);
-    results.close();
-    ModuleRun r;
-    assert(results.take(r) && r.passed);
-    if (!"scripts/slow-tests".exists) return;
-    // Pretend the watchdog's wait leaked in as other-thread wait: excluded,
-    // it is 0, and with no credit the sleep fails a 10 ms budget.
-    r.loadMs = calibrationIdleMs * 8;
-    auto runs = [r];
-    checkBudgets(runs, 0.01, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
-    assert(!runs[0].passed || r.otherWaitMs > 0, runs[0].reason);
-    runs = [r];
-    runs[0].otherWaitMs = 0;
-    checkBudgets(runs, 0.01, false, 0, () => calibrationIdleMs / 2L, () => 1.0);
-    assert(!runs[0].passed, runs[0].reason);
 }
