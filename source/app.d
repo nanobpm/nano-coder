@@ -4896,16 +4896,18 @@ int runMain(string[] args)
     HookManager loadHooks(string dir)
     {
         import nano.claude_hooks : LoadOptions;
-        import nano.trust : trustRoot, readProjectFiles;
+        import nano.trust : trustRoot, readProjectFilesIfUsed;
         LoadOptions lo;
         lo.disableHooks = cfg.disableHooks || o.noHooks;
+        // Project hooks can't load: skip reading their settings (issue #526).
+        immutable projectOff = lo.disableHooks || cfg.disableProjectHooks || !trusted(dir);
         // One read of the project settings: approval is decided on it and the
         // hooks load from it, so a file replaced while the user answers can't
         // run unreviewed commands (issue #507).
-        auto files = readProjectFiles(trustRoot(dir));
+        auto files = readProjectFilesIfUsed(trustRoot(dir), !projectOff);
         lo.useProjectFiles = true;
         lo.projectFiles = files;
-        lo.disableProjectHooks = cfg.disableProjectHooks || !trusted(dir) || !hooksApproved(dir, files);
+        lo.disableProjectHooks = projectOff || !hooksApproved(dir, files);
         lo.claudeUserHooks = cfg.claudeUserHooks;
         lo.nanoHooks = cfg.hooks;
         lo.sandbox = cfg.sandbox;
