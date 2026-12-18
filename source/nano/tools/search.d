@@ -283,12 +283,13 @@ WalkEnd walkFiles(string root, Denied denied, scope bool delegate(string rel) @s
     // A pending cancel also outranks an exhausted entry budget and a visitor
     // stop at the result limit (issue #536): the caller still shows the hits
     // and its limit note, plus the cancellation note.
+    // A visitor stop after the budget was hit still reports the budget, so
+    // callers note that the results came from a truncated listing. This runs
+    // before the cancel check, so a cancel also outranks that budget end.
+    if (budgetHit && end == WalkEnd.stopped) end = WalkEnd.budget;
     if (end != WalkEnd.cancelled && cancelRequested()) end = WalkEnd.cancelled;
     // On budget, report the listed count: that is what the budget caps.
     visited = budgetHit ? listed : seen;
-    // A visitor stop after the budget was hit still reports the budget, so
-    // callers note that the results came from a truncated listing.
-    if (budgetHit && end == WalkEnd.stopped) end = WalkEnd.budget;
     return end;
 }
 
@@ -1122,6 +1123,12 @@ unittest
     atomicStore(*flag, false);
     auto ml = glob(parseJSON(`{"pattern":"*.txt","limit":1,"path":` ~ rootJ ~ `}`), lateCancel);
     assert(ml.canFind("only.txt") && ml.canFind("[limit of 1 reached") && ml.canFind("[cancelled"), ml);
+    // Issue #525: a visitor stop after the budget was hit is a budget end,
+    // and a pending cancel outranks it as well.
+    atomicStore(*flag, false);
+    auto vs = walkFiles(root, null, (string rel) { atomicStore(*flag, true); return false; }, v, 1);
+    assert(vs == WalkEnd.cancelled, format("%s", vs));
+    atomicStore(*flag, false);
 }
 
 // The lazy walk visits files in full-path byte order, as the tools promise:
