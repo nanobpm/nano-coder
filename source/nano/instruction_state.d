@@ -371,9 +371,13 @@ private struct Entry
 /// Whether `x` and `y` say the same. For an unscoped rule in both, its own
 /// read decides, and its other reads only when both have them: an import of
 /// an unchanged rule appearing or going is no edit, a front-matter edit
-/// seen through an import still is.
+/// seen through an import still is. When only one side has a rule read (a
+/// rule symlink added or removed while its target stays imported), the
+/// full-source reads both have decide, so the stripped body is no edit.
 private bool sameText(const Entry x, const Entry y)
 {
+    if (x.hasRule != y.hasRule && x.text.length && y.text.length)
+        return x.text == y.text;
     if (!x.hasRule || !y.hasRule)
         return x.all == y.all;
     return x.rule == y.rule && (!x.text.length || !y.text.length || x.text == y.text);
@@ -958,4 +962,21 @@ unittest // changes: aliased paths and rule imports are one file, one change
     foreach (n; ["/r/p.md", "/r/p2.md"]) m2.graph[n] = Read(n, "/r/p.md", "p", Kind.project, false, null, null);
     foreach (n; ["/r/q.md", "/r/q2.md"]) m2.graph[n] = Read(n, "/r/q.md", "q", Kind.project, false, null, null);
     assert(describe(changes(m1, m2)) == "[instructions reloaded: p.md added, q.md added]");
+}
+
+unittest // changes: a rule symlink added or removed over an imported file
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    a.sources = [Source("/r", file(a.graph, "/r/CLAUDE.md", "top", ["/r/doc.md"]))];
+    a.graph["/r/doc.md"] = Read("/r/doc.md", "/r/doc.md", "---\nx: 1\n---\nbody", Kind.imported, false, null, null);
+    b = a;
+    b.graph = a.graph.dup;
+    // A rule symlink to the imported file: the stripped body joins the reads.
+    b.graph["/r/rules/u.md"] = Read("/r/rules/u.md", "/r/doc.md", "body", Kind.rule, false, null, null);
+    assert(changes(a, b) == [Change(ChangeKind.unimported, "doc.md")]);
+    assert(changes(b, a) == [Change(ChangeKind.imported, "doc.md")]);
+    // A real edit to the source still shows.
+    b.graph["/r/doc.md"].text = "---\nx: 2\n---\nbody";
+    assert(changes(a, b).length == 1 && changes(a, b)[0].kind == ChangeKind.edited);
 }
