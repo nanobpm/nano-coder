@@ -100,6 +100,38 @@ unittest // the session's end stops everything; keep is ignored when not allowed
     foreach (ref p; t.items) assert(p.state == ProcState.stopped && p.stoppedBy == "session_end");
 }
 
+unittest // processes the ACP shutdown reaper killed count as stopped at the session's end (issue #535)
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid;
+    auto dir = tmpDir("reaped");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.allowKeep = true;
+    t.start("sleep 30", "a", dir, false);
+    t.start("sleep 30", "k", dir, true);
+    killPid(-t.items[0].pid, SIGKILL); // what killLive does to an unkept one
+    sleepFor(100.msecs);
+    auto c = t.endSession(true);
+    assert(c.stopped == 1 && c.kept == 1, c.to!string);
+    assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "session_end");
+    t.stop(2, "KILL", "user");
+}
+
+unittest // without the shutdown reaper, a process that exited on its own is not counted
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid;
+    auto dir = tmpDir("selfexit");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.start("sleep 30", "a", dir, false);
+    killPid(-t.items[0].pid, SIGKILL);
+    sleepFor(100.msecs);
+    auto c = t.endSession();
+    assert(c.stopped == 0 && t.items[0].state == ProcState.exited);
+}
+
 unittest // a kept process survives the session's end, is reported, and a resume adopts it
 {
     auto dir = tmpDir("keep");

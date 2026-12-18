@@ -500,8 +500,8 @@ private void readAcpStdin(AcpRouter router)
         if (auto reply = router.receive(line)) writeStdoutLine(reply);
     // The client is gone: no one will read a running command's result, so
     // don't let it outlive the connection (issue #436).
-    import nano.procreap : killLive;
-    killLive();
+    import nano.procreap : killLiveAtShutdown;
+    killLiveAtShutdown();
     router.close();
 }
 

@@ -62,6 +62,26 @@ int[] live() nothrow
     return r;
 }
 
+/// Set once the ACP shutdown reaper ran (`killLiveAtShutdown`), so the
+/// session's later cleanup can attribute what it killed (issue #535).
+private shared bool gShutdownReaped;
+
+/// The ACP stdin-EOF reaper: note that it ran, then `killLive`. Background
+/// processes it kills are counted by `ProcessTable.endSession` as stopped by
+/// `session_end`, not as exited on their own.
+void killLiveAtShutdown() nothrow @nogc
+{
+    import core.atomic : atomicStore;
+    atomicStore(gShutdownReaped, true);
+    killLive();
+}
+
+/// Whether `killLiveAtShutdown` ran in this process.
+bool shutdownReaped() nothrow @nogc
+{
+    return atomicLoad(gShutdownReaped);
+}
+
 /// SIGKILL the process group of every tracked command. Async-signal-safe
 /// (atomics and kill(2) only), so a signal handler may call it.
 void killLive() nothrow @nogc

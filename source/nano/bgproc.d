@@ -1136,12 +1136,26 @@ struct ProcessTable
 
     /// The session ends: stop every running process, except a kept one when
     /// `keep` is honoured. Returns what it did, with a line per kept process.
-    Cleanup endSession()
+    /// `shutdownReaped`: the ACP shutdown reaper (`procreap.killLiveAtShutdown`)
+    /// already killed the unkept ones, so those found exited now count as
+    /// stopped by `session_end` rather than vanishing from the count (issue #535).
+    Cleanup endSession(bool shutdownReaped = false)
     {
+        bool[uint] wasRunning;
+        if (shutdownReaped)
+            foreach (ref p; items)
+                if (p.state == ProcState.running && !(p.keep && allowKeep)) wasRunning[p.id] = true;
         refresh();
         Cleanup c;
         foreach (ref p; items)
         {
+            if (p.state == ProcState.exited && p.id in wasRunning)
+            {
+                p.state = ProcState.stopped;
+                p.stoppedBy = "session_end";
+                c.stopped++;
+                continue;
+            }
             if (p.state != ProcState.running) continue;
             if (p.keep && allowKeep)
             {
