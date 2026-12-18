@@ -630,7 +630,16 @@ class Agent
                 return JSONValue(a);
             case JSONType.object:
                 JSONValue[string] o;
-                foreach (k, e; v.objectNoRef) o[k] = maskedJson(e);
+                foreach (k, e; v.objectNoRef)
+                {
+                    // A string under a secret-looking key (`password`,
+                    // `api_key`) is masked by name, as the masker does for
+                    // `key = value` text, unless allow-listed.
+                    import nano.secretmask : keyedFieldMark;
+                    string byName = e.type == JSONType.string ? keyedFieldMark(k, e.str, secretMask) : null;
+                    if (byName.length) secretMask.learn([e.str]);
+                    o[k] = byName.length ? JSONValue(byName) : maskedJson(e);
+                }
                 return JSONValue(o);
             case JSONType.null_, JSONType.integer, JSONType.uinteger, JSONType.float_, JSONType.true_, JSONType.false_:
                 return v;
@@ -646,6 +655,9 @@ class Agent
         if (!maskOwnReplies || !secretMask.enabled || m.role != Role.assistant) return m;
         m.content = maskedReply(m.content);
         m.thinking = maskedReply(m.thinking);
+        // The signed replay blocks repeat the reasoning verbatim; the log
+        // copy drops them, the live message keeps them for the provider.
+        m.thinkingBlocks = null;
         if (m.toolCalls.length)
         {
             auto calls = m.toolCalls.dup;
@@ -768,7 +780,7 @@ class Agent
         catch (Exception e)
         {
             log.ifSome((SessionLog l) {
-                l.turnEnd(inputId, "Error: " ~ e.msg, "end_turn", JSONValue.init, 0, heapStats);
+                l.turnEnd(inputId, maskedReply("Error: " ~ e.msg), "end_turn", JSONValue.init, 0, heapStats);
                 indexTurn(l, from);
             });
             // A failed turn leaves garbage too, and the session may go on.
@@ -2941,9 +2953,23 @@ class Agent
         }
         log.ifSome((SessionLog l) {
             import std.conv : to;
-            l.replace(loggedCopies(messages), first, last, ctx.modeName(m), client.providerName ~ "/" ~ client.modelName,
-                loggedCopies(pinnedNew), hasPending ? &pending : null, loggedCopies(folded), extendsStash ? some(stashBase) : Option!size_t.init, replayRestated,
-                pinnedBase, trigger.to!string, newNodes);
+            // The generated summary, its DAG nodes and a carried partial
+            // answer can quote credentials too: the log gets masked copies,
+            // the live state keeps the originals (issue #473).
+            auto loggedMessages = loggedCopies(messages);
+            auto loggedNodes = newNodes;
+            auto loggedPending = pending;
+            if (maskOwnReplies && secretMask.enabled)
+            {
+                if (bodyStart < loggedMessages.length)
+                    loggedMessages[bodyStart].content = maskedReply(loggedMessages[bodyStart].content);
+                loggedNodes = newNodes.dup;
+                foreach (ref nn; loggedNodes) nn.text = maskedReply(nn.text);
+                loggedPending.answer = maskedReply(pending.answer);
+            }
+            l.replace(loggedMessages, first, last, ctx.modeName(m), client.providerName ~ "/" ~ client.modelName,
+                loggedCopies(pinnedNew), hasPending ? &loggedPending : null, loggedCopies(folded), extendsStash ? some(stashBase) : Option!size_t.init, replayRestated,
+                pinnedBase, trigger.to!string, loggedNodes);
         });
         // The replace record is durable: the live state now matches the log,
         // so nothing past this point may roll it back.

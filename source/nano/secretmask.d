@@ -88,6 +88,29 @@ struct MaskOptions
         known ~= KnownSecret(name, value);
     }
 
+    /// Register `value` under `name` like `addKnown`, and promote a copy
+    /// held only under a temporary label (a name starting with one of
+    /// `temporary`, e.g. learned or seeded values a reset or re-read drops)
+    /// to `name`, so it stays masked while the caller keeps using it. A copy
+    /// under any other label (a declared secret) keeps its name.
+    void addPersistent(string name, string value, const string[] temporary) pure
+    {
+        if (value.length < minKnownLength) return;
+        foreach (ref k; known)
+            if (k.value == value)
+            {
+                foreach (t; temporary)
+                    if (k.name.startsWith(t))
+                    {
+                        if (k.name.startsWith(learnedPrefix)) learnedBytes -= learnedBytes < value.length ? learnedBytes : value.length;
+                        k.name = name;
+                        break;
+                    }
+                return;
+            }
+        known ~= KnownSecret(name, value);
+    }
+
     /// Remember `values` that a detection masked (`Masked.learned`) as
     /// known secrets, so a later bare copy of one (after `cut`, `jq`, string
     /// concatenation) is masked too (issue #467). Bounded by
@@ -305,7 +328,7 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
         // (or diff-marked blank) lines and grep `path:20:` decorations may
         // come first. A bare `20:`/`20-` (grep on one file) is tried before
         // a path, so a value holding `-2-` is not read as one (issue #473).
-        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*[+\-]?[ \t]*\r?\n)*(?:[0-9]+[:\-]|[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n(?:[0-9]+[:\-]|[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?)*[,}\]]`));
+        auto c = matchFirst(m.text[s .. $], re(`^((?:[ \t]*[+\-]?[ \t]*\r?\n)*` ~ decorationAlt ~ `?[+\-]?[ \t]*"?)((?:[^"\\\r\n]|\\.){6,})"(?:[ \t\r\n]|\n` ~ decorationAlt ~ `?[+\-]?)*[,}\]]`));
         if (s < done || c.empty) continue;
         auto v = c[2];
         if (ordinaryValue(v, true) || o.allow.canFind(v)) continue;
@@ -323,7 +346,15 @@ private void maskOrphanJsonValues(ref Masked m, const ref MaskOptions o)
 /// A line's tool decoration: a bare grep `20:`/`20-` (one file), a
 /// `path:20:` (any file name, spaces included, as the grep tool prints it),
 /// then a diff marker and indent.
-private enum lineDecoration = `^(?:[0-9]+[:\-]|[^\s"][^\t\r\n"]*?[:\-][0-9]+[:\-])?[+\-]?[ \t]*`;
+private enum lineDecoration = `^` ~ decorationAlt ~ `?[+\-]?[ \t]*`;
+
+/// The optional line-number prefix a tool puts before a line, tried in this
+/// order: a `read_file` number and tab, grep's `path:N:` / `path:N-` (so a
+/// file name holding numbers, `key-2026-prod.pem`, is not cut short), a
+/// bare `N:` / `N-` (grep on one file), then a hyphen-delimited
+/// `path-N-` context line, taken to its last `-N-` so a name's own
+/// numbers are kept in the path.
+private enum decorationAlt = `(?:[ \t]*[0-9]+\t|[^\s"][^\t\r\n"]*?:[0-9]+[:\-]|[0-9]+[:\-]|[^\s"][^\t\r\n"]*-[0-9]+-)`;
 
 /// The first TOML multi-line string delimiter in `line` that is not escaped
 /// (`\"""` in a basic string is a quote, then two more), or -1.
@@ -347,11 +378,13 @@ private ptrdiff_t tomlCloser(const(char)[] line) pure nothrow @nogc
 
 /// Whether the text before a delimiter opens a value (`key = `, `key: `,
 /// `x("""`): then the delimiter opens a string, it does not close one.
-private bool opensValue(const(char)[] before) pure
+private bool opensValue(const(char)[] before)
 {
     import std.string : stripRight;
-    auto t = before.stripRight;
-    return t.length && (t[$ - 1] == '=' || t[$ - 1] == ':' || t[$ - 1] == '(' || t[$ - 1] == ',' || t[$ - 1] == '[');
+    // A key (bare or quoted) then `=` or `:`, or a call or list opening
+    // (`x(`, `[`, `,`): `abc==` before the delimiter is base64 padding on a
+    // closing line, not an opener.
+    return !matchFirst(before, re(`(?:^[ \t]*(?:"[^"]+"|'[^']+'|[A-Za-z0-9_.\-]+)[ \t]*[=:]|[(\[,])[ \t]*$`)).empty;
 }
 
 /// The body of a multi-line value whose opening line a cut dropped, at the
@@ -380,6 +413,15 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
         return t.length && t.all!(c => isAlphaNum(c) || c == '+' || c == '/' || c == '=');
     }
     static bool spaced(const(char)[] t) pure { return t.canFind!(ch => ch == ' ' || ch == '\t'); }
+    // A body line an earlier pass already partly redacted is judged on what
+    // is left of it: the marker is not key material, and must not hide the
+    // rest of the key (issue #473). A line that is all marker stays base64.
+    static string withoutMarks(string t)
+    {
+        import std.regex : replaceAll;
+        auto r = t.replaceAll(re(`\[redacted:[^\]\s]+\]`), "");
+        return r.length || !t.length ? r : "A";
+    }
     Appender!string out_;
     size_t done;
     foreach (s; cutResumes(m.text))
@@ -389,6 +431,11 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
         // only when the closer that proves the tail is such a body is found.
         size_t[2][] pemSpans, tomlSpans;
         bool pemOk = true, tomlOk = true, pemShort;
+        // Each quote style is a reading of its own: a single-quote triple
+        // inside a cut double-quote body is content, so it rules out only
+        // its own style.
+        bool[2] styleDead;
+        bool prevColon;
         string kind;
         size_t at = s, pemTo;
         foreach (line; m.text[s .. $].lineSplitter!(KeepTerminator.yes))
@@ -416,18 +463,33 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
                 const q = tomlCloser(rest);
                 if (q >= 0)
                 {
-                    if (opensValue(rest[0 .. q])) break;
-                    auto v = rest[0 .. q].stripRight;
-                    if (v.length && !spaced(v) && !ordinaryValue(v, true) && !o.allow.canFind(v))
-                        tomlSpans ~= [off, off + v.length];
-                    kind = "truncated_value";
-                    break;
+                    import std.string : indexOf;
+                    immutable si = rest[q] == '"' ? 0 : 1;
+                    // Only a line that ends in the delimiter (a `#` comment
+                    // aside) closes: a delimiter followed by text opens a
+                    // docstring, and one after a `def f():` line is a
+                    // Python docstring, not an orphaned TOML closer.
+                    auto after = rest[q + 3 .. $];
+                    immutable hash = after.indexOf('#');
+                    immutable closes = !styleDead[si] && !prevColon
+                        && (hash >= 0 ? after[0 .. hash] : after).strip.length == 0;
+                    if (!opensValue(rest[0 .. q]) && closes)
+                    {
+                        auto v = rest[0 .. q].stripRight;
+                        if (v.length && !spaced(v) && !ordinaryValue(v, true) && !o.allow.canFind(v))
+                            tomlSpans ~= [off, off + v.length];
+                        kind = "truncated_value";
+                        break;
+                    }
+                    styleDead[si] = true;
+                    if (styleDead[0] && styleDead[1]) tomlOk = false;
                 }
             }
+            prevColon = rest.stripRight.endsWith(":");
             // A PEM body: full-length base64 lines, only the last one short.
             if (pemOk)
             {
-                if (pemShort || !base64Chars(rest)) pemOk = false;
+                if (pemShort || !base64Chars(withoutMarks(rest))) pemOk = false;
                 else
                 {
                     if (rest.length < 16) pemShort = true;
@@ -450,7 +512,9 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o)
         {
             out_ ~= m.text[done .. sp[0]];
             out_ ~= mark(kind);
-            noteLearned(m, m.text[sp[0] .. sp[1]], false);
+            import std.regex : splitter;
+            foreach (piece; m.text[sp[0] .. sp[1]].splitter(re(`\[redacted:[^\]\s]+\]`)))
+                if (piece.length) noteLearned(m, piece, false);
             done = sp[1];
         }
         m.redactions ~= Redaction("key_name", kind);
@@ -1595,6 +1659,43 @@ private static immutable aboutWords = ["url", "uri", "urls", "endpoint", "path",
 /// Whether a key named `key` holds a secret: one of its words names a secret
 /// (`apiKey`, `client_secret`, `x-auth-token`), or an UPPER_CASE name ends in
 /// `_KEY`; or it is in `extra` (`[secrets] mask_keys`, case-insensitive).
+/// The marker for a JSON string field's value `value` under key `key`,
+/// or `null` to keep it: a secret-named key (`password`, `api_key`) whose
+/// value is not ordinary, allow-listed or already a marker. Lets a tool
+/// call's structured arguments be masked by name like `key = value` text,
+/// without rewriting the JSON (issue #473).
+string keyedFieldMark(string key, string value, const ref MaskOptions o) pure
+{
+    if (!o.enabled || !namesSecret(key, o.extraKeys)) return null;
+    if (ordinaryValue(value, true) || o.allow.canFind(value) || isRedactionMark(value)) return null;
+    return mark(slug(key));
+}
+
+unittest // issue #473 review: a temporary copy is promoted, a declared one kept
+{
+    MaskOptions o;
+    o.learn(["brave-key-0123456789abcdef"]);
+    o.addPersistent("web:api_key", "brave-key-0123456789abcdef", [learnedPrefix, "file:"]);
+    o.forgetLearned();
+    assert(o.known.length == 1 && o.known[0].name == "web:api_key");
+    o.addOrRelabel("declared:BRAVE", "other-key-0123456789abcdef");
+    o.addPersistent("web:api_key", "other-key-0123456789abcdef", [learnedPrefix, "file:"]);
+    assert(o.known[1].name == "declared:BRAVE");
+    o.replaceKnown("file:", [KnownSecret("file:x", "seed-key-0123456789abcdef")]);
+    o.addPersistent("web:api_key", "seed-key-0123456789abcdef", [learnedPrefix, "file:"]);
+    o.replaceKnown("file:", null);
+    assert(o.known.canFind!(k => k.value == "seed-key-0123456789abcdef"));
+}
+
+unittest // issue #473 review: keyed JSON fields
+{
+    MaskOptions o;
+    assert(keyedFieldMark("password", "hunter2Xq9!zz", o).startsWith("[redacted:"));
+    assert(keyedFieldMark("path", "hunter2Xq9!zz", o) is null);
+    o.allow = ["hunter2Xq9!zz"];
+    assert(keyedFieldMark("password", "hunter2Xq9!zz", o) is null);
+}
+
 bool namesSecret(string key, const string[] extra = null) pure
 {
     if (!key.length || key.length > 80) return false;
@@ -2458,4 +2559,32 @@ unittest // issue #476 review: retained opening quotes, full call values
     const call = "PASSWORD=base64.b64decode(os.getenv(\"X\"))\n";
     assert(maskSecrets(call, o).text == call, maskSecrets(call, o).text);
     assert(maskSecrets("x=$(env PASSWORD=$(cat pw))\n", o).text == "x=$(env PASSWORD=$(cat pw))\n");
+}
+
+unittest // issue #473 review round 3: numbered reads, grep names, quote styles, padding, pre-redacted PEM
+{
+    import std.algorithm.searching : canFind;
+    MaskOptions o;
+    // A read_file page: line numbers and tabs before an orphaned TOML body.
+    auto r = maskSecrets("     5\tq8Zr2LmNpXwV7tY1\n     6\t\"\"\"\n     7\thost = 1\n", o).text;
+    assert(!r.canFind("q8Zr2LmNpXwV7tY1") && r.canFind("host = 1"), r);
+    // Grep names holding numbers: `path-N-` context and `path:N:` match lines.
+    auto g = maskSecrets("key-2026-prod.pem-1-MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n"
+        ~ "key-2026-prod.pem-2-BgkqhkiG9w0B\nkey-2026-prod.pem:3:-----END PRIVATE KEY-----\n", o).text;
+    assert(!g.canFind("MIIEvQIBADAN") && !g.canFind("BgkqhkiG9w0B\n"), g);
+    // A Python docstring after `def f():` is not a closer: nothing masked.
+    enum py = "plainword\ndef f():\n    \"\"\"\n    Docs here.\n";
+    assert(maskSecrets(py, o).text == py);
+    // A triple quote inside a value does not close the body.
+    enum emb = "q8Zr2LmNpXwV7tY1\nnote = 'a\"\"\"b'\n";
+    assert(maskSecrets(emb, o).text == emb, maskSecrets(emb, o).text);
+    // Base64 padding before the closer is not an opener.
+    auto p = maskSecrets("q8Zr2LmNpXwV7tY1==\"\"\"\nhost = 1\n", o).text;
+    assert(!p.canFind("q8Zr2LmNpXwV7tY1"), p);
+    // A PEM body line partly redacted by an earlier pass keeps the reading.
+    MaskOptions k;
+    k.addKnown("env:K", "BgkqhkiG9w0BAQEF");
+    auto pem = maskSecrets("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nZz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1Qq0Pp\nAbCd\n-----END PRIVATE KEY-----\n", k);
+    assert(!pem.text.canFind("Zz9Yy8Xx7Ww6"), pem.text);
+    assert(!pem.learned.canFind!(l => l.canFind("[redacted")), "marker learned");
 }

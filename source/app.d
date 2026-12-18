@@ -4889,7 +4889,13 @@ int runMain(string[] args)
             agent.notePreRedactions(m.redactions, m.learned);
             return m.text;
         };
-        webKey = (string key) @safe { agent.secretMask.addKnown("web:api_key", key); };
+        webKey = (string key) @safe {
+            import nano.secretmask : learnedPrefix;
+            import nano.secretseed : seedPrefix;
+            // A key already learned or seeded is promoted: a session reset
+            // or seed re-read must not drop the only copy (issue #473).
+            agent.secretMask.addPersistent("web:api_key", key, [learnedPrefix, seedPrefix]);
+        };
         {
             // wait_for masks a check's output before cutting it (issue #489).
             import nano.tools.waitfor : waitOutputMask = outputMask;

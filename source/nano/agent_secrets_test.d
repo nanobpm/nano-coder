@@ -397,3 +397,31 @@ unittest // a sub-agent's tool arguments, reasoning and outcome are masked in it
     assert(live.length && live[0].toolCalls[0].arguments["summary"].str.canFind("Zk3pQ9vLm2Xw"));
     assert(live[0].thinking.canFind("Zk3pQ9vLm2Xw"));
 }
+
+unittest // review round 3 (issue #473): secret-named argument fields and replay blocks stay out of a child's log
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import std.json : JSONValue;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-keyed");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto r = LLMResponse("", "plain thought", [ToolCall.fromRaw("o1", "report_outcome",
+        `{"status":"completed","summary":"ok","password":"Ux7qPz9wLm2Kr"}`)]);
+    r.thinkingBlocks = [JSONValue(["thinking": "Zk3pQ9vLm2Xw", "signature": "sig"])];
+    auto mock = new MockClient([r]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("MY_KEY", "Zk3pQ9vLm2Xw")];
+    agent.maskOwnReplies = true;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    auto text = readText(log.path);
+    assert(!text.canFind("Ux7qPz9wLm2Kr"), text);
+    assert(!text.canFind("Zk3pQ9vLm2Xw"), text);
+    auto live = agent.messages.filter!(m => m.toolCalls.length).array;
+    assert(live.length && live[0].thinkingBlocks.length, "live replay blocks kept");
+    assert(live[0].toolCalls[0].arguments["password"].str == "Ux7qPz9wLm2Kr");
+}

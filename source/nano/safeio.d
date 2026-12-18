@@ -2812,7 +2812,7 @@ void forEachPidRaw(scope void delegate(int) nothrow @nogc @safe dg) @trusted not
 {
     version (OSX)
     {
-        import core.atomic : cas, atomicStore;
+        import core.atomic : cas;
         // Preallocated buffers, larger than macOS's kern.maxproc ceiling,
         // so a full machine is listed whole even with two walks at once.
         // Only a third concurrent walk falls back to a small stack buffer.
