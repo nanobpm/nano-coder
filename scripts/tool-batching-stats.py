@@ -19,7 +19,17 @@ works whatever the config said). Per group it reports:
 
 Run it over the same session directory before and after the hint ships; the
 "hint" column splits the two populations within one directory.
+
+Each reply is attributed to the model current when it was made (`/model`
+changes are `settings` records) and to the hint state of the latest logged
+system prompt. Compressed logs (`.jsonl.gz`) are read too. A fork's inherited
+lines (`forked_from.at`) set the model/prompt state but are not counted, and
+harness-injected user messages (continuation reminders, timers, hook
+context, automatic input) and the `report_outcome` echo are not turns or
+replies. Caveat: a resumed session rebuilds its system prompt without
+logging it, so a session resumed across the rollout keeps its logged state.
 """
+import gzip
 import json
 import sys
 import tempfile
@@ -41,7 +51,7 @@ def session_files(args):
     paths = [Path(a).expanduser() for a in args] or [d for d in default_dirs() if d.is_dir()]
     for path in paths:
         if path.is_dir():
-            yield from sorted(path.glob("*.jsonl"))
+            yield from sorted([*path.glob("*.jsonl"), *path.glob("*.jsonl.gz")])
         elif path.is_file():
             yield path
 
@@ -63,35 +73,71 @@ def new_stats():
             "user_turns": 0, "round_trips": []}
 
 
+def open_log(path):
+    if str(path).endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, encoding="utf-8")
+
+
+SYNTHETIC_USER_FLAGS = ("auto_initiated", "continuation", "timer", "hook_context")
+
+
 def scan(path, since=None):
-    """Return (model, hint, stats) for one session log, or None to skip it."""
+    """Return {(model, hint): stats} for one session log ({} to skip it)."""
     model, hint, created = "unknown", False, None
-    stats = new_stats()
+    groups = defaultdict(new_stats)
     last_tool = None
-    with open(path, encoding="utf-8") as f:
-        for line in f:
+    echo_next = False  # a report_outcome result: the next text-only reply is the harness echo
+    inherited = 0
+    with open_log(path) as f:
+        for index, line in enumerate(f):
+            copied = index < inherited
             try:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(record, dict):
+                continue
             kind, data = record.get("type"), record.get("data") or {}
+            if not isinstance(data, dict):
+                continue
             if kind == "session":
                 model = data.get("model") or model
                 created = parse_time(data.get("created_at"))
+                ff = data.get("forked_from")
+                if isinstance(ff, dict) and isinstance(ff.get("at"), int):
+                    inherited = ff["at"]
+                continue
+            if kind == "settings":
+                if isinstance(data.get("model"), str) and data["model"]:
+                    model = data["model"]
                 continue
             if kind != "message":
                 continue
             role = data.get("role")
             if role == "system":
-                hint = hint or HINT_MARKER in str(data.get("content") or "")
-            elif role == "user" and not is_summary(data):
-                stats["user_turns"] += 1
+                hint = HINT_MARKER in str(data.get("content") or "")
+                continue
+            if copied:
+                continue
+            stats = groups[(model, hint)]
+            if role == "user":
+                echo_next = False
                 last_tool = None
+                if not is_summary(data) and not any(data.get(k) is True for k in SYNTHETIC_USER_FLAGS):
+                    stats["user_turns"] += 1
             elif role == "tool":
                 last_tool = parse_time(data.get("timestamp"))
+                if data.get("name") == "report_outcome":
+                    echo_next = True
             elif role == "assistant":
-                stats["replies"] += 1
                 calls = len(data.get("tool_calls") or [])
+                if echo_next and not calls:
+                    echo_next = False
+                    last_tool = None
+                    continue
+                echo_next = False
+                stats["replies"] += 1
                 if calls:
                     stats["tool_replies"] += 1
                 if calls >= 2:
@@ -104,23 +150,20 @@ def scan(path, since=None):
                         stats["round_trips"].append(gap)
                 last_tool = None
     if since and created and created.date() < since:
-        return None
-    if stats["replies"] == 0:
-        return None
-    stats["sessions"] = 1
-    return model, hint, stats
+        return {}
+    result = {key: s for key, s in groups.items() if s["replies"]}
+    for s in result.values():
+        s["sessions"] = 1
+    return result
 
 
 def collect(files, since=None):
     groups = defaultdict(new_stats)
     for path in files:
-        result = scan(path, since)
-        if not result:
-            continue
-        model, hint, stats = result
-        group = groups[(model, hint)]
-        for key, value in stats.items():
-            group[key] += value
+        for key, stats in scan(path, since).items():
+            group = groups[key]
+            for name, value in stats.items():
+                group[name] += value
     return groups
 
 
@@ -173,6 +216,30 @@ def self_test():
     assert (on["tool_replies"], on["multi"], on["two"], on["three_plus"]) == (2, 2, 1, 1), on
     # Each round trip: tool result at :12, next reply at next minute's :10 -> 58 s.
     assert off["round_trips"] == [58.0] * 3 and on["round_trips"] == [58.0] * 2, (off, on)
+    # Model switches, gzip archives, forks, synthetic users and the outcome echo.
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        head = json.dumps({"type": "session", "data": {"model": "m1", "created_at": "2026-12-01T00:00:00+00:00"}})
+        rows = [head, msg(role="system", content="x"), msg(role="user", content="go"),
+                msg(role="assistant", tool_calls=[{"name": "a"}]),
+                json.dumps({"type": "settings", "data": {"model": "m2"}}),
+                msg(role="user", content="again"), msg(role="assistant", tool_calls=[{"name": "a"}] * 2),
+                msg(role="user", content="continue", continuation=True),
+                msg(role="user", content="timer fired", timer=True, auto_initiated=True),
+                msg(role="user", content="hook", hook_context=True),
+                msg(role="assistant", tool_calls=[{"name": "report_outcome"}]),
+                msg(role="tool", name="report_outcome", content="ok"),
+                msg(role="assistant", content="echo")]
+        with gzip.open(d / "c.jsonl.gz", "wt", encoding="utf-8") as g:
+            g.write("\n".join(rows) + "\n")
+        fork = json.dumps({"type": "session", "data": {"model": "m1", "forked_from": {"at": 4}}})
+        (d / "f.jsonl").write_text("\n".join([fork] + rows[1:4] + [msg(role="user", content="new"),
+                                                                     msg(role="assistant", content="hi")]) + "\n")
+        g2 = collect(session_files([str(d)]))
+    m1, m2 = g2[("m1", False)], g2[("m2", False)]
+    # c: m1 1 reply 1 turn; f: inherited 3 lines skipped, then 1 turn 1 reply.
+    assert (m1["replies"], m1["user_turns"], m1["sessions"]) == (2, 2, 2), m1
+    assert (m2["replies"], m2["user_turns"], m2["multi"]) == (2, 1, 1), m2
     text = report(groups)
     assert "100.0%" in text and "0.0%" in text and "4.00" in text, text
     print("tool-batching-stats self-test: ok")
