@@ -353,15 +353,16 @@ struct Change
 
 private bool present(const Read r) { return r.text !is null && r.refused is null; }
 
-/// A file's text across a read, and whether it is reached only as an
-/// import (no rule or project/user entry of its own).
-private struct Entry { string text; bool importedOnly; }
+/// A file's text across a read, the names it is reached by, and whether it
+/// is reached only as an import (no rule or project/user entry of its own).
+private struct Entry { string text; bool importedOnly; string[] names; }
 
-/// Each present file's text by display name: graph reads and rule sources
-/// together, so a file reached at several depths, or moving between the
-/// graph and the rules, is one entry. Texts are `normalised`, so a
-/// line-ending-only save (CRLF vs LF) is never an edit.
-private Entry[string] textsByName(const Startup st, string root, string home)
+/// Each present file's text by canonical path (`real_`, else the path):
+/// graph reads and rule sources together, so a file reached at several
+/// depths, through an alias (a symlink, another spelling of the path), or
+/// moving between the graph and the rules, is one entry. Texts are
+/// `normalised`, so a line-ending-only save (CRLF vs LF) is never an edit.
+private Entry[string] textsByFile(const Startup st, string root, string home)
 {
     import std.algorithm : canFind, sort;
     import std.array : join;
@@ -369,22 +370,35 @@ private Entry[string] textsByName(const Startup st, string root, string home)
     // its full source as an import) keeps each distinct read, sorted and
     // joined, so the comparison is deterministic, sees an edit to either,
     // and ignores the same text reached at more or fewer import depths.
-    string[][string] reads;
+    string[][string] reads, names;
     bool[string] own;
+    void name(string id, string path)
+    {
+        auto ns = &names.require(id, null);
+        const n = display(path, root, home);
+        if (!(*ns).canFind(n)) *ns ~= n;
+    }
     foreach (k, r; st.graph)
     {
         if (!present(r)) continue;
         const path = r.path.length ? r.path : k;
         if (path is null) continue;
-        const name = display(path, root, home);
-        auto t = &reads.require(name, null);
+        const id = r.real_.length ? r.real_ : path;
+        name(id, path);
+        auto t = &reads.require(id, null);
         const n = normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
-        if (r.kind != Kind.imported) own[name] = true;
+        if (r.kind != Kind.imported) own[id] = true;
     }
     Entry[string] out_;
-    foreach (name, ts; reads) { ts.sort(); out_[name] = Entry(ts.join("\0"), !(name in own)); }
-    foreach (r; st.rules) out_[display(r.path, root, home)] = Entry(normalised(r.source), false);
+    foreach (id, ts; reads) { ts.sort(); out_[id] = Entry(ts.join("\0"), !(id in own)); }
+    foreach (r; st.rules)
+    {
+        const id = r.real_.length ? r.real_ : r.path;
+        name(id, r.path);
+        out_[id] = Entry(normalised(r.source), false);
+    }
+    foreach (id, ref e; out_) { auto ns = names[id].dup; ns.sort(); e.names = ns; }
     return out_;
 }
 
@@ -413,26 +427,47 @@ private string normalised(string text)
 /// files are ordered.
 Change[] changes(const Startup old, const Startup fresh)
 {
-    import std.algorithm : sort;
+    import std.algorithm : canFind, sort;
     const root = fresh.root.length ? fresh.root : old.root;
     const home = fresh.home.length ? fresh.home : old.home;
-    auto a = textsByName(old, root, home), b = textsByName(fresh, root, home);
-    string[] names = a.keys;
-    foreach (n, _; b) if (!(n in a)) names ~= n;
-    names.sort();
-    Change[] out_;
-    foreach (n; names)
+    auto a = textsByFile(old, root, home), b = textsByFile(fresh, root, home);
+    // Pair each file of one read with the same file in the other: by
+    // canonical path, else by a shared name (a symlink retargeted, an alias
+    // now canonical), so one file is one change, never an add plus a remove.
+    struct Pair { Entry x, y; bool hasX, hasY; }
+    Pair[] pairs;
+    bool[string] taken;
+    foreach (id, e; a)
+        if (auto y = id in b) { pairs ~= Pair(e, *y, true, true); taken[id] = true; }
+        else pairs ~= Pair(e, Entry.init, true, false);
+    foreach (ref p; pairs)
     {
-        auto x = n in a, y = n in b;
-        if (x !is null && y !is null)
+        if (p.hasY) continue;
+        foreach (id, y; b)
+            if (!(id in taken) && !(id in a) && y.names.canFind!(n => p.x.names.canFind(n)))
+            {
+                p.y = y;
+                p.hasY = true;
+                taken[id] = true;
+                break;
+            }
+    }
+    foreach (id, y; b) if (!(id in taken)) pairs ~= Pair(Entry.init, y, false, true);
+    Change[] out_;
+    foreach (p; pairs)
+    {
+        // Named as the fresh read shows it (first name in sort order).
+        const n = (p.hasY ? p.y : p.x).names[0];
+        if (p.hasX && p.hasY)
         {
-            if (x.text != y.text) out_ ~= Change(ChangeKind.edited, n);
-            else if (x.importedOnly != y.importedOnly)
-                out_ ~= Change(y.importedOnly ? ChangeKind.imported : ChangeKind.unimported, n);
+            if (p.x.text != p.y.text) out_ ~= Change(ChangeKind.edited, n);
+            else if (p.x.importedOnly != p.y.importedOnly)
+                out_ ~= Change(p.y.importedOnly ? ChangeKind.imported : ChangeKind.unimported, n);
         }
-        else if (y !is null) out_ ~= Change(ChangeKind.added, n);
+        else if (p.hasY) out_ ~= Change(ChangeKind.added, n);
         else out_ ~= Change(ChangeKind.removed, n);
     }
+    out_.sort!((l, r) => l.name < r.name || (l.name == r.name && l.kind < r.kind));
     return out_;
 }
 
@@ -792,4 +827,51 @@ unittest // describe: working directory and the cap
     auto many = [Change(ChangeKind.added, "a"), Change(ChangeKind.added, "b"), Change(ChangeKind.added, "c"),
         Change(ChangeKind.added, "d"), Change(ChangeKind.edited, "e")];
     assert(describe(many) == "[instructions reloaded: a added, b added, c added, +2 more]");
+}
+
+unittest // changes: aliased paths and rule imports are one file, one change
+{
+    Startup a, b;
+    a.root = b.root = "/r";
+    // The same file reached through a symlink alias is not an addition.
+    a.sources = [Source("/r", file(a.graph, "/r/AGENTS.md", "one"))];
+    b.sources = a.sources;
+    file(b.graph, "/r/AGENTS.md", "one");
+    b.graph["/r/link.md"] = Read("/r/link.md", "/r/AGENTS.md", "one", Kind.imported, false, null, null);
+    assert(changes(a, b) is null && changes(b, a) is null);
+    // An edit seen through both names is one edit.
+    Startup c = b;
+    c.graph = b.graph.dup;
+    c.graph["/r/AGENTS.md"].text = "two";
+    c.graph["/r/link.md"].text = "two";
+    assert(changes(b, c) == [Change(ChangeKind.edited, "AGENTS.md")]);
+    // A symlink retargeted (same name, new canonical file) is an edit, not
+    // an add plus a remove.
+    Startup s1, s2;
+    s1.root = s2.root = "/r";
+    s1.graph["/r/x.md"] = Read("/r/x.md", "/r/v1.md", "v1", Kind.project, false, null, null);
+    s2.graph["/r/x.md"] = Read("/r/x.md", "/r/v2.md", "v2", Kind.project, false, null, null);
+    assert(changes(s1, s2) == [Change(ChangeKind.edited, "x.md")]);
+    s2.graph["/r/x.md"].text = "v1";
+    assert(changes(s1, s2) is null);
+    // A rule whose path is an alias of a graph file, and a rule's import
+    // that is also a project file: one entry each, unchanged when unchanged.
+    Startup r1, r2;
+    r1.root = r2.root = "/r";
+    file(r1.graph, "/r/d.md", "detail", null, Kind.imported);
+    r1.rules = [RuleRead("/r/rules/a.md", "/r/real/a.md", "src", "rule", false, ["/r/d.md"])];
+    r2.graph = r1.graph.dup;
+    r2.graph["/r/d.md"] = Read("/r/d.md", "/r/d.md", "detail", Kind.imported, false, null, null);
+    r2.graph["/r/alias-d.md"] = Read("/r/alias-d.md", "/r/d.md", "detail", Kind.imported, false, null, null);
+    r2.rules = [RuleRead("/r/rules/a.md", "/r/real/a.md", "src", "rule", false, ["/r/alias-d.md"])];
+    r2.graph["/r/real/a.md"] = Read("/r/real/a.md", "/r/real/a.md", "src", Kind.imported, false, null, null);
+    assert(changes(r1, r2) is null && changes(r2, r1) is null);
+    r2.graph["/r/d.md"].text = r2.graph["/r/alias-d.md"].text = "changed";
+    assert(changes(r1, r2) == [Change(ChangeKind.edited, "alias-d.md")]);
+    // Aliases don't inflate the cap: four names of two files are two changes.
+    Startup m1, m2;
+    m1.root = m2.root = "/r";
+    foreach (n; ["/r/p.md", "/r/p2.md"]) m2.graph[n] = Read(n, "/r/p.md", "p", Kind.project, false, null, null);
+    foreach (n; ["/r/q.md", "/r/q2.md"]) m2.graph[n] = Read(n, "/r/q.md", "q", Kind.project, false, null, null);
+    assert(describe(changes(m1, m2)) == "[instructions reloaded: p.md added, q.md added]");
 }
