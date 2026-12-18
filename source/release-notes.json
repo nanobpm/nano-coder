@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.64.5", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"search","title":"report a cancel that coincides with the result limit","pr":547}
+    ]},
     {"version": "1.64.4", "date": "2026-12-18", "items": [
       {"type":"fix","scope":"","title":"tests pass inside a Landlock worker sandbox that hides /","pr":544}
     ]},
@@ -301,9 +304,6 @@
     ]},
     {"version": "1.19.0", "date": "2026-11-23", "items": [
       {"type":"feat","scope":"agent","title":"report the nano-coder version in session_settings get","pr":296}
-    ]},
-    {"version": "1.18.0", "date": "2026-11-23", "items": [
-      {"type":"feat","scope":"agent","title":"session_settings tool to read and adjust the session's compaction","pr":294}
     ]}
   ]
 }
