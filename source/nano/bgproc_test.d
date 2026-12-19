@@ -100,6 +100,107 @@ unittest // the session's end stops everything; keep is ignored when not allowed
     foreach (ref p; t.items) assert(p.state == ProcState.stopped && p.stoppedBy == "session_end");
 }
 
+unittest // processes the ACP shutdown reaper killed count as stopped at the session's end (issue #535)
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.procreap : noteShutdownReaped;
+    import nano.safeio : killPid;
+    auto dir = tmpDir("reaped");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.allowKeep = true;
+    t.start("sleep 30", "a", dir, false);
+    t.start("sleep 30", "k", dir, true);
+    immutable pid = t.items[0].pid;
+    noteShutdownReaped(pid, true); // what killLiveAtShutdown records ...
+    scope (exit) noteShutdownReaped(pid, false);
+    killPid(-pid, SIGKILL); // ... and does
+    sleepFor(100.msecs);
+    auto c = t.endSession();
+    assert(c.stopped == 1 && c.kept == 1, c.to!string);
+    assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "session_end");
+    t.stop(2, "KILL", "user");
+}
+
+unittest // a reaped process a refresh noticed first still counts at the session's end (issue #535)
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.procreap : noteShutdownReaped;
+    import nano.safeio : killPid;
+    auto dir = tmpDir("reapedrefresh");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.start("sleep 30", "a", dir, false);
+    immutable pid = t.items[0].pid;
+    noteShutdownReaped(pid, true);
+    scope (exit) noteShutdownReaped(pid, false);
+    killPid(-pid, SIGKILL);
+    sleepFor(100.msecs);
+    t.refresh(); // e.g. a later start()'s peek loop
+    assert(t.items[0].state == ProcState.stopped);
+    auto c = t.endSession();
+    assert(c.stopped == 1, c.to!string);
+    assert(t.endSession().stopped == 0, "counted once");
+}
+
+unittest // an adopted process the shutdown reaper killed counts at the session's end (issue #535)
+{
+    import std.process : spawnProcess, wait;
+    import nano.procreap : noteShutdownReapedAdopted;
+    import nano.safeio : processStartTime;
+    auto dir = tmpDir("reapedadopted");
+    scope (exit) rmDir(dir);
+    auto pid = spawnProcess(["sleep", "30"]);
+    immutable p = pid.processID;
+    immutable st = processStartTime(p);
+    auto t = table(dir);
+    BgProcess b;
+    b.id = 1;
+    b.pid = p;
+    b.startTime = st;
+    b.adopted = true;
+    b.state = ProcState.running;
+    t.items ~= b;
+    noteShutdownReapedAdopted(p, st, true);
+    scope (exit) noteShutdownReapedAdopted(p, st, false);
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid;
+    killPid(p, SIGKILL);
+    wait(pid);
+    t.refresh();
+    assert(t.items[0].state == ProcState.stopped && t.items[0].stoppedBy == "session_end");
+    assert(t.endSession().stopped == 1);
+}
+
+unittest // a process that exited on its own is not counted, even after the shutdown reaper ran
+{
+    import nano.procreap : noteShutdownReaped;
+    auto dir = tmpDir("selfexit");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.start("exit 0", "a", dir, false);
+    immutable pid = t.items[0].pid;
+    noteShutdownReaped(pid, true); // still tracked when the reaper ran
+    scope (exit) noteShutdownReaped(pid, false);
+    sleepFor(100.msecs);
+    auto c = t.endSession();
+    assert(c.stopped == 0 && t.items[0].state == ProcState.exited, c.to!string);
+}
+
+unittest // a SIGKILL the shutdown reaper didn't send is an exit, not a session_end stop
+{
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : killPid;
+    auto dir = tmpDir("otherkill");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.start("sleep 30", "a", dir, false);
+    killPid(-t.items[0].pid, SIGKILL);
+    sleepFor(100.msecs);
+    auto c = t.endSession();
+    assert(c.stopped == 0 && t.items[0].state == ProcState.exited);
+}
+
 unittest // a kept process survives the session's end, is reported, and a resume adopts it
 {
     auto dir = tmpDir("keep");

@@ -560,6 +560,9 @@ struct ProcessTable
     /// How long `start` waits for first output (`startPeekWait`).
     Duration peek = startPeekWait;
     SandboxConfig sandbox;
+    /// Processes found killed by the ACP shutdown reaper since the last
+    /// `endSession`, which reports them as stopped (issue #535).
+    size_t shutdownStopped;
     /// Whether `keep` is honoured: interactive sessions only. Headless and
     /// ACP workers stop everything when the job ends.
     bool allowKeep;
@@ -857,7 +860,13 @@ struct ProcessTable
                 {
                     // The leader exited on its own: its noted descendants must not outlive it.
                     killMembers(p.members);
-                    finish(p, ProcState.exited, unknownExit, null);
+                    // An adopted leader the shutdown reaper killed was stopped
+                    // by the session's end (issue #535); it has no exit status.
+                    immutable reaped = p.adopted
+                        && imported!"nano.procreap".shutdownReapedAdopted(p.pid, p.startTime);
+                    finish(p, reaped ? ProcState.stopped : ProcState.exited, unknownExit,
+                        reaped ? "session_end" : null);
+                    if (reaped) shutdownStopped++;
                 }
             }
         }
@@ -929,7 +938,22 @@ struct ProcessTable
         finish(p, state, unknownExit, by);
         p.exitCode = wait(*c);
         children.remove(p.id);
+        attributeShutdownKill(p);
         return true;
+    }
+
+    /// A child the ACP shutdown reaper signalled (`procreap.shutdownReaped`)
+    /// and that died of SIGKILL was stopped by the session's end, not exited
+    /// on its own: record it so, and count it for `endSession` (issue #535).
+    /// One that exited normally before the reaper got to it stays `exited`.
+    private void attributeShutdownKill(ref BgProcess p)
+    {
+        import core.sys.posix.signal : SIGKILL;
+        if (p.state != ProcState.exited || p.exitCode != -SIGKILL) return;
+        if (!imported!"nano.procreap".shutdownReaped(p.pid)) return;
+        p.state = ProcState.stopped;
+        p.stoppedBy = "session_end";
+        shutdownStopped++;
     }
 
     private static void finish(ref BgProcess p, ProcState state, int code, string by)
@@ -1136,10 +1160,14 @@ struct ProcessTable
 
     /// The session ends: stop every running process, except a kept one when
     /// `keep` is honoured. Returns what it did, with a line per kept process.
+    /// Processes the ACP shutdown reaper killed, whenever a refresh noticed
+    /// it, count as stopped by `session_end` too (issue #535).
     Cleanup endSession()
     {
         refresh();
         Cleanup c;
+        c.stopped = shutdownStopped;
+        shutdownStopped = 0;
         foreach (ref p; items)
         {
             if (p.state != ProcState.running) continue;
