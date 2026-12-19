@@ -479,6 +479,44 @@ unittest
     settle(got, true);
 }
 
+// A hop-6 peer steer queued before an answer that a same-response
+// `session_send` consumed (issue #545) is still reset by that answer when
+// applied at the next call: a second send in the next response goes at hop 1.
+unittest
+{
+    import nano.question : Answer, Answered, QuestionBroker, questionDefinition = definition;
+    import nano.safeio : spawn;
+    import nano.clock : sleepFor;
+    import std.datetime : msecs;
+    auto mock = new MockClient([LLMResponse("", "", [
+        ToolCall.fromRaw("q1", "question", `{"questions":[{"question":"Relay it?"}]}`),
+        ToolCall.fromRaw("s1", sendTool, `{"to":"sess-target","text":"first"}`)]),
+        call("s2", sendTool, `{"to":"sess-target","text":"second"}`), LLMResponse("done")]);
+    auto t = TwoSessions.make("nd-ap-answer-consumed", mock);
+    scope (exit) t.cleanup();
+    t.targetRouter.confirm(false);
+    auto questions = QuestionBroker.make;
+    questions.interactive = true;
+    t.agent.questions = questions;
+    t.agent.tools.register(questionDefinition, (JSONValue a) => questions.run(a));
+    static void answer(QuestionBroker b, shared TurnControl c)
+    {
+        while (b.pending is null) sleepFor(1.msecs);
+        c.steerWithId("[from session abcd1234] more", 1, true, "abcd1234-full-id", 6, "th");
+        b.resolve(Answer(Answered(["yes"])));
+    }
+    auto th = spawn(&answer, questions, t.agent.control.nonNull);
+    t.agent.run("relay to the target", new NullEvents);
+    th.join();
+    assert(lastToolResult(mock).canFind("delivered"), lastToolResult(mock));
+    foreach (i; 0 .. 2)
+    {
+        Inbound got;
+        assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1 && got.pm.thread != "th", got.pm.thread);
+        settle(got, true);
+    }
+}
+
 // A user steer queued during a tool batch (issue #545) resets the hop of a
 // later `session_send` in the same batch, before the turn reads its text.
 unittest

@@ -815,6 +815,7 @@ class Agent
         inputHop = fromPeer ? (peerHop ? peerHop : 1) : 0;
         inputThread = fromPeer ? peerThread : null;
         if (questions) answersSeen = questions.answered;
+        answerSeqSeen = 0;
         if (givenId.length)
         {
             if (auto done = givenId in completedInputs)
@@ -1418,6 +1419,10 @@ class Agent
                 // A legacy steer carries no thread: fall back to its sender,
                 // as an idle delivery does, so identity is timing-independent.
                 if (!inputThread.length) inputThread = s.sender;
+                // An answer already absorbed (by a `session_send` in the
+                // previous response) arrived after this steer: it still
+                // resets the steer's hops.
+                if (answerSeqSeen && s.seq < answerSeqSeen) userSpoke();
             }
             control.absorbed(s);
         }
@@ -3615,6 +3620,9 @@ class Agent
     private uint sendCounter;
     /// The question broker's answer count when last checked (issue #545).
     private ulong answersSeen;
+    /// The arrival stamp of the last answer absorbed this turn (0: none),
+    /// so a peer steer queued before it is reset when applied later.
+    private ulong answerSeqSeen;
 
     /// If the user answered a question since the last check (issue #545),
     /// treat it as the user speaking: later sends start a fresh thread.
@@ -3625,6 +3633,7 @@ class Agent
             && (!before || questions.answeredSeq < before))
         {
             answersSeen = questions.answered;
+            answerSeqSeen = questions.answeredSeq;
             userSpoke();
         }
     }
