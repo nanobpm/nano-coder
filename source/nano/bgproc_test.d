@@ -67,6 +67,12 @@ unittest // a process that ignores SIGTERM is killed after the grace period
     scope (exit) rmDir(dir);
     auto t = table(dir);
     t.execute(parseJSON(`{"action":"start","command":"trap '' TERM; echo up; while :; do sleep 0.05; done"}`), dir);
+    // As below: SIGTERM only once the trap is set, or it ends the shell itself.
+    foreach (_; 0 .. 400)
+    {
+        if (t.execute(parseJSON(`{"action":"tail","id":1}`), dir).canFind("up")) break;
+        sleepFor(5.msecs);
+    }
     auto s = t.stop(1, "TERM", "agent");
     assert(s.canFind("SIGKILL") && s.canFind("signal 9"), s);
 }
@@ -82,6 +88,13 @@ unittest // a wrapper that exits on SIGTERM leaves its child the grace period to
     auto marker = buildPath(dir, "done");
     t.execute(JSONValue(["action": "start", "command": format(
         `bash -c 'trap "sleep 0.15; touch %s; exit 0" TERM; echo up; while :; do sleep 0.02; done' & wait`, marker)]), dir);
+    // Stop only once the child's trap is set ("up" follows it): on a slow
+    // host (macos-15-intel) a SIGTERM sent sooner kills it before the trap.
+    foreach (_; 0 .. 400)
+    {
+        if (t.execute(parseJSON(`{"action":"tail","id":1}`), dir).canFind("up")) break;
+        sleepFor(5.msecs);
+    }
     auto s = t.stop(1, "TERM", "agent");
     assert(!s.canFind("SIGKILL"), s);
     assert(exists(marker), "the child was killed before its shutdown finished: " ~ s);
