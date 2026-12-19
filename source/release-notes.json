@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.67.3", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"bgproc","title":"stop the trap tests' children only after their trap is set","pr":584}
+    ]},
     {"version": "1.67.2", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"macos","title":"unblock releases: zombie identity via sysctl, short test sockets, fast listener close","pr":581}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.24.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"sessions","title":"send messages between running sessions (session_send)","pr":295}
-    ]},
-    {"version": "1.23.1", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"tools","title":"stream bash output truncation and drop UTF-32 expansion","pr":317}
     ]}
   ]
 }
