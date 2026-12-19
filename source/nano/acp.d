@@ -647,15 +647,17 @@ final class AcpServer : AgentEvents
 
     void toolStart(const ref ToolCall call)
     {
+        if (call.name == "bash") takeBashUsage(); // also clear stale data before a denied call
         JSONValue u = ["sessionUpdate": JSONValue("tool_call"), "toolCallId": JSONValue(call.id),
             "title": JSONValue(call.name), "kind": JSONValue(toolKind(call.name)), "status": JSONValue("in_progress")];
         u["rawInput"] = parseJSON(call.arguments.jsonText);
         update(u);
     }
 
+    private import nano.tools.bash : BashUsage, takeBashUsage;
     void toolEnd(const ref ToolCall call, string result, bool isError)
     {
-        toolUpdate(call.id, result, isError);
+        toolUpdate(call.id, result, isError, call.name == "bash" ? takeBashUsage() : BashUsage.init);
     }
 
     /// Sub-agent progress: an in-progress update on each `agent` call
@@ -691,12 +693,17 @@ final class AcpServer : AgentEvents
     /// only they are tracked in terminalCalls. Both are cleared per turn.
     private bool[string] subCalls;
 
-    private void toolUpdate(string id, string output, bool isError)
+    private void toolUpdate(string id, string output, bool isError, BashUsage usage = BashUsage.init)
     {
         if (id in subCalls) terminalCalls[id] = true;
-        update(JSONValue(["sessionUpdate": JSONValue("tool_call_update"), "toolCallId": JSONValue(id),
+        auto u = JSONValue(["sessionUpdate": JSONValue("tool_call_update"), "toolCallId": JSONValue(id),
             "status": JSONValue(isError ? "failed" : "completed"), "rawOutput": JSONValue(output),
-            "content": JSONValue([JSONValue(["type": JSONValue("content"), "content": textBlock(output)])])]));
+            "content": JSONValue([JSONValue(["type": JSONValue("content"), "content": textBlock(output)])])]);
+        if (usage.child.measured)
+            u["_meta"] = JSONValue(["resources": JSONValue(["version": 1L, "wallUs": usage.wallUs,
+                "userUs": usage.child.userUs, "systemUs": usage.child.systemUs,
+                "maxRssBytes": usage.child.maxRssBytes])]);
+        update(u);
     }
 
     // ---- input ----
@@ -1650,6 +1657,20 @@ unittest
     auto r4 = parseJSON(lines[$ - 1]);
     assert(r4["id"].integer == 4 && r4["result"]["response"].str.canFind("Unknown command /nope"));
     assert(agent.messages[0].content == "sys");
+
+    import nano.tools.bash : execute;
+    auto shell = ToolCall.fromRaw("shell", "bash", `{"command":"printf ok"}`);
+    srv.toolStart(shell);
+    srv.toolEnd(shell, execute(shell.arguments), false);
+    auto terminal = parseJSON(lines[$ - 1])["params"]["update"];
+    assert(terminal["rawOutput"].str == "ok");
+    auto resources = terminal["_meta"]["resources"];
+    assert(resources["version"].integer == 1 && resources["wallUs"].integer > 0);
+    assert(resources["maxRssBytes"].integer > 0);
+    srv.toolStart(shell);
+    srv.toolEnd(shell, "denied", true);
+    auto denied = parseJSON(lines[$ - 1])["params"]["update"];
+    assert("_meta" !in denied);
 }
 
 // session/load replays a logged session as it was shown live: a failed tool
