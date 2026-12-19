@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.67.1", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"process","title":"count ACP shutdown-reaper stops in process_cleanup","pr":570}
+    ]},
     {"version": "1.67.0", "date": "2026-12-19", "items": [
       {"type":"feat","scope":"messaging","title":"reset hops when the user speaks, raise max_hops to 6, add new_thread","pr":567}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.23.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"skills","title":"pick up added, removed and edited skills between turns","pr":320}
-    ]},
-    {"version": "1.22.8", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"frame","title":"reduce scrollback memory amplification and bound InputHistory","pr":321}
     ]}
   ]
 }
