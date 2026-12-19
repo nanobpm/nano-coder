@@ -163,6 +163,18 @@ struct Message
     /// Tool role: the secrets masked in this result, as `detector/kind`
     /// (`redactions`, e.g. `["key_name/token"]`; issue #463). Never a value.
     string[] redactions;
+    /// Tool role: how many copies each entry of `redactions` stands for
+    /// (`redaction_counts`, issue #502), parallel to it. Empty when every
+    /// entry is one copy (and in logs written before the field existed): a
+    /// tool that aggregates a noisy output keeps one tag per secret, so the
+    /// counts keep the totals right while the record stays bounded.
+    size_t[] redactionCounts;
+
+    /// How many copies `redactions[i]` stands for (1 unless counted).
+    size_t redactionCount(size_t i) const pure nothrow @nogc
+    {
+        return i < redactionCounts.length && redactionCounts[i] ? redactionCounts[i] : 1;
+    }
     /// Tool role (`bash`): the declared secrets passed to the command by
     /// name (`secrets_used`; issue #491). Names only, never values.
     string[] secretsUsed;

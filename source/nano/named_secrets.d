@@ -436,6 +436,73 @@ unittest // a value with a NUL byte is refused: the exported variable would be c
     assert(resolve(s[0]).unwrapErr("has a NUL").canFind("NUL byte"));
 }
 
+version (unittest) private bool killedOrGone(string pid)
+{
+    import std.exception : collectException;
+    import std.file : exists, readText;
+    import std.path : buildPath;
+    auto dir = buildPath("/proc", pid);
+    // Status first, then stat: a process that dequeued SIGKILL after the
+    // status read has PF_EXITING set (or is a zombie) by the stat read, so
+    // no ordering of the kernel's teardown escapes both checks. A read
+    // failing because the process went away counts as gone.
+    string stat, status;
+    if (collectException(status = readText(buildPath(dir, "status"))) !is null
+            || collectException(stat = readText(buildPath(dir, "stat"))) !is null)
+        return !dir.exists;
+    return procShowsKilled(stat, status);
+}
+
+/// Whether `/proc/<pid>/stat` and `status` text show a SIGKILLed process:
+/// zombie/dead state, PF_EXITING in the flags field, or SIGKILL pending.
+version (unittest) private bool procShowsKilled(string stat, string status) pure
+{
+    import std.algorithm : startsWith;
+    import std.array : split;
+    import std.conv : ConvException, to;
+    import std.string : lastIndexOf, lineSplitter, strip;
+    enum ulong pfExiting = 0x4;
+    auto close = stat.lastIndexOf(')');
+    if (close >= 0)
+    {
+        // After "comm)": state(3) ppid pgrp session tty_nr tpgid flags(9).
+        auto f = stat[close + 1 .. $].split;
+        if (f.length > 0 && (f[0] == "Z" || f[0] == "X")) return true;
+        if (f.length > 6)
+        {
+            ulong flags;
+            try flags = f[6].to!ulong;
+            catch (ConvException) flags = 0; // malformed: not evidence of a kill
+            if (flags & pfExiting) return true;
+        }
+    }
+    foreach (l; status.lineSplitter)
+        foreach (key; ["ShdPnd:", "SigPnd:"])
+            if (l.startsWith(key))
+            {
+                ulong v;
+                try v = l[key.length .. $].strip.to!ulong(16);
+                catch (ConvException) v = 0; // malformed: not evidence of a kill
+                if (v & (1UL << 8)) return true;
+            }
+    return false;
+}
+
+unittest // procShowsKilled on fixture text
+{
+    enum run = "123 (sleep) S 1 2 3 0 -1 4194304 0 0";
+    enum exiting = "123 (sl ) e) R 1 2 3 0 -1 4194308 0 0";
+    enum zombie = "123 (sleep) Z 1 2 3 0 -1 4194304 0 0";
+    enum none = "Name:\tsleep\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n";
+    enum shd = "Name:\tsleep\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000100\n";
+    enum sig = "SigPnd:\t0000000000000100\nShdPnd:\t0000000000000000\n";
+    assert(!procShowsKilled(run, none));
+    assert(procShowsKilled(exiting, none));
+    assert(procShowsKilled(zombie, none));
+    assert(procShowsKilled(run, shd));
+    assert(procShowsKilled(run, sig));
+}
+
 unittest // a source's descendants are killed when it prints too much; a cancel stops it at once
 {
     import std.conv : to;
@@ -450,16 +517,11 @@ unittest // a source's descendants are killed when it prints too much; a cancel 
         ~ "; head -c 200000 /dev/zero | tr '\\\\0' a; wait\"\n");
     assert(resolve(s[0]).isErr);
     auto child = mark.readText.strip;
-    // swept before resolve returned: SIGKILL was sent, but the kernel tears the
-    // process down asynchronously, so allow it a bounded moment to die (at
-    // most a zombie of init's) instead of asserting the instant kill returns.
-    import core.time : msecs;
-    import nano.clock : monoNow, sleepFor;
-    auto stat = buildPath("/proc", child, "stat");
-    bool dead() { return !stat.exists || readText(stat).canFind(") Z"); }
-    immutable until = monoNow + 500.msecs;
-    while (!dead() && monoNow < until) sleepFor(1.msecs);
-    assert(dead(), child);
+    // Swept before resolve returned: SIGKILL was sent. The kernel tears the
+    // process down asynchronously, so it is gone, a zombie, or still has
+    // SIGKILL pending (`ShdPnd`/`SigPnd` bit 8). All three are checked at
+    // once, with no wait: the outcome never depends on timing (issue #502).
+    assert(killedOrGone(child), child);
     auto hit = new shared bool;
     atomicStore(*hit, true);
     pushCancelScope(hit);

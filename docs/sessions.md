@@ -218,7 +218,7 @@ directory is inside an `agent-runs/` workspace (an nwf run), and `unknown` other
 | `timer_set` | `set`, `fired`, `done` (`timer_done` calls), `cancelled`, `never_handled` (timers set that never fired, were never marked done and never cancelled; each timer counts once); value `timer_set.delay_s` |
 | `wait_for` | `met`, `timeout`, `failed`, `cancelled`, `other`; value `wait_for.checks` |
 | `process` | calls by `action` (`start`, `stop`, …); `orphans` (bash commands with `nohup` or a trailing `&` in sessions with no `process` call), `sessions_with_orphans`, `background_bash_with_process` |
-| `secrets` | `secrets_used` (names passed in a `secrets` argument), `masked` (every masker hit: each is a leak), `declared_secret_masked` (the exact value of a secret nano-coder knows by name, `known_value/…`); `secrets_by_kind` by `detector/kind` |
+| `secrets` | `secrets_used` (names passed in a `secrets` argument), `masked` (every masker hit: each is a leak), `declared_secret_masked` (the exact value of a secret nano-coder knows by name, `known_value/…`); `secrets_by_kind` by `detector/kind`. Every copy counts: a result that masks one value 1,000 times records one tag with its count (`redaction_counts` in the log), so totals don't undercount noisy output |
 | `memory` | `saves`, `searches`, `search_hits`, `recalls` (recall notes), `recalls_acted_on` (a recalled memory id appears in the next 2 calls or replies) |
 | `history` | `searches_`/`reads_` `before_compaction`/`after_compaction`, `reads_acted_on` (a non-history call within 2 calls of a read) |
 | `agent` | `foreground`, `background`, `timeouts` (runs ended by their time limit); value `agent.tokens` (tokens each finished sub-agent used, from `subagent_usage` records) |

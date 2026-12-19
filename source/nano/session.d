@@ -814,6 +814,12 @@ JSONValue messageRecord(const ref Message m) pure
         j["wait"] = w;
     }
     if (m.redactions.length) j["redactions"] = JSONValue(m.redactions);
+    // Only when some tag stands for more than one copy (issue #502).
+    {
+        import std.algorithm : any;
+        if (m.redactionCounts.length == m.redactions.length && m.redactionCounts.any!(n => n > 1))
+            j["redaction_counts"] = JSONValue(m.redactionCounts);
+    }
     if (m.secretsUsed.length) j["secrets_used"] = JSONValue(m.secretsUsed);
     if (m.declaredSecretMasked) j["declared_secret_masked"] = m.declaredSecretMasked;
     if (m.reminders.length || m.remindersTagged) j["reminders"] = m.reminders.length ? JSONValue(m.reminders) : JSONValue(JSONValue[].init);
@@ -901,6 +907,12 @@ Message messageFromRecord(JSONValue j) pure
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.redactions ~= r.str;
             break;
+        case "redaction_counts":
+            if (v.type == JSONType.array)
+                foreach (r; v.arrayNoRef)
+                    m.redactionCounts ~= r.type == JSONType.uinteger ? r.uinteger.to!size_t
+                        : r.type == JSONType.integer && r.integer > 0 ? r.integer.to!size_t : 1;
+            break;
         case "secrets_used":
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.secretsUsed ~= r.str;
@@ -938,6 +950,12 @@ unittest // a tool result's reminder kinds round-trip through the log record (is
     assert(back.reminders == ["plan_nudge", "memory_recall"]);
     m.redactions = ["key_name/token"];
     assert(messageFromRecord(messageRecord(m)).redactions == ["key_name/token"]);
+    // Per-tag counts round-trip only when some tag stands for several copies.
+    assert(("redaction_counts" in messageRecord(m)) is null);
+    m.redactions = ["known_value/env:GH_TOKEN", "key_name/token"];
+    m.redactionCounts = [1000, 1];
+    auto counted = messageFromRecord(messageRecord(m));
+    assert(counted.redactionCounts == [1000, 1] && counted.redactionCount(0) == 1000 && counted.redactionCount(1) == 1);
     auto plain = Message.toolResult("c2", "bash", "ok");
     assert(messageFromRecord(messageRecord(plain)).reminders.length == 0);
     assert(!messageFromRecord(messageRecord(plain)).remindersTagged);

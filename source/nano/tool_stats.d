@@ -781,14 +781,15 @@ struct SessionTally
         else if (p.secretsRequested && !m.isError && !blocked) bump("secrets", "secrets_used", p.secretsRequested);
         bool legacyDeclared = !m.declaredSecretMasked;
         if (m.declaredSecretMasked) bump("secrets", "declared_secret_masked", m.declaredSecretMasked);
-        foreach (r; m.redactions)
+        foreach (i, r; m.redactions)
         {
-            bump("secrets", "masked");
-            bump("secrets_by_kind", r);
+            // An aggregated tag counts every copy it stands for (issue #502).
+            bump("secrets", "masked", m.redactionCount(i));
+            bump("secrets_by_kind", r, m.redactionCount(i));
             // Older logs: one hit per tag naming a declared secret's value
             // (provider and env values are known values too, not declared).
             import nano.named_secrets : declaredPrefix;
-            if (legacyDeclared && r.startsWith("known_value/" ~ declaredPrefix)) bump("secrets", "declared_secret_masked");
+            if (legacyDeclared && r.startsWith("known_value/" ~ declaredPrefix)) bump("secrets", "declared_secret_masked", m.redactionCount(i));
         }
         // A memory recall reminder on this result (tagged, or by its text).
         if (m.reminders.canFind("memory_recall") || (!m.remindersTagged && !m.reminders.length
@@ -1618,4 +1619,19 @@ unittest // a log with a record over the byte cap is unreadable; the other logs 
     auto st = collect([dir]);
     assert(st.unreadable == 1 && st.lastError.canFind("too large"), st.lastError);
     assert(st.all.sessions == 1 && st.all.tools["read_file"].calls == 1 && st.all.tools["read_file"].hung == 0);
+}
+
+unittest // issue #502: an aggregated provider or env tag counts every copy it stands for
+{
+    auto r = res("1", "bash", "x");
+    r.redactions = ["known_value/env:GH_TOKEN", "key_name/token"];
+    r.redactionCounts = [1000, 1];
+    auto legacy = res("2", "bash", "y"); // no counts: one copy per tag
+    legacy.redactions = ["known_value/env:GH_TOKEN"];
+    ToolStats st;
+    st.addSession([calls(tc("1", "bash", `{"command":"a"}`)), r, calls(tc("2", "bash", `{"command":"b"}`)), legacy]);
+    auto o = st.outcomes;
+    assert(o["secrets"]["masked"] == 1002, format("%s", o["secrets"]));
+    assert(o["secrets_by_kind"]["known_value/env:GH_TOKEN"] == 1001, format("%s", o["secrets_by_kind"]));
+    assert(o["secrets_by_kind"]["key_name/token"] == 1);
 }
