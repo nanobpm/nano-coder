@@ -60,6 +60,14 @@ any mode. See [Web tools](tools.md#web-tools).
   killed, remaining tool calls are recorded as cancelled, and the turn's
   `session/prompt` resolves with `stopReason: "cancelled"`
 
+**Shell accounting.** Live `bash` terminal `tool_call_update` notifications optionally
+include `_meta.resources` with `version: 1` and integer `wallUs` (monotonic elapsed
+microseconds from monitoring through cleanup), `userUs`, `systemUs` (CPU microseconds)
+and `maxRssBytes`. CPU and maximum RSS are the OS `wait4` record for this command,
+not a process-wide delta. CPU includes reaped children as accounted by the OS;
+RSS is a high-water mark, not concurrent tree memory. Do not sum RSS. Replays,
+denied calls, and background `process` jobs do not carry these measurements.
+
 **Usage.** A `session/prompt` result carries `usage` (`inputTokens`, `outputTokens`,
 `totalTokens`) for the turn, including finished sub-agents, when the provider reported
 tokens. When a provider reported AI Credits during the turn, `usage._meta.aic` holds the

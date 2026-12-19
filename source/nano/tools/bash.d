@@ -107,8 +107,24 @@ struct BashResult
     bool cancelled;
 }
 
+// A bash tool is a serial barrier. Only its handler publishes to this thread's
+// slot, never a hook, wait_for probe, background process or parallel read.
+struct BashUsage
+{
+    imported!"nano.safeio".ChildUsage child;
+    long wallUs;
+}
+private BashUsage lastUsage;
+BashUsage takeBashUsage()
+{
+    auto result = lastUsage;
+    lastUsage = BashUsage.init;
+    return result;
+}
+
 private struct RunStatus
 {
+    BashUsage usage;
     int exitCode;
     bool timedOut;
     bool cancelled;
@@ -341,6 +357,16 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     }
     RunStatus r;
     auto started = monoNow;
+    // This owns the only reap. Never wait on the Phobos Pid again after a
+    // successful wait4. On failure leave ordinary wait/error handling intact.
+    void finish()
+    {
+        import nano.safeio : reapWithUsage;
+        sweepThenReap();
+        auto child = reapWithUsage(sid, true);
+        r.exitCode = child.measured ? child.exitCode : wait(pid);
+        r.usage = BashUsage(child, (monoNow - started).total!"usecs");
+    }
     auto deadline = started + timeout;
     // The next heartbeat is due one interval in; it stops the moment the loop
     // below breaks (the command finished, timed out or was cancelled).
@@ -352,8 +378,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         if (exitedUnreaped(sid))
         {
-            sweepThenReap();
-            r.exitCode = wait(pid);
+            finish();
             break;
         }
         bool cancelled = cancelRequested();
@@ -361,8 +386,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         {
             import core.sys.posix.signal : SIGKILL;
             killPid(-sid, SIGKILL);
-            sweepThenReap();
-            r.exitCode = wait(pid);
+            finish();
             r.cancelled = cancelled;
             r.timedOut = !cancelled;
             break;
@@ -944,6 +968,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     }
     auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv,
         imported!"nano.named_secrets".envSourceVars(secrets.specs));
+    lastUsage = r.usage;
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
     // Recorded on every way out, so a cancel during masking still counts
@@ -1024,6 +1049,11 @@ unittest
     import std.string : indexOf;
     auto text = execute(parseJSON(`{"command":"printf hi; false"}`));
     assert(text.indexOf("hi") == 0 && text.indexOf("Exit code: 1") > 0);
+    auto usage = takeBashUsage();
+    assert(usage.child.measured && usage.child.exitCode == 1 && usage.wallUs > 0);
+    assert(usage.child.maxRssBytes > 0 && usage.child.userUs >= 0 && usage.child.systemUs >= 0);
+    assert(!takeBashUsage().child.measured);
+    assert(run("kill -TERM $$", 5.seconds).exitCode == -15);
 }
 
 // Issue #436: a descendant in another process group of the command's session

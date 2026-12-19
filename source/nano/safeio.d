@@ -1764,16 +1764,47 @@ bool exitedUnreaped(int pid) @trusted nothrow @nogc
     return b.info.si_pid == pid;
 }
 
-/// Reap `pid` if it is an exited child of this process (`waitpid` with
+/// Per-child kernel counters, including descendants the child waited for.
+struct ChildUsage
+{
+    long userUs, systemUs, maxRssBytes;
+    int exitCode;
+    bool measured;
+}
+
+private alias UsageRecord = imported!"core.sys.posix.sys.resource".rusage;
+private extern (C) int wait4(int pid, int* status, int flags, UsageRecord* usage) nothrow @nogc;
+
+/// The kernel writes only the local status and platform rusage; neither pointer escapes.
+ChildUsage reapWithUsage(int pid, bool block) @trusted nothrow @nogc
+{
+    import core.sys.posix.sys.wait : WNOHANG, WIFEXITED, WEXITSTATUS, WIFSIGNALED, WTERMSIG;
+    import core.stdc.errno : errno, EINTR;
+    if (pid <= 0) return ChildUsage.init;
+    UsageRecord usage;
+    int status;
+    for (;;)
+    {
+        auto got = wait4(pid, &status, block ? 0 : WNOHANG, &usage);
+        if (got < 0 && errno == EINTR) continue;
+        if (got != pid) return ChildUsage.init;
+        if (WIFEXITED(status) || WIFSIGNALED(status)) break;
+        if (!block) return ChildUsage.init;
+    }
+    version (OSX) long rss = usage.ru_opaque[0]; // Darwin's first long after the timevals is ru_maxrss, bytes.
+    else long rss = usage.ru_maxrss * 1024L; // Linux reports KiB.
+    return ChildUsage(usage.ru_utime.tv_sec * 1_000_000L + usage.ru_utime.tv_usec,
+        usage.ru_stime.tv_sec * 1_000_000L + usage.ru_stime.tv_usec, rss,
+        WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status), true);
+}
+
+/// Reap `pid` if it is an exited child of this process (`wait4` with
 /// `WNOHANG`): true when it was reaped. A child adopted from a previous
 /// session (after `/resume` or an exec) has no `Pid` handle, so without this
 /// it would stay a zombie that looks alive.
-bool reapExitedChild(int pid) @trusted nothrow @nogc
+bool reapExitedChild(int pid) nothrow @nogc
 {
-    import core.sys.posix.sys.wait : waitpid, WNOHANG;
-    int status;
-    // waitpid writes only into the local `status`.
-    return pid > 0 && waitpid(pid, &status, WNOHANG) == pid;
+    return reapWithUsage(pid, false).measured;
 }
 
 /// `killpg(2)`.
