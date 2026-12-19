@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.68.2", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"process","title":"session-wide fatal-exit cleanup and orderly signal shutdown","pr":565}
+    ]},
     {"version": "1.68.1", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"secretmask","title":"close remaining edge cases from the PR 550 review","pr":583}
     ]},
@@ -305,9 +308,6 @@
     ]},
     {"version": "1.25.2", "date": "2026-11-24", "items": [
       {"type":"perf","scope":"agent","title":"bound pinStash and completed responses in memory","pr":324}
-    ]},
-    {"version": "1.25.1", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"resume","title":"recall the resumed session's prompts with Up/Down","pr":325}
     ]}
   ]
 }
