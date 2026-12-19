@@ -474,8 +474,10 @@ private bool hasCloserAfter(string text, size_t from, char d)
         // carry a tool decoration (`+b = """`, `23:b = """`): it is
         // stripped whether its prefix is verified or not, as reading an
         // opener as no closer only keeps more of the tail masked.
-        if (opensValue(l[0 .. q])) return false;
+        // A bare grep number (`23:"""`) is only a decoration, not a key.
         auto dm = matchFirst(l[0 .. q], re(lineDecoration));
+        if (!dm.empty && dm.hit.length == q) return true;
+        if (opensValue(l[0 .. q])) return false;
         return dm.empty || !opensValue(l[dm.hit.length .. q]);
     }
     return false;
@@ -2959,6 +2961,13 @@ unittest // issue #473 review round 5: ambiguous grep prefixes, TOML closer edge
     // A complete string's opposite-style triple quote is content, not a closer.
     auto whole = cut ~ "notes = \"\"\"\nKq8Zr2LmNpXwV7Tq8Zr\n'''\n\"\"\"\nname = 1\n";
     assert(maskSecrets(whole, o).text == whole, maskSecrets(whole, o).text);
+    // The same block grep-numbered: `23:"""` closes, it is no `key:` opener.
+    foreach (sep; [":", "-"])
+    {
+        auto numbered = cut ~ "20" ~ sep ~ "notes = \"\"\"\n21" ~ sep ~ "Kq8Zr2LmNpXwV7Tq8Zr\n22" ~ sep
+            ~ "'''\n23" ~ sep ~ "\"\"\"\n24" ~ sep ~ "name = 1\n";
+        assert(maskSecrets(numbered, o).text == numbered, maskSecrets(numbered, o).text);
+    }
 }
 
 unittest // issue #473 review round 9: other-style runs before a closer, single padding, field labels
