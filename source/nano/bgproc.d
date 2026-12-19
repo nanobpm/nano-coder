@@ -1395,16 +1395,6 @@ private Member[] liveMembers(const Member[] old)
     return m;
 }
 
-/// Whether member `o` is still the same, running process: its pid exists
-/// with the noted start time and is not a zombie (an exited member that
-/// its parent hasn't reaped would otherwise keep its session's entry
-/// running).
-private bool memberLives(const Member o)
-{
-    import nano.safeio : processRunning, processStartTime;
-    return processRunning(o.pid) && processStartTime(o.pid) == o.startTime;
-}
-
 /// SIGKILL every noted member that is still the same process.
 private void killMembers(const Member[] members)
 {
