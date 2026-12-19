@@ -467,7 +467,11 @@ private bool hasCloserAfter(string text, size_t from, char d)
     foreach (l; text[from .. $].lineSplitter)
     {
         if (l.canFind(" characters omitted ") && l.canFind("[... ")) return false;
-        if (tomlCloser(l, d) >= 0) return true;
+        immutable q = tomlCloser(l, d);
+        if (q < 0) continue;
+        // A later assignment's opening delimiter (`b = """`) is no closer:
+        // a block still open there is not whole (issue #577).
+        return !opensValue(l[0 .. q]);
     }
     return false;
 }
@@ -577,6 +581,12 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
             // the body and footer, but its span keeps the prefix, so what
             // could not be verified is redacted with the key (issue #473).
             auto pemRest = untrusted ? body_[dm.hit.length .. $] : rest;
+            // A diff marker and indent after the unverified prefix are
+            // decoration too: left in, they would hide a body line and leave
+            // the key tail unmasked (issue #577). An armor line's first dash
+            // may go here; the armor check needs only four.
+            if (untrusted)
+                pemRest = pemRest[matchFirst(pemRest, plainDeco).hit.length .. $];
             at += line.length;
             // Inside a complete string whose opener is visible: its lines
             // are its content, not an orphan's (issue #473).
@@ -682,8 +692,13 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
             {
                 // A valid body line counts before the header check, so a
                 // file name holding `DEK-Info:` cannot hide key material.
-                if (base64Chars(withoutMarks(pemRest.stripRight))) pemSpans ~= [off, off + rest.stripRight.length];
-                else if (!pemHeaderLine(body_)) pemOk = false;
+                // A line that is decoration only is a blank line of the
+                // body (issue #577).
+                if (pemRest.strip.length)
+                {
+                    if (base64Chars(withoutMarks(pemRest.stripRight))) pemSpans ~= [off, off + rest.stripRight.length];
+                    else if (!pemHeaderLine(body_)) pemOk = false;
+                }
             }
             // Trailing blanks stay outside the mark and do not make a
             // one-token line look like prose.
@@ -721,6 +736,35 @@ private void maskOrphanBlockTails(ref Masked m, const ref MaskOptions o, ref Dec
     if (!done) return;
     out_ ~= m.text[done .. $];
     m.text = out_.data;
+}
+
+unittest // issue #577: decorated PEM lines behind unverified prefixes, TOML lookahead past a later opener
+{
+    import std.algorithm.searching : canFind;
+    import std.conv : to;
+    MaskOptions o;
+    o.enabled = true;
+    enum cut = "head\n\n[... 99 characters omitted (sha256:0123456789abcdef); full output saved to /x ...]\n\n";
+    string noise;
+    foreach (i; 0 .. 40) noise ~= "p" ~ i.to!string ~ ".txt-3-x\n";
+    enum b1 = "MIIEv" ~ "QIBADANBgkqhkiG9w0BAQEFAASC";
+    enum b2 = "Zk4v" ~ "Qm8rTx2pLw9nAbCdEf==";
+    // A diff marker and indent after the unverified prefix, and a
+    // decoration-only blank line inside the body.
+    auto t = noise ~ cut ~ "k.pem-41-+  " ~ b1 ~ "\nk.pem-42-+\nk.pem-43-+  " ~ b2
+        ~ "\nk.pem-44-+-----END PRIVATE KEY-----\n";
+    auto r = maskSecrets(t, o).text;
+    assert(!r.canFind(b1[0 .. 12]) && !r.canFind(b2[0 .. 12]), r);
+    // A cut ''' body holding a """ opener whose only later """ is another
+    // assignment's opener: that opener does not confirm the block, so the
+    // ''' closer still ends the orphan.
+    enum v1 = "Kq8Zr2LmNpXwV7Tq8Zr";
+    enum v2 = "Aq8Zr2LmNpXwV7Tq";
+    auto u = maskSecrets(cut ~ v1 ~ "\nx = \"\"\"\n" ~ v2 ~ "'''\nb = \"\"\"\nplain\n", o).text;
+    assert(!u.canFind(v1[0 .. 12]) && !u.canFind(v2[0 .. 12]), u);
+    // An ordinary TOML file with two blocks is kept.
+    enum f = "a = \"\"\"\nhello there\n\"\"\"\nb = \"\"\"\nmore text\n\"\"\"\n";
+    assert(maskSecrets(cut ~ f, o).text.canFind(f));
 }
 
 unittest // review round 12 (issue #473): a PEM tail behind unverified grep prefixes is redacted, prefix and all

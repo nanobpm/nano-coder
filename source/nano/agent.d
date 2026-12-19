@@ -710,6 +710,25 @@ class Agent
             }
     }
 
+    /// The record-local mask context of every assistant reply in `ms`: the
+    /// values of their secret-named tool-call arguments (as `loggedCopy`
+    /// collects them per record) and this turn's outcome values, so text
+    /// derived from those replies (a compaction summary) is masked as
+    /// their own records were (issue #577).
+    private string[] foldedRecordSecrets(const Message[] ms)
+    {
+        import std.algorithm.searching : canFind;
+        auto outer = recordSecrets;
+        scope (exit) recordSecrets = outer;
+        recordSecrets = outcomeSecrets.dup;
+        foreach (ref m; ms)
+            if (m.role == Role.assistant)
+                foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
+        string[] r;
+        foreach (v; recordSecrets) if (!r.canFind(v)) r ~= v;
+        return r;
+    }
+
     /// The copy of assistant message `m` the session log keeps: its text,
     /// reasoning and tool-call arguments masked when `maskOwnReplies` is
     /// set (issue #473). The live message is untouched, so the provider
@@ -3085,6 +3104,12 @@ class Agent
             auto loggedPending = pending;
             if (maskOwnReplies && secretMask.enabled)
             {
+                // The summary can repeat a value an original reply's log
+                // record masked only by its record-local context (a
+                // secret-named argument past the learning budget): carry
+                // that context over from every folded reply (issue #577).
+                recordSecrets = foldedRecordSecrets(summarized);
+                scope (exit) recordSecrets = null;
                 if (bodyStart < loggedMessages.length)
                     loggedMessages[bodyStart].content = maskedReply(loggedMessages[bodyStart].content);
                 loggedNodes = newNodes.dup;
