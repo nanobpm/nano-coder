@@ -138,12 +138,12 @@ private void killLiveImpl(bool note) nothrow @nogc
 {
     import core.atomic : atomicStore;
     import core.sys.posix.signal : SIGKILL;
-    import nano.safeio : killPid;
+    import nano.safeio : killPid, processExitedRaw;
     atomicOp!"+="(gReaders, 1);
     foreach (i; 0 .. maxLive)
         if (auto s = atomicLoad(gLive[i]))
         {
-            if (note) atomicStore(gShutdownReaped[i], s);
+            if (note && !processExitedRaw(s)) atomicStore(gShutdownReaped[i], s);
             killPid(-s, SIGKILL);
         }
     killAdopted(note);
@@ -321,6 +321,25 @@ unittest // an adopted leader that exited on its own is never noted as a shutdow
     untrackAdopted(ap);
     wait(a);
     assert(!shutdownReapedAdopted(ap, at), "a natural exit must not count as session_end");
+}
+
+unittest // a tracked child killed externally before EOF is never noted as a shutdown stop (issue #535)
+{
+    import std.process : spawnProcess, wait, Config;
+    import core.sys.posix.signal : SIGKILL;
+    import nano.safeio : exitedUnreaped, killPid;
+    Config cfg;
+    cfg.preExecFunction = () nothrow @nogc { setsidC(); return true; };
+    auto c = spawnProcess(["sleep", "30"], null, cfg);
+    immutable cp = c.processID;
+    assert(track(cp));
+    scope (exit) noteShutdownReaped(cp, false);
+    killPid(cp, SIGKILL); // someone else's SIGKILL; the zombie stays unreaped
+    while (!exitedUnreaped(cp)) {}
+    killLiveAtShutdown();
+    untrack(cp);
+    assert(wait(c) == -SIGKILL);
+    assert(!shutdownReaped(cp), "an external SIGKILL must not count as session_end");
 }
 
 extern (C) private int setsid() nothrow @nogc;
