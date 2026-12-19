@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.67.0", "date": "2026-12-19", "items": [
+      {"type":"feat","scope":"messaging","title":"reset hops when the user speaks, raise max_hops to 6, add new_thread","pr":567}
+    ]},
     {"version": "1.66.1", "date": "2026-12-19", "items": [
       {"type":"fix","scope":"rules","title":"count aliased and rule-imported instruction files once in reload changes","pr":551},
       {"type":"fix","scope":"secrets","title":"count every copy of an aggregated redaction and make the cleanup test deterministic","pr":555}
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.22.8", "date": "2026-11-24", "items": [
       {"type":"perf","scope":"frame","title":"reduce scrollback memory amplification and bound InputHistory","pr":321}
-    ]},
-    {"version": "1.22.7", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"subagent","title":"agent_cancel always leaves the child one final report step","pr":323}
     ]}
   ]
 }
