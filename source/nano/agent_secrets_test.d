@@ -554,3 +554,66 @@ unittest // review round 12 (issue #473): a tool result quoting a value the repl
     auto text = readText(log.path);
     assert(!text.canFind(v), text);
 }
+
+unittest // issue #577: a compaction summary repeating a value only the reply's record-local mask covered is masked in the log
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    import nano.secretmask : maxLearnedBytes;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-compact");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Mv4Tq" ~ "Xp8Ln2Rw";
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("o1", "report_outcome",
+            `{"status":"completed","summary":"ok","password":"` ~ v ~ `"}`)]),
+        LLMResponse("The run used " ~ v ~ " and finished.", "", null)]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    // A full learning budget: only the record-local context masks `v`.
+    agent.secretMask.learnedBytes = maxLearnedBytes;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    CompactReport report;
+    assert(agent.compact(report));
+    assert(agent.messages.canFind!(m => m.content.canFind(v)), "the live summary keeps the value");
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+    assert(!text.canFind(v), text);
+}
+
+unittest // issue #577: a second compaction folding the first summary keeps masking a reply's keyed argument
+{
+    import std.file : exists, rmdirRecurse, tempDir, readText;
+    import std.path : buildPath;
+    import nano.option : some;
+    import nano.session : SessionLog;
+    import nano.secretmask : maxLearnedBytes;
+    auto dir = buildPath(tempDir, "nano-d-secrets-child-compact2");
+    if (dir.exists) rmdirRecurse(dir);
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    enum v = "Mv4Tq" ~ "Xp8Ln2Rw";
+    auto mock = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("c1", "cat", `{"path":"x","password":"` ~ v ~ `"}`)]),
+        LLMResponse("done", "", null),
+        LLMResponse("Summary: the run used " ~ v ~ ".", "", null),
+        LLMResponse("again done", "", null),
+        LLMResponse("Summary two: still " ~ v ~ ".", "", null)]);
+    auto agent = new Agent(mock, catTools, Policy.init, "sys");
+    agent.maskOwnReplies = true;
+    // A full learning budget: only the record-local context masks `v`.
+    agent.secretMask.learnedBytes = maxLearnedBytes;
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    agent.log = some(log);
+    agent.run("go", new NullEvents);
+    CompactReport report;
+    assert(agent.compact(report));
+    agent.run("more", new NullEvents);
+    assert(agent.compact(report));
+    assert(agent.messages.canFind!(m => m.content.canFind(v)), "the live summary keeps the value");
+    auto text = readText(log.path);
+    assert(!text.canFind(v), text);
+}
