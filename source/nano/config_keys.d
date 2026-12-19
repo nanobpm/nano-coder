@@ -65,7 +65,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("cross_session_history", "boolean", "true", "sessions_list and a session argument on the history tools: read other sessions' logs"),
     ConfigKey("session_messages", "boolean", "false", "Listen for messages from other sessions and offer session_send"),
     ConfigKey("session_messages_confirm", "boolean", "true", "Ask before an incoming session message is queued or run"),
-    ConfigKey("session_messages_max_hops", "integer", "4", "Loop guard: refuse sends beyond this many hops in a message thread"),
+    ConfigKey("session_messages_max_hops", "integer", "6", "Loop guard: refuse sends beyond this many hops in a message thread"),
     ConfigKey("session_messages_max_per_hour", "integer", "10", "Loop guard: most messages to one session per hour (0 = no cap)"),
     ConfigKey("acp_session_messages", "boolean", "false", "Let `--acp` sessions send and receive messages"),
     ConfigKey("session_settings_headless_model", "boolean", "false", "Let the agent switch models with session_settings in a headless run (only to one no dearer)"),

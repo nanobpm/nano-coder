@@ -594,13 +594,14 @@ Available in plan mode: yes (read-only).
 
 ### session_send
 
-Send a message to another running nano-coder session on this machine (one that turned `session_messages` on; sessions_list marks it [messages]). `to` is a handle (a name the user set with /name), an id, a unique id prefix or a title, resolved like the history tools' `session` argument. The message joins the target's input labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target has messages off or declined), not running. Whether the target's user confirms is the target's setting (or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past session_messages_max_hops, and past session_messages_max_per_hour sends to one target, the send is refused: then stop or ask your user.
+Send a message to another running nano-coder session on this machine (one that turned `session_messages` on; sessions_list marks it [messages]). `to` is a handle (a name the user set with /name), an id, a unique id prefix or a title, resolved like the history tools' `session` argument. The message joins the target's input labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target has messages off or declined), not running. Whether the target's user confirms is the target's setting (or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past session_messages_max_hops the send is refused: if the exchange still makes progress, resend with new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads included) it is refused: then stop or ask your user.
 
 Available in plan mode: no.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `confirm` | boolean | no | Ask the target's user to accept even when their confirm setting is off (default false) |
+| `new_thread` | boolean | no | Start a new thread at hop 1 instead of continuing the one this turn is on (default false) |
 | `text` | string | yes | The message text |
 | `to` | string | yes | The target session: a handle, an id, a unique id prefix, or a title from sessions_list |
 

@@ -585,8 +585,8 @@ struct Config
     /// (or starts a turn) at once.
     bool sessionMessagesConfirm = true;
     /// The most hops a message thread between sessions may take
-    /// (`session_messages_max_hops`, default 4; issue #350).
-    uint sessionMessagesMaxHops = 4;
+    /// (`session_messages_max_hops`, default 6; issues #350, #545).
+    uint sessionMessagesMaxHops = 6;
     /// The most messages one session may send another per hour
     /// (`session_messages_max_per_hour`, default 10, 0: no cap; issue #350).
     uint sessionMessagesMaxPerHour = 10;

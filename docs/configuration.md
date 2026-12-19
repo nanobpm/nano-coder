@@ -23,7 +23,7 @@ persist_sessions = true
 cross_session_history = true            # sessions_list + a session argument on the history tools: read other sessions' logs
 session_messages = false                # listen for messages from other sessions + offer session_send (see Inter-session messages)
 session_messages_confirm = true         # ask before an incoming session message is queued/run
-session_messages_max_hops = 4           # loop guard: refuse sends beyond this many hops in a message thread
+session_messages_max_hops = 6           # loop guard: refuse sends beyond this many hops in a message thread
 session_messages_max_per_hour = 10      # loop guard: max messages to one session per hour (0 = no cap)
 acp_session_messages = false            # let --acp sessions send/receive messages (ACP ignores session_messages)
 # session_dir = "/path/to/sessions"    # default: <platform data dir>/nano-coder/sessions
@@ -142,7 +142,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `cross_session_history` | boolean | `true` | sessions_list and a session argument on the history tools: read other sessions' logs |
 | `session_messages` | boolean | `false` | Listen for messages from other sessions and offer session_send |
 | `session_messages_confirm` | boolean | `true` | Ask before an incoming session message is queued or run |
-| `session_messages_max_hops` | integer | `4` | Loop guard: refuse sends beyond this many hops in a message thread |
+| `session_messages_max_hops` | integer | `6` | Loop guard: refuse sends beyond this many hops in a message thread |
 | `session_messages_max_per_hour` | integer | `10` | Loop guard: most messages to one session per hour (0 = no cap) |
 | `acp_session_messages` | boolean | `false` | Let `--acp` sessions send and receive messages |
 | `session_settings_headless_model` | boolean | `false` | Let the agent switch models with session_settings in a headless run (only to one no dearer) |

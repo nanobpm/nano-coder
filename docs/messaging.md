@@ -85,12 +85,18 @@ reply from a turn a peer message started) is delivered at once. `confirm: true` 
 - *Hop limit.* Every message carries a hop count and a thread id (the originating
   message's context, kept by replies in both directions). A send from a turn you started
   is hop 1; a send from a turn started by a hop-N message is hop N+1. Above
-  `session_messages_max_hops` (default 4) the send is refused with "thread hop limit
-  reached: stop, or ask your user". A message from an older nano-coder without a hop
-  counts as hop 1, and so does an interrupted peer turn after a resume.
+  `session_messages_max_hops` (default 6) the send is refused; the refusal tells the
+  agent it may resend with `new_thread: true` if the exchange is still making progress
+  toward your goal, or stop. A `new_thread: true` send starts a new thread at hop 1.
+  Anything you say in the sending session during the turn — a prompt, a steering
+  message, an answer to the `question` tool or an approval — also resets the count:
+  the turn's next send starts a new thread at hop 1. A message from an older
+  nano-coder without a hop counts as hop 1, and so does an interrupted peer turn after
+  a resume.
 - *Per-pair rate cap.* One session sends another at most
   `session_messages_max_per_hour` messages (default 10; 0 = no cap) in any hour, so loops
-  that keep starting fresh threads stop too.
+  that keep starting fresh threads (including `new_thread: true` sends) stop too. This
+  refusal says to stop or ask the user.
 
 On the wire each message is one A2A-shaped JSON object per line (`role`,
 `parts` with `text`, `messageId`, `contextId` = the sender's session id, and

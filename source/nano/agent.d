@@ -814,6 +814,8 @@ class Agent
         // this turn; a reply from it is one hop further along the thread.
         inputHop = fromPeer ? (peerHop ? peerHop : 1) : 0;
         inputThread = fromPeer ? peerThread : null;
+        if (questions) answersSeen = questions.answered;
+        answerSeqSeen = 0;
         if (givenId.length)
         {
             if (auto done = givenId in completedInputs)
@@ -994,14 +996,14 @@ class Agent
     /// The most hops a message thread may take (`session_messages_max_hops`,
     /// issue #350): a send beyond it is refused, so agents replying to each
     /// other stop instead of running up token cost.
-    uint maxHops = 4;
+    uint maxHops = 6;
     /// The most messages this session may send one target per hour
     /// (`session_messages_max_per_hour`, issue #350; 0: no cap): the
     /// backstop for loops that start fresh threads.
     uint maxSendsPerHour = 10;
     /// Recent send times (stdTime) per target id, for `maxSendsPerHour`;
     /// pruned to the last hour on every send, so it stays bounded.
-    private long[][string] recentSends;
+    package long[][string] recentSends; // package: tests seed earlier sends
 
     /// How many send times are recorded for the rate cap; tests check that
     /// an uncapped agent (`maxSendsPerHour == 0`) records none.
@@ -1390,8 +1392,13 @@ class Agent
     /// changes. False if the turn was cancelled meanwhile.
     private bool prepareCall(AgentEvents ev)
     {
+        // Issue #545: an answer the user gave (the question tool, an
+        // approval) since the last call starts a fresh message thread.
+        // Answers and steers apply in arrival order: an answer resets the
+        // hops of any peer steer that arrived before it, not of later ones.
         foreach (s; control.takePending)
         {
+            absorbAnswers(s.seq);
             auto sm = Message.user(s.text);
             sm.steered = true;
             sm.fromSession = s.sender;
@@ -1401,7 +1408,8 @@ class Agent
             echoSender = null;
             // A peer's steer makes the rest of this turn peer-driven: the
             // loop guard must hold for whatever it asks for.
-            if (s.fromPeer)
+            if (!s.fromPeer) userSpoke(); // issue #545: the user steered
+            else
             {
                 peerTurn = true;
                 // The furthest hop read this turn governs its replies.
@@ -1411,9 +1419,14 @@ class Agent
                 // A legacy steer carries no thread: fall back to its sender,
                 // as an idle delivery does, so identity is timing-independent.
                 if (!inputThread.length) inputThread = s.sender;
+                // An answer already absorbed (by a `session_send` in the
+                // previous response) arrived after this steer: it still
+                // resets the steer's hops.
+                if (answerSeqSeen && s.seq < answerSeqSeen) userSpoke();
             }
             control.absorbed(s);
         }
+        absorbAnswers();
         fireDueTimers(ev);
         deliverBackground(ev);
         // Publish finished probes first: one can lower the window, which
@@ -3537,9 +3550,11 @@ class Agent
         import std.file : getcwd;
         auto ownLog = log.unwrap("session_send is offered only with a session log");
         string to, text;
-        bool confirm;
+        bool confirm, newThread;
         if (args.type == JSONType.object)
         {
+            if (auto v = "new_thread" in args.objectNoRef)
+                if (v.type == JSONType.true_ || v.type == JSONType.false_) newThread = v.boolean;
             if (auto v = "to" in args.objectNoRef)
                 if (v.type == JSONType.string) to = v.str.strip;
             if (auto v = "text" in args.objectNoRef)
@@ -3554,7 +3569,17 @@ class Agent
         // target's own confirm setting still applies (and `confirm: true`
         // still asks its user), so a plain reply needs no approval when the
         // target has confirmation off.
-        auto hop = sendHop(peerTurn, inputHop);
+        // `new_thread: true` (issue #545) starts a new thread at hop 1; the
+        // hourly per-target cap below still counts it.
+        // An answer given earlier in this same response (`question` then
+        // `session_send`) counts before the hop is computed, and so does a
+        // user steer queued during the model call or tool batch, though the
+        // turn reads its text only at the next call. Peer steers still
+        // waiting arrived later and don't govern this send yet.
+        absorbAnswers();
+        if (control.hasUserSteer) userSpoke();
+        const continues = peerTurn && !newThread;
+        auto hop = sendHop(continues, inputHop);
         if (auto why = hopRefusal(hop, maxHops))
             throw new hist.HistoryError(why);
         auto cwd = getcwd();
@@ -3586,8 +3611,8 @@ class Agent
         pm.confirm = confirm;
         pm.hop = hop;
         // A reply continues its thread; a user-started send opens one.
-        pm.thread = peerTurn && inputThread.length ? inputThread
-            : peerTurn && inputSender.length ? inputSender : format("%s/%s", ownLog.id, pm.messageId);
+        pm.thread = continues && inputThread.length ? inputThread
+            : continues && inputSender.length ? inputSender : format("%s/%s", ownLog.id, pm.messageId);
         string note;
         auto status = peers.send(peers.peersDir(), target.id, pm, note);
         if (maxSendsPerHour && status != peers.Status.notRunning && status != peers.Status.refused)
@@ -3596,6 +3621,35 @@ class Agent
     }
 
     private uint sendCounter;
+    /// The question broker's answer count when last checked (issue #545).
+    private ulong answersSeen;
+    /// The arrival stamp of the last answer absorbed this turn (0: none),
+    /// so a peer steer queued before it is reset when applied later.
+    private ulong answerSeqSeen;
+
+    /// If the user answered a question since the last check (issue #545),
+    /// treat it as the user speaking: later sends start a fresh thread.
+    /// Only an answer that arrived before `before` counts (0: any).
+    private void absorbAnswers(ulong before = 0)
+    {
+        if (questions && questions.answered != answersSeen
+            && (!before || questions.answeredSeq < before))
+        {
+            answersSeen = questions.answered;
+            answerSeqSeen = questions.answeredSeq;
+            userSpoke();
+        }
+    }
+
+    /// The user said something mid-turn (issue #545): a prompt, a steer,
+    /// an answer or an approval. The turn's sends start a new thread at
+    /// hop 1, so a user-approved exchange isn't stopped by the loop guard.
+    void userSpoke() pure nothrow @nogc
+    {
+        peerTurn = false;
+        inputHop = 0;
+        inputThread = null;
+    }
 
     /// The hop of a send (issue #350): 1 from a user-started turn, one more
     /// than the message that started a peer turn.
@@ -3610,8 +3664,9 @@ class Agent
     static string hopRefusal(uint hop, uint maxHops) pure
     {
         if (hop <= maxHops) return null;
-        return format("thread hop limit reached (hop %s > session_messages_max_hops %s): stop, or ask your user",
-            hop, maxHops);
+        return format("thread hop limit reached (hop %s > session_messages_max_hops %s). If the exchange is "
+            ~ "still making progress toward the user's goal, resend with `new_thread: true` to start a new "
+            ~ "thread; otherwise stop.", hop, maxHops);
     }
 
     /// Why one more send to `target` at `now` (stdTime) breaks the per-pair
