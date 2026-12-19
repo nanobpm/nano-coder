@@ -112,7 +112,11 @@ struct RuleRead
     bool user;
     /// What the body imports: keys into `Startup.graph`.
     string[] imports;
+    /// Other paths the same rule file was reached by (a symlinked rules
+    /// directory), deduplicated away; used only to pair reload changes.
+    string[] aliases;
 }
+static assert(__traits(identifier, RuleRead.tupleof[$ - 1]) == "aliases", "sameFiles skips the last field");
 
 /// Everything read at session start, fixed for the session.
 struct Startup
@@ -155,16 +159,51 @@ struct State
 bool sameFiles(const Startup a, const Startup b)
 {
     // Alias names alone are no change to what is read.
-    if (a.root != b.root || a.sources != b.sources || a.rules != b.rules || a.graph.length != b.graph.length)
+    if (a.root != b.root || a.sources != b.sources || a.rules.length != b.rules.length
+        || a.graph.length != b.graph.length)
         return false;
+    foreach (i, r; a.rules)
+        if (!sameButAliases(r, b.rules[i])) return false;
     foreach (k, r; a.graph)
     {
         auto o = k in b.graph;
-        if (o is null) return false;
-        static foreach (i; 0 .. Read.tupleof.length - 1)
-            if (r.tupleof[i] != o.tupleof[i]) return false;
+        if (o is null || !sameButAliases(r, *o)) return false;
     }
     return true;
+}
+
+/// Whether two reads differ at most in their alias names (the last field).
+private bool sameButAliases(T)(const ref T a, const ref T b)
+{
+    static foreach (i; 0 .. T.tupleof.length - 1)
+        if (a.tupleof[i] != b.tupleof[i]) return false;
+    return true;
+}
+
+/// Whether `a` and `b` read the same files under different alias names.
+bool sameAliases(const Startup a, const Startup b)
+{
+    foreach (i, r; a.rules)
+        if (i >= b.rules.length || r.aliases != b.rules[i].aliases) return false;
+    foreach (k, r; a.graph)
+    {
+        auto o = k in b.graph;
+        if (o is null || r.aliases != o.aliases) return false;
+    }
+    return true;
+}
+
+/// `a` with the alias names of `b`, which reads the same files
+/// (`sameFiles`): a reload learns new names without any other change.
+Startup withAliasesOf(const Startup a, const Startup b)
+{
+    auto out_ = Startup(a.root, a.home, a.sources.dup, a.initialDirs.dup);
+    foreach (i, r; a.rules)
+        out_.rules ~= RuleRead(r.path, r.real_, r.source, r.body, r.user, r.imports.dup, b.rules[i].aliases.dup);
+    foreach (k, f; a.graph)
+        out_.graph[k] = Read(f.path, f.real_, f.text, f.kind, f.user, f.refused, f.imports.dup, f.source,
+            b.graph[k].aliases.dup);
+    return out_;
 }
 
 /// Repository-relative, `~/`-relative, or as given.
@@ -481,6 +520,7 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
     {
         const id = r.real_.length ? r.real_ : r.path;
         name(id, r.path);
+        foreach (al; r.aliases) name(id, al);
         out_[id] = Entry(normalised(r.source), false);
         out_[id].all = out_[id].text;
     }
