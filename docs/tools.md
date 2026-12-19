@@ -239,7 +239,6 @@ the prompt and transcript.
 | [glob](#glob) | yes | List files under a path whose name matches a glob pattern. |
 | [grep](#grep) | yes | Search file contents under a path for a regular expression. |
 | [read_file](#read_file) | yes | Read a file. |
-| [wait_for](#wait_for) | no | Re-run a shell command every `interval` until its stdout matches `until` (a regex) and/or it exits with `exit`, or `fail` matches, or `timeout` passes; returns how it ended and the last output's tail. |
 | [write_file](#write_file) | no | Create a file, or overwrite one you have read, creating parent directories. |
 | [web_search](#web_search) | yes | Search the web. |
 | [web_fetch](#web_fetch) | yes | Fetch an http(s) URL and return it as readable text (HTML converted to markdown; text and JSON as is). |
@@ -360,21 +359,6 @@ Available in plan mode: yes (read-only).
 | `limit` | integer | no | Maximum number of lines (text files only, default 2000) |
 | `offset` | integer | no | 1-based first line to return (text files only, default 1) |
 | `path` | string | yes | File path, absolute or relative to the working directory |
-
-### wait_for
-
-Re-run a shell command every `interval` until its stdout matches `until` (a regex) and/or it exits with `exit`, or `fail` matches, or `timeout` passes; returns how it ended and the last output's tail. The command passes the same permission checks as bash. Prefer it over timer_set for waits of up to an hour inside this turn (a PR merging, CI finishing, a deploy settling); use timer_set for longer waits or when you should stop and come back later.
-
-Available in plan mode: no.
-
-| Parameter | Type | Required | Description |
-|---|---|---|---|
-| `command` | string | yes | Command to run with bash -c at each check |
-| `exit` | integer | no | Exit code that meets the wait (with until, both must hold) |
-| `fail` | string | no | Regex on stdout+stderr that ends the wait as failed at once, e.g. CLOSED\|FAILURE |
-| `interval` | string | no | Time between checks, e.g. "30s" (default 30s, min 5s) |
-| `timeout` | string | no | Give up after this long, e.g. "20m" (default 20m, max 60m) |
-| `until` | string | no | Regex on stdout: the wait is met when it matches |
 
 ### write_file
 
@@ -607,7 +591,7 @@ Available in plan mode: no.
 
 ### timer_set
 
-Set a timer to come back to something later in this session, such as a CI run, a deploy or a review you are waiting on. When it fires, the harness sends you its note as a message (a new turn if the user is idle). Write the note for your future self: what to check and what to do next. Delays run from 1m to 24h; at most 10 timers at once. Don't use it to wait during a turn: run a command that waits instead.
+Set a timer to come back to something later in this session, such as a CI run, a deploy or a review you are waiting on. When it fires, the harness sends you its note as a message (a new turn if the user is idle). Write the note for your future self: what to check and what to do next. Delays run from 1m to 24h; at most 10 timers at once. To wait for something slow (CI, a deploy, a merge, a reload), don't block the turn: check once, report what you see, and set a timer to come back and check again.
 
 Available in plan mode: yes (read-only).
 
