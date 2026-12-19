@@ -72,7 +72,12 @@ struct Read
     /// For an unscoped rule (`text` is its stripped body), the whole file,
     /// so moving between a rule and an import is compared like with like.
     string source;
+    /// Other paths the reader reached this same file by and deduplicated
+    /// away (another spelling of its directory, a second import name), so a
+    /// reload can still pair a retargeted symlink by any of its names.
+    string[] aliases;
 }
+static assert(__traits(identifier, Read.tupleof[$ - 1]) == "aliases", "sameFiles skips the last field");
 
 /// Files read together, by key. Two graphs are equal when the files say
 /// the same; comparing them visits each file once.
@@ -149,7 +154,17 @@ struct State
 /// Whether two session starts read the same files (instructions unchanged).
 bool sameFiles(const Startup a, const Startup b)
 {
-    return a.root == b.root && a.sources == b.sources && a.rules == b.rules && a.graph == b.graph;
+    // Alias names alone are no change to what is read.
+    if (a.root != b.root || a.sources != b.sources || a.rules != b.rules || a.graph.length != b.graph.length)
+        return false;
+    foreach (k, r; a.graph)
+    {
+        auto o = k in b.graph;
+        if (o is null) return false;
+        static foreach (i; 0 .. Read.tupleof.length - 1)
+            if (r.tupleof[i] != o.tupleof[i]) return false;
+    }
+    return true;
 }
 
 /// Repository-relative, `~/`-relative, or as given.
@@ -433,6 +448,7 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
         if (path is null) continue;
         const id = r.real_.length ? r.real_ : path;
         name(id, path);
+        foreach (al; r.aliases) name(id, al);
         auto t = &(r.kind == Kind.rule ? ruleReads : reads).require(id, null);
         const n = normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
@@ -661,7 +677,7 @@ string heading(const ref InstructionFile f, const Startup st)
 DirRead dupRead(const DirRead d)
 {
     auto r = DirRead(d.dir, d.files.dup);
-    foreach (k, f; d.graph) r.graph[k] = Read(f.path, f.real_, f.text, f.kind, f.user, f.refused, f.imports.dup);
+    foreach (k, f; d.graph) r.graph[k] = Read(f.path, f.real_, f.text, f.kind, f.user, f.refused, f.imports.dup, f.source, f.aliases.dup);
     return r;
 }
 

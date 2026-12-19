@@ -393,18 +393,36 @@ private Regex!char[] compilePatterns(const string[] patterns)
 
 /// `.md` files under `dir`, sorted, following symlinks without looping; with
 /// `allowOutside` false, directories whose real path leaves `root` are skipped.
+/// Files under a directory reached a second time (through a symlink) go to
+/// `aliases` instead: the same files, other names.
 private string[] markdownFiles(string dir, string root, bool allowOutside)
 {
+    string[] aliases;
+    return markdownFiles(dir, root, allowOutside, aliases);
+}
+
+/// ditto
+private string[] markdownFiles(string dir, string root, bool allowOutside, out string[] aliases)
+{
     import std.file : dirEntries, SpanMode;
-    bool[string] visited;
+    bool[string] visited, aliased;
     string[] out_;
+    bool asAlias;
     void walk(string d)
     {
         auto real_ = canonicalize(d);
         if (real_ is null) return;
         if (!allowOutside && !startsWithPath(real_, root)) return;
-        if (real_ in visited) return;
-        visited[real_] = true;
+        const outer = asAlias;
+        scope (exit) asAlias = outer;
+        if (asAlias || real_ in visited)
+        {
+            // Walked once more as aliases; a second revisit would loop.
+            if (real_ in aliased) return;
+            aliased[real_] = true;
+            asAlias = true;
+        }
+        else visited[real_] = true;
         string[] paths;
         try foreach (e; dirEntries(d, SpanMode.shallow, false)) paths ~= e.name;
         catch (Exception) return; // an unreadable directory contributes no instruction files
@@ -420,7 +438,7 @@ private string[] markdownFiles(string dir, string root, bool allowOutside)
                 }
                 walk(p);
             }
-            else if (p.extension == ".md" && isFile_(p)) out_ ~= p;
+            else if (p.extension == ".md" && isFile_(p)) { if (asAlias) aliases ~= p; else out_ ~= p; }
         }
     }
     walk(dir);
@@ -489,7 +507,11 @@ private struct Reader
     {
         const real_ = canonOr(path);
         const key = format("%s\0%s\0%s\0%s\0%s", kind, user, depth, canonOr(path.dirName), path.baseName);
-        if (key in graph) return key;
+        if (auto seen = key in graph)
+        {
+            alias_(*seen, path);
+            return key;
+        }
         auto r = Read(path, real_, null, kind, user);
         auto disk = readCapped(path);
         if (disk !is null && !user && !options.importsOutsideProject && !inside(path))
@@ -511,7 +533,7 @@ private struct Reader
     string[] imports(string from, string text, bool user, size_t depth)
     {
         string[] out_;
-        bool[string] done; // the same file named twice in one text loads once
+        string[string] done; // the same file named twice in one text loads once (its key by real path)
         foreach (ref_; importRefs(text))
         {
             string warning;
@@ -519,9 +541,14 @@ private struct Reader
             if (warning !is null) out_ ~= refuse(warning);
             if (target is null) continue;
             auto real_ = canonOr(target);
-            if (real_ in done) continue;
-            done[real_] = true;
-            out_ ~= file(target, Kind.imported, user, depth + 1);
+            if (auto k = real_ in done)
+            {
+                if (auto r = *k in graph) alias_(*r, target);
+                continue;
+            }
+            const key = file(target, Kind.imported, user, depth + 1);
+            done[real_] = key;
+            out_ ~= key;
         }
         return out_;
     }
@@ -555,8 +582,13 @@ private struct Reader
         return target;
     }
 
-    /// One directory's files: the first of `options.names` that exists,
-    /// then the personal files.
+    /// Record `path` as another name of `r`, once, so dropping the duplicate
+    /// read keeps the name (a reload pairs a retargeted symlink by it).
+    private static void alias_(ref Read r, string path)
+    {
+        if (path != r.path && !r.aliases.canFind(path)) r.aliases ~= path;
+    }
+
     /// A warning in `graph`; returns its key.
     string refuse(string warning)
     {
@@ -592,7 +624,14 @@ private struct Reader
         auto rootc = canonOr(root);
         auto allowOutside = user || options.importsOutsideProject;
         void skip(string warning) { sources ~= Source(null, refuse(warning)); }
-        foreach (path; markdownFiles(d, rootc, allowOutside))
+        string[] aliases;
+        scope (exit) foreach (a; aliases)
+        {
+            const real_ = canonOr(a);
+            foreach (ref r; graph)
+                if (r.kind == Kind.rule && r.real_ == real_) alias_(r, a);
+        }
+        foreach (path; markdownFiles(d, rootc, allowOutside, aliases))
         {
             if (!allowOutside)
             {
@@ -1515,4 +1554,46 @@ unittest // a save that only changes line endings reports no edit
     put(buildPath(root, ".claude/rules/r.md"), "---\r\npaths: \"r/**\"\r\n---\r\nrule\r\nbody\r\n");
     auto q = reloadOf(held2, root, some(find(root)), root, false, root);
     assert(!q.rebuild && !q.changes.length);
+}
+
+unittest // a retargeted symlink pairs by a name the reader deduplicated (issue #578)
+{
+    import std.file : rmdirRecurse, symlink, remove;
+    import std.conv : to;
+    import nano.instruction_state : Change, ChangeKind;
+    auto base = testDir("dedup-alias");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, "CLAUDE.md"), "see @x.md and @y.md");
+    put(buildPath(root, "v1.md"), "one");
+    put(buildPath(root, "v2.md"), "two");
+    symlink("v1.md", buildPath(root, "x.md"));
+    symlink("v1.md", buildPath(root, "y.md"));
+    auto before = find(root);
+    // y.md was read once, as x.md: its name is kept all the same.
+    assert(before.startup.graph.byValue.canFind!(r => r.aliases.canFind(buildPath(root, "y.md"))));
+    // x.md goes, y.md now points at another file: one edit, not add + remove.
+    remove(buildPath(root, "x.md"));
+    remove(buildPath(root, "y.md"));
+    symlink("v2.md", buildPath(root, "y.md"));
+    auto c = before.changesTo(find(root));
+    assert(c == [Change(ChangeKind.edited, "y.md")], c.to!string);
+    // A new alias alone is no change in what is read.
+    symlink("v2.md", buildPath(root, "x.md"));
+    auto a = find(root), b = find(root);
+    assert(a.sameFiles(b));
+}
+
+unittest // rules reached through a symlinked directory keep their alias names
+{
+    import std.file : rmdirRecurse, symlink, mkdirRecurse;
+    auto base = testDir("rule-dir-alias");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    mkdirRecurse(buildPath(root, ".git"));
+    put(buildPath(root, ".claude/rules/actual/r.md"), "rule body");
+    symlink(buildPath(root, ".claude/rules/actual"), buildPath(root, ".claude/rules/zalias"));
+    auto p = find(root);
+    assert(p.startup.graph.byValue.canFind!(r => r.kind == Kind.rule
+        && r.aliases.canFind(buildPath(root, ".claude/rules/zalias/r.md"))));
 }
