@@ -6478,6 +6478,9 @@ int runMain(string[] args)
                 import nano.procreap : armOrderlyShutdown;
                 armOrderlyShutdown(true);
                 scope (exit) armOrderlyShutdown(false);
+                // Checked on every key too: held keys must not starve a shutdown.
+                ed.urgent = () @safe => imported!"nano.procreap".shutdownRequested() != 0;
+                scope (exit) ed.urgent = null;
                 return ed.readLine(.stamp(false) ~ "› ", liveStamp(console.color) ~ glyphMark ~ " ", false,
                     () @safe => lapse() || imported!"nano.procreap".shutdownRequested() != 0);
             }();
