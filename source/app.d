@@ -764,9 +764,9 @@ shared size_t gStdinQueued;
 /// The most stdin bytes queued ahead of the main loop.
 enum size_t stdinQueueCap = 1 << 20;
 
-/// What a queued line counts against `stdinQueueCap`: its bytes plus one,
-/// so empty lines count too.
-size_t queuedCost(string line) pure nothrow @nogc { return line.length + 1; }
+/// What a queued line counts against `stdinQueueCap`: its bytes plus the
+/// queue slot it occupies, so a flood of empty lines is bounded by count too.
+size_t queuedCost(string line) pure nothrow @nogc { return line.length + string.sizeof; }
 
 /// Whether the reader must wait before queueing another line.
 bool stdinQueueFull(size_t queued) pure nothrow @nogc { return queued >= stdinQueueCap; }
@@ -790,14 +790,14 @@ unittest // the stdin queue is bounded by bytes and never goes negative
     import core.atomic : atomicStore;
     scope (exit) atomicStore(gStdinQueued, size_t(0));
     assert(!stdinQueueFull(0) && stdinQueueFull(stdinQueueCap));
-    assert(queuedCost("") == 1 && queuedCost("abc") == 4);
+    assert(queuedCost("") == string.sizeof && queuedCost("abc") == 3 + string.sizeof);
     atomicStore(gStdinQueued, size_t(3));
     dequeued("abcdef");
     assert(atomicLoad(gStdinQueued) == 0);
-    atomicStore(gStdinQueued, size_t(10));
+    atomicStore(gStdinQueued, size_t(100));
     dequeued("ab");
     dequeued(null);
-    assert(atomicLoad(gStdinQueued) == 7);
+    assert(atomicLoad(gStdinQueued) == 100 - 2 - string.sizeof);
 }
 
 /// Puts `line` on `inbox` (at the front when `front`) and charges it to
@@ -817,7 +817,7 @@ unittest // a requeued late steer is charged, so taking it refunds exactly
     auto inbox = Chan!string.make;
     enqueueCharged(inbox, "line");
     enqueueCharged(inbox, "steer", true);
-    assert(atomicLoad(gStdinQueued) == 5 + 5 + 6);
+    assert(atomicLoad(gStdinQueued) == 5 + 4 + 5 + 2 * string.sizeof);
     assert(takeLine(inbox) == "steer");
     assert(takeLine(inbox) == "line");
     assert(atomicLoad(gStdinQueued) == 5);

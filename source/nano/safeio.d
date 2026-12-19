@@ -1740,11 +1740,18 @@ void writeAllFd(int fd, scope const(char)[] s) @trusted nothrow @nogc
     }
 }
 
-/// `read(2)` into `buf`; returns the bytes read, 0 at EOF, or -1.
+/// `read(2)` into `buf`; returns the bytes read, 0 at EOF, or -1. A read
+/// interrupted by a signal (EINTR, e.g. Ctrl-C cancelling a turn) is
+/// retried, so callers never mistake an interruption for end of input.
 ptrdiff_t readFd(int fd, scope ubyte[] buf) @trusted
 {
+    import core.stdc.errno : errno, EINTR;
     import core.sys.posix.unistd : read;
-    return read(fd, buf.ptr, buf.length);
+    for (;;)
+    {
+        immutable n = read(fd, buf.ptr, buf.length);
+        if (n >= 0 || errno != EINTR) return n;
+    }
 }
 
 /// `kill(2)` (a negative `pid` signals the process group).
@@ -2332,7 +2339,10 @@ final class Channel(T) if (!hasUnsharedAliasing!T)
         auto self = cast() this;
         self.lock.lock();
         scope (exit) self.lock.unlock();
-        self.items = front ? v ~ self.items : self.items ~ v;
+        // `~=` appends in place (amortised): `take` only slices off the
+        // front, so a long backlog isn't copied on every put.
+        if (front) self.items = v ~ self.items;
+        else self.items ~= v;
         self.ready.notify();
     }
 
@@ -2385,7 +2395,19 @@ final class Channel(T) if (!hasUnsharedAliasing!T)
     }
 }
 
-@safe unittest // spawn moves an Isolated, Channel carries results back
+@safe unittest // a long backlog stays FIFO with interleaved takes and front puts
+{
+    auto ch = Chan!int.make;
+    foreach (i; 0 .. 10_000) ch.put(i);
+    int v;
+    foreach (i; 0 .. 5_000) { assert(ch.take(v) && v == i); ch.put(10_000 + i); }
+    ch.put(-1, true);
+    assert(ch.take(v) && v == -1);
+    foreach (i; 5_000 .. 15_000) assert(ch.take(v) && v == i);
+    assert(!ch.tryTake(v));
+}
+
+unittest // spawn moves an Isolated, Channel carries results back
 {
     static void worker(Isolated!(int[]) xs, Chan!int ch)
     {
