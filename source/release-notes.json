@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.68.1", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"secretmask","title":"close remaining edge cases from the PR 550 review","pr":583}
+    ]},
     {"version": "1.68.0", "date": "2026-12-19", "items": [
       {"type":"feat","scope":"acp","title":"report per-command resource usage on bash tool results","pr":585},
       {"type":"fix","scope":"rules","title":"keep alias names through reader deduplication","pr":582}
@@ -305,9 +308,6 @@
     ]},
     {"version": "1.25.1", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"resume","title":"recall the resumed session's prompts with Up/Down","pr":325}
-    ]},
-    {"version": "1.25.0", "date": "2026-11-24", "items": [
-      {"type":"feat","scope":"memory","title":"/memory migrate tags, merges and supersedes existing memories with user confirmation","pr":311}
     ]}
   ]
 }
