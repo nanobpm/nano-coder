@@ -470,8 +470,13 @@ private bool hasCloserAfter(string text, size_t from, char d)
         immutable q = tomlCloser(l, d);
         if (q < 0) continue;
         // A later assignment's opening delimiter (`b = """`) is no closer:
-        // a block still open there is not whole (issue #577).
-        return !opensValue(l[0 .. q]);
+        // a block still open there is not whole (issue #577). The line may
+        // carry a tool decoration (`+b = """`, `23:b = """`): it is
+        // stripped whether its prefix is verified or not, as reading an
+        // opener as no closer only keeps more of the tail masked.
+        if (opensValue(l[0 .. q])) return false;
+        auto dm = matchFirst(l[0 .. q], re(lineDecoration));
+        return dm.empty || !opensValue(l[dm.hit.length .. q]);
     }
     return false;
 }
@@ -762,6 +767,13 @@ unittest // issue #577: decorated PEM lines behind unverified prefixes, TOML loo
     enum v2 = "Aq8Zr2LmNpXwV7Tq";
     auto u = maskSecrets(cut ~ v1 ~ "\nx = \"\"\"\n" ~ v2 ~ "'''\nb = \"\"\"\nplain\n", o).text;
     assert(!u.canFind(v1[0 .. 12]) && !u.canFind(v2[0 .. 12]), u);
+    // The same with the later opener decorated: a diff marker, a grep
+    // number, a `path:N:` or `path-N-` prefix, or a read_file number.
+    foreach (deco; ["+", "-", "23:", "23-", "c.toml:23:", "c.toml-23-", "    23\t"])
+    {
+        auto w = maskSecrets(cut ~ v1 ~ "\nx = \"\"\"\n" ~ v2 ~ "'''\n" ~ deco ~ "b = \"\"\"\nplain\n", o).text;
+        assert(!w.canFind(v1[0 .. 12]) && !w.canFind(v2[0 .. 12]), deco ~ ": " ~ w);
+    }
     // An ordinary TOML file with two blocks is kept.
     enum f = "a = \"\"\"\nhello there\n\"\"\"\nb = \"\"\"\nmore text\n\"\"\"\n";
     assert(maskSecrets(cut ~ f, o).text.canFind(f));

@@ -635,6 +635,16 @@ class Agent
     /// (turn end and the final message) whatever the learning budget.
     private string[] outcomeSecrets;
 
+    /// The record-local mask context of every reply folded into a
+    /// compaction summary so far: a later compaction folds that summary
+    /// (no longer the replies) and must mask its log copy the same way
+    /// (issue #577). Capped at `compactionSecretsCap` bytes, oldest
+    /// dropped first, so a days-long session cannot grow it unbounded.
+    private string[] compactionSecrets;
+
+    /// The byte cap on `compactionSecrets`.
+    private enum size_t compactionSecretsCap = 64 * 1024;
+
     /// The secret-named values of this turn's accepted `report_outcome`,
     /// so a sub-agent's runner masks them in the report it hands back to
     /// the parent, whatever this agent's learning budget (issue #473).
@@ -720,12 +730,22 @@ class Agent
         import std.algorithm.searching : canFind;
         auto outer = recordSecrets;
         scope (exit) recordSecrets = outer;
-        recordSecrets = outcomeSecrets.dup;
+        recordSecrets = compactionSecrets ~ outcomeSecrets;
         foreach (ref m; ms)
             if (m.role == Role.assistant)
                 foreach (ref c; m.toolCalls) learnKeyedArgs(c.arguments);
         string[] r;
         foreach (v; recordSecrets) if (!r.canFind(v)) r ~= v;
+        // Carry the context to later compactions, which fold this
+        // summary instead of the replies; keep the newest within the cap.
+        size_t bytes, from = r.length;
+        foreach_reverse (i, v; r)
+        {
+            if (bytes + v.length > compactionSecretsCap) break;
+            bytes += v.length;
+            from = i;
+        }
+        compactionSecrets = r[from .. $].dup;
         return r;
     }
 
