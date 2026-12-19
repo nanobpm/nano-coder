@@ -508,6 +508,17 @@ struct PeerListener
         // join it before closing the fd, so the thread never sees the fd
         // closed (and possibly reused) under it.
         impl.stop.update((ref bool b) { b = true; });
+        // Wake the select with a throwaway connection: on macOS a shutdown
+        // listening socket doesn't wake select, so every close waited out
+        // the 100 ms poll. The loop drops the connection (stop is set).
+        try
+        {
+            import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
+            auto wake = new Socket(AddressFamily.UNIX, SocketType.STREAM);
+            scope (exit) wake.close();
+            wake.connect(new UnixAddress(impl.path));
+        }
+        catch (SocketException) {} // not listening any more: the poll or shutdown ends the loop
         try l.shutdown(SocketShutdown.BOTH);
         catch (SocketException) {} // already closed: fine
         impl.thread.join();
@@ -563,6 +574,7 @@ struct PeerListener
             }
             auto conn = new Socket(fd, AddressFamily.UNIX);
             scope (exit) conn.close();
+            if (stop.get) return; // `close`'s wake-up connection
             // Same uid only: anything else is dropped unanswered.
             if (socketPeerUid(conn.handle) != long(getuid())) continue;
             // Bound framing I/O: a client that connects and never finishes

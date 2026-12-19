@@ -51,7 +51,11 @@ struct TwoSessions
         auto t = TwoSessions("", "", null, null, PeerRouter.init, PeerListener.init, MessageQueue.init, TestPump.init);
         t.root = buildPath(tempDir, name);
         mkdirRecurse(buildPath(t.root, "sessions"));
-        t.peers = buildPath(t.root, "peers");
+        // Sockets live in a short sibling directory: macOS caps a socket
+        // path at 104 bytes, and its per-user $TMPDIR is already ~65.
+        import std.digest.crc : crc32Of;
+        import std.digest : toHexString;
+        t.peers = buildPath(tempDir, "ap" ~ crc32Of(name).toHexString.idup);
         mkdirRecurse(t.peers);
         environment["NANO_CODER_PEERS"] = t.peers;
         auto reg = new ToolRegistry;
@@ -82,6 +86,7 @@ struct TwoSessions
         ownLog.close();
         environment.remove("NANO_CODER_PEERS");
         rmdirRecurse(root);
+        if (exists(peers)) rmdirRecurse(peers);
     }
 }
 

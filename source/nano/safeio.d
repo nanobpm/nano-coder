@@ -732,14 +732,7 @@ long processStartTime(int pid) @trusted
     if (pid <= 0) return 0;
     version (OSX)
     {
-        // proc_pidinfo(PROC_PIDTBSDINFO) fills a 136-byte proc_bsdinfo whose
-        // pbi_start_tvsec is the u64 at offset 120; it writes at most the
-        // buffer size passed.
-        ubyte[136] buf;
-        if (procPidinfo(pid, 3, 0, buf.ptr, cast(int) buf.length) != cast(int) buf.length) return 0;
-        ulong v;
-        foreach_reverse (i; 0 .. 8) v = (v << 8) | buf[120 + i];
-        return cast(long) v;
+        return darwinProc(pid).start;
     }
     else version (linux)
     {
@@ -811,6 +804,10 @@ bool processIsZombie(int pid)
         catch (ErrnoException) return false; // gone or unreadable: not known to be a zombie
         return procStatState(s) == 'Z';
     }
+    else version (OSX)
+    {
+        return darwinProc(pid).zombie;
+    }
     else
     {
         // No /proc: ask ps, as the detached watcher in bgproc.d does.
@@ -846,12 +843,7 @@ long processStartTimeRaw(int pid) @trusted nothrow @nogc
     if (pid <= 0) return 0;
     version (OSX)
     {
-        // As in processStartTime: at most buf.length bytes are written.
-        ubyte[136] buf;
-        if (procPidinfo(pid, 3, 0, buf.ptr, cast(int) buf.length) != cast(int) buf.length) return 0;
-        ulong v;
-        foreach_reverse (i; 0 .. 8) v = (v << 8) | buf[120 + i];
-        return cast(long) v;
+        return darwinProc(pid).start;
     }
     else version (linux)
     {
@@ -908,12 +900,7 @@ bool processExitedRaw(int pid) @trusted nothrow @nogc
     if (pid <= 0) return false;
     version (OSX)
     {
-        // proc_bsdinfo: pbi_status (u32) at offset 4; SZOMB is 5. At most
-        // buf.length bytes are written.
-        ubyte[136] buf;
-        if (procPidinfo(pid, 3, 0, buf.ptr, cast(int) buf.length) != cast(int) buf.length) return false;
-        immutable st = buf[4] | (buf[5] << 8) | (buf[6] << 16) | (buf[7] << 24);
-        return st == 5;
+        return darwinProc(pid).zombie;
     }
     else version (linux)
     {
@@ -954,10 +941,8 @@ unittest // a running process is not exited; an unreaped one is (issue #535)
     auto pid = spawnProcess(["true"]);
     // Wait for the exit but leave the zombie unreaped.
     while (!exitedUnreaped(pid.processID)) {}
-    // macOS can't read a zombie's info at all, so its start time is
-    // unknown (0) and it never matches a pinned start time either way.
-    assert(processExitedRaw(pid.processID) || processStartTimeRaw(pid.processID) == 0);
-    version (linux) assert(processExitedRaw(pid.processID));
+    assert(processExitedRaw(pid.processID));
+    assert(processStartTimeRaw(pid.processID) != 0, "a zombie keeps its identity");
     wait(pid);
 }
 
@@ -970,8 +955,53 @@ unittest // the signal-safe start time agrees with processStartTime
 
 version (OSX)
 {
-    // proc_pidinfo writes at most `size` bytes at `buffer`.
-    private extern (C) pragma(mangle, "proc_pidinfo") int procPidinfo(int, int, ulong, void*, int) nothrow @nogc @system;
+    /// A process's start time (seconds since the epoch) and whether it is a
+    /// zombie, from `sysctl(KERN_PROC_PID)`. Unlike proc_pidinfo, which
+    /// fails with ESRCH on a zombie, it still answers for an exited,
+    /// unreaped process and for another user's: without it a zombie's
+    /// identity was unknown and it passed for running (the macOS legs of
+    /// the release workflow). Async-signal-safe: one syscall into a stack
+    /// buffer. `start` is 0 when the pid is gone or unreadable.
+    private struct DarwinProc { long start; bool zombie; }
+
+    /// ditto
+    private DarwinProc darwinProc(int pid) @trusted nothrow @nogc
+    {
+        import core.sys.darwin.sys.sysctl : sysctl, CTL_KERN, KERN_PROC, KERN_PROC_PID;
+        // struct kinfo_proc is 648 bytes on 64-bit macOS; its kp_proc
+        // (struct extern_proc) starts with p_starttime (struct timeval,
+        // tv_sec an i64 at offset 0) and holds p_stat (a char) at offset
+        // 36, where SZOMB is 5.
+        ubyte[648] buf;
+        size_t len = buf.length;
+        int[4] mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid];
+        // sysctl writes at most `len` (the buffer's size) bytes into buf
+        // and stores the length written in `len`.
+        if (sysctl(mib.ptr, cast(uint) mib.length, buf.ptr, &len, null, 0) != 0 || len != buf.length)
+            return DarwinProc.init;
+        ulong sec;
+        foreach_reverse (i; 0 .. 8) sec = (sec << 8) | buf[i];
+        return DarwinProc(cast(long) sec, buf[36] == 5);
+    }
+
+    unittest // a zombie keeps its start time and reads as a zombie; a reaped pid reads as gone
+    {
+        import std.process : spawnProcess, wait, thisProcessID;
+        immutable self = darwinProc(thisProcessID);
+        assert(self.start != 0 && !self.zombie);
+        assert(darwinProc(1).start != 0, "another user's process (launchd) is readable");
+        auto pid = spawnProcess(["sleep", "30"]);
+        immutable p = pid.processID;
+        immutable live = darwinProc(p);
+        assert(live.start != 0 && !live.zombie);
+        killPid(p, 9);
+        while (!exitedUnreaped(p)) {}
+        immutable z = darwinProc(p);
+        assert(z.zombie && z.start == live.start, "a zombie keeps its identity");
+        assert(processExitedRaw(p) && processIsZombie(p) && processStartTime(p) == live.start);
+        wait(pid);
+        assert(darwinProc(p) == DarwinProc.init);
+    }
 }
 
 version (OSX)
