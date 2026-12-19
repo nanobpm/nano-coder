@@ -172,6 +172,33 @@ bool sameFiles(const Startup a, const Startup b)
     return true;
 }
 
+/// Whether two reads of one nested directory say the same, alias names
+/// aside: a new name for a file already read is no instruction change, so
+/// it must not reload (and re-attach) the nested instructions.
+bool sameDirRead(const DirRead a, const DirRead b)
+{
+    if (a.dir != b.dir || a.files != b.files || a.graph.length != b.graph.length) return false;
+    foreach (k, r; a.graph)
+    {
+        auto o = k in b.graph;
+        if (o is null || !sameButAliases(r, *o)) return false;
+    }
+    return true;
+}
+
+unittest // sameDirRead ignores alias names only
+{
+    DirRead a, b;
+    a.dir = b.dir = "/r/pkg";
+    a.files = b.files = ["/r/pkg/CLAUDE.md"];
+    a.graph["/r/pkg/x.md"] = Read("/r/pkg/x.md", "/r/pkg/x.md", "x");
+    b.graph["/r/pkg/x.md"] = Read("/r/pkg/x.md", "/r/pkg/x.md", "x");
+    b.graph["/r/pkg/x.md"].aliases = ["/r/pkg/y.md"];
+    assert(sameDirRead(a, b));
+    b.graph["/r/pkg/x.md"].text = "changed";
+    assert(!sameDirRead(a, b));
+}
+
 /// Whether two reads differ at most in their alias names (the last field).
 private bool sameButAliases(T)(const ref T a, const ref T b)
 {

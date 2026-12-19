@@ -401,7 +401,9 @@ private string[] markdownFiles(string dir, string root, bool allowOutside)
     return markdownFiles(dir, root, allowOutside, aliases);
 }
 
-/// Directory visits one rules walk makes at most, aliases included.
+/// Alias revisits (a directory walked again under another name) one rules
+/// walk makes at most. First visits are not counted: they are bounded by
+/// the tree itself, and a symlink lattice must never hide a real rule.
 private enum maxDirWalks = 4096;
 
 /// ditto
@@ -419,8 +421,10 @@ private string[] markdownFiles(string dir, string root, bool allowOutside, out s
         if (!allowOutside && !startsWithPath(real_, root)) return;
         // A directory inside itself would loop; every other name of an
         // already-walked directory is walked again for its aliases, within
-        // a bound so a symlink lattice cannot blow up.
-        if (real_ in ancestors || ++walks > maxDirWalks) return;
+        // a bound so a symlink lattice cannot blow up. Only revisits count,
+        // so aliases never stop the first visit of a real directory.
+        if (real_ in ancestors) return;
+        if ((asAlias || real_ in visited) && ++walks > maxDirWalks) return;
         ancestors[real_] = true;
         scope (exit) ancestors.remove(real_);
         const outer = asAlias;
@@ -777,7 +781,8 @@ class ProjectInstructions
     bool nestedChanged()
     {
         auto r = reader();
-        foreach (read; state.searchedReads) if (r.dir(read.dir) != read) return true;
+        import nano.instruction_state : sameDirRead;
+        foreach (read; state.searchedReads) if (!sameDirRead(r.dir(read.dir), read)) return true;
         return false;
     }
 
@@ -1647,6 +1652,41 @@ unittest // every non-cyclic name of a rules directory is kept, scoped rules too
     auto c = before.changesTo(find(root));
     assert(c.length == 2 && c.canFind(Change(ChangeKind.edited, ".claude/rules/z/r.md"))
         && c.canFind(Change(ChangeKind.edited, ".claude/rules/z/s.md")), c.to!string);
+}
+
+unittest // a symlink lattice exhausting alias revisits still finds later rules (issue #578)
+{
+    import std.file : rmdirRecurse, symlink, mkdirRecurse;
+    import std.conv : to;
+    auto base = testDir("alias-lattice");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    auto rules = buildPath(root, ".claude/rules");
+    enum levels = 13; // 2^13 alias walks > maxDirWalks
+    foreach (i; 0 .. levels) mkdirRecurse(buildPath(root, "l" ~ i.to!string));
+    foreach (i; 0 .. levels - 1)
+        foreach (n; ["x", "y"])
+            symlink(buildPath(root, "l" ~ (i + 1).to!string), buildPath(root, "l" ~ i.to!string, n));
+    mkdirRecurse(rules);
+    symlink(buildPath(root, "l0"), buildPath(rules, "a"));
+    put(buildPath(rules, "z/important.md"), "important rule");
+    assert(markdownFiles(rules, root, false).canFind(buildPath(rules, "z/important.md")));
+}
+
+unittest // an alias-only change in a searched nested directory is no change (issue #578)
+{
+    import std.file : rmdirRecurse, symlink;
+    auto base = testDir("nested-alias");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, "AGENTS.md"), "top");
+    put(buildPath(root, "pkg/CLAUDE.md"), "pkg @x.md @y.md");
+    put(buildPath(root, "pkg/x.md"), "x text");
+    auto p = find(root);
+    assert(p.nestedFor(buildPath(root, "pkg/f"), root).canFind("x text"));
+    assert(!p.nestedChanged());
+    symlink(buildPath(root, "pkg/x.md"), buildPath(root, "pkg/y.md"));
+    assert(!p.nestedChanged(), "a second name for x.md reattached pkg");
 }
 
 unittest // an unchanged reload still learns new alias names (issue #578)
