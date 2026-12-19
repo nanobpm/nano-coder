@@ -1,5 +1,9 @@
 {
   "releases": [
+    {"version": "1.66.1", "date": "2026-12-19", "items": [
+      {"type":"fix","scope":"rules","title":"count aliased and rule-imported instruction files once in reload changes","pr":551},
+      {"type":"fix","scope":"secrets","title":"count every copy of an aggregated redaction and make the cleanup test deterministic","pr":555}
+    ]},
     {"version": "1.66.0", "date": "2026-12-19", "items": [
       {"type":"feat","scope":"scripts","title":"add tool-batching-stats to measure the batch-tool-calls hint","pr":568},
       {"type":"fix","scope":"sockets","title":"stop Socket.accept() closing other threads' fds on macOS","pr":559},
@@ -303,9 +307,6 @@
     ]},
     {"version": "1.22.7", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"subagent","title":"agent_cancel always leaves the child one final report step","pr":323}
-    ]},
-    {"version": "1.22.6", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"tools","title":"stream read_file in chunks instead of reading whole files","pr":318}
     ]}
   ]
 }
