@@ -706,7 +706,9 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
     import core.time : msecs;
     string dim(string s) { return color ? "\x1b[2m" ~ s ~ "\x1b[0m" : s; }
     // Not readln: see FdLineReader (a blocked readln deadlocks spawnProcess).
-    auto input = FdLineReader(0);
+    // Bound the line in progress too: the queue cap only charges whole
+    // lines, so one endless line would otherwise grow without limit.
+    auto input = FdLineReader(0, stdinQueueCap);
     for (;;)
     {
         // Backpressure: a producer faster than the turns that consume its
@@ -717,6 +719,11 @@ void readStdinLines(Chan!string inbox, bool color, bool steer)
         // An explicit null marks the end: `tryTake` can't tell a closed
         // channel from an empty one, and the background poll uses it.
         if (line is null) { inbox.put(null); inbox.close(); return; }
+        if (input.lastRejected)
+        {
+            stdErr.writeln(dim("[line ignored: longer than the stdin limit]"));
+            continue;
+        }
         // A copy, not a slice: the slice would keep the whole line (say
         // padding of 1 MiB) alive while charging only its trimmed bytes.
         auto text = copyStdinLine(line);

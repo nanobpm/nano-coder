@@ -470,24 +470,49 @@ unittest
 struct FdLineReader
 {
     int fd;
+    /// Longest line accepted, in bytes; 0 means unlimited. A longer line is
+    /// rejected whole (never truncated): its bytes are discarded as they
+    /// arrive, so a producer that never sends a newline can't grow memory.
+    size_t maxLineBytes;
+    /// Set by `next` when the line it returns (as `""`) was rejected for
+    /// exceeding `maxLineBytes`; the caller reports it instead of using it.
+    bool lastRejected;
     private ubyte[] pending;
     private bool eof;
+    private bool skipping;
 
     /// The next line without its newline; null at end of input.
     string next()
     {
+        lastRejected = false;
         import nano.safeio : readFd;
         import std.string : indexOf;
         for (;;)
         {
             auto nl = pending.countUntil(ubyte('\n'));
-            if (nl >= 0)
+            if (skipping)
+            {
+                if (nl >= 0 || eof)
+                {
+                    pending = nl >= 0 ? pending[nl + 1 .. $] : null;
+                    skipping = false;
+                    lastRejected = true;
+                    return "";
+                }
+                pending = null;
+            }
+            else if (maxLineBytes && (nl >= 0 ? nl : pending.length) > maxLineBytes)
+            {
+                skipping = true;
+                continue;
+            }
+            else if (nl >= 0)
             {
                 auto line = lossyText(pending[0 .. nl]);
                 pending = pending[nl + 1 .. $];
                 return line.length ? line : "";
             }
-            if (eof)
+            if (eof && !skipping)
             {
                 auto rest = pending;
                 pending = null;
@@ -499,6 +524,24 @@ struct FdLineReader
             else pending ~= buf[0 .. n];
         }
     }
+}
+
+unittest
+{
+    // An oversized line is rejected whole, with or without a newline, and
+    // reading resumes at the next line.
+    import nano.safeio : closeFd, pipeFds, writeFd;
+    int[2] fds;
+    assert(pipeFds(fds) == 0);
+    writeFd(fds[1], "ok\n0123456789\nfine\nxxxxxxxxxxxx".representation);
+    closeFd(fds[1]);
+    auto r = FdLineReader(fds[0], 5);
+    assert(r.next == "ok" && !r.lastRejected);
+    assert(r.next == "" && r.lastRejected);
+    assert(r.next == "fine" && !r.lastRejected);
+    assert(r.next == "" && r.lastRejected);
+    assert(r.next is null);
+    closeFd(fds[0]);
 }
 
 unittest
