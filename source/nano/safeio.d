@@ -2367,6 +2367,9 @@ final class Channel(T) if (!hasUnsharedAliasing!T)
         while (!self.items.length && !self.closed) self.ready.wait();
         if (!self.items.length) return false;
         v = self.items[0];
+        // Clear the consumed slot: the backing array outlives this slice
+        // (in-place appends), so a stale copy would pin the value for the GC.
+        self.items[0] = T.init;
         self.items = self.items[1 .. $];
         return true;
     }
@@ -2380,6 +2383,9 @@ final class Channel(T) if (!hasUnsharedAliasing!T)
         scope (exit) self.lock.unlock();
         if (!self.items.length) return false;
         v = self.items[0];
+        // Clear the consumed slot: the backing array outlives this slice
+        // (in-place appends), so a stale copy would pin the value for the GC.
+        self.items[0] = T.init;
         self.items = self.items[1 .. $];
         return true;
     }
