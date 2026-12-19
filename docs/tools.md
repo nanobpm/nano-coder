@@ -147,9 +147,10 @@ during a turn only cancels the turn: background processes keep running. A SIGTER
 Ctrl-C (SIGINT) that arrives while nano-coder waits at its prompt ends the session the normal
 way: the processes are stopped, the session log records it (`process_cleanup`), kept processes
 are listed, and then nano-coder exits by that signal. If cleanup takes longer than 30 seconds,
-or a second signal arrives, or a SIGTERM or SIGHUP comes during a turn, every non-kept process is killed
-at once instead: its whole session, including descendants that moved to another process group
-(a `set -m` job, `timeout`'s child), and the same for processes adopted on resume. If nano-coder dies
+or a second signal arrives, or a SIGTERM or SIGHUP comes during a turn, every non-kept process
+is killed at once instead: its whole session, including descendants that moved to another process group
+(a `set -m` job, `timeout`'s child), and the same for processes adopted on resume. Ctrl-C (SIGINT)
+during a turn only cancels that turn: the session and its processes keep running. If nano-coder dies
 without cleaning up (`kill -9`, a crash), a watchdog in each non-kept process's group notices
 within a second and sends SIGTERM, then SIGKILL two seconds later, to the group and to the
 command's descendants outside it (found through parent links, and on Linux the whole session).
