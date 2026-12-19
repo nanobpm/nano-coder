@@ -520,6 +520,15 @@ extern (C) private int setsid() nothrow @nogc;
 /// sends the group SIGTERM, then SIGKILL after `grace`, so a command that
 /// ignores SIGTERM is still stopped. It exits on its own when the command's
 /// main process is gone, so a finished command leaves no watchdog behind.
+/// Both signals also reach the command's descendants outside its group (a
+/// `set -m` job, `timeout`'s child; issue #531): those found by walking the
+/// parent links down from the main process, and on Linux every member of its
+/// session (`ps -o sid`), never the watchdog or its own helpers. The list
+/// is taken before each signal, so a child orphaned by the SIGTERM is still
+/// killed by the SIGKILL; a pid from the first list gets the SIGKILL only
+/// while its start time (`ps -o lstart`) is unchanged, never a reused pid.
+/// The watchdog's own pid comes from `$PPID` of an exec'd child, as macOS's
+/// bash 3.2 has no `BASHPID`.
 /// The watchdog runs unconfined, so nothing in the inherited environment
 /// may pick its code: `/bin/bash -p` skips `BASH_ENV`/`ENV` and exported
 /// functions, and its subshell searches only `/usr/bin:/bin`. The command
@@ -535,7 +544,15 @@ string[] ownerWatchArgv(int owner, Duration poll, Duration grace, string[] argv)
     enum script = `o=$1; p=$2; g=$3; shift 3; m=$$; `
         ~ `( PATH=/usr/bin:/bin; alive() { s=$(ps -o stat= -p "$1" 2>/dev/null) || { kill -0 "$1" 2>/dev/null; return; }; case $s in *Z*) return 1;; esac; }; `
         ~ `while alive "$o"; do kill -0 "$m" 2>/dev/null || exit 0; sleep "$p"; done; `
-        ~ `trap '' TERM; kill -TERM -- -"$m" 2>/dev/null; sleep "$g"; kill -KILL -- -"$m" 2>/dev/null ) `
+        ~ `d() { ps -A -o pid= -o ppid= 2>/dev/null | awk -v r="$m" -v w="$w" '{c[NR]=$1; q[NR]=$2} `
+        ~ `END { s[r]=1; do { n=0; for (i=1; i<=NR; i++) if ((q[i] in s) && !(c[i] in s) && c[i]!=w) { s[c[i]]=1; n=1 } } while (n); `
+        ~ `for (k in s) if (k!=r) print k }'; ps -A -o pid= -o ppid= -o sid= 2>/dev/null | awk -v r="$m" -v w="$w" '{c[NR]=$1; q[NR]=$2; e[NR]=$3} `
+        ~ `END { x[w]=1; do { n=0; for (i=1; i<=NR; i++) if ((q[i] in x) && !(c[i] in x)) { x[c[i]]=1; n=1 } } while (n); `
+        ~ `for (i=1; i<=NR; i++) if (e[i]==r && c[i]!=r && !(c[i] in x)) print c[i] }'; }; `
+        ~ `t() { [ -n "$1" ] && ps -o pid= -o lstart= -p "$(echo $1 | tr ' ' ,)" 2>/dev/null; }; `
+        ~ `w=$(exec /bin/sh -c 'echo $PPID'); trap '' TERM; a=$(d); ta=$(t "$a"); kill -TERM -- -"$m" $a 2>/dev/null; sleep "$g"; `
+        ~ `a=$( { printf '%s\n' "$ta"; echo --; t "$a"; } | awk '$0=="--" {f=1; next} {k=$1; for (i=2; i<=NF; i++) k=k" "$i} !f {s[k]=1; next} (k in s) {print $1}'); `
+        ~ `b=$(d); kill -KILL $a $b 2>/dev/null; kill -KILL -- -"$m" 2>/dev/null ) `
         ~ `</dev/null >/dev/null 2>&1 & exec "$@"`;
     return ["/bin/bash", "-p", "-c", script, "nano-owner-watch", owner.to!string, secs(poll), secs(grace)] ~ argv;
 }

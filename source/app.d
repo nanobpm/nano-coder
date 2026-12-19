@@ -661,7 +661,11 @@ extern (C) void onInterrupt(int) nothrow @nogc @system
     }
     else
     {
-        import nano.procreap : killLive;
+        // An idle prompt that can be woken ends the session the normal way,
+        // stopping its background processes with a record (issue #531).
+        import nano.procreap : killLive, requestOrderlyShutdown;
+        import core.sys.posix.signal : SIGINT;
+        if (requestOrderlyShutdown(SIGINT)) return;
         import nano.safeio : beginForcedExit;
         beginForcedExit();
         killLive();
@@ -669,23 +673,63 @@ extern (C) void onInterrupt(int) nothrow @nogc @system
     }
 }
 
-/// Piped stdin (no line editor): read lines on a thread. Text typed during a
-/// turn steers it; everything else (and `/commands`) goes to `inbox` for the
-/// main loop. `color` styles the notes. Runs via `spawn`: it reaches only
-/// its arguments and `shared` globals.
-void readStdinLines(Chan!string inbox, bool color)
+/// How long an orderly signal shutdown (issue #531) may take before
+/// `relayShutdown` kills everything and exits anyway.
+enum orderlyShutdownDeadline = 30.seconds;
+
+/// Waits for an orderly shutdown request from a signal handler (which can
+/// only set a flag), wakes the plain prompt's `inbox` (none: the editor's
+/// idle poll sees the flag itself), then, as a backstop for a cleanup that
+/// hangs, dies of the signal after `orderlyShutdownDeadline`. Runs via
+/// `spawnDaemon`.
+void relayShutdown(Chan!string inbox)
 {
+    import nano.procreap : shutdownRequested, dieOfSignal;
+    import nano.clock : sleepFor;
+    import core.time : msecs;
+    while (!shutdownRequested()) sleepFor(50.msecs);
+    // First in line: a queued prompt must not run a turn before the exit.
+    if (inbox) inbox.put(null, true);
+    sleepFor(orderlyShutdownDeadline);
+    dieOfSignal(shutdownRequested());
+}
+
+/// Plain stdin (no line editor): read lines on a thread, so an idle prompt
+/// can be woken by an orderly signal shutdown (issue #531). With `steer`
+/// (stdin is a terminal) text typed during a turn steers it; everything
+/// else (and `/commands`, and every line of a non-terminal stdin) goes to
+/// `inbox` for the main loop. `color` styles the notes. Runs via `spawn`:
+/// it reaches only its arguments and `shared` globals.
+void readStdinLines(Chan!string inbox, bool color, bool steer)
+{
+    import nano.clock : sleepFor;
+    import core.time : msecs;
     string dim(string s) { return color ? "\x1b[2m" ~ s ~ "\x1b[0m" : s; }
     // Not readln: see FdLineReader (a blocked readln deadlocks spawnProcess).
-    auto input = FdLineReader(0);
+    // Bound the line in progress too: the queue cap only charges whole
+    // lines, so one endless line would otherwise grow without limit.
+    auto input = FdLineReader(0, stdinQueueCap);
     for (;;)
     {
+        // Backpressure: a producer faster than the turns that consume its
+        // lines waits in the pipe, not in memory. The shutdown wakeup is a
+        // separate put that never waits on this.
+        while (stdinQueueFull(atomicLoad(gStdinQueued))) sleepFor(20.msecs);
         auto line = input.next();
         // An explicit null marks the end: `tryTake` can't tell a closed
         // channel from an empty one, and the background poll uses it.
         if (line is null) { inbox.put(null); inbox.close(); return; }
-        auto text = line.strip;
-        if (atomicLoad(gTurnRunning) && text.length
+        if (input.lastRejected)
+        {
+            stdErr.writeln(dim("[line ignored: longer than the stdin limit]"));
+            continue;
+        }
+        // A copy, not a slice: the slice would keep the whole line (say
+        // padding of 1 MiB) alive while charging only its trimmed bytes.
+        auto text = copyStdinLine(line);
+        void enqueue(string t) { enqueueCharged(inbox, t); }
+        if (!steer) enqueue(text);
+        else if (atomicLoad(gTurnRunning) && text.length
             && (!text.startsWith("/") || (!isCommand(text) && unescapePrompt(text) is null)))
         {
             gControl.steer(text);
@@ -695,16 +739,104 @@ void readStdinLines(Chan!string inbox, bool color)
         {
             if (atomicLoad(gTurnRunning) && text.length)
                 stdErr.writeln(dim("[waits for the turn to finish: " ~ text ~ "]"));
-            inbox.put(text);
+            enqueue(text);
         }
     }
+}
+
+/// A trimmed, owned copy of a stdin `line` that is never null: `idup` of an
+/// empty slice is null, and null is the inbox's EOF marker, so a blank line
+/// must become `""` or the main loop would stop at it.
+string copyStdinLine(const(char)[] line) pure nothrow
+{
+    import std.string : strip;
+    auto s = line.strip;
+    return s.length ? s.idup : "";
+}
+
+unittest
+{
+    assert(copyStdinLine("") !is null);
+    assert(copyStdinLine("   \t") !is null);
+    assert(copyStdinLine("   \t").length == 0);
+    assert(copyStdinLine("  hi ") == "hi");
+}
+
+/// Bytes of stdin lines `readStdinLines` has queued in the inbox and the
+/// main loop has not taken yet; the reader stops reading while it is at
+/// `stdinQueueCap`, so a fast producer gets pipe backpressure instead of
+/// growing the inbox without bound.
+shared size_t gStdinQueued;
+
+/// The most stdin bytes queued ahead of the main loop.
+enum size_t stdinQueueCap = 1 << 20;
+
+/// What a queued line counts against `stdinQueueCap`: its bytes plus the
+/// queue slot it occupies, so a flood of empty lines is bounded by count too.
+size_t queuedCost(string line) pure nothrow @nogc { return line.length + string.sizeof; }
+
+/// Whether the reader must wait before queueing another line.
+bool stdinQueueFull(size_t queued) pure nothrow @nogc { return queued >= stdinQueueCap; }
+
+/// Record that the main loop took `line` from the inbox. Never goes below
+/// zero: lines put back by others (peer messages) were never counted.
+void dequeued(string line) nothrow @nogc
+{
+    import nano.arith : saturatingSub;
+    if (line is null) return;
+    immutable c = queuedCost(line);
+    for (;;)
+    {
+        immutable q = atomicLoad(gStdinQueued);
+        if (cas(&gStdinQueued, q, saturatingSub(q, c))) return;
+    }
+}
+
+unittest // the stdin queue is bounded by bytes and never goes negative
+{
+    import core.atomic : atomicStore;
+    scope (exit) atomicStore(gStdinQueued, size_t(0));
+    assert(!stdinQueueFull(0) && stdinQueueFull(stdinQueueCap));
+    assert(queuedCost("") == string.sizeof && queuedCost("abc") == 3 + string.sizeof);
+    atomicStore(gStdinQueued, size_t(3));
+    dequeued("abcdef");
+    assert(atomicLoad(gStdinQueued) == 0);
+    atomicStore(gStdinQueued, size_t(100));
+    dequeued("ab");
+    dequeued(null);
+    assert(atomicLoad(gStdinQueued) == 100 - 2 - string.sizeof);
+}
+
+/// Puts `line` on `inbox` (at the front when `front`) and charges it to
+/// `gStdinQueued`, so the `dequeued` refund when it is taken matches a charge.
+void enqueueCharged(Chan!string inbox, string line, bool front = false)
+{
+    import core.atomic : atomicOp;
+    atomicOp!"+="(gStdinQueued, queuedCost(line));
+    inbox.put(line, front);
+}
+
+unittest // a requeued late steer is charged, so taking it refunds exactly
+{
+    import core.atomic : atomicStore;
+    scope (exit) atomicStore(gStdinQueued, size_t(0));
+    atomicStore(gStdinQueued, size_t(5));
+    auto inbox = Chan!string.make;
+    enqueueCharged(inbox, "line");
+    enqueueCharged(inbox, "steer", true);
+    assert(atomicLoad(gStdinQueued) == 5 + 4 + 5 + 2 * string.sizeof);
+    assert(takeLine(inbox) == "steer");
+    assert(takeLine(inbox) == "line");
+    assert(atomicLoad(gStdinQueued) == 5);
 }
 
 /// The next line from `inbox`, or null at end of input.
 string takeLine(Chan!string inbox)
 {
     string l;
-    return inbox.take(l) ? l : null;
+    if (!inbox.take(l)) return null;
+    dequeued(l);
+    return l;
 }
 
 /// Prints a stuck-turn notice. With the frame UI up it goes straight to the
@@ -4166,6 +4298,13 @@ int appMain(string[] args)
     import nano.procreap : reapOnSignals;
     reapOnSignals();
     auto rc = runMain(args);
+    // An orderly signal shutdown (issue #531) has cleaned up: exit as the
+    // signal would, so a supervisor still sees how nano-coder ended.
+    if (auto sig = imported!"nano.procreap".shutdownRequested())
+    {
+        stdOut.flush();
+        imported!"nano.procreap".dieOfSignal(sig);
+    }
     import core.time : dur;
     if (mainAgent.match!(a => !a.settleTitles(dur!"seconds"(3)), () => false))
     {
@@ -5862,7 +6001,7 @@ int runMain(string[] args)
             late = null;
         }
         if (inbox)
-            foreach_reverse (t; late) inbox.put(t.text, true);
+            foreach_reverse (t; late) enqueueCharged(inbox, t.text, true);
         // Keyed on the reader, not on `editor` (which `stopKeys` has handed back).
         if (keysStarted)
         {
@@ -5997,7 +6136,7 @@ int runMain(string[] args)
         string l;
         while (agent.subagentsActive || agent.backgroundResultsReady() || peerListener.length)
         {
-            if (inbox.tryTake(l)) return l;
+            if (inbox.tryTake(l)) { dequeued(l); return l; }
             // A peer delivery wakes the prompt: an empty line just loops
             // back to the top, which confirms and runs it (issue #272).
             peerRouter.routePending(queue);
@@ -6065,13 +6204,15 @@ int runMain(string[] args)
     scope (exit) if (gFrame) { gFrame.uninstall(); gFrame = FrameUi.init; }
     // Before the frame goes: the report is written through it.
     scope (exit) nano.progstatus.clear();
-    if (interactive && editor.isNone)
+    if (editor.isNone)
     {
-        import core.thread : Thread;
         inbox = Chan!string.make;
         bool color = console.color;
-        spawnDaemon(&readStdinLines, inbox, color);
+        spawnDaemon(&readStdinLines, inbox, color, interactive);
     }
+    // A SIGTERM, SIGHUP or Ctrl-C at the idle prompt ends the session through
+    // its normal cleanup (issue #531); `appMain` then dies of the signal.
+    spawnDaemon(&relayShutdown, inbox);
     if (interactive)
     {
         // The startup banner, as Rust's (one stamped block).
@@ -6333,7 +6474,17 @@ int runMain(string[] args)
                 || idleNow()
                 || (updateHints && updateHints.tryTake(updateHint))
                 || (releaseNotice && releaseNotice.tryTake(fetchedNotice));
-            auto r = ed.readLine(.stamp(false) ~ "› ", liveStamp(console.color) ~ glyphMark ~ " ", false, lapse);
+            auto r = () {
+                import nano.procreap : armOrderlyShutdown;
+                armOrderlyShutdown(true);
+                scope (exit) armOrderlyShutdown(false);
+                // Checked on every key too: held keys must not starve a shutdown.
+                ed.urgent = () @safe => imported!"nano.procreap".shutdownRequested() != 0;
+                scope (exit) ed.urgent = null;
+                return ed.readLine(.stamp(false) ~ "› ", liveStamp(console.color) ~ glyphMark ~ " ", false,
+                    () @safe => lapse() || imported!"nano.procreap".shutdownRequested() != 0);
+            }();
+            if (imported!"nano.procreap".shutdownRequested()) break;
             ed.restyle = null;
             syncRuntimeSettings(); // Shift-Tab at the prompt switched the mode
             ed.onIdleEscEsc = null;
@@ -6431,7 +6582,15 @@ int runMain(string[] args)
         else if (line is null)
         {
             if (interactive) { write("\n" ~ console.stamp() ~ console.bold("› ")); stdOut.flush(); }
-            line = inbox ? plainLine() : stdinLine();
+            if (inbox)
+            {
+                import nano.procreap : armOrderlyShutdown, shutdownRequested;
+                armOrderlyShutdown(true);
+                line = plainLine();
+                armOrderlyShutdown(false);
+                if (shutdownRequested()) break;
+            }
+            else line = stdinLine();
             // Headless --wait-timers: input is done, but pending timers still
             // run, each as the next prompt, until none are left (#150).
             if (line is null && suppressEofForTimers(o.waitTimers, interactive))

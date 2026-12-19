@@ -143,9 +143,19 @@ rotating collector is tracked in #533).
 
 The session stops every process it owns when it ends: on exit, `/restart`, `/resume` of
 another session, Ctrl-C at the prompt, SIGTERM, and an ACP shutdown. Ctrl-C (or Esc Esc)
-during a turn only cancels the turn: background processes keep running. If nano-coder dies
+during a turn only cancels the turn: background processes keep running. A SIGTERM, SIGHUP or
+Ctrl-C (SIGINT) that arrives while nano-coder waits at its prompt ends the session the normal
+way: the processes are stopped, the session log records it (`process_cleanup`), kept processes
+are listed, and then nano-coder exits by that signal. If cleanup takes longer than 30 seconds,
+or a second signal arrives, or a SIGTERM or SIGHUP comes during a turn, every non-kept process
+is killed at once instead: its whole session, including descendants that moved to another process group
+(a `set -m` job, `timeout`'s child), and the same for processes adopted on resume. Ctrl-C (SIGINT)
+during a turn only cancels that turn: the session and its processes keep running. If nano-coder dies
 without cleaning up (`kill -9`, a crash), a watchdog in each non-kept process's group notices
-within a second and sends the group SIGTERM, then SIGKILL two seconds later. A process started with
+within a second and sends SIGTERM, then SIGKILL two seconds later, to the group and to the
+command's descendants outside it (found through parent links, and on Linux the whole session).
+A descendant that detached itself completely (a double fork into a new session) can escape the
+watchdog. A process started with
 `keep: true` in an interactive session is left running, and nano-coder says which ones it
 kept, with the pid, the listening ports (from `lsof`, when installed) and the log. Headless
 runs (`-p`, ACP, nwf workers) never honour `keep`: everything stops when the job ends.

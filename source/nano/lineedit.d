@@ -788,6 +788,12 @@ final class LineEditor
     /// Every key read (the app turns a `done` status report into `idle`
     /// once the user types). Null: nothing.
     void delegate() @safe onKey;
+    /// Checked before every key read, whatever the input does: true ends the
+    /// read as `Outcome.stopped`. Unlike `stop` (polled only when no key came
+    /// within 100 ms) sustained input such as a held arrow key can't starve
+    /// it, so a shutdown signal is honoured promptly. Must be cheap and free
+    /// of side effects. Null: never.
+    bool delegate() @safe urgent;
     /// Tweet mode: the most characters (`tweetLength`) a message, steer or
     /// queued message may have; 0 = no limit. Over it, Enter is refused with
     /// a notice and the draft is kept to be trimmed. Slash commands are exempt.
@@ -891,6 +897,7 @@ final class LineEditor
         render();
         for (;;)
         {
+            if (urgent !is null && urgent()) { erase(); return Result(Outcome.stopped); }
             auto key = decode(src, stop is null ? -1 : 100, utf8);
             if (key.kind == K.none)
             {
@@ -1546,6 +1553,14 @@ unittest // slash commands: Tab, menu, rejection, Esc
     e.onIdleEscEsc = () { idleStops++; };
     assert(e.readLine("> ", "> ").text == "ok");
     assert(idleStops == 1);
+    // Sustained input can't starve `urgent`: it ends the read mid-stream
+    // even though no idle gap ever lets `stop` run.
+    int reads;
+    bool stopPolled;
+    e = editor("\x1b[A\x1b[A\x1b[A\x1b[A\x1b[Aabc\r", screen);
+    e.urgent = () => ++reads > 3;
+    assert(e.readLine("> ", "> ", false, () { stopPolled = true; return false; }).outcome == Outcome.stopped);
+    assert(!stopPolled);
 }
 
 unittest // select
