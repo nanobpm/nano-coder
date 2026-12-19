@@ -22,7 +22,7 @@ import std.path : buildPath, baseName, dirName, extension;
 import std.regex : Regex, regex, matchFirst;
 import std.string : strip, stripLeft, stripRight, indexOf, lineSplitter, KeepTerminator;
 import std.uni : isWhite;
-import nano.option : Option, some, match, unwrap;
+import nano.option : Option, some, match, unwrap, ifSome;
 import nano.paths : canonicalize, startsWithPath, isSymlink, homeDir;
 public import nano.instruction_state : InstructionFile, Kind, Options, maxTotalBytes, Change, ChangeKind, describe;
 import nano.instruction_state : Graph, Read, DirRead, RuleRead, Source, Startup, State, begin, attach, forget, needsRead;
@@ -393,18 +393,44 @@ private Regex!char[] compilePatterns(const string[] patterns)
 
 /// `.md` files under `dir`, sorted, following symlinks without looping; with
 /// `allowOutside` false, directories whose real path leaves `root` are skipped.
+/// Files under a directory reached a second time (through a symlink) go to
+/// `aliases` instead: the same files, other names.
 private string[] markdownFiles(string dir, string root, bool allowOutside)
 {
+    string[] aliases;
+    return markdownFiles(dir, root, allowOutside, aliases);
+}
+
+/// Alias revisits (a directory walked again under another name) one rules
+/// walk makes at most. First visits are not counted: they are bounded by
+/// the tree itself, and a symlink lattice must never hide a real rule.
+private enum maxDirWalks = 4096;
+
+/// ditto
+private string[] markdownFiles(string dir, string root, bool allowOutside, out string[] aliases)
+{
     import std.file : dirEntries, SpanMode;
-    bool[string] visited;
+    bool[string] visited, ancestors;
     string[] out_;
+    bool asAlias;
+    size_t walks;
     void walk(string d)
     {
         auto real_ = canonicalize(d);
         if (real_ is null) return;
         if (!allowOutside && !startsWithPath(real_, root)) return;
-        if (real_ in visited) return;
-        visited[real_] = true;
+        // A directory inside itself would loop; every other name of an
+        // already-walked directory is walked again for its aliases, within
+        // a bound so a symlink lattice cannot blow up. Only revisits count,
+        // so aliases never stop the first visit of a real directory.
+        if (real_ in ancestors) return;
+        if ((asAlias || real_ in visited) && ++walks > maxDirWalks) return;
+        ancestors[real_] = true;
+        scope (exit) ancestors.remove(real_);
+        const outer = asAlias;
+        scope (exit) asAlias = outer;
+        if (asAlias || real_ in visited) asAlias = true;
+        else visited[real_] = true;
         string[] paths;
         try foreach (e; dirEntries(d, SpanMode.shallow, false)) paths ~= e.name;
         catch (Exception) return; // an unreadable directory contributes no instruction files
@@ -420,7 +446,7 @@ private string[] markdownFiles(string dir, string root, bool allowOutside)
                 }
                 walk(p);
             }
-            else if (p.extension == ".md" && isFile_(p)) out_ ~= p;
+            else if (p.extension == ".md" && isFile_(p)) { if (asAlias) aliases ~= p; else out_ ~= p; }
         }
     }
     walk(dir);
@@ -489,7 +515,11 @@ private struct Reader
     {
         const real_ = canonOr(path);
         const key = format("%s\0%s\0%s\0%s\0%s", kind, user, depth, canonOr(path.dirName), path.baseName);
-        if (key in graph) return key;
+        if (auto seen = key in graph)
+        {
+            alias_(*seen, path);
+            return key;
+        }
         auto r = Read(path, real_, null, kind, user);
         auto disk = readCapped(path);
         if (disk !is null && !user && !options.importsOutsideProject && !inside(path))
@@ -511,7 +541,7 @@ private struct Reader
     string[] imports(string from, string text, bool user, size_t depth)
     {
         string[] out_;
-        bool[string] done; // the same file named twice in one text loads once
+        string[string] done; // the same file named twice in one text loads once (its key by real path)
         foreach (ref_; importRefs(text))
         {
             string warning;
@@ -519,9 +549,14 @@ private struct Reader
             if (warning !is null) out_ ~= refuse(warning);
             if (target is null) continue;
             auto real_ = canonOr(target);
-            if (real_ in done) continue;
-            done[real_] = true;
-            out_ ~= file(target, Kind.imported, user, depth + 1);
+            if (auto k = real_ in done)
+            {
+                if (auto r = *k in graph) alias_(*r, target);
+                continue;
+            }
+            const key = file(target, Kind.imported, user, depth + 1);
+            done[real_] = key;
+            out_ ~= key;
         }
         return out_;
     }
@@ -555,8 +590,13 @@ private struct Reader
         return target;
     }
 
-    /// One directory's files: the first of `options.names` that exists,
-    /// then the personal files.
+    /// Record `path` as another name of `r`, once, so dropping the duplicate
+    /// read keeps the name (a reload pairs a retargeted symlink by it).
+    private static void alias_(ref Read r, string path)
+    {
+        if (path != r.path && !r.aliases.canFind(path)) r.aliases ~= path;
+    }
+
     /// A warning in `graph`; returns its key.
     string refuse(string warning)
     {
@@ -592,7 +632,16 @@ private struct Reader
         auto rootc = canonOr(root);
         auto allowOutside = user || options.importsOutsideProject;
         void skip(string warning) { sources ~= Source(null, refuse(warning)); }
-        foreach (path; markdownFiles(d, rootc, allowOutside))
+        string[] aliases;
+        scope (exit) foreach (a; aliases)
+        {
+            const real_ = canonOr(a);
+            foreach (ref r; graph)
+                if (r.kind == Kind.rule && r.real_ == real_) alias_(r, a);
+            foreach (ref r; rules)
+                if (r.real_ == real_ && a != r.path && !r.aliases.canFind(a)) r.aliases ~= a;
+        }
+        foreach (path; markdownFiles(d, rootc, allowOutside, aliases))
         {
             if (!allowOutside)
             {
@@ -684,6 +733,12 @@ class ProjectInstructions
     /// rules changed.
     bool sameFiles(const ProjectInstructions other) const pure { return st.sameFiles(startup, other.startup); }
 
+    /// Take `other`'s alias names; it read the same files (`sameFiles`).
+    void adoptAliases(const ProjectInstructions other) pure
+    {
+        if (!st.sameAliases(startup, other.startup)) startup = st.withAliasesOf(startup, other.startup);
+    }
+
     /// Repository-relative, `~/`-relative, or as given.
     string display(string path) const pure { return st.display(path, startup.root, startup.home); }
 
@@ -726,7 +781,8 @@ class ProjectInstructions
     bool nestedChanged()
     {
         auto r = reader();
-        foreach (read; state.searchedReads) if (r.dir(read.dir) != read) return true;
+        import nano.instruction_state : sameDirRead;
+        foreach (read; state.searchedReads) if (!sameDirRead(r.dir(read.dir), read)) return true;
         return false;
     }
 
@@ -796,7 +852,15 @@ Reload reloadOf(Option!ProjectInstructions heldRead, string heldDir, Option!Proj
     const sameFiles = sameDir && heldRead.match!(
         old => freshRead.match!(f => old.sameFiles(f), () => false),
         () => freshRead.match!(f => false, () => true));
-    if (sameFiles && !nestedChanged) return Reload.init;
+    if (sameFiles && !nestedChanged)
+    {
+        // Only alias names may differ: the held read learns them (so a later
+        // retarget pairs by a new name) without a rebuild or a reset.
+        heldRead.ifSome((ProjectInstructions old) {
+            freshRead.ifSome((ProjectInstructions f) { old.adoptAliases(f); });
+        });
+        return Reload.init;
+    }
     Reload r;
     r.swap = true;
     r.rebuild = !sameDir || text(freshRead) != text(heldRead);
@@ -1515,4 +1579,134 @@ unittest // a save that only changes line endings reports no edit
     put(buildPath(root, ".claude/rules/r.md"), "---\r\npaths: \"r/**\"\r\n---\r\nrule\r\nbody\r\n");
     auto q = reloadOf(held2, root, some(find(root)), root, false, root);
     assert(!q.rebuild && !q.changes.length);
+}
+
+unittest // a retargeted symlink pairs by a name the reader deduplicated (issue #578)
+{
+    import std.file : rmdirRecurse, symlink, remove;
+    import std.conv : to;
+    import nano.instruction_state : Change, ChangeKind;
+    auto base = testDir("dedup-alias");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, "CLAUDE.md"), "see @x.md and @y.md");
+    put(buildPath(root, "v1.md"), "one");
+    put(buildPath(root, "v2.md"), "two");
+    symlink("v1.md", buildPath(root, "x.md"));
+    symlink("v1.md", buildPath(root, "y.md"));
+    auto before = find(root);
+    // y.md was read once, as x.md: its name is kept all the same.
+    assert(before.startup.graph.byValue.canFind!(r => r.aliases.canFind(buildPath(root, "y.md"))));
+    // x.md goes, y.md now points at another file: one edit, not add + remove.
+    remove(buildPath(root, "x.md"));
+    remove(buildPath(root, "y.md"));
+    symlink("v2.md", buildPath(root, "y.md"));
+    auto c = before.changesTo(find(root));
+    assert(c == [Change(ChangeKind.edited, "y.md")], c.to!string);
+    // A new alias alone is no change in what is read.
+    symlink("v2.md", buildPath(root, "x.md"));
+    auto a = find(root), b = find(root);
+    assert(a.sameFiles(b));
+}
+
+unittest // rules reached through a symlinked directory keep their alias names
+{
+    import std.file : rmdirRecurse, symlink, mkdirRecurse;
+    auto base = testDir("rule-dir-alias");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    mkdirRecurse(buildPath(root, ".git"));
+    put(buildPath(root, ".claude/rules/actual/r.md"), "rule body");
+    symlink(buildPath(root, ".claude/rules/actual"), buildPath(root, ".claude/rules/zalias"));
+    auto p = find(root);
+    assert(p.startup.graph.byValue.canFind!(r => r.kind == Kind.rule
+        && r.aliases.canFind(buildPath(root, ".claude/rules/zalias/r.md"))));
+}
+
+unittest // every non-cyclic name of a rules directory is kept, scoped rules too (issue #578)
+{
+    import std.file : rmdirRecurse, symlink, remove, mkdirRecurse;
+    import std.conv : to;
+    import nano.instruction_state : Change, ChangeKind;
+    auto base = testDir("rule-dir-aliases");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    auto rules = buildPath(root, ".claude/rules");
+    put(buildPath(rules, "a/r.md"), "plain rule");
+    put(buildPath(rules, "a/s.md"), "---\npaths: \"src/**\"\n---\nscoped rule");
+    put(buildPath(root, "other/r.md"), "plain rule two");
+    put(buildPath(root, "other/s.md"), "---\npaths: \"src/**\"\n---\nscoped rule two");
+    foreach (n; ["x", "y", "z"]) symlink(buildPath(rules, "a"), buildPath(rules, n));
+    symlink(buildPath(rules, "a"), buildPath(rules, "a/loop")); // a cycle ends, not loops
+    auto before = find(root);
+    foreach (n; ["x", "y", "z"])
+    {
+        assert(before.startup.graph.byValue.canFind!(r => r.aliases.canFind(buildPath(rules, n, "r.md"))), n);
+        assert(before.startup.rules[0].aliases.canFind(buildPath(rules, n, "s.md")), n);
+    }
+    // a, x and y go; z now points elsewhere: two edits, no add + remove.
+    remove(buildPath(rules, "a/loop"));
+    rmdirRecurse(buildPath(rules, "a"));
+    foreach (n; ["x", "y", "z"]) remove(buildPath(rules, n));
+    symlink(buildPath(root, "other"), buildPath(rules, "z"));
+    auto c = before.changesTo(find(root));
+    assert(c.length == 2 && c.canFind(Change(ChangeKind.edited, ".claude/rules/z/r.md"))
+        && c.canFind(Change(ChangeKind.edited, ".claude/rules/z/s.md")), c.to!string);
+}
+
+unittest // a symlink lattice exhausting alias revisits still finds later rules (issue #578)
+{
+    import std.file : rmdirRecurse, symlink, mkdirRecurse;
+    import std.conv : to;
+    auto base = testDir("alias-lattice");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    auto rules = buildPath(root, ".claude/rules");
+    enum levels = 13; // 2^13 alias walks > maxDirWalks
+    foreach (i; 0 .. levels) mkdirRecurse(buildPath(root, "l" ~ i.to!string));
+    foreach (i; 0 .. levels - 1)
+        foreach (n; ["x", "y"])
+            symlink(buildPath(root, "l" ~ (i + 1).to!string), buildPath(root, "l" ~ i.to!string, n));
+    mkdirRecurse(rules);
+    symlink(buildPath(root, "l0"), buildPath(rules, "a"));
+    put(buildPath(rules, "z/important.md"), "important rule");
+    assert(markdownFiles(rules, root, false).canFind(buildPath(rules, "z/important.md")));
+}
+
+unittest // an alias-only change in a searched nested directory is no change (issue #578)
+{
+    import std.file : rmdirRecurse, symlink;
+    auto base = testDir("nested-alias");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    put(buildPath(root, "AGENTS.md"), "top");
+    put(buildPath(root, "pkg/CLAUDE.md"), "pkg @x.md @y.md");
+    put(buildPath(root, "pkg/x.md"), "x text");
+    auto p = find(root);
+    assert(p.nestedFor(buildPath(root, "pkg/f"), root).canFind("x text"));
+    assert(!p.nestedChanged());
+    symlink(buildPath(root, "pkg/x.md"), buildPath(root, "pkg/y.md"));
+    assert(!p.nestedChanged(), "a second name for x.md reattached pkg");
+}
+
+unittest // an unchanged reload still learns new alias names (issue #578)
+{
+    import std.file : rmdirRecurse, symlink, remove;
+    import std.conv : to;
+    import nano.instruction_state : Change, ChangeKind;
+    auto base = testDir("alias-refresh");
+    scope (exit) rmdirRecurse(base);
+    auto root = buildPath(base, "repo");
+    auto rules = buildPath(root, ".claude/rules");
+    put(buildPath(rules, "a/r.md"), "plain rule");
+    put(buildPath(root, "other/r.md"), "other rule");
+    auto held = find(root);
+    symlink(buildPath(rules, "a"), buildPath(rules, "z"));
+    auto r = reloadOf(some(held), root, some(find(root)), root, false, root);
+    assert(!r.swap && !r.rebuild && !r.changes.length);
+    rmdirRecurse(buildPath(rules, "a"));
+    remove(buildPath(rules, "z"));
+    symlink(buildPath(root, "other"), buildPath(rules, "z"));
+    auto c = held.changesTo(find(root));
+    assert(c.canFind(Change(ChangeKind.edited, ".claude/rules/z/r.md")), c.to!string);
 }

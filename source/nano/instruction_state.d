@@ -72,7 +72,12 @@ struct Read
     /// For an unscoped rule (`text` is its stripped body), the whole file,
     /// so moving between a rule and an import is compared like with like.
     string source;
+    /// Other paths the reader reached this same file by and deduplicated
+    /// away (another spelling of its directory, a second import name), so a
+    /// reload can still pair a retargeted symlink by any of its names.
+    string[] aliases;
 }
+static assert(__traits(identifier, Read.tupleof[$ - 1]) == "aliases", "sameFiles skips the last field");
 
 /// Files read together, by key. Two graphs are equal when the files say
 /// the same; comparing them visits each file once.
@@ -107,7 +112,11 @@ struct RuleRead
     bool user;
     /// What the body imports: keys into `Startup.graph`.
     string[] imports;
+    /// Other paths the same rule file was reached by (a symlinked rules
+    /// directory), deduplicated away; used only to pair reload changes.
+    string[] aliases;
 }
+static assert(__traits(identifier, RuleRead.tupleof[$ - 1]) == "aliases", "sameFiles skips the last field");
 
 /// Everything read at session start, fixed for the session.
 struct Startup
@@ -149,7 +158,79 @@ struct State
 /// Whether two session starts read the same files (instructions unchanged).
 bool sameFiles(const Startup a, const Startup b)
 {
-    return a.root == b.root && a.sources == b.sources && a.rules == b.rules && a.graph == b.graph;
+    // Alias names alone are no change to what is read.
+    if (a.root != b.root || a.sources != b.sources || a.rules.length != b.rules.length
+        || a.graph.length != b.graph.length)
+        return false;
+    foreach (i, r; a.rules)
+        if (!sameButAliases(r, b.rules[i])) return false;
+    foreach (k, r; a.graph)
+    {
+        auto o = k in b.graph;
+        if (o is null || !sameButAliases(r, *o)) return false;
+    }
+    return true;
+}
+
+/// Whether two reads of one nested directory say the same, alias names
+/// aside: a new name for a file already read is no instruction change, so
+/// it must not reload (and re-attach) the nested instructions.
+bool sameDirRead(const DirRead a, const DirRead b)
+{
+    if (a.dir != b.dir || a.files != b.files || a.graph.length != b.graph.length) return false;
+    foreach (k, r; a.graph)
+    {
+        auto o = k in b.graph;
+        if (o is null || !sameButAliases(r, *o)) return false;
+    }
+    return true;
+}
+
+unittest // sameDirRead ignores alias names only
+{
+    DirRead a, b;
+    a.dir = b.dir = "/r/pkg";
+    a.files = b.files = ["/r/pkg/CLAUDE.md"];
+    a.graph["/r/pkg/x.md"] = Read("/r/pkg/x.md", "/r/pkg/x.md", "x");
+    b.graph["/r/pkg/x.md"] = Read("/r/pkg/x.md", "/r/pkg/x.md", "x");
+    b.graph["/r/pkg/x.md"].aliases = ["/r/pkg/y.md"];
+    assert(sameDirRead(a, b));
+    b.graph["/r/pkg/x.md"].text = "changed";
+    assert(!sameDirRead(a, b));
+}
+
+/// Whether two reads differ at most in their alias names (the last field).
+private bool sameButAliases(T)(const ref T a, const ref T b)
+{
+    static foreach (i; 0 .. T.tupleof.length - 1)
+        if (a.tupleof[i] != b.tupleof[i]) return false;
+    return true;
+}
+
+/// Whether `a` and `b` read the same files under different alias names.
+bool sameAliases(const Startup a, const Startup b)
+{
+    foreach (i, r; a.rules)
+        if (i >= b.rules.length || r.aliases != b.rules[i].aliases) return false;
+    foreach (k, r; a.graph)
+    {
+        auto o = k in b.graph;
+        if (o is null || r.aliases != o.aliases) return false;
+    }
+    return true;
+}
+
+/// `a` with the alias names of `b`, which reads the same files
+/// (`sameFiles`): a reload learns new names without any other change.
+Startup withAliasesOf(const Startup a, const Startup b)
+{
+    auto out_ = Startup(a.root, a.home, a.sources.dup, a.initialDirs.dup);
+    foreach (i, r; a.rules)
+        out_.rules ~= RuleRead(r.path, r.real_, r.source, r.body, r.user, r.imports.dup, b.rules[i].aliases.dup);
+    foreach (k, f; a.graph)
+        out_.graph[k] = Read(f.path, f.real_, f.text, f.kind, f.user, f.refused, f.imports.dup, f.source,
+            b.graph[k].aliases.dup);
+    return out_;
 }
 
 /// Repository-relative, `~/`-relative, or as given.
@@ -433,6 +514,7 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
         if (path is null) continue;
         const id = r.real_.length ? r.real_ : path;
         name(id, path);
+        foreach (al; r.aliases) name(id, al);
         auto t = &(r.kind == Kind.rule ? ruleReads : reads).require(id, null);
         const n = normalised(r.text);
         if (!(*t).canFind(n)) *t ~= n;
@@ -465,6 +547,7 @@ private Entry[string] textsByFile(const Startup st, string root, string home)
     {
         const id = r.real_.length ? r.real_ : r.path;
         name(id, r.path);
+        foreach (al; r.aliases) name(id, al);
         out_[id] = Entry(normalised(r.source), false);
         out_[id].all = out_[id].text;
     }
@@ -661,7 +744,7 @@ string heading(const ref InstructionFile f, const Startup st)
 DirRead dupRead(const DirRead d)
 {
     auto r = DirRead(d.dir, d.files.dup);
-    foreach (k, f; d.graph) r.graph[k] = Read(f.path, f.real_, f.text, f.kind, f.user, f.refused, f.imports.dup);
+    foreach (k, f; d.graph) r.graph[k] = Read(f.path, f.real_, f.text, f.kind, f.user, f.refused, f.imports.dup, f.source, f.aliases.dup);
     return r;
 }
 
