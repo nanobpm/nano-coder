@@ -396,7 +396,8 @@ ToolDefinition[] definitions() pure
             ~ "are waiting on. When it fires, the harness sends you its note as a message (a new turn if the user is "
             ~ "idle). Write the note for your future self: what to check and what to do next. Delays run from "
             ~ describe(minDelaySecs) ~ " to " ~ describe(maxDelaySecs) ~ "; at most " ~ maxActive.to!string
-            ~ " timers at once. Don't use it to wait during a turn: run a command that waits instead.",
+            ~ " timers at once. To wait for something slow (CI, a deploy, a merge, a reload), don't block the turn: "
+            ~ "check once, report what you see, and set a timer to come back and check again.",
             parseJSON(`{"type":"object","properties":{"after":{"type":"string","description":"Delay, e.g. \"10m\", \"1h30m\""},"at":{"type":"string","description":"Local time \"14:30\" (the next one) or \"2026-10-25T14:30\""},"note":{"type":"string","description":"What to do when it fires"}},"required":["note"]}`)),
         ToolDefinition("timer_list", "List the active timers.", parseJSON(`{"type":"object","properties":{}}`)),
         ToolDefinition("timer_done", "Mark a fired timer as handled, which stops its reminders.",

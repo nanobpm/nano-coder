@@ -216,7 +216,6 @@ directory is inside an `agent-runs/` workspace (an nwf run), and `unknown` other
 | Section | Counters |
 |---|---|
 | `timer_set` | `set`, `fired`, `done` (`timer_done` calls), `cancelled`, `never_handled` (timers set that never fired, were never marked done and never cancelled; each timer counts once); value `timer_set.delay_s` |
-| `wait_for` | `met`, `timeout`, `failed`, `cancelled`, `other`; value `wait_for.checks` |
 | `process` | calls by `action` (`start`, `stop`, …); `orphans` (bash commands with `nohup` or a trailing `&` in sessions with no `process` call), `sessions_with_orphans`, `background_bash_with_process` |
 | `secrets` | `secrets_used` (names passed in a `secrets` argument), `masked` (every masker hit: each is a leak), `declared_secret_masked` (the exact value of a secret nano-coder knows by name, `known_value/…`); `secrets_by_kind` by `detector/kind`. Every copy counts: a result that masks one value 1,000 times records one tag with its count (`redaction_counts` in the log), so totals don't undercount noisy output |
 | `memory` | `saves`, `searches`, `search_hits`, `recalls` (recall notes), `recalls_acted_on` (a recalled memory id appears in the next 2 calls or replies) |
@@ -225,7 +224,7 @@ directory is inside an `agent-runs/` workspace (an nwf run), and `unknown` other
 | `plan` | `plans_created`, `items_done`, `items_dropped`, `sessions_never_updated` (a plan was made but never updated) |
 | `web` | `web_search_refused`, `web_fetch_refused` (refused URLs such as private addresses); calls and bytes are in the tool table |
 
-Sections for tools a log never used are absent. The counters for `wait_for`, `process` and
+Sections for tools a log never used are absent. The counters for `process` and
 secrets by name read what those tools log; run the scanner on the logs from before they ship
 for a baseline, then compare with `--since`.
 

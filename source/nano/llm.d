@@ -184,14 +184,6 @@ struct Message
     size_t declaredSecretMasked;
     /// Tool role (`agent`): the sub-agent's own session log (`sub_log`).
     string subLog;
-    /// Tool role (`wait_for`, issue #489): how the wait ended (`met`,
-    /// `timeout`, `failed`, `cancelled`; null: not a wait), its checks and
-    /// elapsed time, logged as `wait` for `nano-coder stats tools`.
-    string waitOutcome;
-    /// ditto
-    ulong waitChecks;
-    /// ditto
-    long waitElapsedMs;
     /// Assistant: provider reasoning items replayed on later requests.
     JSONValue[] thinkingBlocks;
     /// Fields the D port doesn't model (e.g. Anthropic `thinking_blocks`),

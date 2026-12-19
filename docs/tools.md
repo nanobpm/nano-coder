@@ -75,25 +75,13 @@ The agent works through tools. This page describes them; the generated reference
 - `plan_add`, `plan_update`, `plan_show` - The agent's task plan (see [Task Plans](plans-outcomes.md#task-plans)).
 - `timer_set`, `timer_list`, `timer_cancel`, `timer_done` - Timers the agent sets to come back
   to something later in the session. A fired timer is restated until `timer_done`; at most 10
-  wait at once, and older ones are auto-closed (with a notice) beyond that.
+  wait at once, and older ones are auto-closed (with a notice) beyond that. To wait for something
+  slow (CI, a deploy, a merge, a reload), the agent checks once, reports what it sees and sets a
+  timer to come back, rather than blocking the turn. (The blocking `wait_for` tool was removed
+  in issue #586 for that reason: a stuck wait left the agent unable to notice, report or change
+  course. Permission rules that still name it are harmless and match nothing.)
 - `process` - Background processes the session owns (servers, watchers); see
   [Background processes](#background-processes).
-- `wait_for` - Poll a command within the turn until a condition holds (issue #489). Arguments:
-  `command`, `until` (a regex on stdout) and/or `exit` (an exit code; with `until`, both must
-  hold), optional `fail` (a regex on stdout and stderr that ends the wait as failed at once, e.g.
-  `CLOSED|FAILURE`), `interval` (default `30s`, at least `5s`) and `timeout` (default `20m`, at
-  most `60m`). The command passes the same permission and sandbox checks as `bash`, once, before
-  the first check; each check re-runs that approved command. `PreToolUse` hooks that match `Bash` also
-  see the command (as a `Bash` call) and can block or rewrite it. Esc Esc cancels the wait within a
-  second. While it waits, the status bar shows `waiting for <command head> · 3m12s · next check 12s`
-  (headless, a throttled note on the console instead, at the bash heartbeat interval). No check
-  starts at or after the timeout. `until` and `fail` match within the last 256 KB of each
-  stream of a check; secrets are masked before the output is cut.
-  The result is `met after N checks (4m10s)`, `timed out after N checks …`, `failed after …` or
-  `cancelled after …`, plus the last check's exit code and output (its last 4 KB). The session
-  log records `"wait": {"checks": N, "outcome": "met|timeout|failed|cancelled", "elapsed_ms": …}`
-  on the tool result. Use it for waits of up to an hour inside a turn (a PR merging, CI, a
-  deploy); use `timer_set` for longer waits or to stop and come back later.
 - `session_settings` - The agent reads or adjusts its own session's settings: compaction, the
   auto-compaction threshold, verbosity, thinking and model (see
   [Agent-adjusted compaction](context-compaction.md#agent-adjusted-compaction)).
