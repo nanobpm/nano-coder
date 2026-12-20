@@ -524,3 +524,82 @@ unittest // the owner watchdog also stops descendants that left the group (issue
     t.endSession();
     assert(gone, "a descendant in another group outlived the owner");
 }
+
+unittest // a kept wrapper's surviving grandchild stays listed and stoppable after /restart and /resume (issue #574)
+{
+    import std.file : exists, readText, write;
+    import std.path : buildPath;
+    import std.string : strip;
+    import nano.safeio : exitedUnreaped, killPid, processExists;
+    auto dir = tmpDir("wrapper-grandchild");
+    scope (exit) rmDir(dir);
+    auto pidFile = buildPath(dir, "grandchild.pid"), go = buildPath(dir, "go");
+    ProcessTable a;
+    a.allowKeep = true;
+    a.peek = 10.msecs;
+    a.grace = 300.msecs;
+    a.logDir = dir;
+    // A kept wrapper starts a long-lived grandchild in its session, then
+    // exits once told to (after the /restart, as a `bash -c` would).
+    a.start(format(`sleep 30 & echo $! > '%s'; while [ ! -e '%s' ]; do sleep 0.01; done`, pidFile, go),
+        "wrapper", dir, true);
+    // Release the wrapper on every path, so a failed setup check never
+    // leaves its polling loop running: it then exits by itself, and no pid
+    // (maybe already reaped and reused) is signalled. Runs before rmDir.
+    scope (exit) if (!exists(go)) write(go, "");
+    auto leader = a.items[0].pid;
+    int grandchild;
+    foreach (_; 0 .. 400)
+    {
+        if (exists(pidFile))
+        {
+            auto t = readText(pidFile).strip;
+            if (t.length) { grandchild = t.to!int; break; }
+        }
+        sleepFor(5.msecs);
+    }
+    assert(grandchild > 1 && processExists(grandchild), "the grandchild runs");
+    scope (exit) if (processExists(grandchild)) killPid(grandchild, 9);
+    // /restart: the session ends with the entry kept; the wrapper exits
+    // before the next session adopts it.
+    auto saved = a.toJSON();
+    auto b = a.freshSession();
+    b.peek = 10.msecs;
+    b.grace = 300.msecs;
+    write(go, "");
+    foreach (_; 0 .. 400)
+    {
+        if (exitedUnreaped(leader)) break;
+        sleepFor(5.msecs);
+    }
+    assert(exitedUnreaped(leader), "the wrapper exited");
+    auto alive = b.adopt(saved);
+    assert(alive.length == 1 && alive[0].canFind("wrapper"), alive.to!string);
+    assert(b.items[0].state == ProcState.running, "listed while its grandchild runs");
+    bool noted;
+    foreach (m; b.items[0].members) noted |= m.pid == grandchild;
+    assert(noted, "the grandchild is a noted member");
+    assert(!processExists(leader), "the wrapper's zombie was reaped");
+    // /resume: the saved members keep it listed once its leader is gone.
+    auto c = b.freshSession();
+    c.peek = 10.msecs;
+    c.grace = 300.msecs;
+    alive = c.adopt(b.toJSON());
+    assert(alive.length == 1 && c.items[0].state == ProcState.running, alive.to!string);
+    assert(processExists(grandchild));
+    auto s = c.stop(1, "TERM", "user");
+    assert(s.canFind("Stopped process 1"), s);
+    // The reparented grandchild is reaped by init or a subreaper, not by us:
+    // on a host that reaps orphans slowly a dead one lingers as a zombie.
+    static bool gone(int pid)
+    {
+        import nano.safeio : processIsZombie;
+        return !processExists(pid) || processIsZombie(pid);
+    }
+    foreach (_; 0 .. 200)
+    {
+        if (gone(grandchild)) break;
+        sleepFor(5.msecs);
+    }
+    assert(gone(grandchild), "stop signalled the surviving grandchild");
+}
