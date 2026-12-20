@@ -5159,7 +5159,10 @@ class Agent
                 auto note = Message.user(wrapReminder(forkNote(o)));
                 note.hookContext = true;
                 note.timestamp = nowStamp();
-                newLog.ifSome((SessionLog l) { note.logLine = l.append(note); });
+                newLog.ifSome((SessionLog l) {
+                    note.logLine = l.append(note);
+                    l.forkNoted(o); // survives compaction folding the note away (issue #472)
+                });
                 messages ~= note;
             });
         return dropped;

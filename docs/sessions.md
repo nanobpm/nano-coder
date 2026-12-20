@@ -133,7 +133,8 @@ What the fork inherits and what it doesn't:
 - Memory is shared as for any session in the same directory; nothing about memory changes.
 
 The fork's header records `forked_from: {id, at}`, and the first thing its model reads is a note
-saying it is a fork of that session at `#N` and that the original continues separately.
+saying it is a fork of that session at `#N` and that the original continues separately. The note is shown once: the log records it as a `fork_noted`
+record, so neither a resume nor a compaction that folds the note into a summary shows it again.
 
 ## Titles
 
