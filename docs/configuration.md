@@ -54,6 +54,7 @@ plan_tools = true                       # offer the plan_* tools (see Task Plans
 outcome_tool = true                     # offer report_outcome (see Outcomes)
 reminders = true                        # append <system-reminder> notes to tool results
 show_release_notes = true               # after an update, show what changed (see What Changed)
+banner_art = true                       # ASCII-art logo above a new interactive session's banner
 memory = "on"                           # on | read_only | off — cross-session memory (see Memory)
 # memory_dir = "/path/to/memory"        # default: <platform data dir>/nano-coder/memory
 memory_expiry_days = 90                 # expire memories unused this long (0 = never)
@@ -131,6 +132,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `reminders.setuid_blocked` | boolean | `true` | On macOS, say when the sandbox refused a setuid program (ps, sudo) |
 | `verify_before_complete` | boolean | `true` | Remind the agent to verify edits before it finishes |
 | `check_updates` | boolean | `true` | Check for a newer release at startup |
+| `banner_art` | boolean | `true` | Show the ASCII-art logo above the banner of a new interactive session |
 | `show_release_notes` | boolean | `true` | After an update, show what changed |
 | `persist_sessions` | boolean | `true` | Write a session log |
 | `session_dir` | string |  | Where session logs go (default: &lt;platform data dir&gt;/nano-coder/sessions) |

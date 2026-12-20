@@ -17,6 +17,7 @@ static import nano.system_prompt;
 static import nano.testserver;
 static import nano.testenv_test;
 static import nano.arith;
+static import nano.banner_art;
 static import nano.attachment;
 static import nano.claude_hooks;
 static import nano.cmdexpand;
@@ -128,6 +129,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.testserver,
     nano.testenv_test,
     nano.arith,
+    nano.banner_art,
     nano.attachment,
     nano.claude_hooks,
     nano.cmdexpand,

@@ -54,6 +54,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("reminders.setuid_blocked", "boolean", "true", "On macOS, say when the sandbox refused a setuid program (ps, sudo)"),
     ConfigKey("verify_before_complete", "boolean", "true", "Remind the agent to verify edits before it finishes"),
     ConfigKey("check_updates", "boolean", "true", "Check for a newer release at startup"),
+    ConfigKey("banner_art", "boolean", "true", "Show the ASCII-art logo above the banner of a new interactive session"),
     ConfigKey("show_release_notes", "boolean", "true", "After an update, show what changed"),
     ConfigKey("persist_sessions", "boolean", "true", "Write a session log"),
     ConfigKey("session_dir", "string", "", "Where session logs go (default: <platform data dir>/nano-coder/sessions)"),

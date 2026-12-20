@@ -17,6 +17,11 @@ nano-coder
 
 Starts the interactive REPL where you can chat with the agent and use slash commands.
 
+A new session opens with a small ASCII-art `nano-coder` logo above the startup banner (in
+one accent colour when colour is on). It is left out on `--resume` and `--fork`, when stdout
+is not a terminal, and when the terminal is narrower than the logo. Turn it off with
+`banner_art = false` in `config.toml`.
+
 While a turn is running you can type a message and press **Enter** to **steer** the
 agent: the message is added to the conversation before the agent's next step (after the
 tool calls in flight finish), so it can change course without the turn being cancelled.
