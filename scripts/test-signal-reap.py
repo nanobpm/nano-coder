@@ -24,6 +24,7 @@ Usage: scripts/test-signal-reap.py [path/to/nano-coder]
 """
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -145,7 +146,7 @@ def run_case(binary, base_url, root, stop, name, command, expect):
     with open(os.path.join(work, "job.py"), "w") as f:
         f.write(JOB_PY)
     with open(os.path.join(work, "job.sh"), "w") as f:
-        f.write(f'exec "{sys.executable}" job.py {JOB_MAX_LIFE}\n')
+        f.write(f'exec {shlex.quote(sys.executable)} job.py {JOB_MAX_LIFE}\n')
     # Both shells run in `work`: a relative name needs no quoting.
     command = command.replace("{pidfile}", "pids")
     config = os.path.join(work, "config.toml")
