@@ -600,6 +600,12 @@ struct ProcessTable
     Duration ownerPoll = 1.seconds;
     /// How long a watchdog waits between its SIGTERM and SIGKILL.
     Duration ownerKillGrace = 2.seconds;
+    /// The nano-coder executable that runs each process's log collector
+    /// (`collectLog`, issue #533), or empty to have the process write its
+    /// log directly (unit tests, whose runner has no `__collect-log` mode).
+    /// With a collector the log keeps under its byte cap for the process's
+    /// whole life, while the session idles and after it ends (`keep`).
+    string collectorExe;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
     /// Reap-only handles of kept children from earlier sessions (issue
@@ -627,6 +633,7 @@ struct ProcessTable
         t.owner = owner;
         t.ownerPoll = ownerPoll;
         t.ownerKillGrace = ownerKillGrace;
+        t.collectorExe = collectorExe;
         // The children left here are kept ones still running: the new
         // session can't list them, but must still reap them.
         t.orphans = orphans.dup;
@@ -751,6 +758,11 @@ struct ProcessTable
         // link a sandboxed command planted at the path is never written
         // through (issue #490).
         auto outF = openLog(logPath), inF = File("/dev/null", "r");
+        if (collectorExe.length)
+        {
+            outF.close();
+            outF = startCollector(collectorExe, logPath, logCap);
+        }
         Config cfg;
         cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
         string[] argv = ["bash", "-c", command];
@@ -1740,6 +1752,121 @@ private File openLog(string path)
     immutable fd = openLogAppendNoFollow(path);
     if (fd < 0) throw new FileException(path, "can't open the log safely");
     return fileFromFd(fd, "a");
+}
+
+/// The argument that runs nano-coder as a log collector (`collectLogMain`).
+enum collectLogArg = "__collect-log";
+
+/// Most bytes the collector reads before it checks the log's size: the log
+/// stays within `cap` plus this.
+enum collectChunk = 64 * 1024;
+
+/// Start a log collector for `logPath` (issue #533): `exe __collect-log
+/// <log> <cap>`, detached in a session of its own, so it outlives this
+/// nano-coder and no signal to our group or the process's reaches it.
+/// Returns the write end of its input pipe, for the process's stdout and
+/// stderr; the collector exits once every writer has closed it.
+private File startCollector(string exe, string logPath, size_t cap)
+{
+    import nano.safeio : pipeFds, fileFromFd, closeFd;
+    int[2] fds;
+    if (pipeFds(fds) != 0) throw new ToolError("process: can't make the log pipe");
+    File rd, wr;
+    try
+    {
+        rd = fileFromFd(fds[0], "rb");
+        wr = fileFromFd(fds[1], "wb");
+    }
+    catch (ErrnoException e)
+    {
+        if (!rd.isOpen) closeFd(fds[0]);
+        closeFd(fds[1]);
+        throw e;
+    }
+    auto devnull = File("/dev/null", "w");
+    Config cc;
+    cc.flags = Config.Flags.detached;
+    cc.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    try spawnProcess([exe, collectLogArg, logPath, cap.to!string], rd, devnull, devnull, null, cc);
+    catch (ProcessException e)
+    {
+        wr.close();
+        throw new ToolError("process: can't start the log collector: " ~ e.msg);
+    }
+    rd.close();
+    return wr;
+}
+
+/// Copy `inFd` to the log at `path` until end of input, rotating the log
+/// (`rotate`) after every read, so it stays under `cap` (plus one
+/// `collectChunk`) however long the process runs (issue #533). Opened like
+/// every log, never through a planted link. A log replaced under it is
+/// reopened, so the bytes never pile up in an unlinked file.
+void collectLog(int inFd, string path, size_t cap)
+{
+    import nano.safeio : readFd;
+    auto f = openLog(path);
+    auto buf = new ubyte[collectChunk];
+    for (;;)
+    {
+        immutable n = readFd(inFd, buf);
+        if (n <= 0) break;
+        try
+        {
+            f.rawWrite(buf[0 .. n]);
+            f.flush();
+        }
+        catch (ErrnoException) {} // disk full or the like: drop these bytes, keep draining
+        rotate(path, cap);
+        try
+        {
+            if (f.size > cap)
+            {
+                f.close();
+                f = openLog(path);
+            }
+        }
+        catch (ErrnoException) {} // checked again after the next read
+        catch (FileException) {} // ditto
+    }
+}
+
+/// The `nano-coder __collect-log <log> <cap>` entry: collect stdin into the
+/// log. Returns the exit status.
+int collectLogMain(string path, string cap)
+{
+    import std.conv : ConvException;
+    size_t n;
+    try n = cap.to!size_t;
+    catch (ConvException) return 1; // a bad cap: nothing sensible to enforce
+    try collectLog(0, path, n);
+    catch (FileException) return 1; // an unopenable log: nothing to collect into
+    catch (ErrnoException) return 1; // ditto
+    return 0;
+}
+
+unittest // the collector keeps the log under its cap while copying a long output (issue #533)
+{
+    import std.file : getSize, exists, fwrite = write, remove;
+    import std.path : buildPath;
+    import std.array : replicate;
+    import std.stdio : File;
+    auto p = buildPath(privateTestDir, format("nano-bgproc-collect-%s.log", stdTimeNow));
+    auto src = p ~ ".src";
+    scope (exit) { removeLogs(p); if (exists(src)) remove(src); }
+    fwrite(src, "startup line\n" ~ "x".replicate(700 * 1024) ~ "\nlast line\n");
+    ownerOnlyFile(p);
+    auto input = File(src, "rb");
+    collectLog(input.fileno, p, 100 * 1024);
+    assert(getSize(p) <= 100 * 1024 + collectChunk, "the log stays within its cap");
+    assert(exists(p ~ ".1") && exists(p ~ ".head"), "the log rotated");
+    assert(imported!"std.algorithm".canFind(readTail(p, 64), imported!"std.string".representation("last line")), "the newest output is kept");
+}
+
+unittest // a bad cap or log fails cleanly
+{
+    assert(collectLogMain("/nonexistent-dir/x.log", "100") == 1);
+    assert(collectLogMain("/tmp/x.log", "lots") == 1);
 }
 
 unittest // a symlinked log directory is never followed, for writes or chmod (issue #490)

@@ -19,9 +19,13 @@ shared static this()
 {
     import std.process : environment;
     foreach (name; gitLocalEnvVars) environment.remove(name);
+    collectorArgs = installRunner();
+    if (collectorArgs.length) return; // a log collector runs no tests: no temp dir
     privateTempDir();
-    installRunner();
 }
+
+/// The runner's arguments when it runs as a log collector (`runCollector`), else empty.
+private immutable string[] collectorArgs;
 
 /// Point TMPDIR (and so `std.file.tempDir`, and every child process) at a
 /// directory of this process's own: tests name their scratch directories by
@@ -65,12 +69,37 @@ private void removeTempDir()
     catch (Exception) {} // best effort: a leftover temp dir fails nothing
 }
 
+/// Install the test runner, or the log collector when started as one;
+/// returns the arguments in that case, else null.
 // @trusted: Runtime's unittest hook is a plain (@system) global setter, set
-// once at startup before any test runs.
-private void installRunner() @trusted
+// once at startup before any test runs; Runtime.args only reads druntime's
+// copy of argv, which we copy.
+private immutable(string)[] installRunner() @trusted
 {
     import core.runtime : Runtime;
-    Runtime.extendedModuleUnitTester = &runModuleTests;
+    immutable(string)[] args;
+    foreach (a; Runtime.args) args ~= a.idup;
+    // Started as a background process's log collector by a `process` test
+    // (issue #533): collect, and run no tests.
+    immutable collect = collectorMode(args);
+    Runtime.extendedModuleUnitTester = collect ? &runCollector : &runModuleTests;
+    return collect ? args : null;
+}
+
+/// Whether the runner was started as `<runner> __collect-log <log> <cap>`.
+private bool collectorMode(const string[] args) pure nothrow
+{
+    import nano.bgproc : collectLogArg;
+    return args.length == 4 && args[1] == collectLogArg;
+}
+
+/// The test runner's log collector mode: `nano.bgproc_test` points
+/// `collectorExe` at this runner, as the real binary's tests can't run it.
+UnitTestResult runCollector()
+{
+    import nano.bgproc : collectLogMain;
+    immutable rc = collectLogMain(collectorArgs[2], collectorArgs[3]);
+    return UnitTestResult(rc == 0 ? 1 : 0, 0, false, false);
 }
 
 /// One module's unittests and how long they took.
