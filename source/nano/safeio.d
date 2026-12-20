@@ -469,9 +469,18 @@ int truncateOwnRegularNoFollow(string path) @trusted nothrow
 /// followed, and the result must be a regular file this user owns with a
 /// single link (no planted hard link); it is then made 0600 through the fd,
 /// never the path. Returns the close-on-exec fd, or -1 with errno set.
-int openLogAppendNoFollow(string path) @trusted nothrow
+int openLogAppendNoFollow(string path) nothrow
 {
-    import core.sys.posix.fcntl : openat, O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.fcntl : O_WRONLY, O_APPEND, O_CREAT;
+    return openOwnRegularNoFollow(path, O_WRONLY | O_APPEND | O_CREAT, true);
+}
+
+/// Open `path` with `flags` plus `O_NOFOLLOW | O_NONBLOCK`, its directory
+/// reached by `parentFdNoFollow`; keep it only if it is a regular file this
+/// user owns with a single link (and, with `chmod600`, made 0600 by fd).
+private int openOwnRegularNoFollow(string path, int flags, bool chmod600) @trusted nothrow
+{
+    import core.sys.posix.fcntl : openat, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, fchmod, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
     import core.stdc.errno : errno, EINVAL;
@@ -479,13 +488,13 @@ int openLogAppendNoFollow(string path) @trusted nothrow
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf);
     if (dfd < 0) return -1;
-    immutable fd = openat(dfd, leaf.toStringz, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, octal600);
+    immutable fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
     close(dfd);
     if (fd < 0) return -1;
     setCloexec(fd);
     stat_t st;
     if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_nlink != 1 || st.st_uid != getuid()
-        || fchmod(fd, octal600) != 0)
+        || (chmod600 && fchmod(fd, octal600) != 0))
     {
         close(fd);
         errno = EINVAL;
@@ -1203,12 +1212,15 @@ enum LockResult { acquired, contended, unsupported }
 /// the probe never holds the lock itself. `unsupported` is any other failure
 /// (a missing file, ENOLCK, ...): the caller treats it as "not live".
 /// EINTR is retried: an interrupted attempt says nothing about the lock.
-LockResult tryLockFile(string path) @trusted nothrow
+/// With `noFollow` (issue #533: a lock beside a log a sandboxed command can
+/// write) it is opened as `openLockNoFollow` does, so a symlinked directory,
+/// a FIFO or a planted file is `unsupported` instead of followed or blocked on.
+LockResult tryLockFile(string path, bool noFollow = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : O_RDONLY;
     import core.sys.posix.unistd : close;
     import core.stdc.errno : errno, EWOULDBLOCK, EAGAIN, EINTR;
-    auto fd = openPath(path, O_RDONLY);
+    auto fd = noFollow ? openLockNoFollow(path, false) : openPath(path, O_RDONLY);
     if (fd < 0) return LockResult.unsupported;
     scope (exit) close(fd);
     for (;;)
@@ -1218,6 +1230,48 @@ LockResult tryLockFile(string path) @trusted nothrow
         if (err == EINTR) continue;
         return err == EWOULDBLOCK || err == EAGAIN ? LockResult.contended : LockResult.unsupported;
     }
+}
+
+/// Open (with `create`, creating 0600) the lock file at `path` the way
+/// `openLogAppendNoFollow` opens a log: no symlink followed anywhere in its
+/// directory chain, never blocking (a FIFO is refused), and only a regular
+/// file this user owns with one link. Returns a close-on-exec fd or -1.
+private int openLockNoFollow(string path, bool create) nothrow
+{
+    import core.sys.posix.fcntl : O_RDWR, O_RDONLY, O_CREAT;
+    return openOwnRegularNoFollow(path, create ? O_RDWR | O_CREAT : O_RDONLY, false);
+}
+
+unittest
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    import std.file : symlink;
+    import std.process : execute;
+    auto dir = buildPath(tempDir, "nano-locknf-" ~ thisProcessID.to!string);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    // A FIFO lock is refused at once, never blocked on (issue #533).
+    auto fifo = buildPath(dir, "f.lock");
+    assert(execute(["mkfifo", fifo]).status == 0);
+    assert(tryLockFile(fifo, true) == LockResult.unsupported);
+    assert(!lockExclusive(fifo, false, true).held);
+    // A lock through a symlinked directory is refused, and none is created there.
+    auto real_ = buildPath(dir, "real");
+    mkdirRecurse(real_);
+    auto link = buildPath(dir, "link");
+    symlink(real_, link);
+    assert(!lockExclusive(buildPath(link, "x.lock"), false, true).held);
+    assert(!exists(buildPath(real_, "x.lock")));
+    write(buildPath(real_, "y.lock"), "");
+    assert(tryLockFile(buildPath(link, "y.lock"), true) == LockResult.unsupported);
+    // A plain lock still works and is seen as held.
+    auto ok = buildPath(dir, "ok.lock");
+    auto held = lockExclusive(ok, false, true);
+    assert(held.held);
+    assert(tryLockFile(ok, true) == LockResult.contended);
 }
 
 /// An exclusive flock held on a file until `release` (or process exit):
@@ -1254,11 +1308,14 @@ struct ExclusiveLock
 /// holds the lock; with `noFollow` a symlink at `path` is refused.
 ExclusiveLock lockExclusive(string path, bool wait = true, bool noFollow = false) @trusted nothrow
 {
-    import core.sys.posix.fcntl : O_RDWR, O_CREAT, O_NOFOLLOW;
+    import core.sys.posix.fcntl : O_RDWR, O_CREAT;
     import std.conv : octal;
     import core.stdc.errno : errno, EINTR;
     ExclusiveLock l;
-    auto fd = openPath(path, O_RDWR | O_CREAT | (noFollow ? O_NOFOLLOW : 0), octal!600);
+    // With `noFollow` the lock sits beside a sandboxed child's log, so it is
+    // opened like that log (issue #533): directory chain unfollowed, regular,
+    // owned, single link, never blocking on a planted FIFO.
+    auto fd = noFollow ? openLockNoFollow(path, true) : openPath(path, O_RDWR | O_CREAT, octal!600);
     if (fd < 0) return l;
     l.fd = fd;
     while (flockFd(fd, flockEx | (wait ? 0 : flockNb)) != 0)

@@ -1778,7 +1778,7 @@ enum collectorDrainWait = 500.msecs;
 bool collecting(string path) nothrow
 {
     import nano.safeio : tryLockFile, LockResult;
-    return path.length && tryLockFile(path ~ ".lock") == LockResult.contended;
+    return path.length && tryLockFile(path ~ ".lock", true) == LockResult.contended;
 }
 
 /// `rotate` the log at `path` unless a live collector owns it, holding its
