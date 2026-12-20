@@ -543,6 +543,10 @@ unittest // a kept wrapper's surviving grandchild stays listed and stoppable aft
     // exits once told to (after the /restart, as a `bash -c` would).
     a.start(format(`sleep 30 & echo $! > '%s'; while [ ! -e '%s' ]; do sleep 0.01; done`, pidFile, go),
         "wrapper", dir, true);
+    // Release the wrapper on every path, so a failed setup check never
+    // leaves its polling loop running: it then exits by itself, and no pid
+    // (maybe already reaped and reused) is signalled. Runs before rmDir.
+    scope (exit) if (!exists(go)) write(go, "");
     auto leader = a.items[0].pid;
     int grandchild;
     foreach (_; 0 .. 400)
