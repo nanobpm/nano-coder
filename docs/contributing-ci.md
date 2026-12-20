@@ -20,6 +20,7 @@ job decides which legs really run:
 | Push to `main` | run | run |
 | Pull request | run | stub, unless the PR has the `ci:macos` label |
 | Pull request with the `ci:macos` label | run | run |
+| Pull request touching native process code | run | run |
 | Docs-only pull request | stub | stub |
 
 A **stub** is a one-step job on an ubuntu runner that reports `test (<os>)` as
@@ -33,6 +34,11 @@ pull request.
   runs the full matrix anyway. The release workflow does not wait for `main`'s
   CI to pass: it runs its own `dub test` and smoke test on every platform it
   builds for, so a macOS break that slips past a PR fails the release build.
+- **Native process code.** A PR that changes `source/nano/safeio.d`,
+  `source/nano/bgproc.d`, `source/nano/bgproc_test.d` or
+  `source/nano/procreap.d` runs the real macOS legs without the label: their
+  macOS branches (such as zombie detection through `proc_pidinfo`) and the
+  real-process tests that cover them only run natively on a Mac.
 - **Docs-only PRs.** A PR whose files are all under `docs/` or are Markdown
   files outside `source/`, `testdata/`, `eval/`, `parity/`, `tla/`, `npm/` and
   `dev/` runs no test leg. The generated reference pages (`docs/cli.md`,
