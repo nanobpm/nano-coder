@@ -600,6 +600,12 @@ struct ProcessTable
     Duration ownerPoll = 1.seconds;
     /// How long a watchdog waits between its SIGTERM and SIGKILL.
     Duration ownerKillGrace = 2.seconds;
+    /// The nano-coder executable that runs each process's log collector
+    /// (`collectLog`, issue #533), or empty to have the process write its
+    /// log directly (unit tests, whose runner has no `__collect-log` mode).
+    /// With a collector the log keeps under its byte cap for the process's
+    /// whole life, while the session idles and after it ends (`keep`).
+    string collectorExe;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
     /// Reap-only handles of kept children from earlier sessions (issue
@@ -627,6 +633,7 @@ struct ProcessTable
         t.owner = owner;
         t.ownerPoll = ownerPoll;
         t.ownerKillGrace = ownerKillGrace;
+        t.collectorExe = collectorExe;
         // The children left here are kept ones still running: the new
         // session can't list them, but must still reap them.
         t.orphans = orphans.dup;
@@ -751,6 +758,11 @@ struct ProcessTable
         // link a sandboxed command planted at the path is never written
         // through (issue #490).
         auto outF = openLog(logPath), inF = File("/dev/null", "r");
+        if (collectorExe.length)
+        {
+            outF.close();
+            outF = startCollector(collectorExe, logPath, logCap);
+        }
         Config cfg;
         cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
         string[] argv = ["bash", "-c", command];
@@ -820,6 +832,12 @@ struct ProcessTable
             sleepFor(10.msecs);
         }
         refresh();
+        // An exited process's last output may still be in the collector's
+        // pipe: give it a moment to drain (bounded, as a descendant may
+        // hold the pipe open).
+        auto drainBy = monoNow + collectorDrainWait;
+        while (find(id).state != ProcState.running && collecting(logPath) && monoNow < drainBy)
+            sleepFor(10.msecs);
         auto cur = *find(id);
         // A rotation moves the startup output to `<log>.head`: read it from there.
         import std.file : exists;
@@ -849,7 +867,9 @@ struct ProcessTable
         while (items.length >= maxEntries || totalMetaBytes + extra > maxMetaBytes)
         {
             size_t idx = size_t.max;
-            foreach (i, ref p; items) if (p.state != ProcState.running) { idx = i; break; }
+            // A log still being collected is not final yet (issue #533).
+            foreach (i, ref p; items)
+                if (p.state != ProcState.running && !collecting(p.logPath)) { idx = i; break; }
             if (idx == size_t.max) return false;
             removeLogs(items[idx].logPath);
             children.remove(items[idx].id);
@@ -888,7 +908,8 @@ struct ProcessTable
             }
         }
         // Finished entries too: their last output may have crossed the cap.
-        foreach (ref p; items) rotate(p.logPath, logCap);
+        // A log whose collector is live is rotated by that collector alone.
+        foreach (ref p; items) rotateUncollected(p.logPath, logCap);
     }
 
     /// Stop reap-only tracking of `pid` (an adopted entry owns it now).
@@ -1742,6 +1763,167 @@ private File openLog(string path)
     return fileFromFd(fd, "a");
 }
 
+/// The argument that runs nano-coder as a log collector (`collectLogMain`).
+enum collectLogArg = "__collect-log";
+
+/// Most bytes the collector reads before it checks the log's size: the log
+/// stays within `cap` plus this.
+enum collectChunk = 64 * 1024;
+
+/// Longest `start` waits for an exited process's collector to drain.
+enum collectorDrainWait = 500.msecs;
+
+/// Whether a live collector still holds the log at `path` (issue #533): it
+/// keeps an exclusive flock on `<path>.lock` until it has drained its input.
+bool collecting(string path) nothrow
+{
+    import nano.safeio : tryLockFile, LockResult;
+    return path.length && tryLockFile(path ~ ".lock", true) == LockResult.contended;
+}
+
+/// `rotate` the log at `path` unless a live collector owns it, holding its
+/// lock meanwhile, so the session and the collector never rotate the same
+/// log at once (a second rotation would overwrite `.1` with an empty tail).
+void rotateUncollected(string path, size_t cap)
+{
+    if (!path.length) return;
+    auto l = imported!"nano.safeio".lockExclusive(path ~ ".lock", false, true);
+    if (l.held) rotate(path, cap);
+}
+
+/// Start a log collector for `logPath` (issue #533): `exe __collect-log
+/// <log> <cap>`, detached in a session of its own, so it outlives this
+/// nano-coder and no signal to our group or the process's reaches it.
+/// Returns the write end of its input pipe, for the process's stdout and
+/// stderr; the collector exits once every writer has closed it. The
+/// collector inherits, as its stdout, an fd holding `<log>.lock`, so the
+/// lock is held from before it starts until it has drained (`collecting`).
+private File startCollector(string exe, string logPath, size_t cap)
+{
+    auto lock = imported!"nano.safeio".lockExclusive(logPath ~ ".lock", false, true);
+    if (!lock.held) throw new ToolError("process: can't lock the log for its collector");
+    immutable lfd = lock.dupHandle;
+    if (lfd < 0) throw new ToolError("process: can't lock the log for its collector");
+    auto lockOut = imported!"nano.safeio".fileFromFd(lfd, "w");
+    import nano.safeio : pipeFds, fileFromFd, closeFd;
+    int[2] fds;
+    if (pipeFds(fds) != 0) throw new ToolError("process: can't make the log pipe");
+    File rd, wr;
+    try
+    {
+        rd = fileFromFd(fds[0], "rb");
+        wr = fileFromFd(fds[1], "wb");
+    }
+    catch (ErrnoException e)
+    {
+        if (!rd.isOpen) closeFd(fds[0]);
+        closeFd(fds[1]);
+        throw e;
+    }
+    auto devnull = File("/dev/null", "w");
+    scope (exit) lockOut.close();
+    Config cc;
+    cc.flags = Config.Flags.detached;
+    cc.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    try spawnProcess([exe, collectLogArg, logPath, cap.to!string], rd, lockOut, devnull, null, cc);
+    catch (ProcessException e)
+    {
+        wr.close();
+        throw new ToolError("process: can't start the log collector: " ~ e.msg);
+    }
+    rd.close();
+    return wr;
+}
+
+/// Copy `inFd` to the log at `path` until end of input, rotating the log
+/// (`rotate`) after every read, so it stays under `cap` (plus one
+/// `collectChunk`) however long the process runs (issue #533). Opened like
+/// every log, never through a planted link. The path is reopened for every
+/// write, so a log replaced under it (whatever its size) gets the next
+/// bytes, never an unlinked file. The caller owns `<path>.lock`, so this
+/// is the log's only rotator.
+void collectLog(int inFd, string path, size_t cap)
+{
+    import nano.safeio : readFd;
+    openLog(path).close(); // an unopenable log fails before any input is read
+    auto buf = new ubyte[collectChunk];
+    for (;;)
+    {
+        immutable n = readFd(inFd, buf);
+        if (n <= 0) break;
+        try
+        {
+            auto f = openLog(path);
+            f.rawWrite(buf[0 .. n]);
+            f.close();
+        }
+        catch (ErrnoException) {} // disk full or the like: drop these bytes, keep draining
+        catch (FileException) {} // the log can't be opened just now: ditto
+        rotate(path, cap);
+    }
+}
+
+/// The `nano-coder __collect-log <log> <cap>` entry: collect stdin into the
+/// log. Returns the exit status.
+int collectLogMain(string path, string cap)
+{
+    import std.conv : ConvException;
+    size_t n;
+    try n = cap.to!size_t;
+    catch (ConvException) return 1; // a bad cap: nothing sensible to enforce
+    try collectLog(0, path, n);
+    catch (FileException) return 1; // an unopenable log: nothing to collect into
+    catch (ErrnoException) return 1; // ditto
+    return 0;
+}
+
+unittest // the collector keeps the log under its cap while copying a long output (issue #533)
+{
+    import std.file : getSize, exists, fwrite = write, remove;
+    import std.path : buildPath;
+    import std.array : replicate;
+    import std.stdio : File;
+    auto p = buildPath(privateTestDir, format("nano-bgproc-collect-%s.log", stdTimeNow));
+    auto src = p ~ ".src";
+    scope (exit) { removeLogs(p); if (exists(src)) remove(src); }
+    fwrite(src, "startup line\n" ~ "x".replicate(700 * 1024) ~ "\nlast line\n");
+    ownerOnlyFile(p);
+    auto input = File(src, "rb");
+    collectLog(input.fileno, p, 100 * 1024);
+    assert(getSize(p) <= 100 * 1024 + collectChunk, "the log stays within its cap");
+    assert(exists(p ~ ".1") && exists(p ~ ".head"), "the log rotated");
+    assert(imported!"std.algorithm".canFind(readTail(p, 64), imported!"std.string".representation("last line")), "the newest output is kept");
+}
+
+unittest // a log a collector holds is rotated by it alone, and is not final yet (issue #533)
+{
+    import std.file : getSize, exists, fwrite = write;
+    import std.path : buildPath;
+    import std.array : replicate;
+    auto p = buildPath(privateTestDir, format("nano-bgproc-collected-%s.log", stdTimeNow));
+    scope (exit) removeLogs(p);
+    ownerOnlyFile(p);
+    fwrite(p, "x".replicate(5000));
+    {
+        auto held = imported!"nano.safeio".lockExclusive(p ~ ".lock", false, true);
+        assert(held.held);
+        assert(collecting(p), "a held lock means a live collector");
+        rotateUncollected(p, 1000);
+        assert(getSize(p) == 5000 && !exists(p ~ ".1"), "the session leaves a collected log alone");
+    }
+    assert(!collecting(p), "the collector drained");
+    rotateUncollected(p, 1000);
+    assert(getSize(p) == 0 && exists(p ~ ".1"), "an uncollected log is rotated by the session");
+    removeLogs(p);
+    assert(!exists(p ~ ".lock"), "its lock goes with the log");
+}
+
+unittest // a bad cap or log fails cleanly
+{
+    assert(collectLogMain("/nonexistent-dir/x.log", "100") == 1);
+    assert(collectLogMain("/tmp/x.log", "lots") == 1);
+}
+
 unittest // a symlinked log directory is never followed, for writes or chmod (issue #490)
 {
     import std.file : tempDir, mkdirRecurse, rmdirRecurse, symlink, exists, readText, getAttributes, FileException, fwrite = write;
@@ -1859,7 +2041,7 @@ private void removeLogs(string path)
     // Relative to the directory's fd, never through a planted symlink
     // (issue #503); a failure (already gone, or a directory that is not
     // ours) leaves nothing of ours to remove.
-    foreach (p; [path, path ~ ".1", path ~ ".head"])
+    foreach (p; [path, path ~ ".1", path ~ ".head", path ~ ".lock"])
         imported!"nano.safeio".unlinkLogNoFollow(p);
 }
 

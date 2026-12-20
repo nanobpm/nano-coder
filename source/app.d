@@ -4286,6 +4286,9 @@ Option!Agent mainAgent; /// the REPL's agent (main thread only); none if startup
 /// and tests this module like any other).
 int appMain(string[] args)
 {
+    // A background process's log collector (issue #533): no UI, no session.
+    if (args.length == 4 && args[1] == imported!"nano.bgproc".collectLogArg)
+        return imported!"nano.bgproc".collectLogMain(args[2], args[3]);
     // Running bash commands sit in sessions of their own: kill them when a
     // supervisor or terminal stops nano-coder (issue #436).
     import nano.procreap : reapOnSignals;
@@ -4919,6 +4922,9 @@ int runMain(string[] args)
     // interactive session; headless and ACP runs stop everything at the end.
     agent.enableProcessTool(cfg.sandbox, !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1),
         imported!"nano.named_secrets".envSourceVars(cfg.secretSpecs));
+    // Each process's log is collected by this binary in `__collect-log`
+    // mode, which keeps it under its cap for the process's life (issue #533).
+    agent.processes.collectorExe = imported!"std.file".thisExePath;
     void endOwnedProcesses()
     {
         agent.endSessionProcesses();

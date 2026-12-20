@@ -290,6 +290,31 @@ unittest // a chatty process's log stays under its cap
     t.endSession();
 }
 
+unittest // with a collector, the log stays under its cap with no refresh, and after the session ends (issue #533)
+{
+    import std.file : getSize, exists, thisExePath;
+    auto dir = tmpDir("collect");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    t.logCap = 64 * 1024;
+    t.collectorExe = thisExePath;
+    t.allowKeep = true;
+    // Output only after `start` has returned, and nothing refreshes the table.
+    t.start("sleep 0.1; head -c 300000 /dev/zero | tr '\\0' x; echo; echo done; sleep 30", null, dir, true);
+    auto p = t.items[0].logPath;
+    auto pid = t.items[0].pid;
+    t.endSession(); // the kept process runs on, with no one refreshing
+    scope (exit) imported!"nano.safeio".killPid(-pid, 9);
+    foreach (_; 0 .. 300)
+    {
+        if (exists(p) && imported!"std.algorithm".canFind(readTail(p, 64), imported!"std.string".representation("done"))) break;
+        sleepFor(10.msecs);
+    }
+    assert(imported!"std.algorithm".canFind(readTail(p, 64), imported!"std.string".representation("done")), "the collector copied the output");
+    assert(getSize(p) <= t.logCap + collectChunk, "the collector rotated the log itself");
+    assert(exists(p ~ ".1"));
+}
+
 unittest // the start result masks the label too
 {
     import std.array : replace;
