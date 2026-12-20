@@ -186,6 +186,12 @@ def run_case(binary, base_url, work, stop, name, command, expect):
         dead = [p for p in pids if not alive(p)]
         if dead:
             raise AssertionError(f"exited before {stop}, so cleanup is untested: {dead}")
+        if "set -m" in command:
+            # Without separate groups the case would not exercise the sweep.
+            groups = {os.getpgid(p) for p in pids}
+            if len(groups) < 2:
+                raise AssertionError(f"set -m left {pids} in one process group {groups}; "
+                                     f"the second-group sweep is untested")
         if stop == "EOF":
             proc.stdin.close()
         else:
@@ -198,6 +204,13 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             time.sleep(0.05)
         left = [p for p in pids if alive(p)]
         if stop == "SIGKILL":
+            # nano-coder must have died from our SIGKILL, not crashed earlier.
+            try:
+                code = proc.wait(timeout=STARTUP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("nano-coder still running after SIGKILL")
+            if code != -signal.SIGKILL:
+                raise AssertionError(f"negative control: nano-coder exited with {code}, expected {-signal.SIGKILL}")
             # Negative control: nothing reaps after SIGKILL, so every
             # recorded process must still be running for the check to count.
             if left != pids:
