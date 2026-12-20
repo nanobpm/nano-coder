@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.70.0", "date": "2026-12-20", "items": [
+      {"type":"feat","scope":"process","title":"rotate background logs for the process's whole life","pr":591}
+    ]},
     {"version": "1.69.0", "date": "2026-12-20", "items": [
       {"type":"feat","scope":"tools","title":"remove the wait_for tool; wait with timer_set instead","pr":587}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.26.1", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"session","title":"resume restores the session's model and runtime settings","pr":303}
-    ]},
-    {"version": "1.26.0", "date": "2026-11-24", "items": [
-      {"type":"feat","scope":"settings","title":"configure sub-agents and inter-session messages in /settings","pr":328}
     ]}
   ]
 }
