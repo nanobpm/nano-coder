@@ -1250,9 +1250,13 @@ unittest
     import std.conv : to;
     import std.file : symlink;
     import std.process : execute;
-    auto dir = buildPath(tempDir, "nano-locknf-" ~ thisProcessID.to!string);
+    // The no-follow chain refuses symlinked ancestors (macOS /var -> /private/var).
+    auto dir = buildPath(realPath(tempDir), "nano-locknf-" ~ thisProcessID.to!string);
     mkdirRecurse(dir);
     scope (exit) rmdirRecurse(dir);
+    // A no-follow lock needs a private (0700) parent, as a log directory is;
+    // mkdirRecurse leaves the umask's mode (0755 on Linux).
+    assert(chmodPath(dir, 448) == 0); // 0700
     // A FIFO lock is refused at once, never blocked on (issue #533).
     auto fifo = buildPath(dir, "f.lock");
     assert(execute(["mkfifo", fifo]).status == 0);
@@ -1261,6 +1265,7 @@ unittest
     // A lock through a symlinked directory is refused, and none is created there.
     auto real_ = buildPath(dir, "real");
     mkdirRecurse(real_);
+    assert(chmodPath(real_, 448) == 0); // 0700
     auto link = buildPath(dir, "link");
     symlink(real_, link);
     assert(!lockExclusive(buildPath(link, "x.lock"), false, true).held);
