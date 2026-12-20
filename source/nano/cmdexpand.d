@@ -351,6 +351,28 @@ bool isWriteRedirect(string op) pure
     return [">", ">>", ">|", "&>", "&>>", "<>", ">&"].canFind(op);
 }
 
+/// A redirect that writes a file: a write operator whose target is not a
+/// file-descriptor duplication or close (`2>&1`, `>&2`, `1>&-`), which
+/// writes no file. `>&word` with any other word still names a file.
+bool writesFile(const Redirect r) pure
+{
+    import std.ascii : isDigit;
+    if (!isWriteRedirect(r.op)) return false;
+    if (r.op != ">&" || r.target.dynamic) return true;
+    auto t = r.target.text;
+    return !(t == "-" || (t.length && t.all!isDigit));
+}
+
+unittest
+{
+    assert(!writesFile(Redirect(">&", Word("1"))));
+    assert(!writesFile(Redirect(">&", Word("-"))));
+    assert(!writesFile(Redirect("<", Word("1"))));
+    assert(writesFile(Redirect(">&", Word("out.txt"))));
+    assert(writesFile(Redirect("&>", Word("1"))));
+    assert(writesFile(Redirect(">", Word("1"))));
+}
+
 string basename(string text) pure
 {
     auto i = text.lastIndexOf('/');

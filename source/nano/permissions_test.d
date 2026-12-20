@@ -1177,6 +1177,13 @@ unittest // round11_guard_hardening
     symlink("/dev/sda", joinPath(base, "build/disk"));
     assert(run("cd build && echo x > disk").unwrapErr.canFind("device"));
     assert(run("cd missing-dir; echo x > out").unwrapErr.canFind("can't determine"));
+    // An fd duplication or close writes no file, so an unknown directory is fine;
+    // `>&word` with a file name is still checked.
+    assert(run("cd missing-dir; echo x 2>&1").isOk);
+    assert(run("cd missing-dir; echo x >&2").isOk);
+    assert(run("cd missing-dir; echo x 1>&-").isOk);
+    assert(run("cd \"$X\" && echo x 2>&1").isOk);
+    assert(run("cd missing-dir; echo x >&out.txt").unwrapErr.canFind("can't determine"));
 
     // #5 A narrowed `find -delete` whose predicate can match a `.git` path is
     // rejected when a `.git` directory is actually reachable under a start path,

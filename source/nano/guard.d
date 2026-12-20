@@ -123,7 +123,7 @@ struct Guard
         foreach (cmd; commands)
         {
             foreach (r; cmd.redirects)
-                if (isWriteRedirect(r.op)) deviceWrite(r.target.text);
+                if (writesFile(r)) deviceWrite(r.target.text);
             if (!cmd.words.length) continue;
             auto first = cmd.words[0];
             if (first.dynamic && !first.glob)
