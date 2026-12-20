@@ -585,10 +585,17 @@ unittest // a kept wrapper's surviving grandchild stays listed and stoppable aft
     assert(processExists(grandchild));
     auto s = c.stop(1, "TERM", "user");
     assert(s.canFind("Stopped process 1"), s);
+    // The reparented grandchild is reaped by init or a subreaper, not by us:
+    // on a host that reaps orphans slowly a dead one lingers as a zombie.
+    static bool gone(int pid)
+    {
+        import nano.safeio : processIsZombie;
+        return !processExists(pid) || processIsZombie(pid);
+    }
     foreach (_; 0 .. 200)
     {
-        if (!processExists(grandchild)) break;
+        if (gone(grandchild)) break;
         sleepFor(5.msecs);
     }
-    assert(!processExists(grandchild), "stop signalled the surviving grandchild");
+    assert(gone(grandchild), "stop signalled the surviving grandchild");
 }
