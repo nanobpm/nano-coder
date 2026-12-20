@@ -77,7 +77,8 @@ The agent works through tools. This page describes them; the generated reference
   to something later in the session. A fired timer is restated until `timer_done`; at most 10
   wait at once, and older ones are auto-closed (with a notice) beyond that. To wait for something
   slow (CI, a deploy, a merge, a reload), the agent checks once, reports what it sees and sets a
-  timer to come back, rather than blocking the turn. (The blocking `wait_for` tool was removed
+  timer to come back, rather than blocking the turn. A one-shot `-p` run exits after its turn,
+  so its timers fire only when it was started with `--wait-timers`. (The blocking `wait_for` tool was removed
   in issue #586 for that reason: a stuck wait left the agent unable to notice, report or change
   course. Permission rules that still name it are harmless and match nothing.)
 - `process` - Background processes the session owns (servers, watchers); see
