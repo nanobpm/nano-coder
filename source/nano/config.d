@@ -547,6 +547,8 @@ struct Config
     bool checkUpdates = true;
     /// After an update, show what changed since the version that ran last (#282).
     bool showReleaseNotes = true;
+    /// Show the ASCII-art logo above a new interactive session's banner (#593).
+    bool bannerArt = true;
     /// `[terminal] program_status`: report the session's state to the
     /// terminal with OSC 7501 (`nano.progstatus`).
     bool programStatus = true;
@@ -740,6 +742,7 @@ struct Config
         if (auto v = "auto_compact" in doc) c.autoCompact = v.boolean;
         if (auto v = "check_updates" in doc) c.checkUpdates = v.boolean;
         if (auto v = "show_release_notes" in doc) c.showReleaseNotes = v.boolean;
+        if (auto v = "banner_art" in doc) c.bannerArt = v.boolean;
         if (auto v = "project_instructions" in doc) c.projectInstructions = v.boolean;
         static string[] strs(JSONValue v) { string[] o; foreach (x; v.arrayNoRef) o ~= x.str; return o; }
         if (auto v = "project_instruction_files" in doc) c.projectInstructionFiles = strs(*v);

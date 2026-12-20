@@ -12,6 +12,7 @@ import std.array : join;
 import std.meta : AliasSeq;
 import nano.pureaudit : impureFunctions, weaklyPureFunctions;
 static import nano.arith;
+static import nano.banner_art;
 static import nano.context;
 static import nano.emoji;
 static import nano.emoji_table;
@@ -42,6 +43,7 @@ static import nano.vision;
 
 alias pureCore = AliasSeq!(
     nano.arith,
+    nano.banner_art,
     nano.context,
     nano.emoji,
     nano.emoji_table,

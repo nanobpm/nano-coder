@@ -6189,7 +6189,13 @@ int runMain(string[] args)
         // The startup banner, as Rust's (one stamped block).
         import std.algorithm : map;
         import std.array : join;
-        string[] banner = [
+        import nano.banner_art : ArtFacts, bannerArt;
+        auto stampCols = console.stamp().length ? stampWidth : 0;
+        // The logo only on a fresh interactive terminal session wide enough
+        // for it (#593); a resume replays its transcript right below.
+        string[] banner = bannerArt(ArtFacts(cfg.bannerArt, o.hasResume || o.fork !is null, isTerminal(1),
+            isTerminal(1) ? saturatingSub(terminalWidth(), stampCols) : 0, console.color));
+        banner ~= [
             "nano-coder v" ~ packageVersion,
             format("Model: %s (provider: %s)", client.modelName, client.providerName),
         ];
