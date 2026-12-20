@@ -600,7 +600,7 @@ struct Policy
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (isWriteRedirect(r.op)) guard.deviceWrite(r.target.text);
+                    if (writesFile(r)) guard.deviceWrite(r.target.text);
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);
