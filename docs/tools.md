@@ -592,7 +592,7 @@ Available in plan mode: no.
 
 ### timer_set
 
-Set a timer to come back to something later in this session, such as a CI run, a deploy or a review you are waiting on. When it fires, the harness sends you its note as a message (a new turn if the user is idle). Write the note for your future self: what to check and what to do next. Delays run from 1m to 24h; at most 10 timers at once. To wait for something slow (CI, a deploy, a merge, a reload), don't block the turn: check once, report what you see, and set a timer to come back and check again.
+Set a timer to come back to something later in this session, such as a CI run, a deploy or a review you are waiting on. When it fires, the harness sends you its note as a message (a new turn if the user is idle). Write the note for your future self: what to check and what to do next. Delays run from 1m to 24h; at most 10 timers at once. To wait for something slow (CI, a deploy, a merge, a reload), don't block the turn: check once, report what you see, and set a timer to come back and check again. (A one-shot -p run exits after its turn unless started with --wait-timers, so its timers only fire with that flag.)
 
 Available in plan mode: yes (read-only).
 
