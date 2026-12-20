@@ -35,6 +35,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STARTUP_TIMEOUT = 30  # seconds for nano-coder to start the command
 REAP_TIMEOUT = 10  # seconds for the processes to be gone after the stop
+JOB_MAX_LIFE = 300  # seconds a fixture job lives at most without a stop file
+JOB_PY = ("import os, sys, time\n"
+          "end = time.monotonic() + float(sys.argv[1])\n"
+          "while not os.path.exists('stop') and time.monotonic() < end:\n"
+          "    time.sleep(0.1)\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -111,6 +116,9 @@ def commands(pidfile):
     # A fixture job polls for the stop file rather than sleeping: teardown
     # ends it by creating that file, so the test never signals a recorded
     # pid (which may have been recycled by an unrelated process).
+    # The job execs a single Python worker that keeps the recorded pid, starts
+    # no children (so nothing unrecorded can outlive the check) and gives up
+    # after JOB_MAX_LIFE even if the runner dies before writing the stop file.
     # (A script file, since the bash tool's guard rejects an inline loop.)
     job = "sh job.sh"
     out = [
@@ -128,14 +136,16 @@ def commands(pidfile):
     return out
 
 
-def run_case(binary, base_url, work, stop, name, command, expect):
+def run_case(binary, base_url, root, stop, name, command, expect):
+    # A fresh directory per case: a late job of an earlier case still sees
+    # its own stop file, which is never removed.
+    work = tempfile.mkdtemp(prefix="case.", dir=root)
     pidfile = os.path.join(work, "pids")
     stopfile = os.path.join(work, "stop")
-    for path in (pidfile, stopfile):
-        if os.path.exists(path):
-            os.remove(path)
+    with open(os.path.join(work, "job.py"), "w") as f:
+        f.write(JOB_PY)
     with open(os.path.join(work, "job.sh"), "w") as f:
-        f.write("while [ ! -e stop ]; do sleep 0.1; done\n")
+        f.write(f'exec "{sys.executable}" job.py {JOB_MAX_LIFE}\n')
     # Both shells run in `work`: a relative name needs no quoting.
     command = command.replace("{pidfile}", "pids")
     config = os.path.join(work, "config.toml")
@@ -191,7 +201,7 @@ def run_case(binary, base_url, work, stop, name, command, expect):
                 raise RuntimeError(f"nano-coder exited early ({proc.returncode})")
             time.sleep(0.05)
         pids = read_pids(pidfile)
-        time.sleep(0.2)  # let the last child exec `sleep`
+        time.sleep(0.2)  # let the last job exec its worker
         dead = [p for p in pids if not alive(p)]
         if dead:
             raise AssertionError(f"exited before {stop}, so cleanup is untested: {dead}")
