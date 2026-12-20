@@ -34,7 +34,8 @@ jobs:
   # macOS runners are scarce and shared with the org, so:
   # - push to main: every leg runs for real (release.yml needs them all);
   # - pull_request: the ubuntu legs run; macos-15 and macos-15-intel run only
-  #   with the `ci:macos` label, otherwise they are stubs;
+  #   with the `ci:macos` label or when the diff touches native process code
+  #   (safeio.d, bgproc, procreap: scripts/ci-plan.sh), otherwise stubs;
   # - a docs-only PR (docs/ or *.md outside source/, testdata/, eval/, parity/,
   #   and not a generated reference page) stubs every test leg; lint still runs.
   # A stub is a one-step ubuntu job that reports success, so the required

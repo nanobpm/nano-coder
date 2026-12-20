@@ -68,4 +68,13 @@ done
 moved=$(mkcommit source/app.d:docs/moved-app.md -source/app.d)
 out=$(plan_pr "$moved" false)
 echo "$out" | grep -q '"ubuntu-22.04-arm":true' || fail "rename out of source/ must not be docs-only: $out"
+# A PR touching native process code runs the macOS legs without the label (#573).
+$p --native source/nano/safeio.d || fail "safeio.d is native process code"
+$p --native docs/x.md source/nano/bgproc.d || fail "bgproc.d is native process code"
+! $p --native source/app.d docs/x.md || fail "app.d is not native process code"
+native=$(mkcommit README.md:source/nano/procreap.d)
+out=$(plan_pr "$native" false)
+for os in $oses; do
+    echo "$out" | grep -q "\"$os\":\"$os\"" && echo "$out" | grep -q "\"$os\":true" || fail "native-code PR must run $os: $out"
+done
 echo "test-ci-plan: ok"
