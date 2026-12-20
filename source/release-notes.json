@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.69.0", "date": "2026-12-20", "items": [
+      {"type":"feat","scope":"tools","title":"remove the wait_for tool; wait with timer_set instead","pr":587}
+    ]},
     {"version": "1.68.4", "date": "2026-12-20", "items": [
       {"type":"fix","scope":"guard","title":"don't treat fd duplication like 2>&1 as a file write","pr":590}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.26.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"settings","title":"configure sub-agents and inter-session messages in /settings","pr":328}
-    ]},
-    {"version": "1.25.4", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"session","title":"stream .jsonl.gz compression and archive reopen","pr":331}
     ]}
   ]
 }
