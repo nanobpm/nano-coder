@@ -14,6 +14,12 @@ moves a child to a process group of its own (`set -m`), and, where `timeout`
 exists, one runs under it (it puts itself in a new group), so the reaping
 must go beyond the command's own group.
 
+A negative control (issue #542) then ends nano-coder with SIGKILL, which no
+cleanup can run on, and requires the check to report the survivors: this
+shows the test fails, rather than passing vacuously, when jobs outlive
+nano-coder on the OS at hand (macOS reaches the `set -m` group only through
+the process list, so a broken listing would show up there).
+
 Usage: scripts/test-signal-reap.py [path/to/nano-coder]
 """
 import json
@@ -182,8 +188,6 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             raise AssertionError(f"exited before {stop}, so cleanup is untested: {dead}")
         if stop == "EOF":
             proc.stdin.close()
-        elif stop == "SIGPIPE":
-            proc.send_signal(signal.SIGPIPE)
         else:
             proc.send_signal(getattr(signal, stop))
         deadline = time.monotonic() + REAP_TIMEOUT
@@ -193,6 +197,17 @@ def run_case(binary, base_url, work, stop, name, command, expect):
                 break
             time.sleep(0.05)
         left = [p for p in pids if alive(p)]
+        if stop == "SIGKILL":
+            # Negative control: nothing reaps after SIGKILL, so every
+            # recorded process must still be running for the check to count.
+            if left != pids:
+                raise AssertionError(f"negative control: expected all of {pids} to survive SIGKILL, "
+                                     f"still running: {left}; the liveness check cannot see survivors")
+            for p in left:
+                os.kill(p, signal.SIGKILL)
+            passed = True
+            print(f"ok   {stop:7} {name} (negative control: survivors {left} detected)")
+            return True
         if left:
             raise AssertionError(f"still running after {stop}: {left}")
         # nano-coder itself must be gone too, by the signal or a clean EOF exit.
@@ -241,10 +256,14 @@ def main():
     # Not under the checkout: a temp dir of its own per run.
     work = tempfile.mkdtemp(prefix="nano-signal-reap.")
     ok = True
+    if not shutil.which("timeout"):
+        print("skip second process group (timeout): no `timeout` on PATH")
     try:
         for stop in ("SIGTERM", "SIGHUP", "SIGPIPE", "EOF"):
             for name, command, expect in commands("{pidfile}"):
                 ok = run_case(binary, base_url, work, stop, name, command, expect) and ok
+        name, command, expect = commands("{pidfile}")[1]
+        ok = run_case(binary, base_url, work, "SIGKILL", name, command, expect) and ok
     finally:
         server.shutdown()
         shutil.rmtree(work, ignore_errors=True)
