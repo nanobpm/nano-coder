@@ -14,10 +14,17 @@ moves a child to a process group of its own (`set -m`), and, where `timeout`
 exists, one runs under it (it puts itself in a new group), so the reaping
 must go beyond the command's own group.
 
+A negative control (issue #542) then ends nano-coder with SIGKILL, which no
+cleanup can run on, and requires the check to report the survivors: this
+shows the test fails, rather than passing vacuously, when jobs outlive
+nano-coder on the OS at hand (macOS reaches the `set -m` group only through
+the process list, so a broken listing would show up there).
+
 Usage: scripts/test-signal-reap.py [path/to/nano-coder]
 """
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -29,6 +36,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STARTUP_TIMEOUT = 30  # seconds for nano-coder to start the command
 REAP_TIMEOUT = 10  # seconds for the processes to be gone after the stop
+JOB_MAX_LIFE = 300  # seconds a fixture job lives at most without a stop file
+JOB_PY = ("import os, sys, time\n"
+          "end = time.monotonic() + float(sys.argv[1])\n"
+          "while not os.path.exists('stop') and time.monotonic() < end:\n"
+          "    time.sleep(0.1)\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -102,25 +114,39 @@ def read_pids(path):
 def commands(pidfile):
     """(name, bash command, how many pids it records) for each scenario."""
     rec = f"echo $$ >> {pidfile}"
+    # A fixture job polls for the stop file rather than sleeping: teardown
+    # ends it by creating that file, so the test never signals a recorded
+    # pid (which may have been recycled by an unrelated process).
+    # The job execs a single Python worker that keeps the recorded pid, starts
+    # no children (so nothing unrecorded can outlive the check) and gives up
+    # after JOB_MAX_LIFE even if the runner dies before writing the stop file.
+    # (A script file, since the bash tool's guard rejects an inline loop.)
+    job = "sh job.sh"
     out = [
-        ("plain sleep", f"{rec}; sleep 300 & echo $! >> {pidfile}; wait", 2),
+        ("plain sleep", f"{rec}; {job} & echo $! >> {pidfile}; wait", 2),
         # Job control in the tool's own bash (dash ignores `set -m` without a
         # terminal): the background job gets a process group of its own.
         ("second process group (set -m)",
-         f"{rec}; set -m; sleep 300 & echo $! >> {pidfile}; wait", 2),
+         f"{rec}; set -m; {job} & echo $! >> {pidfile}; wait", 2),
     ]
     if shutil.which("timeout"):
         # `timeout` itself is recorded too ($!), so a surviving one is caught.
         out.append(("second process group (timeout)",
-                    f"{rec}; timeout 60 sh -c 'echo $$ >> {pidfile}; sleep 300 & echo $! >> {pidfile}; wait' & "
+                    f"{rec}; timeout 60 sh -c 'echo $$ >> {pidfile}; {job} & echo $! >> {pidfile}; wait' & "
                     f"echo $! >> {pidfile}; wait", 4))
     return out
 
 
-def run_case(binary, base_url, work, stop, name, command, expect):
+def run_case(binary, base_url, root, stop, name, command, expect):
+    # A fresh directory per case: a late job of an earlier case still sees
+    # its own stop file, which is never removed.
+    work = tempfile.mkdtemp(prefix="case.", dir=root)
     pidfile = os.path.join(work, "pids")
-    if os.path.exists(pidfile):
-        os.remove(pidfile)
+    stopfile = os.path.join(work, "stop")
+    with open(os.path.join(work, "job.py"), "w") as f:
+        f.write(JOB_PY)
+    with open(os.path.join(work, "job.sh"), "w") as f:
+        f.write(f'exec {shlex.quote(sys.executable)} job.py {JOB_MAX_LIFE}\n')
     # Both shells run in `work`: a relative name needs no quoting.
     command = command.replace("{pidfile}", "pids")
     config = os.path.join(work, "config.toml")
@@ -176,23 +202,48 @@ def run_case(binary, base_url, work, stop, name, command, expect):
                 raise RuntimeError(f"nano-coder exited early ({proc.returncode})")
             time.sleep(0.05)
         pids = read_pids(pidfile)
-        time.sleep(0.2)  # let the last child exec `sleep`
+        time.sleep(0.2)  # let the last job exec its worker
         dead = [p for p in pids if not alive(p)]
         if dead:
             raise AssertionError(f"exited before {stop}, so cleanup is untested: {dead}")
+        if "set -m" in command:
+            # Without separate groups the case would not exercise the sweep.
+            groups = {os.getpgid(p) for p in pids}
+            if len(groups) < 2:
+                raise AssertionError(f"set -m left {pids} in one process group {groups}; "
+                                     f"the second-group sweep is untested")
         if stop == "EOF":
             proc.stdin.close()
-        elif stop == "SIGPIPE":
-            proc.send_signal(signal.SIGPIPE)
         else:
             proc.send_signal(getattr(signal, stop))
         deadline = time.monotonic() + REAP_TIMEOUT
-        while time.monotonic() < deadline:
+        while stop != "SIGKILL" and time.monotonic() < deadline:
             left = [p for p in pids if alive(p)]
             if not left:
                 break
             time.sleep(0.05)
+        if stop == "SIGKILL":
+            # nano-coder must have died from our SIGKILL, not crashed earlier.
+            # Confirm the exit first so the survivor sample below is taken
+            # after nano-coder is gone, not from a pre-exit snapshot.
+            try:
+                code = proc.wait(timeout=STARTUP_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("nano-coder still running after SIGKILL")
+            if code != -signal.SIGKILL:
+                raise AssertionError(f"negative control: nano-coder exited with {code}, expected {-signal.SIGKILL}")
+            # Sample once, at or after the reap deadline.
+            time.sleep(max(0.0, deadline - time.monotonic()))
         left = [p for p in pids if alive(p)]
+        if stop == "SIGKILL":
+            # Negative control: nothing reaps after SIGKILL, so every
+            # recorded process must still be running for the check to count.
+            if left != pids:
+                raise AssertionError(f"negative control: expected all of {pids} to survive SIGKILL, "
+                                     f"still running: {left}; the liveness check cannot see survivors")
+            passed = True
+            print(f"ok   {stop:7} {name} (negative control: survivors {left} detected)")
+            return True
         if left:
             raise AssertionError(f"still running after {stop}: {left}")
         # nano-coder itself must be gone too, by the signal or a clean EOF exit.
@@ -215,15 +266,13 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             print("  nano-coder stderr:\n  " + tail.replace("\n", "\n  "))
         return False
     finally:
-        # Only after a failure, and only pids still alive now: a pid the
-        # test saw die may have been reused by an unrelated process.
-        if not passed:
-            for p in pids + read_pids(pidfile):
-                if alive(p):
-                    try:
-                        os.kill(p, signal.SIGKILL)
-                    except OSError:
-                        pass
+        # Fixture-owned shutdown: every job polls for the stop file, so
+        # creating it ends survivors without signalling recorded pids.
+        # Already-exited jobs need nothing.
+        open(stopfile, "w").close()
+        deadline = time.monotonic() + REAP_TIMEOUT
+        while time.monotonic() < deadline and any(alive(p) for p in pids + read_pids(pidfile)):
+            time.sleep(0.05)
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -241,10 +290,14 @@ def main():
     # Not under the checkout: a temp dir of its own per run.
     work = tempfile.mkdtemp(prefix="nano-signal-reap.")
     ok = True
+    if not shutil.which("timeout"):
+        print("skip second process group (timeout): no `timeout` on PATH")
     try:
         for stop in ("SIGTERM", "SIGHUP", "SIGPIPE", "EOF"):
             for name, command, expect in commands("{pidfile}"):
                 ok = run_case(binary, base_url, work, stop, name, command, expect) and ok
+        name, command, expect = commands("{pidfile}")[1]
+        ok = run_case(binary, base_url, work, "SIGKILL", name, command, expect) and ok
     finally:
         server.shutdown()
         shutil.rmtree(work, ignore_errors=True)
