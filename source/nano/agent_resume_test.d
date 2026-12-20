@@ -1061,3 +1061,73 @@ unittest
     resumed.run("find it elsewhere", new NullEvents);
     assert(lastTool.canFind("cross_session_history = false"), lastTool);
 }
+
+unittest // a fork's note is not repeated after compaction folds it away and the fork is resumed (issue #472)
+{
+    import std.algorithm : canFind, count;
+    auto dir = freshDir("fork-compact");
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    auto sys = Message.system("sys");
+    log.append(sys);
+    log.close();
+    auto path = buildPath(dir, forkSession(log.path, dir) ~ ".jsonl");
+    auto mock = new MockClient([LLMResponse("one"), LLMResponse("two"), LLMResponse("SUMMARY: chatted")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    auto flog = new SessionLog(path);
+    auto r0 = restore(path);
+    agent.loadRestored(r0, some(flog));
+    assert(agent.messages.count!(m => m.content.canFind(forkNoteMarker)) == 1);
+    agent.run("a", new NullEvents);
+    agent.run("b", new NullEvents);
+    CompactReport report;
+    assert(agent.compact(report));
+    flog.close();
+    auto r = restore(path);
+    assert(!r.conversation.canFind!(m => m.content.canFind(forkNoteMarker)), "compaction folded the note away");
+    assert(r.forkNoted, "the fork_noted record survives compaction");
+    auto resumed = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    resumed.loadRestored(r, some(new SessionLog(path)));
+    assert(resumed.messages.count!(m => m.content.canFind(forkNoteMarker)) == 0, "the note is not shown again");
+}
+
+unittest // a fork logged before `fork_noted` existed gets the record backfilled on load (issue #472)
+{
+    import std.algorithm : canFind, count, filter;
+    import std.array : join;
+    import std.file : readText, write;
+    import std.string : lineSplitter;
+    auto dir = freshDir("fork-legacy");
+    scope (exit) if (dir.exists) rmdirRecurse(dir);
+    auto log = new SessionLog(dir, "mock/m", "/w");
+    auto sys = Message.system("sys");
+    log.append(sys);
+    log.close();
+    auto path = buildPath(dir, forkSession(log.path, dir) ~ ".jsonl");
+    {
+        auto a0 = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+        auto l0 = new SessionLog(path);
+        auto rr = restore(path);
+        a0.loadRestored(rr, some(l0));
+        l0.close();
+    }
+    // Make it a legacy log: the note message without its `fork_noted` record.
+    write(path, readText(path).lineSplitter.filter!(l => !l.canFind(`"fork_noted"`)).join("\n") ~ "\n");
+    auto r0 = restore(path);
+    assert(r0.forkNoted && !r0.forkNoteRecorded);
+    auto mock = new MockClient([LLMResponse("one"), LLMResponse("SUMMARY: chatted")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    auto flog = new SessionLog(path);
+    agent.loadRestored(r0, some(flog));
+    assert(agent.messages.count!(m => m.content.canFind(forkNoteMarker)) == 1, "no second note");
+    agent.run("a", new NullEvents);
+    CompactReport report;
+    assert(agent.compact(report));
+    flog.close();
+    auto r = restore(path);
+    assert(!r.conversation.canFind!(m => m.content.canFind(forkNoteMarker)), "compaction folded the note away");
+    assert(r.forkNoted && r.forkNoteRecorded, "the backfilled record survives compaction");
+    auto resumed = new Agent(new MockClient([]), echoTools, Policy.init, "sys");
+    resumed.loadRestored(r, some(new SessionLog(path)));
+    assert(resumed.messages.count!(m => m.content.canFind(forkNoteMarker)) == 0, "the note is not shown again");
+}

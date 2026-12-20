@@ -5159,8 +5159,17 @@ class Agent
                 auto note = Message.user(wrapReminder(forkNote(o)));
                 note.hookContext = true;
                 note.timestamp = nowStamp();
-                newLog.ifSome((SessionLog l) { note.logLine = l.append(note); });
+                newLog.ifSome((SessionLog l) {
+                    note.logLine = l.append(note);
+                    l.forkNoted(o); // survives compaction folding the note away (issue #472)
+                });
                 messages ~= note;
+            });
+        else if (!r.forkNoteRecorded)
+            // A fork logged before `fork_noted` existed holds only the note
+            // message: record it now so compaction cannot bring the note back.
+            r.forkedFrom.ifSome((ForkOrigin o) {
+                newLog.ifSome((SessionLog l) { l.forkNoted(o); });
             });
         return dropped;
     }

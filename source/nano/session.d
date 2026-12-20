@@ -1479,6 +1479,17 @@ class SessionLog
         write_(record("name", d));
     }
 
+    /// That the one-time fork note naming `o` was shown (issue #472). The
+    /// note message itself can be folded away by compaction, so `restore`
+    /// also reads this record to keep the note from repeating.
+    void forkNoted(const ForkOrigin o)
+    {
+        JSONValue d = ["recorded_at": nowStamp()];
+        d["id"] = o.id;
+        d["at"] = o.at;
+        write_(record("fork_noted", d));
+    }
+
     /// The timers after a change; the latest record wins.
     void timers(JSONValue timers)
     {
@@ -1916,6 +1927,11 @@ struct Restored
     /// The conversation already holds the fork note, so loading the fork
     /// does not add it again.
     bool forkNoted;
+    /// The log holds a `fork_noted` record for `forkedFrom` (issue #472).
+    /// When `forkNoted` is set without it (a fork logged before the record
+    /// existed), loading backfills the record so compaction cannot make the
+    /// note repeat.
+    bool forkNoteRecorded;
 }
 
 /// The end of the JSON value starting at `s[i]` (a raw scan: strings are
@@ -2403,6 +2419,7 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
     // before it are already folded in, so applying them would redo merges the
     // snapshot supersedes. `planAt` replays only the suffix from `planFrom`.
     JSONValue[] planDeltas;
+    ForkOrigin[] notedOrigins; // `fork_noted` records (issue #472)
     size_t planFrom;
     JSONValue planAt(size_t from)
     {
@@ -2801,6 +2818,14 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             break;
         case "process_cleanup":
             break;
+        case "fork_noted":
+            {
+                auto fid = "id" in data, fat = "at" in data;
+                ulong n;
+                if (fid !is null && fid.type == JSONType.string && fat !is null && jsonUnsigned(*fat, n))
+                    notedOrigins ~= ForkOrigin(fid.str, n);
+            }
+            break;
         case "name":
             if (auto n = "name" in data) r.name = n.type == JSONType.string ? n.str : null;
             break;
@@ -2879,7 +2904,10 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
     r.forkNoted = r.forkedFrom.match!((ForkOrigin o) {
         import std.algorithm : any, canFind;
         immutable note = forkNote(o);
-        return r.conversation.any!(m => m.hookContext && m.content.canFind(note));
+        // A compacted conversation may have folded the note away; the
+        // `fork_noted` record still says it was shown (issue #472).
+        r.forkNoteRecorded = notedOrigins.canFind(o);
+        return r.forkNoteRecorded || r.conversation.any!(m => m.hookContext && m.content.canFind(note));
     }, () => false);
     return r;
 }
