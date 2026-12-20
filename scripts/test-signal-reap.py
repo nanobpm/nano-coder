@@ -36,7 +36,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STARTUP_TIMEOUT = 30  # seconds for nano-coder to start the command
 REAP_TIMEOUT = 10  # seconds for the processes to be gone after the stop
-JOB_MAX_LIFE = 300  # seconds a fixture job lives at most without a stop file
+# Seconds a fixture job lives at most without a stop file: above the longest
+# a case needs its jobs alive (STARTUP_TIMEOUT twice plus REAP_TIMEOUT twice),
+# so a job the teardown could not stop still ends soon after the run.
+JOB_MAX_LIFE = 2 * (STARTUP_TIMEOUT + REAP_TIMEOUT) + 20
+# Recorded pids still running after a case's teardown wait, as (case, pids).
+TEARDOWN_SURVIVORS = []
 JOB_PY = ("import os, sys, time\n"
           "end = time.monotonic() + float(sys.argv[1])\n"
           "while not os.path.exists('stop') and time.monotonic() < end:\n"
@@ -269,10 +274,20 @@ def run_case(binary, base_url, root, stop, name, command, expect):
         # Fixture-owned shutdown: every job polls for the stop file, so
         # creating it ends survivors without signalling recorded pids.
         # Already-exited jobs need nothing.
-        open(stopfile, "w").close()
+        try:
+            open(stopfile, "w").close()
+        except OSError as e:
+            print(f"FAIL {stop:7} {name}: teardown could not write the stop file: {e}")
+        recorded = sorted(set(pids + read_pids(pidfile)))
         deadline = time.monotonic() + REAP_TIMEOUT
-        while time.monotonic() < deadline and any(alive(p) for p in pids + read_pids(pidfile)):
+        while time.monotonic() < deadline and any(alive(p) for p in recorded):
             time.sleep(0.05)
+        survivors = [p for p in recorded if alive(p)]
+        if survivors:
+            # Reported, not killed: a recorded pid may have been recycled.
+            print(f"FAIL {stop:7} {name}: still running after teardown: {survivors} "
+                  f"(they end by themselves within {JOB_MAX_LIFE} s)")
+            TEARDOWN_SURVIVORS.append((f"{stop} {name}", survivors))
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -301,6 +316,9 @@ def main():
     finally:
         server.shutdown()
         shutil.rmtree(work, ignore_errors=True)
+    if TEARDOWN_SURVIVORS:
+        ok = False
+        print(f"FAIL teardown left {len(TEARDOWN_SURVIVORS)} case(s) with running jobs")
     sys.exit(0 if ok else 1)
 
 
