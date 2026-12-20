@@ -197,20 +197,25 @@ def run_case(binary, base_url, work, stop, name, command, expect):
         else:
             proc.send_signal(getattr(signal, stop))
         deadline = time.monotonic() + REAP_TIMEOUT
-        while time.monotonic() < deadline:
+        while stop != "SIGKILL" and time.monotonic() < deadline:
             left = [p for p in pids if alive(p)]
             if not left:
                 break
             time.sleep(0.05)
-        left = [p for p in pids if alive(p)]
         if stop == "SIGKILL":
             # nano-coder must have died from our SIGKILL, not crashed earlier.
+            # Confirm the exit first so the survivor sample below is taken
+            # after nano-coder is gone, not from a pre-exit snapshot.
             try:
                 code = proc.wait(timeout=STARTUP_TIMEOUT)
             except subprocess.TimeoutExpired:
                 raise AssertionError("nano-coder still running after SIGKILL")
             if code != -signal.SIGKILL:
                 raise AssertionError(f"negative control: nano-coder exited with {code}, expected {-signal.SIGKILL}")
+            # Sample once, at or after the reap deadline.
+            time.sleep(max(0.0, deadline - time.monotonic()))
+        left = [p for p in pids if alive(p)]
+        if stop == "SIGKILL":
             # Negative control: nothing reaps after SIGKILL, so every
             # recorded process must still be running for the check to count.
             if left != pids:
