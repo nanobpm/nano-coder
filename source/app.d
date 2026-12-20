@@ -6193,8 +6193,10 @@ int runMain(string[] args)
         auto stampCols = console.stamp().length ? stampWidth : 0;
         // The logo only on a fresh interactive terminal session wide enough
         // for it (#593); a resume replays its transcript right below.
-        string[] banner = bannerArt(ArtFacts(cfg.bannerArt, o.hasResume || o.fork !is null, isTerminal(1),
-            isTerminal(1) ? saturatingSub(terminalWidth(), stampCols) : 0, console.color));
+        // `console.tty` is the pre-install fact: the frame has already
+        // redirected fd 1 to a pipe, so `isTerminal(1)` is false here.
+        string[] banner = bannerArt(ArtFacts(cfg.bannerArt, o.hasResume || o.fork !is null, console.tty,
+            console.tty ? saturatingSub(terminalWidth(), stampCols) : 0, console.color));
         banner ~= [
             "nano-coder v" ~ packageVersion,
             format("Model: %s (provider: %s)", client.modelName, client.providerName),
