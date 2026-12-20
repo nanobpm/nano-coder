@@ -1231,6 +1231,11 @@ struct ExclusiveLock
     /// Whether the lock is held.
     bool held() const pure nothrow @nogc => fd >= 0;
 
+    /// A duplicate of the locked fd (-1 if not held), sharing the lock: the
+    /// flock stays held while any duplicate is open, so a process given it
+    /// as an inherited fd keeps the lock after this one releases (issue #533).
+    int dupHandle() nothrow @nogc => fd >= 0 ? dupFd(fd) : -1;
+
     /// Unlock and close (closing drops the flock).
     void release() @trusted nothrow
     {
@@ -1245,17 +1250,18 @@ struct ExclusiveLock
 
 /// Create (mode 0600) or open `path` and block until an exclusive flock is
 /// held on it; `held` is false if the file can't be opened or locked.
-/// EINTR is retried.
-ExclusiveLock lockExclusive(string path) @trusted nothrow
+/// EINTR is retried. With `wait` false it gives up at once when another
+/// holds the lock; with `noFollow` a symlink at `path` is refused.
+ExclusiveLock lockExclusive(string path, bool wait = true, bool noFollow = false) @trusted nothrow
 {
-    import core.sys.posix.fcntl : O_RDWR, O_CREAT;
+    import core.sys.posix.fcntl : O_RDWR, O_CREAT, O_NOFOLLOW;
     import std.conv : octal;
     import core.stdc.errno : errno, EINTR;
     ExclusiveLock l;
-    auto fd = openPath(path, O_RDWR | O_CREAT, octal!600);
+    auto fd = openPath(path, O_RDWR | O_CREAT | (noFollow ? O_NOFOLLOW : 0), octal!600);
     if (fd < 0) return l;
     l.fd = fd;
-    while (flockFd(fd, flockEx) != 0)
+    while (flockFd(fd, flockEx | (wait ? 0 : flockNb)) != 0)
         if (errno != EINTR) { l.release(); break; }
     return l;
 }

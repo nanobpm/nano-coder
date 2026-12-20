@@ -99,7 +99,7 @@ UnitTestResult runCollector()
 {
     import nano.bgproc : collectLogMain;
     immutable rc = collectLogMain(collectorArgs[2], collectorArgs[3]);
-    return UnitTestResult(rc == 0 ? 1 : 0, 0, false, false);
+    return UnitTestResult(1, rc == 0 ? 1 : 0, false, false);
 }
 
 /// One module's unittests and how long they took.
