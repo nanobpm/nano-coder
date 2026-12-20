@@ -108,25 +108,34 @@ def read_pids(path):
 def commands(pidfile):
     """(name, bash command, how many pids it records) for each scenario."""
     rec = f"echo $$ >> {pidfile}"
+    # A fixture job polls for the stop file rather than sleeping: teardown
+    # ends it by creating that file, so the test never signals a recorded
+    # pid (which may have been recycled by an unrelated process).
+    # (A script file, since the bash tool's guard rejects an inline loop.)
+    job = "sh job.sh"
     out = [
-        ("plain sleep", f"{rec}; sleep 300 & echo $! >> {pidfile}; wait", 2),
+        ("plain sleep", f"{rec}; {job} & echo $! >> {pidfile}; wait", 2),
         # Job control in the tool's own bash (dash ignores `set -m` without a
         # terminal): the background job gets a process group of its own.
         ("second process group (set -m)",
-         f"{rec}; set -m; sleep 300 & echo $! >> {pidfile}; wait", 2),
+         f"{rec}; set -m; {job} & echo $! >> {pidfile}; wait", 2),
     ]
     if shutil.which("timeout"):
         # `timeout` itself is recorded too ($!), so a surviving one is caught.
         out.append(("second process group (timeout)",
-                    f"{rec}; timeout 60 sh -c 'echo $$ >> {pidfile}; sleep 300 & echo $! >> {pidfile}; wait' & "
+                    f"{rec}; timeout 60 sh -c 'echo $$ >> {pidfile}; {job} & echo $! >> {pidfile}; wait' & "
                     f"echo $! >> {pidfile}; wait", 4))
     return out
 
 
 def run_case(binary, base_url, work, stop, name, command, expect):
     pidfile = os.path.join(work, "pids")
-    if os.path.exists(pidfile):
-        os.remove(pidfile)
+    stopfile = os.path.join(work, "stop")
+    for path in (pidfile, stopfile):
+        if os.path.exists(path):
+            os.remove(path)
+    with open(os.path.join(work, "job.sh"), "w") as f:
+        f.write("while [ ! -e stop ]; do sleep 0.1; done\n")
     # Both shells run in `work`: a relative name needs no quoting.
     command = command.replace("{pidfile}", "pids")
     config = os.path.join(work, "config.toml")
@@ -221,8 +230,6 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             if left != pids:
                 raise AssertionError(f"negative control: expected all of {pids} to survive SIGKILL, "
                                      f"still running: {left}; the liveness check cannot see survivors")
-            for p in left:
-                os.kill(p, signal.SIGKILL)
             passed = True
             print(f"ok   {stop:7} {name} (negative control: survivors {left} detected)")
             return True
@@ -248,15 +255,13 @@ def run_case(binary, base_url, work, stop, name, command, expect):
             print("  nano-coder stderr:\n  " + tail.replace("\n", "\n  "))
         return False
     finally:
-        # Only after a failure, and only pids still alive now: a pid the
-        # test saw die may have been reused by an unrelated process.
-        if not passed:
-            for p in pids + read_pids(pidfile):
-                if alive(p):
-                    try:
-                        os.kill(p, signal.SIGKILL)
-                    except OSError:
-                        pass
+        # Fixture-owned shutdown: every job polls for the stop file, so
+        # creating it ends survivors without signalling recorded pids.
+        # Already-exited jobs need nothing.
+        open(stopfile, "w").close()
+        deadline = time.monotonic() + REAP_TIMEOUT
+        while time.monotonic() < deadline and any(alive(p) for p in pids + read_pids(pidfile)):
+            time.sleep(0.05)
         if proc.poll() is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
