@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.71.0", "date": "2026-12-20", "items": [
+      {"type":"feat","scope":"ui","title":"update ASCII-art logo above the banner of new interactive sessions","pr":594}
+    ]},
     {"version": "1.70.0", "date": "2026-12-20", "items": [
       {"type":"feat","scope":"process","title":"rotate background logs for the process's whole life","pr":591}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.27.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"sandbox","title":"default to workspace sandbox for ACP/headless runs","pr":335}
-    ]},
-    {"version": "1.26.1", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"session","title":"resume restores the session's model and runtime settings","pr":303}
     ]}
   ]
 }
