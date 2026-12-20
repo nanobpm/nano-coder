@@ -1927,6 +1927,11 @@ struct Restored
     /// The conversation already holds the fork note, so loading the fork
     /// does not add it again.
     bool forkNoted;
+    /// The log holds a `fork_noted` record for `forkedFrom` (issue #472).
+    /// When `forkNoted` is set without it (a fork logged before the record
+    /// existed), loading backfills the record so compaction cannot make the
+    /// note repeat.
+    bool forkNoteRecorded;
 }
 
 /// The end of the JSON value starting at `s[i]` (a raw scan: strings are
@@ -2901,7 +2906,8 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
         immutable note = forkNote(o);
         // A compacted conversation may have folded the note away; the
         // `fork_noted` record still says it was shown (issue #472).
-        return notedOrigins.canFind(o) || r.conversation.any!(m => m.hookContext && m.content.canFind(note));
+        r.forkNoteRecorded = notedOrigins.canFind(o);
+        return r.forkNoteRecorded || r.conversation.any!(m => m.hookContext && m.content.canFind(note));
     }, () => false);
     return r;
 }

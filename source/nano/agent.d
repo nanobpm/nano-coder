@@ -5165,6 +5165,12 @@ class Agent
                 });
                 messages ~= note;
             });
+        else if (!r.forkNoteRecorded)
+            // A fork logged before `fork_noted` existed holds only the note
+            // message: record it now so compaction cannot bring the note back.
+            r.forkedFrom.ifSome((ForkOrigin o) {
+                newLog.ifSome((SessionLog l) { l.forkNoted(o); });
+            });
         return dropped;
     }
 
