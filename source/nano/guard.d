@@ -336,7 +336,9 @@ struct Guard
                     || t.startsWith("--eval=");
             });
             scanSql |= cmd.words.any!(w => dbClients.canFind(basename(w.text))) || interpEval;
-            switch (program)
+            // Only the bare names are the builtins: `./cd` is any executable
+            // (it could plant a symlink), so it takes the non-inert branch.
+            switch (first.text == program ? program : "")
             {
             case "cd", "pushd": changeDir(args, program == "pushd"); break;
             case "popd": base = null; maybeBases = null; baseLost = true; break;
@@ -482,9 +484,21 @@ struct Guard
         if (text == "-") return null;
         text = expandHome(text);
         if (text is null) return null;
-        if (text.startsWith("/")) return resolveSymlinks(text);
-        if (base is null) return null;
-        return resolveSymlinks(joinPath(base, text));
+        string abs = text.startsWith("/") ? text : base is null ? null : joinPath(base, text);
+        if (abs is null || processDependent(abs)) return null;
+        return resolveSymlinks(abs);
+    }
+
+    /// Whether `abs` resolves through `/proc` (directly or via a symlink
+    /// alias): `/proc/self/cwd` and friends name a different directory in
+    /// the shell than in nano-coder, so the path is unknown (issue #599).
+    /// A link loop counts too, since the walk cannot say where it lands.
+    static bool processDependent(string abs)
+    {
+        static bool underProc(string p) pure nothrow @nogc { return p == "/proc" || p.startsWith("/proc/"); }
+        bool hit = underProc(normalize(abs));
+        auto resolved = resolveFully(abs, (string link, string target) { hit |= underProc(link) || underProc(target); });
+        return hit || resolved is null || underProc(resolved);
     }
 
     /// Whether `text` is `~` or `~/...` while HOME is not the known inherited

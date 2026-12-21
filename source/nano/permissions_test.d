@@ -2745,3 +2745,32 @@ unittest // issue #599: `~` through an assigned or uncertain HOME is unknown, as
     import std.array : join;
     assert(!approved.length, approved.join("\n"));
 }
+
+unittest // issue #599: table over directory-change forms; the guard never approves a device write through them
+{
+    auto base = tmpDir("nano-perm-599-table");
+    mkdirRecurse(joinPath(base, "build"));
+    mkdirRecurse(joinPath(base, "safe"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    symlink("/proc/self", joinPath(base, "build/me"));
+    // Each form may leave the shell somewhere the guard cannot model, where
+    // `future`/`disk` is (or becomes) a link to the device.
+    static immutable string[] forms = [
+        "./cd .; cd future", "/usr/bin/cd .; cd future", "./pushd .; cd future", "./popd; cd future",
+        "cd /proc/self/cwd/future", "cd /proc/thread-self/cwd/future", "cd /proc/1/cwd/future",
+        "cd /proc/self/cwd", "cd me/cwd/future", "cd me/cwd",
+        "cd -", "cd -- -", "cd \"$OLDPWD\"", "cd ~-", "HOME=/dev cd", "CDPATH=/dev cd future",
+        "cd -- \"$D\"", "cd \"$O\" ../safe", "pushd +1", "pushd -n /dev", "cd ../safe extra"];
+    static immutable string[] tails = ["; echo x > disk", "; echo x > sda", " && echo x > disk",
+        "; for f in a; do echo x > /tmp/nano599.log; done; echo x > disk"];
+    string[] approved;
+    foreach (f; forms)
+        foreach (t; tails)
+        {
+            auto cmd = "cd build; " ~ f ~ t;
+            if (Policy.init.checkIn("bash", cmdArgs(cmd), base).isOk) approved ~= cmd;
+        }
+    import std.array : join;
+    assert(!approved.length, approved.join("\n"));
+}
