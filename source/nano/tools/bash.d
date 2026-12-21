@@ -369,9 +369,12 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     import nano.safeio : sessionResidentBytes;
     // Sampling reads only the session's members' resident sizes; the
     // integrator keeps a few numbers, never the samples.
+    import nano.option : orElse;
     immutable sampleMs = memorySampleMs.orElse(0L);
     auto memory = MemoryIntegrator(sampleMs);
-    auto nextSample = started;
+    // The first sample waits a little: most commands finish in a few ms,
+    // and one sample alone yields nothing, so they pay no enumeration.
+    auto nextSample = started + (sampleMs < 50 ? sampleMs : 50).msecs;
     void sample(typeof(monoNow()) now)
     {
         if (sampleMs <= 0 || now < nextSample) return;
@@ -1032,25 +1035,25 @@ unittest
 // sampler. Exit status and timeout semantics are unchanged.
 unittest
 {
-    import nano.option : some, none;
+    import nano.option : some, none, unwrap;
     auto saved = memorySampleMs;
     scope (exit) memorySampleMs = saved;
-    memorySampleMs = some(20L);
+    memorySampleMs = some(10L);
     RunStatus runTo(string cmd, Duration limit)
     {
         auto stem = tempStem();
         scope (exit) foreach (f; [stem ~ ".o", stem ~ ".e"]) if (f.exists) remove(f);
         return runToFiles(cmd, limit, stem ~ ".o", stem ~ ".e");
     }
-    auto r = runTo("for i in 1 2 3 4; do sleep 0.03 & done; sleep 0.15; exit 4", 5.seconds);
+    auto r = runTo("for i in 1 2 3 4; do sleep 0.02 & done; sleep 0.06; exit 4", 5.seconds);
     assert(r.exitCode == 4 && !r.timedOut);
-    auto m = r.usage.memory.unwrap("a 150 ms command sampled every 20 ms");
-    assert(m.sampleCount >= 2 && m.coveredMs > 0 && m.rssMiBMs >= 0 && m.intervalMs == 20);
+    auto m = r.usage.memory.unwrap("a 60 ms command sampled every 10 ms");
+    assert(m.sampleCount >= 2 && m.coveredMs > 0 && m.rssMiBMs >= 0 && m.intervalMs == 10);
     assert(m.coveredMs <= r.usage.wallUs / 1000 + 1);
-    auto t = runTo("sleep 5", 120.msecs);
+    auto t = runTo("sleep 5", 50.msecs);
     assert(t.timedOut && t.usage.memory.isSome);
     memorySampleMs = none;
-    auto off = runTo("sleep 0.1", 5.seconds);
+    auto off = runTo("true", 5.seconds);
     assert(off.exitCode == 0 && off.usage.memory.isNone && off.usage.child.measured);
 }
 

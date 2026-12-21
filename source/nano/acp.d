@@ -1681,6 +1681,7 @@ unittest
     // and memorySample sits beside them (issue #601).
     {
         import nano.memsample : MemorySample;
+        import nano.tools.bash : BashUsage;
         import nano.option : some;
         BashUsage fx;
         fx.child.measured = true;
@@ -1694,7 +1695,7 @@ unittest
         assert(ms["version"].integer == 1 && ms["rssMiBMs"].integer == 2048 && ms["coveredMs"].integer == 1400
             && ms["sampleCount"].integer == 4 && ms["intervalMs"].integer == 500
             && ms["scope"].str == "process-tree" && ms["partial"].boolean);
-        assert(ms.object.length == 7, "no samples, pids, paths or arguments");
+        assert(ms.objectNoRef.length == 7, "no samples, pids, paths or arguments");
         fx.memory = imported!"nano.option".none;
         srv.toolUpdate("fixture2", "ok", false, fx);
         assert("memorySample" !in parseJSON(lines[$ - 1])["params"]["update"]["_meta"]["resources"]);

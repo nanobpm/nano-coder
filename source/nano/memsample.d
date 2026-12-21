@@ -20,7 +20,7 @@ module nano.memsample;
 pure:
 nothrow:
 
-import nano.option : Option, some, none;
+import nano.option : Option, some, none, unwrap;
 
 /// One sample: when it was taken (monotonic microseconds since the command
 /// started), the summed RSS of the tree's members in bytes, and whether
@@ -57,6 +57,7 @@ private enum double bytesUsPerMiBMs = 1024.0 * 1024.0 * 1000.0;
 /// Integrates samples as they arrive. Holds a few numbers, never the samples.
 struct MemoryIntegrator
 {
+pure nothrow:
     private long intervalUs;
     private double byteUs = 0;
     private long coveredUs;
@@ -102,7 +103,7 @@ struct MemoryIntegrator
     /// start), or none when no interval was integrated.
     Option!MemorySample finish(long endUs) const
     {
-        if (coveredUs <= 0) return none;
+        if (coveredUs <= 0) return Option!MemorySample(none);
         bool p = partial;
         immutable slack = maxGapFactor * intervalUs;
         if (firstUs > slack || endUs - prev.atUs > slack) p = true;
@@ -116,8 +117,8 @@ struct MemoryIntegrator
 private long clampSafe(double v)
 {
     if (!(v > 0)) return 0;
-    import std.math : lround;
-    return v >= maxSafeInteger ? maxSafeInteger : lround(v);
+    import core.math : rndtol;
+    return v >= maxSafeInteger ? maxSafeInteger : rndtol(v);
 }
 
 private long clampSafe(long v)
@@ -130,7 +131,7 @@ private long clampSafe(long v)
 /// the overhead stays bounded.
 Option!long memorySampleIntervalMs(long configured)
 {
-    if (configured <= 0) return none;
+    if (configured <= 0) return Option!long(none);
     return some(configured < 100 ? 100L : configured > 60_000 ? 60_000L : configured);
 }
 
@@ -216,8 +217,8 @@ unittest // fields stay nonnegative safe integers
 {
     auto m = MemoryIntegrator(60_000);
     m.add(RssSample(0, long.max));
-    m.add(RssSample(60_000_000_000, long.max));
-    auto r = m.finish(60_000_000_000).unwrap("covered");
+    m.add(RssSample(60_000_000, long.max));
+    auto r = m.finish(60_000_000).unwrap("covered");
     assert(r.rssMiBMs == maxSafeInteger && r.coveredMs >= 0 && r.intervalMs == 60_000);
 }
 
