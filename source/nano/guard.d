@@ -401,6 +401,9 @@ struct Guard
         // where a bare `cd` goes, so the inherited home no longer says.
         else if (ti < 0) next = (homeUncertain || ("HOME" in assigned)) ? null : home;
         else if (args[ti].text == "-") next = null;
+        // Excess operands: bash fails with "too many arguments" and stays
+        // put, zsh treats two as a substitution, so the result is unknown.
+        else if (ti + 1 < args.length) next = null;
         // `cd` searches CDPATH before a relative target, even an existing one.
         else if (cdpathSet && !args[ti].text.startsWith("/")) next = null;
         else next = resolveDir(args[ti]);

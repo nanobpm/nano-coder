@@ -2680,6 +2680,25 @@ unittest // issue #599: table over cd/pushd forms that reach /dev through HOME, 
     assert(!approved.length, approved.join("\n"));
 }
 
+unittest // issue #599: `cd` with excess operands fails in bash and stays put, so the directory is unknown
+{
+    auto base = tmpDir("nano-perm-599-multi");
+    mkdirRecurse(joinPath(base, "build"));
+    mkdirRecurse(joinPath(base, "safe"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    string[] approved;
+    foreach (c; ["cd ../safe extra", "cd -- ../safe extra", "cd -L ../safe extra", "pushd ../safe extra",
+        "cd /tmp extra", "cd ../safe ../safe"])
+        foreach (t; ["; echo x > disk", "; for f in a; do echo x > /tmp/nano599.log; done; echo x > disk"])
+        {
+            auto cmd = "cd build; " ~ c ~ t;
+            if (Policy.init.checkIn("bash", cmdArgs(cmd), base).isOk) approved ~= cmd;
+        }
+    import std.array : join;
+    assert(!approved.length, approved.join("\n"));
+}
+
 unittest // issue #599: `~-`, `~+` and `~N` are unknown paths, as write targets too
 {
     foreach (t; ["~-/x", "~+/x", "~1/x", "~+2/x", "~-0", "~-"])
