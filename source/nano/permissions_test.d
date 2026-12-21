@@ -2430,3 +2430,21 @@ unittest // substitution_hints_on_hard_shell_forms
         assert(m.canFind("could not inspect") && m.canFind("Split it into simpler commands"), m);
     }
 }
+
+// Issue #605: a loop's write to a literal absolute path is judged on the path
+// alone only when the line has no directory-changing construct; each bypass
+// the PR 600 reviews named falls back to a prompt.
+unittest
+{
+    allowed("for f in a; do echo x > /work/project/o; done");
+    // A plain write with none of the constructs: judged on its path alone.
+    assert(!asksWith(Policy.init, "echo x > /work/project/o"));
+    assert(blocked("echo x > /dev/sda").canFind("device"));
+    foreach (pre; ["cd -- /etc; ", "cd -; ", "cd; ", "HOME=/etc; ", "export HOME=/etc; ", "CDPATH=/etc; ",
+            "export CDPATH=/etc; ", "OLDPWD=/etc; ", "PWD=/etc; ", "(true); ", "f() { true; }; ",
+            "function f { true; }; ", "eval true; ", "source x; ", ". x; "])
+    {
+        auto c = pre ~ "for f in a; do echo x > /work/project/o; done";
+        assert(asksWith(Policy.init, c), c ~ ": " ~ decideWith(Policy.init, c).to!string);
+    }
+}
