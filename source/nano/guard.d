@@ -112,6 +112,20 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
             else if (c == '`' || (c == '$' && i + 1 < raw.length && raw[i + 1] == '(')) return true;
             continue;
         }
+        if (c == '#' && (i == 0 || raw[i - 1] == ' ' || raw[i - 1] == '\t' || raw[i - 1] == '\n'
+            || raw[i - 1] == ';' || raw[i - 1] == '&' || raw[i - 1] == '|' || raw[i - 1] == ')'))
+        {
+            // A comment runs to the end of the line; its apostrophes quote nothing.
+            while (i + 1 < raw.length && raw[i + 1] != '\n') i++;
+            continue;
+        }
+        if (c == '$' && i + 1 < raw.length && raw[i + 1] == '\'')
+        {
+            // ANSI-C quoting: a backslash escapes the next byte, `\'` included.
+            for (i += 2; i < raw.length && raw[i] != '\''; i++)
+                if (raw[i] == '\\') i++;
+            continue;
+        }
         if (c == '\'' || c == '"') quote = c;
         else if (c == '(' || c == '`') return true;
     }
@@ -127,6 +141,10 @@ unittest
     assert(hasSubshellSyntax("echo `id`"));
     assert(hasSubshellSyntax(`echo "x" (y)`));
     assert(!hasSubshellSyntax(`echo \(`));
+    // An apostrophe in a comment or an escaped one in `$'…'` hides nothing.
+    assert(hasSubshellSyntax("# don't\n(cd /tmp)"));
+    assert(hasSubshellSyntax(`echo $'it\'s'; (cd /tmp)`));
+    assert(!hasSubshellSyntax("echo a#b'c' # (x)"));
 }
 
 /// A resolved path operand.
@@ -165,6 +183,10 @@ struct Guard
     /// the directory unknown. The caller sets it from the original command
     /// text (`hasSubshellSyntax`), since the rendered commands drop quotes.
     bool inSubshell;
+    /// Set once the directory became unknown on this line. A later `cd`
+    /// may be skipped (`popd`/`cd missing` failing before `&&`), so the
+    /// directory stays unknown rather than trusting that `cd`.
+    bool baseLost;
 
     void check(string raw, const Simple[] commands)
     {
@@ -213,14 +235,16 @@ struct Guard
             switch (program)
             {
             case "cd", "pushd": changeDir(args); break;
-            case "popd": base = null; maybeBases = null; break;
+            case "popd": base = null; maybeBases = null; baseLost = true; break;
             default:
                 // Only commands that cannot create a symlink or move a path
                 // keep a missing `cd` target trustworthy (issue #599).
                 static immutable inert = ["mkdir", "echo", "printf", "true", "false", "test", "[", ":", "pwd",
                     "ls", "cat", "export"];
-                if (!inert.canFind(program))
+                // Only the bare name counts: `./mkdir` is any executable.
+                if (!inert.canFind(program) || first.text != program)
                 {
+                    if (base is null) baseLost = true;
                     // It could plant a symlink inside a candidate directory
                     // right now, so the candidates checked before it ran no
                     // longer bound where a relative write lands.
@@ -246,12 +270,13 @@ struct Guard
         if (ti < 0) next = home;
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
-        if (inSubshell || (next !is null && !isDir(next) && directoryUncertain))
+        if (baseLost || inSubshell || next is null || (!isDir(next) && directoryUncertain))
         {
             base = null;
             maybeBases = null;
+            baseLost = true;
         }
-        else if (next !is null && !isDir(next))
+        else if (!isDir(next))
         {
             // Literal but missing: the write lands in `next` or, if the cd
             // fails, wherever it would have before (issue #599).
@@ -259,7 +284,7 @@ struct Guard
             maybeBases = prior.length ? next ~ prior : null;
             base = null;
         }
-        else if (next !is null && maybeBases.length)
+        else if (maybeBases.length)
         {
             // An earlier missing `cd` may fail and skip this one (`&&`), so
             // the earlier candidates stay possible.

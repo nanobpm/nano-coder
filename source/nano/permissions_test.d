@@ -2492,3 +2492,20 @@ unittest // issue #599 review round 3
     assert(q.isOk, q.unwrapErr);
     assert(isProcessLink("/proc/self/cwd/x") && isProcessLink("/dev/fd/3") && !isProcessLink("/procs/x"));
 }
+
+unittest // issue #599 review round 5
+{
+    auto base = tmpDir("nano-perm-599-r5");
+    mkdirRecurse(joinPath(base, "build"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    // A `cd` after the directory became unknown may be skipped.
+    foreach (cmd; ["cd build; popd && cd /tmp; echo x > disk",
+            "cd build; cd missing && sleep 0 && cd /tmp; echo x > disk",
+            // Subshells hidden behind a comment or a `$'…'` apostrophe.
+            "cd build; # don't\n(cd /tmp); echo x > disk",
+            "cd build; echo $'it\\'s'; (cd /tmp); echo x > disk"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+    // `./mkdir` is any executable, not the inert `mkdir`.
+    assert(blocked("./mkdir; cd nano599future; echo x > sda").canFind("can't determine"));
+}
