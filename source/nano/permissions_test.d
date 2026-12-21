@@ -2570,3 +2570,16 @@ unittest // issue #599 review round 10
             "cd build; coproc cd /tmp; cd nano599-missing; echo x > disk"])
         assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
 }
+
+unittest // issue #599 review round 11
+{
+    auto base = tmpDir("nano-perm-599-r11");
+    mkdirRecurse(joinPath(base, "build"));
+    mkdirRecurse(joinPath(base, "safe"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    foreach (cmd; ["'eval' 'cd build; (cd ../safe)'; cd missing; echo x > disk",
+            "eval>audit.log 'cd build; (cd ../safe)'; cd missing; echo x > disk",
+            "cd build; pushd -n /tmp; cd missing; echo x > disk"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+}

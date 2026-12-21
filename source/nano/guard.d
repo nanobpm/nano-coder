@@ -141,9 +141,6 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
         }
         if (c == '<' && i + 1 < raw.length && raw[i + 1] == '<')
             return true; // a here-document body is not shell syntax this scan can read: fail closed
-        // `eval` runs text this scan cannot see; `coproc` runs a subshell.
-        if (startsWord && quote == 0 && (wordAt(raw, i, "eval") || wordAt(raw, i, "coproc")))
-            return true;
         if (c == '#' && startsWord)
         {
             // A comment runs to the end of the line; its apostrophes quote nothing.
@@ -170,6 +167,16 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
 
 unittest
 {
+    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
+    assert(runsHiddenScope(p("'eval' 'cd b'")));
+    assert(runsHiddenScope(p("eval>audit.log 'cd b'")));
+    assert(runsHiddenScope(p("X=1 eval 'cd b'")));
+    assert(runsHiddenScope(p("cd b; coproc cd /tmp")));
+    assert(!runsHiddenScope(p("printf eval; echo coproc")));
+}
+
+unittest
+{
     assert(!hasSubshellSyntax("printf 'fn()' > out.txt"));
     assert(!hasSubshellSyntax(`echo "a (b)" 'it'"'"'s'`));
     assert(hasSubshellSyntax("(cd /tmp)"));
@@ -191,9 +198,24 @@ unittest
     assert(hasSubshellSyntax("true | cd /tmp"));
     assert(hasSubshellSyntax("cd /tmp & true"));
     assert(!hasSubshellSyntax("a || b && c 2>&1 &> f"));
-    assert(hasSubshellSyntax("eval 'cd b'"));
-    assert(hasSubshellSyntax("cd b; coproc cd /tmp"));
-    assert(!hasSubshellSyntax("echo evaluate coprocs"));
+}
+
+/// Whether a parsed command runs `eval` or `coproc` as a program: `eval`
+/// runs text the raw subshell scan cannot see, and `coproc` runs a
+/// subshell. Parsed words already drop quotes and redirections, so
+/// `'eval' …` and `eval>log …` count while `printf eval` does not.
+bool runsHiddenScope(const Simple[] commands)
+{
+    static immutable prefixes = ["!", "builtin", "command", "exec", "nohup", "time", "{", "if", "then", "else",
+        "elif", "do", "while", "until"];
+    foreach (cmd; commands)
+        foreach (w; cmd.words)
+        {
+            auto b = basename(w.text);
+            if (b == "eval" || b == "coproc") return true;
+            if (!isAssignment(w.text) && !prefixes.canFind(b)) break;
+        }
+    return false;
 }
 
 /// A resolved path operand.
@@ -320,6 +342,10 @@ struct Guard
             // Quoting doesn't change that: `pushd '+1'` rotates the stack too.
             if (isPushd && a.text.length > 1 && (a.text[0] == '+' || a.text[0] == '-')
                 && a.text[1 .. $].all!(ch => ch >= '0' && ch <= '9'))
+                stackIndex = true;
+            // `pushd -n` only edits the stack: the directory stays put, but
+            // which one is no longer worth modelling, so it becomes unknown.
+            if (isPushd && !a.quoted && a.text.startsWith("-") && a.text.length > 1 && a.text.canFind('n'))
                 stackIndex = true;
             if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
         }

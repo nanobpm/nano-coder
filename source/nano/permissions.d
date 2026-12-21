@@ -588,7 +588,7 @@ struct Policy
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
-            guard.inSubshell = hasSubshellSyntax(command);
+            guard.inSubshell = hasSubshellSyntax(command) || runsHiddenScope(e.guardSource);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
