@@ -115,6 +115,11 @@ struct Guard
     /// Directory relative paths resolve against; null once unknown.
     string base;
     size_t depth;
+    /// When `base` is null only because a `cd` went to a literal path that
+    /// does not exist yet (an earlier `mkdir` on the line may create it):
+    /// every directory a relative redirect could then resolve against, the
+    /// `cd` target and, should the `cd` fail, the directories before it.
+    string[] maybeBases;
 
     void check(string raw, const Simple[] commands)
     {
@@ -161,7 +166,7 @@ struct Guard
             switch (program)
             {
             case "cd", "pushd": changeDir(args); break;
-            case "popd": base = null; break;
+            case "popd": base = null; maybeBases = null; break;
             default: command(program, args);
             }
         }
@@ -181,7 +186,19 @@ struct Guard
         if (ti < 0) next = home;
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
-        base = (next !is null && !isDir(next)) ? null : next;
+        if (next !is null && !isDir(next))
+        {
+            // Literal but missing: the write lands in `next` or, if the cd
+            // fails, wherever it would have before (issue #599).
+            string[] prior = base !is null ? [base] : maybeBases;
+            maybeBases = prior.length ? next ~ prior : null;
+            base = null;
+        }
+        else
+        {
+            base = next;
+            maybeBases = null;
+        }
     }
 
     string resolveDir(const Word word)
@@ -375,7 +392,12 @@ struct Guard
         else
         {
             if (base is null)
-                throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
+            {
+                if (!maybeBases.length)
+                    throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
+                foreach (mb; maybeBases) deviceWriteAt(t, mb);
+                return;
+            }
             b = base;
         }
         deviceWriteAt(t, b);

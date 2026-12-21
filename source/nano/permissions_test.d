@@ -1173,17 +1173,23 @@ unittest // round11_guard_hardening
 
     // #6 A relative redirect target is resolved against the directory a preceding
     // `cd` moved into, so a symlink to a device there is still caught; an unknown
-    // current directory fails closed.
+    // current directory fails closed. A `cd` to a literal missing directory
+    // resolves against it and, should the `cd` fail, the directory before
+    // it (issue #599).
     symlink("/dev/sda", joinPath(base, "build/disk"));
+    symlink("/dev/sda", joinPath(base, "disk"));
     assert(run("cd build && echo x > disk").unwrapErr.canFind("device"));
-    assert(run("cd missing-dir; echo x > out").unwrapErr.canFind("can't determine"));
+    assert(run("cd missing-dir; echo x > out").isOk);
+    assert(run("cd missing-dir; echo x > disk").unwrapErr.canFind("device"));
+    assert(run("cd \"$(pwd)\"; echo x > out").unwrapErr.canFind("can't determine"));
     // An fd duplication or close writes no file, so an unknown directory is fine;
     // `>&word` with a file name is still checked.
     assert(run("cd missing-dir; echo x 2>&1").isOk);
     assert(run("cd missing-dir; echo x >&2").isOk);
     assert(run("cd missing-dir; echo x 1>&-").isOk);
     assert(run("cd \"$X\" && echo x 2>&1").isOk);
-    assert(run("cd missing-dir; echo x >&out.txt").unwrapErr.canFind("can't determine"));
+    assert(run("cd missing-dir; echo x >&out.txt").isOk);
+    assert(run("cd \"$X\"; echo x >&out.txt").unwrapErr.canFind("can't determine"));
 
     // #5 A narrowed `find -delete` whose predicate can match a `.git` path is
     // rejected when a `.git` directory is actually reachable under a start path,
@@ -2266,14 +2272,26 @@ unittest
     foreach (t; ["out.txt", "./out", "\"$f\"", "$PWD/x", "\"$TMPDIR/x\"", "~/x", "/work/project/*.txt",
             "/work/project/{a,b}", "\"$(pwd)/x\"", "`pwd`/x", "/work/project/$f", "/work/project/\\$x"])
         assert(blocked("for f in a b; do echo x > " ~ t ~ "; done").canFind("redirection"), t);
-    // A preceding cd/pushd/popd or any subshell/substitution fails closed.
-    foreach (pre; ["cd /etc; ", "pushd /etc; ", "popd; ", "(cd /etc); ", "x=$(pwd); "])
+    // Issue #599: a cd/pushd/popd or a plain subshell can't move a literal
+    // absolute target, so the target alone is judged.
+    foreach (pre; ["cd /etc; ", "cd /etc && ", "pushd /etc; ", "popd; ", "(cd /etc); ", "(echo hi); "])
+    {
+        allowed(pre ~ "for f in a; do echo x > /work/project/o; done");
+        assert(blocked(pre ~ "for f in a; do echo x > /etc/o; done").canFind("outside the working directory"), pre);
+    }
+    allowed(format("cd /etc && (for f in a; do echo x >> %s; done)", joinPath(tempDir, "nano-599-c.log")));
+    // A subshell's own commands are still checked like any other.
+    foreach (pre; ["(ln -s /etc /work/project/link); ", "(cd /x && ln -s /etc l); "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("could change the path"),
+            pre);
+    // A command or process substitution hides its commands: fails closed.
+    foreach (pre; ["x=$(pwd); ", "cat <(ls); "])
         assert(blocked(pre ~ "for f in a; do echo x > /work/project/o; done").canFind("cannot allow the loop's write"),
             pre);
-    assert(blocked("for f in $(ls); do echo x > /work/project/o; done").canFind("subshell or substitution"));
+    assert(blocked("for f in $(ls); do echo x > /work/project/o; done").canFind("substitution"));
     // Backtick substitution anywhere (even in an allowed `read` or `echo`) fails closed too.
     foreach (pre; ["read x <<< \"`ln -s /etc /work/project/link`\"; ", "echo `ln -s /etc l`; ", "x=`pwd`; "])
-        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("subshell or substitution"),
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("substitution"),
             pre);
     // A command that can create or move a path (a symlink above all) on the
     // same line could change the target after the check: fails closed.
@@ -2289,6 +2307,20 @@ unittest
     assert(blocked("bash -c 'for f in a; do echo x > /work/project/o; done'").canFind("redirection"));
     // A deny rule still applies to the loop's commands.
     assert(check(policy([], ["Bash(echo:*)"]), "for f in a; do echo x > /work/project/o; done") !is null);
+}
+
+unittest // issue #599: a relative redirect after a `cd` to a literal path resolves against it
+{
+    // `/work/project` does not exist here: the cd target is literal but missing.
+    allowed("cd /work/project/sub && echo x > .gitignore");
+    allowed("mkdir -p /work/project/new; cd /work/project/new; echo x >> .gitignore");
+    allowed("cd /etc; echo x > /tmp/c.log");
+    allowed("(cd /etc; echo x > /tmp/t.log)");
+    // Still refused when the cd target is computed at run time or a device is hit.
+    assert(blocked("cd \"$(pwd)\" && echo x > .gitignore").canFind("can't determine"));
+    assert(blocked("cd - && echo x > .gitignore").canFind("can't determine"));
+    assert(blocked("cd /dev/nano-599 && echo x > ../sda").canFind("device"));
+    assert(blocked("cd /nano-599-none; echo x > /dev/sda").canFind("device"));
 }
 
 unittest // a loop's redirect target is confined after every symlink is followed (#420)
@@ -2357,9 +2389,9 @@ unittest
 {
     // A loop write blocked by another command on the line (not its target)
     // gets the expand-the-loop hint, not the redirect-target one.
-    auto m = Policy.init.checkIn("bash", cmdArgs("cd /etc; for f in a; do echo x > /work/project/o; done"),
+    auto m = Policy.init.checkIn("bash", cmdArgs("mv a b; for f in a; do echo x > /work/project/o; done"),
         "/work/project");
-    assert(m.canFind("changes directory") && m.canFind("chained with `;`")
+    assert(m.canFind("could change the path") && m.canFind("chained with `;`")
         && !m.canFind("Redirect to an absolute literal path"), m);
 }
 
