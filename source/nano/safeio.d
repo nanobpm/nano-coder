@@ -3178,26 +3178,126 @@ long residentBytes(int pid) @trusted nothrow
     else return -1;
 }
 
-/// The summed resident size of every process in session `sid` (the
-/// command tree of a foreground bash call), in bytes, read once per member.
+/// The parent pid of `pid`, or -1 when it can't be read (gone or not ours
+/// to inspect). Linux: field 4 of `/proc/<pid>/stat`; macOS:
+/// `proc_pidinfo` `PROC_PIDTBSDINFO`; elsewhere -1.
+int parentOf(int pid) @trusted nothrow
+{
+    if (pid <= 0) return -1;
+    version (OSX)
+    {
+        // struct proc_bsdinfo is 136 bytes; pbi_ppid is the u32 at offset 16.
+        ubyte[136] buf;
+        if (proc_pidinfo(pid, 3 /* PROC_PIDTBSDINFO */, 0, buf.ptr, cast(int) buf.length) != buf.length)
+            return -1;
+        uint v;
+        foreach_reverse (i; 16 .. 20) v = (v << 8) | buf[i];
+        return v > int.max ? -1 : cast(int) v;
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : read, close;
+        char[40] path = 0;
+        enum pre = "/proc/";
+        size_t n = pre.length;
+        path[0 .. n] = pre;
+        char[12] digits;
+        size_t d;
+        for (uint q = cast(uint) pid; q; q /= 10) digits[d++] = cast(char)('0' + q % 10);
+        while (d) path[n++] = digits[--d];
+        enum suf = "/stat";
+        path[n .. n + suf.length] = suf;
+        immutable fd = open(path.ptr, O_RDONLY);
+        if (fd < 0) return -1;
+        ubyte[1024] buf;
+        // read writes at most buf.length bytes into buf.
+        immutable got = read(fd, buf.ptr, buf.length);
+        close(fd);
+        if (got <= 0) return -1;
+        // "pid (comm) S ppid ...": comm may hold ')' so find the last one.
+        size_t i = got;
+        while (i > 0 && buf[i - 1] != ')') i--;
+        if (i == 0) return -1;
+        while (i < got && buf[i] == ' ') i++;
+        while (i < got && buf[i] != ' ') i++; // state
+        while (i < got && buf[i] == ' ') i++;
+        long v;
+        bool any;
+        for (; i < got && buf[i] >= '0' && buf[i] <= '9'; i++) { v = v * 10 + (buf[i] - '0'); any = true; if (v > int.max) return -1; }
+        return any ? cast(int) v : -1;
+    }
+    else return -1;
+}
+
+/// The pids of a command tree: every member of session `sid` plus every
+/// descendant (by parent links) of one, so a child that started its own
+/// session (`setsid`, `start_new_session=True`) still counts. `parents`
+/// maps each listed pid to its parent (-1 when unreadable). Pure, so the
+/// discovery rule is testable without real processes.
+int[] treeMembers(int sid, const(int)[] pids, const(int)[] sessions, const(int)[] parents) pure nothrow
+{
+    bool[int] inTree;
+    foreach (k, p; pids)
+        if (p > 1 && sessions[k] == sid) inTree[p] = true;
+    // Grow to a fixpoint: a descendant's parent may be listed after it.
+    for (bool grew = true; grew;)
+    {
+        grew = false;
+        foreach (k, p; pids)
+            if (p > 1 && p !in inTree && parents[k] > 1 && parents[k] in inTree)
+            {
+                inTree[p] = true;
+                grew = true;
+            }
+    }
+    int[] r;
+    foreach (p; pids) if (p in inTree) r ~= p;
+    return r;
+}
+
+unittest // a descendant in its own session is in the tree; strangers are not
+{
+    //            pid: 10 (leader), 11 (child), 12 (setsid grandchild), 13 (its child), 20 (stranger)
+    const pids     = [13, 10, 11, 12, 20];
+    const sessions = [12, 10, 10, 12, 20];
+    const parents  = [12,  1, 10, 11,  1];
+    assert(treeMembers(10, pids, sessions, parents) == [13, 10, 11, 12]);
+    assert(treeMembers(20, pids, sessions, parents) == [20]);
+}
+
+/// The summed resident size of a command tree (session `sid` and its
+/// descendants, see `treeMembers`), in bytes, read once per member, or -1
+/// when no measurement was possible (bad `sid`, process enumeration failed).
 /// `complete` is false when a live member could not be read. A member that
-/// exits or whose pid is reused by another session mid-read is not counted.
+/// exits, or whose pid is reused (its session and parent changed) mid-read,
+/// is not counted.
 long sessionResidentBytes(int sid, out bool complete)
 {
-    complete = true;
-    long total;
-    if (sid <= 1) { complete = false; return 0; }
+    complete = false;
+    if (sid <= 1) return -1;
     auto pids = allPids();
     // An empty list means enumeration failed (this process is always
-    // listed when it works): not a measurement of zero.
-    if (pids.length == 0) { complete = false; return 0; }
-    foreach (p; pids)
+    // listed when it works): no measurement, not a measurement of zero.
+    if (pids.length == 0) return -1;
+    auto sessions = new int[pids.length];
+    auto parents = new int[pids.length];
+    foreach (k, p; pids)
     {
-        if (p <= 1 || sessionOf(p) != sid) continue;
+        sessions[k] = sessionOf(p);
+        parents[k] = parentOf(p);
+    }
+    bool[int] member;
+    foreach (p; treeMembers(sid, pids, sessions, parents)) member[p] = true;
+    complete = true;
+    long total;
+    foreach (k, p; pids)
+    {
+        if (p !in member) continue;
         immutable rss = residentBytes(p);
-        // Re-check after the read: a pid reused by an unrelated process
-        // between the two calls is not this tree's.
-        if (sessionOf(p) != sid) continue;
+        // Re-check identity after the read: a pid reused by an unrelated
+        // process between the calls has another session or parent.
+        if (sessionOf(p) != sessions[k] || parentOf(p) != parents[k]) continue;
         if (rss < 0)
         {
             if (!processExitedRaw(p)) complete = false;
@@ -3213,6 +3313,7 @@ unittest // this process has a resident size; a gone pid has none
     import std.process : thisProcessID;
     assert(residentBytes(thisProcessID) > 0);
     assert(residentBytes(-1) == -1 && residentBytes(0) == -1);
+    assert(parentOf(thisProcessID) > 0 && parentOf(-1) == -1);
     bool complete;
-    assert(sessionResidentBytes(0, complete) == 0 && !complete);
+    assert(sessionResidentBytes(0, complete) == -1 && !complete);
 }

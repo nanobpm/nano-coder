@@ -2,7 +2,7 @@
 ///
 /// Peak RSS (`wait4`'s `maxRssBytes`) cannot tell a brief spike from
 /// sustained load. While a foreground bash command runs, its tool samples
-/// the summed resident size of every process in the command's session at a
+/// the summed resident size of every process in the command's tree at a
 /// bounded cadence and feeds the samples here, which integrates them over
 /// monotonic time with the trapezoid rule. The result goes out as
 /// `_meta.resources.memorySample` on ACP; nothing but the aggregate is kept
@@ -79,13 +79,14 @@ pure nothrow:
     long intervalMs() const { return intervalUs / 1000; }
 
     /// Add a sample. Samples out of order (not after the previous one) are
-    /// dropped; negative RSS counts as unreadable.
+    /// dropped. Negative RSS means no reading was possible: the sample
+    /// makes the result partial and no interval touching it is integrated.
     void add(RssSample s)
     {
-        if (s.rssBytes < 0) { s.rssBytes = 0; s.complete = false; }
         if (havePrev && s.atUs <= prev.atUs) return;
         count++;
-        if (!s.complete) partial = true;
+        immutable unavailable = s.rssBytes < 0;
+        if (unavailable || !s.complete) partial = true;
         if (!havePrev) firstUs = s.atUs;
         else
         {
@@ -94,7 +95,7 @@ pure nothrow:
             // was missed (normal scheduling jitter stays below it): partial,
             // though still integrated up to `maxGapFactor`.
             if (dt > missedFactor * intervalUs) partial = true;
-            if (dt <= maxGapFactor * intervalUs)
+            if (dt <= maxGapFactor * intervalUs && !unavailable && prev.rssBytes >= 0)
             {
                 byteUs += (0.5 * prev.rssBytes + 0.5 * s.rssBytes) * dt;
                 coveredUs += dt;
@@ -228,9 +229,25 @@ unittest // out-of-order and negative samples are not integrated
     auto m = MemoryIntegrator(100);
     m.add(RssSample(100_000, 1 << 20));
     m.add(RssSample(50_000, 1 << 30));
-    m.add(RssSample(200_000, -1));
-    auto r = m.finish(200_000).unwrap("covered");
-    assert(r.sampleCount == 2 && r.rssMiBMs == 50 && r.partial);
+    m.add(RssSample(200_000, 1 << 20));
+    m.add(RssSample(300_000, -1));
+    auto r = m.finish(300_000).unwrap("covered");
+    assert(r.sampleCount == 3 && r.rssMiBMs == 100 && r.coveredMs == 100 && r.partial);
+}
+
+unittest // unavailable readings never integrate as zero usage
+{
+    auto m = MemoryIntegrator(500);
+    m.add(RssSample(0, -1));
+    m.add(RssSample(500_000, -1));
+    assert(m.finish(500_000).isNone, "two failed enumerations are no measurement");
+    auto k = MemoryIntegrator(100);
+    k.add(RssSample(0, 1 << 20));
+    k.add(RssSample(100_000, -1));
+    k.add(RssSample(200_000, 1 << 20));
+    k.add(RssSample(300_000, 1 << 20));
+    auto r = k.finish(300_000).unwrap("one usable interval");
+    assert(r.coveredMs == 100 && r.rssMiBMs == 100 && r.partial);
 }
 
 unittest // fields stay nonnegative safe integers
