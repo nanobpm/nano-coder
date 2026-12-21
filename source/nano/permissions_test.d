@@ -2612,3 +2612,16 @@ unittest // issue #599 review round 14
             "cd build; false || cd ../safe && cd /tmp; cd nano599-missing; echo x > disk"])
         assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
 }
+
+unittest // issue #599 review round 19
+{
+    // An assigned HOME moves a bare `cd` and `~`, so the inherited home
+    // can't say where a later relative write lands (`/dev/sda` here).
+    foreach (pre; ["HOME=/dev cd", "HOME=/dev; cd", "HOME=/dev cd ~", "HOME=/dev; cd ~/"])
+    {
+        auto cmd = pre ~ "; for f in a; do echo \"$f\" > /work/project/o; done; echo x > sda";
+        assert(blocked(cmd).length, cmd);
+    }
+    // Without the assignment the same line stays allowed.
+    allowed("cd; for f in a; do echo \"$f\" > /work/project/o; done; echo x > nano599-out");
+}

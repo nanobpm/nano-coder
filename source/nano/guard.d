@@ -381,7 +381,9 @@ struct Guard
         string next;
         // A bare `pushd` swaps the top two stack entries.
         if (stackIndex || (ti < 0 && isPushd)) next = null;
-        else if (ti < 0) next = home;
+        // An assignment to HOME anywhere on the line (`HOME=/dev cd`) moves
+        // where a bare `cd` goes, so the inherited home no longer says.
+        else if (ti < 0) next = ("HOME" in assigned) ? null : home;
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
         // A missing target behind a dangling symlink lands wherever the link
@@ -446,7 +448,8 @@ struct Guard
     {
         if (text == "~" || text.startsWith("~/"))
         {
-            if (home is null) return null;
+            // `~` follows an assigned HOME too, which is not the inherited one.
+            if (home is null || ("HOME" in assigned)) return null;
             return home ~ text[1 .. $];
         }
         return text;
