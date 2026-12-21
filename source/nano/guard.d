@@ -173,6 +173,11 @@ unittest
     assert(runsHiddenScope(p("X=1 eval 'cd b'")));
     assert(runsHiddenScope(p("cd b; coproc cd /tmp")));
     assert(!runsHiddenScope(p("printf eval; echo coproc")));
+    // Wrapper options don't hide the program they run.
+    assert(runsHiddenScope(p("command -p eval 'cd b'")));
+    assert(runsHiddenScope(p("command -- eval 'cd b'")));
+    assert(runsHiddenScope(p("exec -- coproc cd /tmp")));
+    assert(!runsHiddenScope(p("command -p printf eval")));
 }
 
 unittest
@@ -204,6 +209,8 @@ unittest
 /// runs text the raw subshell scan cannot see, and `coproc` runs a
 /// subshell. Parsed words already drop quotes and redirections, so
 /// `'eval' …` and `eval>log …` count while `printf eval` does not.
+/// Options after a wrapper (`command -p`, `command --`, `exec -a`) are
+/// skipped too, so the scan fails closed on `command -p eval …`.
 bool runsHiddenScope(const Simple[] commands)
 {
     static immutable prefixes = ["!", "builtin", "command", "exec", "nohup", "time", "{", "if", "then", "else",
@@ -213,7 +220,7 @@ bool runsHiddenScope(const Simple[] commands)
         {
             auto b = basename(w.text);
             if (b == "eval" || b == "coproc") return true;
-            if (!isAssignment(w.text) && !prefixes.canFind(b)) break;
+            if (!isAssignment(w.text) && !prefixes.canFind(b) && !w.text.startsWith("-")) break;
         }
     return false;
 }
