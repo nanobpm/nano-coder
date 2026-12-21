@@ -29,7 +29,8 @@ import nano.agent;
 import nano.providers;
 import nano.tools;
 import nano.tools.bash : bashDefinition = definition, bashExecute = execute,
-    bashHeartbeatSink = heartbeatSink, bashHeartbeatInterval = heartbeatInterval;
+    bashHeartbeatSink = heartbeatSink, bashHeartbeatInterval = heartbeatInterval,
+    bashMemorySampleMs = memorySampleMs;
 import nano.tools.files : ReadState, registerFiles = register;
 import nano.tools.search : Denied, DenyRules, DenyScan, registerSearch = register;
 import nano.permissions;
@@ -5194,6 +5195,8 @@ int runMain(string[] args)
         // JSON-RPC stream every interval, never in the model's context or the
         // tool result.
         bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
+        bashMemorySampleMs = imported!"nano.memsample".memorySampleIntervalMs(cfg.bashMemorySampleMs);
+    bashMemorySampleMs = imported!"nano.memsample".memorySampleIntervalMs(cfg.bashMemorySampleMs);
         bashHeartbeatSink = (string line) => server.heartbeat(line);
         stdErr.writefln("ACP harness ready (provider: %s, model: %s)", client.providerName, client.modelName);
         if (!server.serveStdio())
@@ -5330,6 +5333,7 @@ int runMain(string[] args)
     // idle-killing a healthy long command: a "still running" note on stdout
     // every interval, never in the model's context or the tool result.
     bashHeartbeatInterval = bashHeartbeatIntervalSecs(cfg.bashHeartbeatSecs).seconds;
+    bashMemorySampleMs = imported!"nano.memsample".memorySampleIntervalMs(cfg.bashMemorySampleMs);
     bashHeartbeatSink = (string line) => console.note(console.dim(line));
     setVerbosity(cfg.verbosity);
     atomicStore(gTimestamps, cfg.timestamps);

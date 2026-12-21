@@ -17,6 +17,7 @@ static import nano.context;
 static import nano.emoji;
 static import nano.emoji_table;
 static import nano.extract;
+static import nano.memsample;
 static import nano.summary_dag;
 static import nano.decide;
 static import nano.goal;
@@ -71,6 +72,7 @@ alias pureCore = AliasSeq!(
     nano.toml_edit,
     nano.tools.webtext,
     nano.vision,
+    nano.memsample,
 );
 
 static foreach (M; pureCore)

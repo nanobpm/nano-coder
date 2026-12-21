@@ -68,6 +68,36 @@ not a process-wide delta. CPU includes reaped children as accounted by the OS;
 RSS is a high-water mark, not concurrent tree memory. Do not sum RSS. Replays,
 denied calls, and background `process` jobs do not carry these measurements.
 
+**Memory over time.** On Linux and macOS, `resources` may also carry `memorySample`:
+`{ "version": 1, "rssMiBMs", "coveredMs", "sampleCount", "intervalMs", "scope":
+"process-tree", "partial" }`. While the command runs, nano-coder sums the resident size
+of every process in the command's session and of their descendants that started a session
+of their own (its process tree, each member counted once per sample) every `intervalMs` (`bash_memory_sample_ms`, default 500, clamped to
+100–60000 ms; `0` turns sampling off) and integrates the samples over monotonic time
+with the trapezoid rule. `rssMiBMs` is that integral in MiB·ms (divide by 1 024 000 for
+GiB·s); `coveredMs` is the time it covers. Peak RSS is never multiplied by duration.
+`partial` is true when a gap longer than three intervals was skipped, the start or end
+of the run went unsampled for that long (a cancelled or timed-out command), or a live
+member could not be read, or a sample could not list processes at all (no interval
+touching such a sample is integrated, so it never counts as zero usage). `memorySample` is omitted when sampling is off, the platform
+is unsupported, or the command ended before two samples (most short commands), or no interval had usable
+readings.
+Resident sizes count shared pages (libraries, copy-on-write memory after `fork`) once
+per process, so a tree of forked workers is overcounted. Only the aggregate is reported:
+no samples, pids, paths or arguments. The sampler reads only resident sizes; it does
+not change exit codes, timeouts, cancellation or reaping. Each sample enumerates the
+machine's processes, about 1 ms on a typical machine, so the default cadence costs well
+under 1% of one core.
+
+Example:
+
+```json
+"_meta": { "resources": { "version": 1, "wallUs": 1520311, "userUs": 803112,
+  "systemUs": 90210, "maxRssBytes": 314572800,
+  "memorySample": { "version": 1, "rssMiBMs": 402000, "coveredMs": 1500,
+    "sampleCount": 4, "intervalMs": 500, "scope": "process-tree", "partial": false } } }
+```
+
 **Usage.** A `session/prompt` result carries `usage` (`inputTokens`, `outputTokens`,
 `totalTokens`) for the turn, including finished sub-agents, when the provider reported
 tokens. When a provider reported AI Credits during the turn, `usage._meta.aic` holds the

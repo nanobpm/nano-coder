@@ -19,6 +19,7 @@ system_prompt = "You are a helpful assistant with access to tools."
 batch_tool_calls_hint = true            # append "make independent tool calls in the same reply" (kept with a custom system_prompt)
 bash_timeout_secs = 600
 # bash_heartbeat_secs = 60               # supervisor-visible "still running" note interval (or NANO_CODER_BASH_HEARTBEAT_SECS)
+# bash_memory_sample_ms = 500            # command-tree RSS sampling for ACP memorySample (0: off)
 persist_sessions = true
 cross_session_history = true            # sessions_list + a session argument on the history tools: read other sessions' logs
 session_messages = false                # listen for messages from other sessions + offer session_send (see Inter-session messages)
@@ -117,6 +118,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `base_url` | string |  | Legacy: base URL for the default provider (prefer `[providers.<name>]`) |
 | `bash_timeout_secs` | integer | `600` | Default timeout of a bash call |
 | `bash_heartbeat_secs` | integer | `0` | Interval of the supervisor-visible "still running" note of a long bash call (0: the built-in interval; or NANO_CODER_BASH_HEARTBEAT_SECS) |
+| `bash_memory_sample_ms` | integer | `500` | Interval of the foreground bash command-tree RSS sample behind ACP `memorySample` (clamped to 100..60000; 0: off) |
 | `plan_tools` | boolean | `true` | Offer the plan_* tools (see Task Plans) |
 | `outcome_tool` | boolean | `true` | Offer report_outcome (see Outcomes) |
 | `reminders` | boolean | `true` | Append &lt;system-reminder&gt; notes to tool results (false: none, and no loop detector); or a table of kind = boolean, below |

@@ -47,6 +47,11 @@ void delegate(string) @safe heartbeatSink;
 /// window.
 Duration heartbeatInterval = defaultHeartbeatSecs.seconds;
 
+/// How often a foreground command's tree RSS is sampled for
+/// `memorySample` (issue #601); none disables sampling. Set from
+/// `bash_memory_sample_ms` (`nano.memsample.memorySampleIntervalMs`).
+imported!"nano.option".Option!long memorySampleMs = imported!"nano.option".some(500L);
+
 /// The heartbeat line for `elapsed` running `command`: a head of the command
 /// so the supervisor can tell which call is alive.
 string heartbeatText(string command, Duration elapsed)
@@ -113,6 +118,9 @@ struct BashUsage
 {
     imported!"nano.safeio".ChildUsage child;
     long wallUs;
+    /// Time-integrated tree RSS; absent when sampling is off, unsupported
+    /// or the command ended before a usable interval.
+    imported!"nano.option".Option!(imported!"nano.memsample".MemorySample) memory;
 }
 private BashUsage lastUsage;
 BashUsage takeBashUsage()
@@ -340,9 +348,9 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // its pid (= sid) can be reused by an unrelated session leader.
     import nano.safeio : exitedUnreaped;
     bool reaped;
-    void sweepThenReap()
+    void sweepThenReap(bool alreadySwept = false)
     {
-        sweepSession(sid);
+        if (!alreadySwept) sweepSession(sid);
         untrack(sid);
         reaped = true;
     }
@@ -357,15 +365,58 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     }
     RunStatus r;
     auto started = monoNow;
+    import nano.memsample : MemoryIntegrator, RssSample;
+    // Sampling reads only the session's members' resident sizes; the
+    // integrator keeps a few numbers, never the samples.
+    import nano.option : orElse;
+    immutable sampleMs = memorySampleMs.orElse(0L);
+    auto memory = MemoryIntegrator(sampleMs);
+    // The host scan runs on its own thread, so a slow one never blocks the
+    // exit, deadline and cancel checks below: those keep their outcomes,
+    // and a sample still in flight when the command ends is dropped.
+    import nano.safeio : spawn, Chan, Join;
+    import core.atomic : atomicStore;
+    auto samples = Chan!RssSample.make;
+    auto stopSampler = new shared(bool);
+    auto droppedSamples = new shared(long);
+    Join!void sampler;
+    immutable sampling = sampleMs > 0;
+    int sidArg = sid;
+    long msArg = sampleMs;
+    if (sampling)
+        sampler = spawn(&sampleTree, sidArg, msArg, started, rssScanner, samples, stopSampler, droppedSamples);
+    void drain()
+    {
+        RssSample s;
+        while (samples.tryTake(s)) memory.add(s);
+    }
+    // Stop the sampler before the reap (its pid is then free for reuse);
+    // only samples it delivered before the stop are integrated. The stop
+    // flag is raised and the session swept first, so an in-flight scan
+    // never delays killing descendants; the leader stays unreaped (its
+    // sid can't be reused) until the join returns.
+    void stopSampling()
+    {
+        if (!sampling) return;
+        atomicStore(*stopSampler, true);
+        sweepSession(sid);
+        sampler.join();
+        drain();
+    }
+    scope (exit) if (sampling && sampler.running) { atomicStore(*stopSampler, true); sampler.join(); }
     // This owns the only reap. Never wait on the Phobos Pid again after a
     // successful wait4. On failure leave ordinary wait/error handling intact.
-    void finish()
+    void finish(long endUs)
     {
         import nano.safeio : reapWithUsage;
-        sweepThenReap();
+        stopSampling();
+        // The stop already swept the session (a sampling run): one host
+        // enumeration per command, not two.
+        sweepThenReap(sampling);
         auto child = reapWithUsage(sid, true);
         r.exitCode = child.measured ? child.exitCode : wait(pid);
         r.usage = BashUsage(child, (monoNow - started).total!"usecs");
+        if (sampling) r.usage.memory = memory.finish(endUs);
     }
     auto deadline = started + timeout;
     // The next heartbeat is due one interval in; it stops the moment the loop
@@ -374,11 +425,13 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // Poll fast at first (most commands finish in milliseconds), backing off
     // to 20 ms for long ones.
     auto poll = 1.msecs;
+    // The outcome is decided here, never delayed by sampling: an exit seen
+    // first wins, otherwise a cancel or the deadline kills the command.
     for (;;)
     {
         if (exitedUnreaped(sid))
         {
-            finish();
+            finish((monoNow - started).total!"usecs");
             break;
         }
         bool cancelled = cancelRequested();
@@ -386,11 +439,12 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         {
             import core.sys.posix.signal : SIGKILL;
             killPid(-sid, SIGKILL);
-            finish();
+            finish((monoNow - started).total!"usecs");
             r.cancelled = cancelled;
             r.timedOut = !cancelled;
             break;
         }
+        drain();
         auto now = monoNow;
         if (heartbeatSink !is null && now >= nextBeat)
         {
@@ -401,6 +455,56 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         if (poll < 20.msecs) poll = poll * 2 > 20.msecs ? 20.msecs : poll * 2;
     }
     return r;
+}
+
+/// Reads a command tree's resident bytes (see `nano.safeio.sessionResidentBytes`);
+/// a parameter so tests can stand in a slow scan.
+alias RssScanner = long function(int sid, ref bool[int] seen, out bool complete) @safe;
+
+/// The scanner the bash tool's sampler uses (tests replace it).
+RssScanner rssScanner = &imported!"nano.safeio".sessionResidentBytes;
+
+/// The memory sampler thread of one command (issue #601): scans the tree of
+/// session `sid` every `sampleMs` and sends each reading to `outCh` until
+/// `stop` is set (dropping the oldest unconsumed ones past a byte cap and
+/// counting them in `droppedSamples`), timestamping samples from the command's start `started`. Off the lifecycle loop, so a slow scan can't delay the
+/// command's exit, timeout or cancel; a reading finished after `stop` is
+/// discarded.
+void sampleTree(int sid, long sampleMs, imported!"core.time".MonoTime started, RssScanner scan,
+    imported!"nano.safeio".Chan!(imported!"nano.memsample".RssSample) outCh, shared(bool)* stop,
+    shared(long)* droppedSamples)
+{
+    import core.atomic : atomicLoad, atomicOp;
+    import nano.memsample : RssSample, pushBounded;
+    // `started` is the command's start, the origin `finish` also uses, so
+    // a late-starting thread can't shift head or tail coverage.
+    // The first sample waits a little: most commands finish in a few ms,
+    // and one sample alone yields nothing, so they pay no enumeration.
+    auto next = started + (sampleMs < 50 ? sampleMs : 50).msecs;
+    // Members seen by earlier samples, so a reparented one isn't lost.
+    bool[int] seen;
+    immutable step = (sampleMs < 5 ? sampleMs : 5).msecs;
+    while (!atomicLoad(*stop))
+    {
+        auto now = monoNow;
+        if (now < next) { sleepFor(step); continue; }
+        bool complete;
+        immutable rss = scan(sid, seen, complete);
+        if (atomicLoad(*stop)) break;
+        // Bounded by bytes: a stalled consumer drops the oldest samples
+        // (counted; the result turns partial) instead of growing the queue.
+        immutable sample = RssSample((now - started).total!"usecs", rss, complete);
+        size_t dropped;
+        outCh.edit((ref RssSample[] q) {
+            auto p = pushBounded(q, sample);
+            q = p.queue;
+            dropped = p.dropped;
+        });
+        if (dropped) atomicOp!"+="(*droppedSamples, dropped);
+        // Schedule from after the read, so a slow enumeration widens the
+        // cadence instead of sampling back to back.
+        next = monoNow + sampleMs.msecs;
+    }
 }
 
 private string tempStem()
@@ -997,6 +1101,53 @@ unittest
     assert(usage.child.maxRssBytes > 0 && usage.child.userUs >= 0 && usage.child.systemUs >= 0);
     assert(!takeBashUsage().child.measured);
     assert(run("kill -TERM $$", 5.seconds).exitCode == -15);
+}
+
+// Issue #601: a foreground command's tree RSS is sampled over time; a
+// command that churns children, one killed by its timeout, and a disabled
+// sampler. Exit status and timeout semantics are unchanged.
+unittest
+{
+    import nano.option : some, none, unwrap;
+    auto saved = memorySampleMs;
+    scope (exit) memorySampleMs = saved;
+    memorySampleMs = some(10L);
+    RunStatus runTo(string cmd, Duration limit)
+    {
+        auto stem = tempStem();
+        scope (exit) foreach (f; [stem ~ ".o", stem ~ ".e"]) if (f.exists) remove(f);
+        return runToFiles(cmd, limit, stem ~ ".o", stem ~ ".e");
+    }
+    auto r = runTo("for i in 1 2 3 4; do sleep 0.02 & done; sleep 0.06; exit 4", 5.seconds);
+    assert(r.exitCode == 4 && !r.timedOut);
+    // Sampling is best effort (a slow process scan can leave fewer than two
+    // samples), so check the aggregate only when one was produced.
+    foreach (m; r.usage.memory)
+    {
+        assert(m.sampleCount >= 2 && m.coveredMs > 0 && m.rssMiBMs >= 0 && m.intervalMs == 10);
+        assert(m.coveredMs <= r.usage.wallUs / 1000 + 1);
+    }
+    auto t = runTo("sleep 5", 50.msecs);
+    assert(t.timedOut && t.exitCode != 0);
+    // A slow scan (one blocks 120 ms from 10 ms in) can't change the
+    // outcome: a command exiting during it keeps its exit status, and one
+    // overrunning its timeout during it is still a timeout.
+    static long slowScan(int, ref bool[int], out bool complete)
+    {
+        complete = true;
+        sleepFor(120.msecs);
+        return 4096;
+    }
+    auto savedScan = rssScanner;
+    rssScanner = &slowScan;
+    auto onTime = runTo("sleep 0.03; exit 3", 80.msecs);
+    assert(onTime.exitCode == 3 && !onTime.timedOut && !onTime.cancelled);
+    auto over = runTo("sleep 0.1", 50.msecs);
+    assert(over.timedOut && !over.cancelled && over.exitCode != 0);
+    rssScanner = savedScan;
+    memorySampleMs = none;
+    auto off = runTo("true", 5.seconds);
+    assert(off.exitCode == 0 && off.usage.memory.isNone && off.usage.child.measured);
 }
 
 // Issue #436: a descendant in another process group of the command's session

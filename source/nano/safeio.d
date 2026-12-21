@@ -3125,3 +3125,299 @@ bool signalIgnored(int sig) @trusted nothrow @nogc
     sigaction(sig, null, &old);
     return old.sa_handler == SIG_IGN;
 }
+
+version (OSX) extern (C) private int proc_pidinfo(int pid, int flavor, ulong arg, void* buffer, int buffersize) nothrow @nogc @system;
+
+/// The resident size of `pid` in bytes, or -1 when it can't be read
+/// (gone, a zombie, or not ours to inspect). macOS: `proc_pidinfo`
+/// `PROC_PIDTASKINFO`; Linux: `/proc/<pid>/statm`; elsewhere -1.
+long residentBytes(int pid) @trusted nothrow
+{
+    if (pid <= 0) return -1;
+    version (OSX)
+    {
+        // struct proc_taskinfo is 96 bytes; pti_resident_size is the u64 at
+        // offset 8. proc_pidinfo writes at most the buffer size given.
+        ubyte[96] buf;
+        if (proc_pidinfo(pid, 4 /* PROC_PIDTASKINFO */, 0, buf.ptr, cast(int) buf.length) != buf.length)
+            return -1;
+        ulong v;
+        foreach_reverse (i; 8 .. 16) v = (v << 8) | buf[i];
+        return v > long.max ? long.max : cast(long) v;
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : read, close, sysconf, _SC_PAGESIZE;
+        char[40] path = 0;
+        enum pre = "/proc/";
+        size_t n = pre.length;
+        path[0 .. n] = pre;
+        char[12] digits;
+        size_t d;
+        for (uint q = cast(uint) pid; q; q /= 10) digits[d++] = cast(char)('0' + q % 10);
+        while (d) path[n++] = digits[--d];
+        enum suf = "/statm";
+        path[n .. n + suf.length] = suf;
+        immutable fd = open(path.ptr, O_RDONLY);
+        if (fd < 0) return -1;
+        ubyte[128] buf;
+        // read writes at most buf.length bytes into buf.
+        immutable got = read(fd, buf.ptr, buf.length);
+        close(fd);
+        if (got <= 0) return -1;
+        size_t i;
+        while (i < got && buf[i] != ' ') i++; // skip "size"
+        i++;
+        long pages;
+        bool any;
+        for (; i < got && buf[i] >= '0' && buf[i] <= '9'; i++) { pages = pages * 10 + (buf[i] - '0'); any = true; }
+        if (!any) return -1;
+        return pages * sysconf(_SC_PAGESIZE);
+    }
+    else return -1;
+}
+
+/// The parent pid of `pid`, or -1 when it can't be read (gone or not ours
+/// to inspect). Linux: field 4 of `/proc/<pid>/stat`; macOS:
+/// `proc_pidinfo` `PROC_PIDTBSDINFO`; elsewhere -1.
+int parentOf(int pid) @trusted nothrow
+{
+    if (pid <= 0) return -1;
+    version (OSX)
+    {
+        // struct proc_bsdinfo is 136 bytes; pbi_ppid is the u32 at offset 16.
+        ubyte[136] buf;
+        if (proc_pidinfo(pid, 3 /* PROC_PIDTBSDINFO */, 0, buf.ptr, cast(int) buf.length) != buf.length)
+            return -1;
+        uint v;
+        foreach_reverse (i; 16 .. 20) v = (v << 8) | buf[i];
+        return v > int.max ? -1 : cast(int) v;
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : read, close;
+        char[40] path = 0;
+        enum pre = "/proc/";
+        size_t n = pre.length;
+        path[0 .. n] = pre;
+        char[12] digits;
+        size_t d;
+        for (uint q = cast(uint) pid; q; q /= 10) digits[d++] = cast(char)('0' + q % 10);
+        while (d) path[n++] = digits[--d];
+        enum suf = "/stat";
+        path[n .. n + suf.length] = suf;
+        immutable fd = open(path.ptr, O_RDONLY);
+        if (fd < 0) return -1;
+        ubyte[1024] buf;
+        // read writes at most buf.length bytes into buf.
+        immutable got = read(fd, buf.ptr, buf.length);
+        close(fd);
+        if (got <= 0) return -1;
+        // "pid (comm) S ppid ...": comm may hold ')' so find the last one.
+        size_t i = got;
+        while (i > 0 && buf[i - 1] != ')') i--;
+        if (i == 0) return -1;
+        while (i < got && buf[i] == ' ') i++;
+        while (i < got && buf[i] != ' ') i++; // state
+        while (i < got && buf[i] == ' ') i++;
+        long v;
+        bool any;
+        for (; i < got && buf[i] >= '0' && buf[i] <= '9'; i++) { v = v * 10 + (buf[i] - '0'); any = true; if (v > int.max) return -1; }
+        return any ? cast(int) v : -1;
+    }
+    else return -1;
+}
+
+/// The pids of a command tree: every member of session `sid` plus every
+/// descendant (by parent links) of one, so a child that started its own
+/// session (`setsid`, `start_new_session=True`) still counts. `parents`
+/// maps each listed pid to its parent (-1 when unreadable). Pure, so the
+/// discovery rule is testable without real processes.
+int[] treeMembers(int sid, const(int)[] pids, const(int)[] sessions, const(int)[] parents) pure nothrow
+{
+    // Linear: index children by parent once, then walk breadth-first from
+    // the session's members (each pid is visited at most once).
+    size_t[][int] children;
+    foreach (k, p; pids)
+        if (p > 1 && parents[k] > 1) children[parents[k]] ~= k;
+    bool[int] inTree;
+    int[] queue;
+    foreach (k, p; pids)
+        if (p > 1 && sessions[k] == sid && p !in inTree) { inTree[p] = true; queue ~= p; }
+    for (size_t h = 0; h < queue.length; h++)
+        if (auto kids = queue[h] in children)
+            foreach (k; *kids)
+                if (pids[k] !in inTree) { inTree[pids[k]] = true; queue ~= pids[k]; }
+    int[] r;
+    foreach (p; pids) if (p in inTree) r ~= p;
+    return r;
+}
+
+unittest // a descendant in its own session is in the tree; strangers are not
+{
+    //            pid: 10 (leader), 11 (child), 12 (setsid grandchild), 13 (its child), 20 (stranger)
+    const pids     = [13, 10, 11, 12, 20];
+    const sessions = [12, 10, 10, 12, 20];
+    const parents  = [12,  1, 10, 11,  1];
+    assert(treeMembers(10, pids, sessions, parents) == [13, 10, 11, 12]);
+    assert(treeMembers(20, pids, sessions, parents) == [20]);
+}
+
+unittest // a large chain listed child-first is discovered in one linear pass
+{
+    // 200_000 processes: leader 2, each next pid the child of the previous,
+    // each in its own session, listed in reverse (the old fixpoint's worst case).
+    enum n = 200_000;
+    auto pids = new int[n], sessions = new int[n], parents = new int[n];
+    foreach (i; 0 .. n)
+    {
+        immutable k = n - 1 - i;
+        pids[k] = 2 + i;
+        sessions[k] = 2 + i;
+        parents[k] = i == 0 ? 1 : 1 + i;
+    }
+    auto t = treeMembers(2, pids, sessions, parents);
+    assert(t.length == n && t[0] == n + 1 && t[$ - 1] == 2);
+    // A cycle in stale parent links can't loop forever.
+    assert(treeMembers(5, [5, 6], [5, 9], [6, 5]) == [5, 6]);
+}
+
+/// The summed resident size of a command tree (session `sid` and its
+/// descendants, see `treeMembers`), in bytes, read once per member, or -1
+/// when no measurement was possible (bad `sid`, process enumeration failed).
+/// `complete` is false when a live member could not be read or attributed:
+/// its read failed, its session or parent changed mid-read (a `setsid` or a
+/// reparent is not proof of pid reuse), or a member `seen` by an earlier
+/// poll is still listed but no longer linked to the tree (reparented after
+/// its parent exited). A member that exits mid-read is not counted.
+/// `seen` carries the members across polls of one command; it holds only
+/// currently listed pids, so it stays bounded by the tree's size.
+long sessionResidentBytes(int sid, ref bool[int] seen, out bool complete)
+{
+    complete = false;
+    if (sid <= 1) return -1;
+    auto pids = allPids();
+    // An empty list means enumeration failed (this process is always
+    // listed when it works): no measurement, not a measurement of zero.
+    if (pids.length == 0) return -1;
+    auto sessions = new int[pids.length];
+    auto parents = new int[pids.length];
+    foreach (k, p; pids)
+    {
+        sessions[k] = sessionOf(p);
+        parents[k] = parentOf(p);
+        // One retry: a transient ancestry read failure would otherwise
+        // silently drop a setsid() descendant from the tree.
+        if (parents[k] < 0 && sessions[k] != sid) parents[k] = parentOf(p);
+    }
+    bool[int] member;
+    foreach (p; treeMembers(sid, pids, sessions, parents)) member[p] = true;
+    complete = true;
+    foreach (k, p; pids)
+        // Only a process this one can inspect could be an unseen descendant
+        // (they share an owner); others' pids are routinely unreadable.
+        if (p !in member && ancestryUnknown(p, sessions[k], parents[k], sid)
+            && residentBytes(p) >= 0 && !processExitedRaw(p))
+            complete = false;
+    bool[int] next;
+    long total;
+    size_t readOk;
+    bool anyUnreadableLive;
+    foreach (k, p; pids)
+    {
+        if (p !in member)
+        {
+            // An earlier member still listed but detached from the tree:
+            // its RSS can't be attributed safely, so coverage is partial.
+            if (p in seen && !processExitedRaw(p))
+            {
+                complete = false;
+                next[p] = true;
+            }
+            continue;
+        }
+        next[p] = true;
+        immutable rss = residentBytes(p);
+        // Re-check identity after the read. A change is ambiguous (setsid,
+        // reparent or pid reuse): don't count it, but don't claim full
+        // coverage either unless the process is gone.
+        if (sessionOf(p) != sessions[k] || parentOf(p) != parents[k])
+        {
+            if (!processExitedRaw(p)) { complete = false; anyUnreadableLive = true; }
+            continue;
+        }
+        if (rss < 0)
+        {
+            if (!processExitedRaw(p)) { complete = false; anyUnreadableLive = true; }
+            continue;
+        }
+        total = rss > long.max - total ? long.max : total + rss;
+        readOk++;
+    }
+    seen = next;
+    return sampleTotal(total, readOk, anyUnreadableLive);
+}
+
+/// True when a listed pid outside the tree could still be a descendant
+/// because its parent could not be read: the poll can't claim full coverage.
+bool ancestryUnknown(int pid, int session, int parent, int sid) pure nothrow @nogc
+{
+    return pid > 1 && session != sid && parent < 0;
+}
+
+unittest // an unreadable parent outside the session leaves membership unknown
+{
+    assert(ancestryUnknown(12, 12, -1, 10));
+    assert(!ancestryUnknown(12, 12, 11, 10));
+    assert(!ancestryUnknown(12, 10, -1, 10));
+    assert(!ancestryUnknown(1, 1, -1, 10));
+}
+
+/// The value a session poll reports: -1 (no measurement) when a live member
+/// could not be read and none was, so an unreadable poll never counts as zero
+/// usage; otherwise the summed total (0 for an empty or fully exited tree).
+long sampleTotal(long total, size_t readOk, bool anyUnreadableLive) pure nothrow @nogc
+{
+    return readOk == 0 && anyUnreadableLive ? -1 : total;
+}
+
+unittest // no successful read with an unreadable live member is no measurement
+{
+    assert(sampleTotal(0, 0, true) == -1);
+    assert(sampleTotal(4096, 1, true) == 4096);
+    assert(sampleTotal(8192, 2, false) == 8192);
+    assert(sampleTotal(0, 0, false) == 0);
+}
+
+unittest // this process has a resident size; a gone pid has none
+{
+    import std.process : thisProcessID;
+    assert(residentBytes(thisProcessID) > 0);
+    assert(residentBytes(-1) == -1 && residentBytes(0) == -1);
+    assert(parentOf(thisProcessID) > 0 && parentOf(-1) == -1);
+    bool complete;
+    bool[int] seen;
+    assert(sessionResidentBytes(0, seen, complete) == -1 && !complete);
+}
+
+unittest // an earlier member detached from the tree makes coverage partial
+{
+    import std.process : thisProcessID;
+    immutable self = thisProcessID;
+    // Measure a session this process is not in, remembering this process
+    // as an earlier member: it is live and detached, so not complete.
+    immutable sid = sessionOf(self);
+    if (sid <= 1) return;
+    bool complete;
+    bool[int] seen = [self: true];
+    // A session id no process uses: nothing is in the tree.
+    immutable rss = sessionResidentBytes(int.max - 7, seen, complete);
+    if (rss < 0) return; // enumeration unavailable here
+    assert(rss == 0 && !complete);
+    assert(self in seen && seen.length == 1);
+    // Without the memory the same poll is complete.
+    bool[int] none;
+    assert(sessionResidentBytes(int.max - 7, none, complete) == 0 && complete);
+}
