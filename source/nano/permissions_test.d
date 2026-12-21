@@ -2690,3 +2690,18 @@ unittest // issue #599: `~-`, `~+` and `~N` are unknown paths, as write targets 
     // `~-x` is a user name, not the stack; `~/x` is still the home.
     allowed("echo x > ~/nano599-out");
 }
+
+unittest // issue #599: `~` through an assigned or uncertain HOME is unknown, as a write target or operand
+{
+    static immutable string[] homeSet = ["HOME=/dev; ", "HOME=/etc; ", "export HOME=/dev; ", "echo HOME; ",
+        "printf -v HOME /dev; ", "read HOME <<< /dev; "];
+    static immutable string[] uses = ["echo x > ~/sda", "echo x >> ~/sda", "rm -rf ~", "rm -rf ~/", "rm -rf ~/x",
+        "for f in a; do echo x > /tmp/nano599.log; done; echo x > ~/sda"];
+    string[] approved;
+    foreach (s; homeSet)
+        foreach (u; uses)
+            if (Policy.init.checkIn("bash", cmdArgs(s ~ u), "/work/project").isOk)
+                approved ~= s ~ u;
+    import std.array : join;
+    assert(!approved.length, approved.join("\n"));
+}

@@ -477,6 +477,13 @@ struct Guard
         return resolveSymlinks(joinPath(base, text));
     }
 
+    /// Whether `text` is `~` or `~/...` while HOME is not the known inherited
+    /// value: Bash still expands it, so the target is unknown, never absent.
+    bool homeTildeUnknown(string text) pure
+    {
+        return (text == "~" || text.startsWith("~/")) && (home is null || homeUncertain || ("HOME" in assigned));
+    }
+
     string expandHome(string text) pure
     {
         if (text == "~" || text.startsWith("~/"))
@@ -655,7 +662,7 @@ struct Guard
         bool known = true;
         auto t = target.canFind('$') ? substitute(target, known) : target;
         if (!known) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
-        if (stackTilde(t))
+        if (stackTilde(t) || homeTildeUnknown(t))
             throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
         string b;
         if (expandTilde(t).isAbsolute) b = cwd;
@@ -793,6 +800,9 @@ struct Guard
         if (stackTilde(text))
             throw new Blocked(format("`%s` names `$OLDPWD`, `$PWD` or a directory-stack entry nano-coder can't determine",
                 word.text), "Use an absolute path instead");
+        if (homeTildeUnknown(text))
+            throw new Blocked(format("`%s` expands `~` through a HOME nano-coder can't determine", word.text),
+                "Use an absolute path instead");
         text = expandHome(text);
         if (text is null || !text.length) return Res.none;
         string b = base;
