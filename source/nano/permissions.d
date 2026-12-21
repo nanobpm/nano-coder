@@ -643,7 +643,11 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
     // checked below like any other, cannot either (issue #599). A command or
     // process substitution hides its commands behind a placeholder, so it
     // still fails closed.
-    if (command.canFind('`') || command.canFind("$(") || command.canFind("<(") || command.canFind(">("))
+    // Bash drops a backslash-newline before it reads `$(`, `<(` or `>(`, so
+    // `$\<newline>(` is still a substitution: check the joined text.
+    import std.array : replace;
+    auto joined = command.replace("\\\n", "").replace("\\\r\n", "");
+    if (joined.canFind('`') || joined.canFind("$(") || joined.canFind("<(") || joined.canFind(">("))
         throw refuseContext(first, "the command uses a substitution");
     // The confinement below reads the filesystem before the line runs, so
     // any command on the same line that could create, move or replace a

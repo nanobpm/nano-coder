@@ -265,6 +265,10 @@ struct Guard
     /// may be skipped (`popd`/`cd missing` failing before `&&`), so the
     /// directory stays unknown rather than trusting that `cd`.
     bool baseLost;
+    /// Every directory the line has been in so far. A `cd` to an existing
+    /// directory may itself be skipped (`false && cd x`), so when a later
+    /// `cd` to a missing path fails the shell can be in any of them.
+    string[] visited;
 
     void check(string raw, const Simple[] commands)
     {
@@ -356,6 +360,7 @@ struct Guard
                 stackIndex = true;
             if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
         }
+        if (base !is null && !visited.canFind(base)) visited ~= base;
         string next;
         // A bare `pushd` swaps the top two stack entries.
         if (stackIndex || (ti < 0 && isPushd)) next = null;
@@ -380,7 +385,10 @@ struct Guard
         {
             // Literal but missing: the write lands in `next` or, if the cd
             // fails, wherever it would have before (issue #599).
-            string[] prior = base !is null ? [base] : maybeBases;
+            string[] prior = base !is null ? [base] : maybeBases.dup;
+            if (prior.length)
+                foreach (v; visited)
+                    if (!prior.canFind(v)) prior ~= v;
             maybeBases = prior.length ? next ~ prior : null;
             base = null;
         }

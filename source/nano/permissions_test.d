@@ -2289,6 +2289,9 @@ unittest
         assert(blocked(pre ~ "for f in a; do echo x > /work/project/o; done").canFind("cannot allow the loop's write"),
             pre);
     assert(blocked("for f in $(ls); do echo x > /work/project/o; done").canFind("substitution"));
+    // Bash drops a backslash-newline first, so `$\<newline>(` is a substitution.
+    foreach (pre; ["echo \"$\\\n(ln -s /etc /work/project/link)\"; "])
+        assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("substitution"), pre);
     // Backtick substitution anywhere (even in an allowed `read` or `echo`) fails closed too.
     foreach (pre; ["read x <<< \"`ln -s /etc /work/project/link`\"; ", "echo `ln -s /etc l`; ", "x=`pwd`; "])
         assert(blocked(pre ~ "for f in a; do echo x > /work/project/link/o; done").canFind("substitution"),
@@ -2581,5 +2584,19 @@ unittest // issue #599 review round 11
     foreach (cmd; ["'eval' 'cd build; (cd ../safe)'; cd missing; echo x > disk",
             "eval>audit.log 'cd build; (cd ../safe)'; cd missing; echo x > disk",
             "cd build; pushd -n /tmp; cd missing; echo x > disk"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+}
+
+unittest // issue #599 review round 14
+{
+    auto base = tmpDir("nano-perm-599-r14");
+    mkdirRecurse(joinPath(base, "build"));
+    mkdirRecurse(joinPath(base, "safe"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    // A skipped `cd` to an existing directory leaves the shell where it was.
+    foreach (cmd; ["cd build; false && cd ../safe; cd nano599-missing; echo x > disk",
+            "cd build; false && cd ../safe; for i in 1; do echo $i; done; cd nano599-missing; echo x > disk",
+            "cd build; false || cd ../safe && cd /tmp; cd nano599-missing; echo x > disk"])
         assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
 }
