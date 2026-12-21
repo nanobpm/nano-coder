@@ -383,18 +383,22 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     int sidArg = sid;
     long msArg = sampleMs;
     if (sampling)
-        sampler = spawn(&sampleTree, sidArg, msArg, rssScanner, samples, stopSampler);
+        sampler = spawn(&sampleTree, sidArg, msArg, started, rssScanner, samples, stopSampler);
     void drain()
     {
         RssSample s;
         while (samples.tryTake(s)) memory.add(s);
     }
     // Stop the sampler before the reap (its pid is then free for reuse);
-    // only samples it delivered before the stop are integrated.
+    // only samples it delivered before the stop are integrated. The stop
+    // flag is raised and the session swept first, so an in-flight scan
+    // never delays killing descendants; the leader stays unreaped (its
+    // sid can't be reused) until the join returns.
     void stopSampling()
     {
         if (!sampling) return;
         atomicStore(*stopSampler, true);
+        sweepSession(sid);
         sampler.join();
         drain();
     }
@@ -459,15 +463,16 @@ RssScanner rssScanner = &imported!"nano.safeio".sessionResidentBytes;
 
 /// The memory sampler thread of one command (issue #601): scans the tree of
 /// session `sid` every `sampleMs` and sends each reading to `outCh` until
-/// `stop` is set. Off the lifecycle loop, so a slow scan can't delay the
+/// `stop` is set, timestamping samples from the command's start `started`. Off the lifecycle loop, so a slow scan can't delay the
 /// command's exit, timeout or cancel; a reading finished after `stop` is
 /// discarded.
-void sampleTree(int sid, long sampleMs, RssScanner scan,
+void sampleTree(int sid, long sampleMs, imported!"core.time".MonoTime started, RssScanner scan,
     imported!"nano.safeio".Chan!(imported!"nano.memsample".RssSample) outCh, shared(bool)* stop)
 {
     import core.atomic : atomicLoad;
     import nano.memsample : RssSample;
-    auto started = monoNow;
+    // `started` is the command's start, the origin `finish` also uses, so
+    // a late-starting thread can't shift head or tail coverage.
     // The first sample waits a little: most commands finish in a few ms,
     // and one sample alone yields nothing, so they pay no enumeration.
     auto next = started + (sampleMs < 50 ? sampleMs : 50).msecs;
