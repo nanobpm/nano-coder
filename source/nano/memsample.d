@@ -49,6 +49,8 @@ struct MemorySample
 
 /// A gap longer than this many intervals is skipped, not integrated.
 enum long maxGapFactor = 3;
+/// A gap longer than this many intervals means a sample was missed.
+enum long missedFactor = 2;
 /// The largest exact integer a JSON number (an IEEE double) holds.
 enum long maxSafeInteger = (1L << 53) - 1;
 /// Bytes·µs per MiB·ms.
@@ -88,8 +90,11 @@ pure nothrow:
         else
         {
             immutable dt = s.atUs - prev.atUs;
-            if (dt > maxGapFactor * intervalUs) partial = true;
-            else
+            // A gap past `missedFactor` intervals means at least one sample
+            // was missed (normal scheduling jitter stays below it): partial,
+            // though still integrated up to `maxGapFactor`.
+            if (dt > missedFactor * intervalUs) partial = true;
+            if (dt <= maxGapFactor * intervalUs)
             {
                 byteUs += (0.5 * prev.rssBytes + 0.5 * s.rssBytes) * dt;
                 coveredUs += dt;
@@ -145,7 +150,8 @@ unittest // varying RSS over irregular intervals integrates by trapezoid, in MiB
     m.add(RssSample(370_000, 10 * MiB)); // 220 ms at mean 20 MiB = 4400
     auto r = m.finish(370_000).unwrap("covered intervals");
     assert(r.rssMiBMs == 7900, "got wrong integral");
-    assert(r.coveredMs == 370 && r.sampleCount == 4 && r.intervalMs == 100 && !r.partial);
+    assert(r.coveredMs == 370 && r.sampleCount == 4 && r.intervalMs == 100);
+    assert(r.partial, "the 220 ms gap missed a 100 ms sample");
     // Units: 1 GiB held for 1 s is 1_024_000 MiB·ms.
     auto g = MemoryIntegrator(500);
     g.add(RssSample(0, 1024 * MiB));
@@ -163,6 +169,20 @@ unittest // a spike is not mistaken for sustained load (peak × duration is neve
     // 1000 ms at 10 MiB plus two triangles of 100 ms × 990 MiB / 2.
     assert(r.rssMiBMs == 10_000 + 99_000);
     assert(r.rssMiBMs < 1000 * 1000);
+}
+
+unittest // samples at 0 and 300 ms on a 100 ms cadence missed two readings
+{
+    auto m = MemoryIntegrator(100);
+    m.add(RssSample(0, 1024 * 1024));
+    m.add(RssSample(300_000, 1024 * 1024));
+    auto r = m.finish(300_000).unwrap("integrated");
+    assert(r.partial && r.coveredMs == 300);
+    auto j = MemoryIntegrator(100); // jitter below two intervals is not a miss
+    j.add(RssSample(0, 1));
+    j.add(RssSample(150_000, 1));
+    j.add(RssSample(260_000, 1));
+    assert(!j.finish(260_000).unwrap("integrated").partial);
 }
 
 unittest // a missed interval is skipped and reported partial

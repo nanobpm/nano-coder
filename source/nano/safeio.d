@@ -3187,7 +3187,11 @@ long sessionResidentBytes(int sid, out bool complete)
     complete = true;
     long total;
     if (sid <= 1) { complete = false; return 0; }
-    foreach (p; allPids())
+    auto pids = allPids();
+    // An empty list means enumeration failed (this process is always
+    // listed when it works): not a measurement of zero.
+    if (pids.length == 0) { complete = false; return 0; }
+    foreach (p; pids)
     {
         if (p <= 1 || sessionOf(p) != sid) continue;
         immutable rss = residentBytes(p);

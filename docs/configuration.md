@@ -118,6 +118,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `base_url` | string |  | Legacy: base URL for the default provider (prefer `[providers.<name>]`) |
 | `bash_timeout_secs` | integer | `600` | Default timeout of a bash call |
 | `bash_heartbeat_secs` | integer | `0` | Interval of the supervisor-visible "still running" note of a long bash call (0: the built-in interval; or NANO_CODER_BASH_HEARTBEAT_SECS) |
+| `bash_memory_sample_ms` | integer | `500` | Interval of the foreground bash command-tree RSS sample behind ACP `memorySample` (clamped to 100..60000; 0: off) |
 | `plan_tools` | boolean | `true` | Offer the plan_* tools (see Task Plans) |
 | `outcome_tool` | boolean | `true` | Offer report_outcome (see Outcomes) |
 | `reminders` | boolean | `true` | Append &lt;system-reminder&gt; notes to tool results (false: none, and no loop detector); or a table of kind = boolean, below |
