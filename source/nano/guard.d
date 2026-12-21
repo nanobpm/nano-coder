@@ -267,6 +267,14 @@ struct Guard
     /// `cd` searches before the literal path), or a command before the `cd`
     /// that could plant a symlink at the missing target.
     bool directoryUncertain;
+    /// The line names `CDPATH`, or the environment sets it: `cd` searches it
+    /// before a relative target, even one that exists here, so a relative
+    /// `cd` lands somewhere unknown.
+    bool cdpathSet;
+    /// The line names `HOME` (an assignment, `printf -v HOME`, `read HOME`,
+    /// `declare HOME=…`): a bare `cd` and `~` may no longer go to the
+    /// inherited home.
+    bool homeUncertain;
     /// The line has a subshell or substitution: the shell undoes a `cd`
     /// made inside it, which this flat tracking can't, so any `cd` leaves
     /// the directory unknown. The caller sets it from the original command
@@ -285,7 +293,10 @@ struct Guard
     {
         if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb", destructiveHint);
         bool scanSql = false;
-        if (inSubshell || raw.canFind("CDPATH") || environment.get("CDPATH", "").length)
+        if (raw.canFind("CDPATH") || environment.get("CDPATH", "").length)
+            cdpathSet = true;
+        if (raw.canFind("HOME")) homeUncertain = true;
+        if (inSubshell || cdpathSet)
             directoryUncertain = true;
         foreach (cmd; commands)
         {
@@ -369,7 +380,12 @@ struct Guard
             // which one is no longer worth modelling, so it becomes unknown.
             // The shell parses options after quote removal, so `'-L'` is an
             // option too, and `--` ends them: the next word is the target.
-            if (a.text == "--") { if (i + 1 < args.length) ti = i + 1; break; }
+            if (a.text == "--")
+            {
+                // The operand after `--` may still expand to `-` ($OLDPWD).
+                if (i + 1 < args.length) { if (args[i + 1].dynamic || args[i + 1].glob) stackIndex = true; else ti = i + 1; }
+                break;
+            }
             // A word that expands at run time may turn into an option
             // (`cd "$O" /dev` with `O=-L`), so which word is the target is unknown.
             if (a.dynamic || a.glob) { stackIndex = true; break; }
@@ -383,8 +399,10 @@ struct Guard
         if (stackIndex || (ti < 0 && isPushd)) next = null;
         // An assignment to HOME anywhere on the line (`HOME=/dev cd`) moves
         // where a bare `cd` goes, so the inherited home no longer says.
-        else if (ti < 0) next = ("HOME" in assigned) ? null : home;
+        else if (ti < 0) next = (homeUncertain || ("HOME" in assigned)) ? null : home;
         else if (args[ti].text == "-") next = null;
+        // `cd` searches CDPATH before a relative target, even an existing one.
+        else if (cdpathSet && !args[ti].text.startsWith("/")) next = null;
         else next = resolveDir(args[ti]);
         // A missing target behind a dangling symlink lands wherever the link
         // points once that exists, so it is not a literal path (issue #599).
@@ -437,6 +455,8 @@ struct Guard
         bool known = true;
         string text = word.dynamic ? substitute(word.text, known) : word.text;
         if (!known || word.glob) return null;
+        // An expansion to `-` means `$OLDPWD` to `cd`.
+        if (text == "-") return null;
         text = expandHome(text);
         if (text is null) return null;
         if (text.startsWith("/")) return resolveSymlinks(text);
@@ -449,7 +469,7 @@ struct Guard
         if (text == "~" || text.startsWith("~/"))
         {
             // `~` follows an assigned HOME too, which is not the inherited one.
-            if (home is null || ("HOME" in assigned)) return null;
+            if (home is null || homeUncertain || ("HOME" in assigned)) return null;
             return home ~ text[1 .. $];
         }
         return text;

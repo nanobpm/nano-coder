@@ -2625,3 +2625,17 @@ unittest // issue #599 review round 19
     // Without the assignment the same line stays allowed.
     allowed("cd; for f in a; do echo \"$f\" > /work/project/o; done; echo x > nano599-out");
 }
+
+unittest // issue #599 review round 20
+{
+    auto base = tmpDir("nano-perm-599-r20");
+    mkdirRecurse(joinPath(base, "dev"));
+    base = base.realPath;
+    // `cd -- "$D"` with D=- goes to $OLDPWD; `printf -v HOME` moves a bare
+    // `cd`; CDPATH is searched before an existing relative directory.
+    foreach (cmd; ["export OLDPWD=/dev D=-; cd -- \"$D\"; echo x > sda",
+            "printf -v HOME /dev; cd; for f in a; do echo x > /tmp/nano599.log; done; echo x > sda",
+            "printf -v HOME /dev; cd ~; for f in a; do echo x > /tmp/nano599.log; done; echo x > sda",
+            "CDPATH=/; cd dev; for f in a; do echo x > /tmp/nano599.log; done; echo x > sda"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+}
