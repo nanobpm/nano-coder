@@ -2639,3 +2639,54 @@ unittest // issue #599 review round 20
             "CDPATH=/; cd dev; for f in a; do echo x > /tmp/nano599.log; done; echo x > sda"])
         assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
 }
+
+unittest // issue #599: table over cd/pushd forms that reach /dev through HOME, OLDPWD, CDPATH or `--`
+{
+    // Every combination ends in a shell whose directory may be /dev, so a
+    // relative `sda` write must never be approved, whatever the spelling.
+    auto base = tmpDir("nano-perm-599-table");
+    mkdirRecurse(joinPath(base, "dev"));
+    base = base.realPath;
+    static immutable string[] homeSet = ["HOME=/dev; ", "export HOME=/dev; ", "declare HOME=/dev; ",
+        "printf -v HOME /dev; ", "read HOME <<< /dev; "];
+    static immutable string[] homeCd = ["cd", "cd ~", "cd ~/", "cd -- ~", "cd -L", "cd -P ~", "cd \"$HOME\"",
+        "cd $HOME", "pushd ~", "cd --"];
+    static immutable string[] oldSet = ["OLDPWD=/dev; ", "export OLDPWD=/dev; ", "cd /dev; cd /tmp; ",
+        "pushd /dev; cd /tmp; ", "printf -v OLDPWD /dev; "];
+    static immutable string[] oldCd = ["cd -", "cd -- -", "cd '-'", "cd \"$OLDPWD\"", "D=-; cd -- \"$D\"",
+        "D=-; cd \"$D\"", "cd ~-", "cd -L -"];
+    static immutable string[] pathSet = ["CDPATH=/; ", "export CDPATH=/; ", "CDPATH=:/; ", "CDPATH=/ ",
+        "printf -v CDPATH /; "];
+    static immutable string[] pathCd = ["cd dev", "cd -- dev", "cd -L dev", "cd -P dev", "pushd dev",
+        "cd 'dev'", "cd dev/"];
+    static immutable string[] tails = ["; echo x > sda", " && echo x > sda",
+        "; for f in a; do echo x > /tmp/nano599.log; done; echo x > sda"];
+    string[] approved;
+    void check(scope const(string)[] sets, scope const(string)[] cds)
+    {
+        foreach (s; sets)
+            foreach (c; cds)
+                foreach (t; tails)
+                {
+                    auto cmd = s ~ c ~ t;
+                    if (Policy.init.checkIn("bash", cmdArgs(cmd), base).isOk)
+                        approved ~= cmd;
+                }
+    }
+    check(homeSet, homeCd);
+    check(oldSet, oldCd);
+    check(pathSet, pathCd);
+    import std.array : join;
+    assert(!approved.length, approved.join("\n"));
+}
+
+unittest // issue #599: `~-`, `~+` and `~N` are unknown paths, as write targets too
+{
+    foreach (t; ["~-/x", "~+/x", "~1/x", "~+2/x", "~-0", "~-"])
+    {
+        assert(blocked("echo x > " ~ t).canFind("computed at run time"), t);
+        assert(blocked("rm -rf " ~ t).canFind("directory-stack"), t);
+    }
+    // `~-x` is a user name, not the stack; `~/x` is still the home.
+    allowed("echo x > ~/nano599-out");
+}

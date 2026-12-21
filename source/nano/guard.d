@@ -450,6 +450,19 @@ struct Guard
         }
     }
 
+    /// Whether `text` starts with a `~-`, `~+` or `~N` prefix: bash expands
+    /// these to `$OLDPWD`, `$PWD` or a directory-stack entry, none of which
+    /// the guard models, so the path is unknown.
+    static bool stackTilde(string text) pure nothrow @nogc
+    {
+        if (!text.length || text[0] != '~') return false;
+        size_t i = 1;
+        if (i < text.length && (text[i] == '+' || text[i] == '-')) i++;
+        else if (i == text.length || text[i] < '0' || text[i] > '9') return false;
+        while (i < text.length && text[i] >= '0' && text[i] <= '9') i++;
+        return i == text.length || text[i] == '/';
+    }
+
     string resolveDir(const Word word)
     {
         bool known = true;
@@ -472,6 +485,7 @@ struct Guard
             if (home is null || homeUncertain || ("HOME" in assigned)) return null;
             return home ~ text[1 .. $];
         }
+        if (stackTilde(text)) return null;
         return text;
     }
 
@@ -641,6 +655,8 @@ struct Guard
         bool known = true;
         auto t = target.canFind('$') ? substitute(target, known) : target;
         if (!known) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
+        if (stackTilde(t))
+            throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
         string b;
         if (expandTilde(t).isAbsolute) b = cwd;
         else
@@ -774,6 +790,9 @@ struct Guard
         if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
         bool known = true;
         string text = word.dynamic ? substitute(word.text, known) : word.text;
+        if (stackTilde(text))
+            throw new Blocked(format("`%s` names `$OLDPWD`, `$PWD` or a directory-stack entry nano-coder can't determine",
+                word.text), "Use an absolute path instead");
         text = expandHome(text);
         if (text is null || !text.length) return Res.none;
         string b = base;
