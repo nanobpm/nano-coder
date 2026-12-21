@@ -3269,10 +3269,14 @@ unittest // a descendant in its own session is in the tree; strangers are not
 /// The summed resident size of a command tree (session `sid` and its
 /// descendants, see `treeMembers`), in bytes, read once per member, or -1
 /// when no measurement was possible (bad `sid`, process enumeration failed).
-/// `complete` is false when a live member could not be read. A member that
-/// exits, or whose pid is reused (its session and parent changed) mid-read,
-/// is not counted.
-long sessionResidentBytes(int sid, out bool complete)
+/// `complete` is false when a live member could not be read or attributed:
+/// its read failed, its session or parent changed mid-read (a `setsid` or a
+/// reparent is not proof of pid reuse), or a member `seen` by an earlier
+/// poll is still listed but no longer linked to the tree (reparented after
+/// its parent exited). A member that exits mid-read is not counted.
+/// `seen` carries the members across polls of one command; it holds only
+/// currently listed pids, so it stays bounded by the tree's size.
+long sessionResidentBytes(int sid, ref bool[int] seen, out bool complete)
 {
     complete = false;
     if (sid <= 1) return -1;
@@ -3290,14 +3294,31 @@ long sessionResidentBytes(int sid, out bool complete)
     bool[int] member;
     foreach (p; treeMembers(sid, pids, sessions, parents)) member[p] = true;
     complete = true;
+    bool[int] next;
     long total;
     foreach (k, p; pids)
     {
-        if (p !in member) continue;
+        if (p !in member)
+        {
+            // An earlier member still listed but detached from the tree:
+            // its RSS can't be attributed safely, so coverage is partial.
+            if (p in seen && !processExitedRaw(p))
+            {
+                complete = false;
+                next[p] = true;
+            }
+            continue;
+        }
+        next[p] = true;
         immutable rss = residentBytes(p);
-        // Re-check identity after the read: a pid reused by an unrelated
-        // process between the calls has another session or parent.
-        if (sessionOf(p) != sessions[k] || parentOf(p) != parents[k]) continue;
+        // Re-check identity after the read. A change is ambiguous (setsid,
+        // reparent or pid reuse): don't count it, but don't claim full
+        // coverage either unless the process is gone.
+        if (sessionOf(p) != sessions[k] || parentOf(p) != parents[k])
+        {
+            if (!processExitedRaw(p)) complete = false;
+            continue;
+        }
         if (rss < 0)
         {
             if (!processExitedRaw(p)) complete = false;
@@ -3305,6 +3326,7 @@ long sessionResidentBytes(int sid, out bool complete)
         }
         total = rss > long.max - total ? long.max : total + rss;
     }
+    seen = next;
     return total;
 }
 
@@ -3315,5 +3337,26 @@ unittest // this process has a resident size; a gone pid has none
     assert(residentBytes(-1) == -1 && residentBytes(0) == -1);
     assert(parentOf(thisProcessID) > 0 && parentOf(-1) == -1);
     bool complete;
-    assert(sessionResidentBytes(0, complete) == -1 && !complete);
+    bool[int] seen;
+    assert(sessionResidentBytes(0, seen, complete) == -1 && !complete);
+}
+
+unittest // an earlier member detached from the tree makes coverage partial
+{
+    import std.process : thisProcessID;
+    immutable self = thisProcessID;
+    // Measure a session this process is not in, remembering this process
+    // as an earlier member: it is live and detached, so not complete.
+    immutable sid = sessionOf(self);
+    if (sid <= 1) return;
+    bool complete;
+    bool[int] seen = [self: true];
+    // A session id no process uses: nothing is in the tree.
+    immutable rss = sessionResidentBytes(int.max - 7, seen, complete);
+    if (rss < 0) return; // enumeration unavailable here
+    assert(rss == 0 && !complete);
+    assert(self in seen && seen.length == 1);
+    // Without the memory the same poll is complete.
+    bool[int] none;
+    assert(sessionResidentBytes(int.max - 7, none, complete) == 0 && complete);
 }

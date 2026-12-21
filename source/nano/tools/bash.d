@@ -375,11 +375,13 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // The first sample waits a little: most commands finish in a few ms,
     // and one sample alone yields nothing, so they pay no enumeration.
     auto nextSample = started + (sampleMs < 50 ? sampleMs : 50).msecs;
+    // Members seen by earlier samples, so a reparented one isn't lost.
+    bool[int] seenMembers;
     void sample(typeof(monoNow()) now)
     {
         if (sampleMs <= 0 || now < nextSample) return;
         bool complete;
-        immutable rss = sessionResidentBytes(sid, complete);
+        immutable rss = sessionResidentBytes(sid, seenMembers, complete);
         memory.add(RssSample((now - started).total!"usecs", rss, complete));
         // Schedule from after the read, so a slow enumeration widens the
         // cadence instead of sampling back to back.
