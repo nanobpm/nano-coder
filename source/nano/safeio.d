@@ -3290,10 +3290,19 @@ long sessionResidentBytes(int sid, ref bool[int] seen, out bool complete)
     {
         sessions[k] = sessionOf(p);
         parents[k] = parentOf(p);
+        // One retry: a transient ancestry read failure would otherwise
+        // silently drop a setsid() descendant from the tree.
+        if (parents[k] < 0 && sessions[k] != sid) parents[k] = parentOf(p);
     }
     bool[int] member;
     foreach (p; treeMembers(sid, pids, sessions, parents)) member[p] = true;
     complete = true;
+    foreach (k, p; pids)
+        // Only a process this one can inspect could be an unseen descendant
+        // (they share an owner); others' pids are routinely unreadable.
+        if (p !in member && ancestryUnknown(p, sessions[k], parents[k], sid)
+            && residentBytes(p) >= 0 && !processExitedRaw(p))
+            complete = false;
     bool[int] next;
     long total;
     size_t readOk;
@@ -3331,6 +3340,21 @@ long sessionResidentBytes(int sid, ref bool[int] seen, out bool complete)
     }
     seen = next;
     return sampleTotal(total, readOk, anyUnreadableLive);
+}
+
+/// True when a listed pid outside the tree could still be a descendant
+/// because its parent could not be read: the poll can't claim full coverage.
+bool ancestryUnknown(int pid, int session, int parent, int sid) pure nothrow @nogc
+{
+    return pid > 1 && session != sid && parent < 0;
+}
+
+unittest // an unreadable parent outside the session leaves membership unknown
+{
+    assert(ancestryUnknown(12, 12, -1, 10));
+    assert(!ancestryUnknown(12, 12, 11, 10));
+    assert(!ancestryUnknown(12, 10, -1, 10));
+    assert(!ancestryUnknown(1, 1, -1, 10));
 }
 
 /// The value a session poll reports: -1 (no measurement) when a live member
