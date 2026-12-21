@@ -39,6 +39,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("base_url", "string", "", "Legacy: base URL for the default provider (prefer `[providers.<name>]`)"),
     ConfigKey("bash_timeout_secs", "integer", "600", "Default timeout of a bash call"),
     ConfigKey("bash_heartbeat_secs", "integer", "0", "Interval of the supervisor-visible \"still running\" note of a long bash call (0: the built-in interval; or NANO_CODER_BASH_HEARTBEAT_SECS)"),
+    ConfigKey("bash_memory_sample_ms", "integer", "500", "Interval of the foreground bash command-tree RSS sample behind ACP `memorySample` (clamped to 100..60000; 0: off)"),
     ConfigKey("plan_tools", "boolean", "true", "Offer the plan_* tools (see Task Plans)"),
     ConfigKey("outcome_tool", "boolean", "true", "Offer report_outcome (see Outcomes)"),
     ConfigKey("reminders", "boolean", "true", "Append <system-reminder> notes to tool results (false: none, and no loop detector); or a table of kind = boolean, below"),

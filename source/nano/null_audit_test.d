@@ -58,6 +58,7 @@ static import nano.mdinline;
 static import nano.mdtable;
 static import nano.memory;
 static import nano.memmigrate;
+static import nano.memsample;
 static import nano.memsecret;
 static import nano.secretmask;
 static import nano.secretseed;
@@ -170,6 +171,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.mdtable,
     nano.memory,
     nano.memmigrate,
+    nano.memsample,
     nano.memsecret,
     nano.secretmask,
     nano.secretseed,

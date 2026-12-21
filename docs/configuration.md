@@ -19,6 +19,7 @@ system_prompt = "You are a helpful assistant with access to tools."
 batch_tool_calls_hint = true            # append "make independent tool calls in the same reply" (kept with a custom system_prompt)
 bash_timeout_secs = 600
 # bash_heartbeat_secs = 60               # supervisor-visible "still running" note interval (or NANO_CODER_BASH_HEARTBEAT_SECS)
+# bash_memory_sample_ms = 500            # command-tree RSS sampling for ACP memorySample (0: off)
 persist_sessions = true
 cross_session_history = true            # sessions_list + a session argument on the history tools: read other sessions' logs
 session_messages = false                # listen for messages from other sessions + offer session_send (see Inter-session messages)

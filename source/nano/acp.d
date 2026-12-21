@@ -700,9 +700,19 @@ final class AcpServer : AgentEvents
             "status": JSONValue(isError ? "failed" : "completed"), "rawOutput": JSONValue(output),
             "content": JSONValue([JSONValue(["type": JSONValue("content"), "content": textBlock(output)])])]);
         if (usage.child.measured)
-            u["_meta"] = JSONValue(["resources": JSONValue(["version": 1L, "wallUs": usage.wallUs,
+        {
+            auto res = JSONValue(["version": 1L, "wallUs": usage.wallUs,
                 "userUs": usage.child.userUs, "systemUs": usage.child.systemUs,
-                "maxRssBytes": usage.child.maxRssBytes])]);
+                "maxRssBytes": usage.child.maxRssBytes]);
+            // Time-integrated tree RSS (issue #601): an optional addition
+            // that leaves the version 1 fields as they were.
+            foreach (m; usage.memory)
+                res["memorySample"] = JSONValue(["version": JSONValue(1L), "rssMiBMs": JSONValue(m.rssMiBMs),
+                    "coveredMs": JSONValue(m.coveredMs), "sampleCount": JSONValue(m.sampleCount),
+                    "intervalMs": JSONValue(m.intervalMs), "scope": JSONValue("process-tree"),
+                    "partial": JSONValue(m.partial)]);
+            u["_meta"] = JSONValue(["resources": res]);
+        }
         update(u);
     }
 
@@ -1667,6 +1677,28 @@ unittest
     auto resources = terminal["_meta"]["resources"];
     assert(resources["version"].integer == 1 && resources["wallUs"].integer > 0);
     assert(resources["maxRssBytes"].integer > 0);
+    // A fixture usage with a memory sample: the version 1 fields are kept
+    // and memorySample sits beside them (issue #601).
+    {
+        import nano.memsample : MemorySample;
+        import nano.option : some;
+        BashUsage fx;
+        fx.child.measured = true;
+        fx.child.maxRssBytes = 4096;
+        fx.wallUs = 1_500_000;
+        fx.memory = some(MemorySample(2048, 1400, 4, 500, true));
+        srv.toolUpdate("fixture", "ok", false, fx);
+        auto res = parseJSON(lines[$ - 1])["params"]["update"]["_meta"]["resources"];
+        assert(res["version"].integer == 1 && res["maxRssBytes"].integer == 4096 && res["wallUs"].integer == 1_500_000);
+        auto ms = res["memorySample"];
+        assert(ms["version"].integer == 1 && ms["rssMiBMs"].integer == 2048 && ms["coveredMs"].integer == 1400
+            && ms["sampleCount"].integer == 4 && ms["intervalMs"].integer == 500
+            && ms["scope"].str == "process-tree" && ms["partial"].boolean);
+        assert(ms.object.length == 7, "no samples, pids, paths or arguments");
+        fx.memory = imported!"nano.option".none;
+        srv.toolUpdate("fixture2", "ok", false, fx);
+        assert("memorySample" !in parseJSON(lines[$ - 1])["params"]["update"]["_meta"]["resources"]);
+    }
     srv.toolStart(shell);
     srv.toolEnd(shell, "denied", true);
     auto denied = parseJSON(lines[$ - 1])["params"]["update"];

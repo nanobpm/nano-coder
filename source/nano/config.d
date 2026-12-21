@@ -523,6 +523,9 @@ struct Config
     /// bash call emits a supervisor-visible "still running" note. 0 (the
     /// default) means unset — `defaultBashHeartbeatSecsValue` applies.
     long bashHeartbeatSecs = 0;
+    /// Sampling interval of a foreground bash command's tree RSS
+    /// (`bash_memory_sample_ms`, issue #601); 0 disables sampling.
+    long bashMemorySampleMs = 500;
     ProviderConfig[string] providers;
     /// Providers with a `[providers.*]` table in the config file (presets the user touched, or their own).
     string[] userProviders;
@@ -736,6 +739,7 @@ struct Config
         if (auto v = "subagent_models" in doc) c.subagentModels = parseSubagentModels(*v, c.warnings);
         if (auto v = "bash_timeout_secs" in doc) c.bashTimeoutSecs = v.integer;
         if (auto v = "bash_heartbeat_secs" in doc) c.bashHeartbeatSecs = v.integer;
+        if (auto v = "bash_memory_sample_ms" in doc) c.bashMemorySampleMs = v.integer;
         if (auto v = "plan_tools" in doc) c.planTools = v.boolean;
         if (auto v = "outcome_tool" in doc) c.outcomeTool = v.boolean;
         if (auto v = "reminders" in doc) parseReminders(*v, c.reminders, c.reminderKinds, c.warnings);

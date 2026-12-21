@@ -47,6 +47,11 @@ void delegate(string) @safe heartbeatSink;
 /// window.
 Duration heartbeatInterval = defaultHeartbeatSecs.seconds;
 
+/// How often a foreground command's tree RSS is sampled for
+/// `memorySample` (issue #601); none disables sampling. Set from
+/// `bash_memory_sample_ms` (`nano.memsample.memorySampleIntervalMs`).
+imported!"nano.option".Option!long memorySampleMs = imported!"nano.option".some(500L);
+
 /// The heartbeat line for `elapsed` running `command`: a head of the command
 /// so the supervisor can tell which call is alive.
 string heartbeatText(string command, Duration elapsed)
@@ -113,6 +118,9 @@ struct BashUsage
 {
     imported!"nano.safeio".ChildUsage child;
     long wallUs;
+    /// Time-integrated tree RSS; absent when sampling is off, unsupported
+    /// or the command ended before a usable interval.
+    imported!"nano.option".Option!(imported!"nano.memsample".MemorySample) memory;
 }
 private BashUsage lastUsage;
 BashUsage takeBashUsage()
@@ -357,15 +365,34 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     }
     RunStatus r;
     auto started = monoNow;
+    import nano.memsample : MemoryIntegrator, RssSample;
+    import nano.safeio : sessionResidentBytes;
+    // Sampling reads only the session's members' resident sizes; the
+    // integrator keeps a few numbers, never the samples.
+    immutable sampleMs = memorySampleMs.orElse(0L);
+    auto memory = MemoryIntegrator(sampleMs);
+    auto nextSample = started;
+    void sample(typeof(monoNow()) now)
+    {
+        if (sampleMs <= 0 || now < nextSample) return;
+        bool complete;
+        immutable rss = sessionResidentBytes(sid, complete);
+        memory.add(RssSample((now - started).total!"usecs", rss, complete));
+        // Schedule from after the read, so a slow enumeration widens the
+        // cadence instead of sampling back to back.
+        nextSample = monoNow + sampleMs.msecs;
+    }
     // This owns the only reap. Never wait on the Phobos Pid again after a
     // successful wait4. On failure leave ordinary wait/error handling intact.
     void finish()
     {
         import nano.safeio : reapWithUsage;
         sweepThenReap();
+        immutable endUs = (monoNow - started).total!"usecs";
         auto child = reapWithUsage(sid, true);
         r.exitCode = child.measured ? child.exitCode : wait(pid);
         r.usage = BashUsage(child, (monoNow - started).total!"usecs");
+        if (sampleMs > 0) r.usage.memory = memory.finish(endUs);
     }
     auto deadline = started + timeout;
     // The next heartbeat is due one interval in; it stops the moment the loop
@@ -392,6 +419,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
             break;
         }
         auto now = monoNow;
+        sample(now);
         if (heartbeatSink !is null && now >= nextBeat)
         {
             heartbeatSink(heartbeatText(command, now - started));
@@ -997,6 +1025,33 @@ unittest
     assert(usage.child.maxRssBytes > 0 && usage.child.userUs >= 0 && usage.child.systemUs >= 0);
     assert(!takeBashUsage().child.measured);
     assert(run("kill -TERM $$", 5.seconds).exitCode == -15);
+}
+
+// Issue #601: a foreground command's tree RSS is sampled over time; a
+// command that churns children, one killed by its timeout, and a disabled
+// sampler. Exit status and timeout semantics are unchanged.
+unittest
+{
+    import nano.option : some, none;
+    auto saved = memorySampleMs;
+    scope (exit) memorySampleMs = saved;
+    memorySampleMs = some(20L);
+    RunStatus runTo(string cmd, Duration limit)
+    {
+        auto stem = tempStem();
+        scope (exit) foreach (f; [stem ~ ".o", stem ~ ".e"]) if (f.exists) remove(f);
+        return runToFiles(cmd, limit, stem ~ ".o", stem ~ ".e");
+    }
+    auto r = runTo("for i in 1 2 3 4; do sleep 0.03 & done; sleep 0.15; exit 4", 5.seconds);
+    assert(r.exitCode == 4 && !r.timedOut);
+    auto m = r.usage.memory.unwrap("a 150 ms command sampled every 20 ms");
+    assert(m.sampleCount >= 2 && m.coveredMs > 0 && m.rssMiBMs >= 0 && m.intervalMs == 20);
+    assert(m.coveredMs <= r.usage.wallUs / 1000 + 1);
+    auto t = runTo("sleep 5", 120.msecs);
+    assert(t.timedOut && t.usage.memory.isSome);
+    memorySampleMs = none;
+    auto off = runTo("sleep 0.1", 5.seconds);
+    assert(off.exitCode == 0 && off.usage.memory.isNone && off.usage.child.measured);
 }
 
 // Issue #436: a descendant in another process group of the command's session

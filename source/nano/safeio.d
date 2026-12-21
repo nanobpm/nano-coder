@@ -3125,3 +3125,90 @@ bool signalIgnored(int sig) @trusted nothrow @nogc
     sigaction(sig, null, &old);
     return old.sa_handler == SIG_IGN;
 }
+
+version (OSX) extern (C) private int proc_pidinfo(int pid, int flavor, ulong arg, void* buffer, int buffersize) nothrow @nogc @system;
+
+/// The resident size of `pid` in bytes, or -1 when it can't be read
+/// (gone, a zombie, or not ours to inspect). macOS: `proc_pidinfo`
+/// `PROC_PIDTASKINFO`; Linux: `/proc/<pid>/statm`; elsewhere -1.
+long residentBytes(int pid) @trusted nothrow
+{
+    if (pid <= 0) return -1;
+    version (OSX)
+    {
+        // struct proc_taskinfo is 96 bytes; pti_resident_size is the u64 at
+        // offset 8. proc_pidinfo writes at most the buffer size given.
+        ubyte[96] buf;
+        if (proc_pidinfo(pid, 4 /* PROC_PIDTASKINFO */, 0, buf.ptr, cast(int) buf.length) != buf.length)
+            return -1;
+        ulong v;
+        foreach_reverse (i; 8 .. 16) v = (v << 8) | buf[i];
+        return v > long.max ? long.max : cast(long) v;
+    }
+    else version (linux)
+    {
+        import core.sys.posix.fcntl : open, O_RDONLY;
+        import core.sys.posix.unistd : read, close, sysconf, _SC_PAGESIZE;
+        char[40] path = 0;
+        enum pre = "/proc/";
+        size_t n = pre.length;
+        path[0 .. n] = pre;
+        char[12] digits;
+        size_t d;
+        for (uint q = cast(uint) pid; q; q /= 10) digits[d++] = cast(char)('0' + q % 10);
+        while (d) path[n++] = digits[--d];
+        enum suf = "/statm";
+        path[n .. n + suf.length] = suf;
+        immutable fd = open(path.ptr, O_RDONLY);
+        if (fd < 0) return -1;
+        ubyte[128] buf;
+        // read writes at most buf.length bytes into buf.
+        immutable got = read(fd, buf.ptr, buf.length);
+        close(fd);
+        if (got <= 0) return -1;
+        size_t i;
+        while (i < got && buf[i] != ' ') i++; // skip "size"
+        i++;
+        long pages;
+        bool any;
+        for (; i < got && buf[i] >= '0' && buf[i] <= '9'; i++) { pages = pages * 10 + (buf[i] - '0'); any = true; }
+        if (!any) return -1;
+        return pages * sysconf(_SC_PAGESIZE);
+    }
+    else return -1;
+}
+
+/// The summed resident size of every process in session `sid` (the
+/// command tree of a foreground bash call), in bytes, read once per member.
+/// `complete` is false when a live member could not be read. A member that
+/// exits or whose pid is reused by another session mid-read is not counted.
+long sessionResidentBytes(int sid, out bool complete)
+{
+    complete = true;
+    long total;
+    if (sid <= 1) { complete = false; return 0; }
+    foreach (p; allPids())
+    {
+        if (p <= 1 || sessionOf(p) != sid) continue;
+        immutable rss = residentBytes(p);
+        // Re-check after the read: a pid reused by an unrelated process
+        // between the two calls is not this tree's.
+        if (sessionOf(p) != sid) continue;
+        if (rss < 0)
+        {
+            if (!processExitedRaw(p)) complete = false;
+            continue;
+        }
+        total = rss > long.max - total ? long.max : total + rss;
+    }
+    return total;
+}
+
+unittest // this process has a resident size; a gone pid has none
+{
+    import std.process : thisProcessID;
+    assert(residentBytes(thisProcessID) > 0);
+    assert(residentBytes(-1) == -1 && residentBytes(0) == -1);
+    bool complete;
+    assert(sessionResidentBytes(0, complete) == 0 && !complete);
+}
