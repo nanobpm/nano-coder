@@ -2555,3 +2555,18 @@ unittest // issue #599 review round 8
         joinPath(base, "work"));
     assert(r.isErr);
 }
+
+unittest // issue #599 review round 10
+{
+    import std.file : rmdirRecurse, exists;
+    auto base = tmpDir("nano-perm-599-r10");
+    mkdirRecurse(joinPath(base, "build"));
+    mkdirRecurse(joinPath(base, "safe"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    symlink("/dev", joinPath(base, "link"));
+    foreach (cmd; ["mkdir future; cd future; echo x > ../link/sda",
+            "eval 'cd build; (cd ../safe)'; cd missing; echo x > disk",
+            "cd build; coproc cd /tmp; cd nano599-missing; echo x > disk"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+}

@@ -50,10 +50,16 @@ private auto forkBomb()
 /// Refuse a redirection that writes directly to a raw device (`> /dev/sda`).
 void deviceWriteAt(string target, string cwd)
 {
-    auto path = resolveTarget(target, cwd);
-    bool dev = path.startsWith("/dev/") && !safeDevices.canFind(path) && !path.startsWith("/dev/fd/")
-        && !path.startsWith("/dev/shm/") && !path.startsWith("/dev/pts/");
-    if (dev) throw new Blocked(format("it writes directly to the device %s", target), destructiveHint);
+    static bool device(string path)
+    {
+        return path !is null && path.startsWith("/dev/") && !safeDevices.canFind(path) && !path.startsWith("/dev/fd/")
+            && !path.startsWith("/dev/shm/") && !path.startsWith("/dev/pts/");
+    }
+    // Also walk the unnormalized path the way the kernel does: `missing/..`
+    // erased lexically would skip a symlink after it (issue #599).
+    auto expanded = expandTilde(target);
+    auto joined = expanded.isAbsolute ? expanded : joinPath(cwd, expanded);
+    if (device(resolveTarget(target, cwd)) || device(resolveFully(joined))) throw new Blocked(format("it writes directly to the device %s", target), destructiveHint);
 }
 
 /// Split arguments into flags and operands (everything after `--` is an operand).
@@ -102,6 +108,13 @@ string currentBranch(string dir)
 /// Quoted data such as `printf 'fn()'` is not shell syntax.
 bool hasSubshellSyntax(string raw) pure nothrow @nogc
 {
+    static bool wordAt(string raw, size_t i, string w) pure nothrow @nogc
+    {
+        if (raw.length < i + w.length || raw[i .. i + w.length] != w) return false;
+        if (raw.length == i + w.length) return true;
+        auto d = raw[i + w.length];
+        return d == ' ' || d == '\t' || d == '\n' || d == ';' || d == '&' || d == '|';
+    }
     char quote = 0;
     // Whether `raw[i]` starts a word: only there does `#` open a comment
     // (`echo \ #x` has an escaped space, so its `#` is inside a word).
@@ -128,6 +141,9 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
         }
         if (c == '<' && i + 1 < raw.length && raw[i + 1] == '<')
             return true; // a here-document body is not shell syntax this scan can read: fail closed
+        // `eval` runs text this scan cannot see; `coproc` runs a subshell.
+        if (startsWord && quote == 0 && (wordAt(raw, i, "eval") || wordAt(raw, i, "coproc")))
+            return true;
         if (c == '#' && startsWord)
         {
             // A comment runs to the end of the line; its apostrophes quote nothing.
@@ -175,6 +191,9 @@ unittest
     assert(hasSubshellSyntax("true | cd /tmp"));
     assert(hasSubshellSyntax("cd /tmp & true"));
     assert(!hasSubshellSyntax("a || b && c 2>&1 &> f"));
+    assert(hasSubshellSyntax("eval 'cd b'"));
+    assert(hasSubshellSyntax("cd b; coproc cd /tmp"));
+    assert(!hasSubshellSyntax("echo evaluate coprocs"));
 }
 
 /// A resolved path operand.
