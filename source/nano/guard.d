@@ -101,9 +101,15 @@ string currentBranch(string dir)
 bool hasSubshellSyntax(string raw) pure nothrow @nogc
 {
     char quote = 0;
+    // Whether `raw[i]` starts a word: only there does `#` open a comment
+    // (`echo \ #x` has an escaped space, so its `#` is inside a word).
+    bool wordStart = true;
     for (size_t i = 0; i < raw.length; i++)
     {
         auto c = raw[i];
+        bool startsWord = wordStart;
+        wordStart = quote == 0 && (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|'
+            || c == ')');
         if (quote == '\'') { if (c == '\'') quote = 0; continue; }
         if (c == '\\') { i++; continue; }
         if (quote == '"')
@@ -112,8 +118,9 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
             else if (c == '`' || (c == '$' && i + 1 < raw.length && raw[i + 1] == '(')) return true;
             continue;
         }
-        if (c == '#' && (i == 0 || raw[i - 1] == ' ' || raw[i - 1] == '\t' || raw[i - 1] == '\n'
-            || raw[i - 1] == ';' || raw[i - 1] == '&' || raw[i - 1] == '|' || raw[i - 1] == ')'))
+        if (c == '<' && i + 1 < raw.length && raw[i + 1] == '<')
+            return true; // a here-document body is not shell syntax this scan can read: fail closed
+        if (c == '#' && startsWord)
         {
             // A comment runs to the end of the line; its apostrophes quote nothing.
             while (i + 1 < raw.length && raw[i + 1] != '\n') i++;
@@ -145,6 +152,10 @@ unittest
     assert(hasSubshellSyntax("# don't\n(cd /tmp)"));
     assert(hasSubshellSyntax(`echo $'it\'s'; (cd /tmp)`));
     assert(!hasSubshellSyntax("echo a#b'c' # (x)"));
+    // An escaped space keeps `#` in the word; a here-document fails closed.
+    assert(hasSubshellSyntax("echo \\ #x; (cd /tmp)"));
+    assert(hasSubshellSyntax("cat <<'EOF'\ndon't\nEOF\n(cd /tmp)"));
+    assert(hasSubshellSyntax("cat <<EOF\nx\nEOF"));
 }
 
 /// A resolved path operand.
@@ -234,7 +245,7 @@ struct Guard
             scanSql |= cmd.words.any!(w => dbClients.canFind(basename(w.text))) || interpEval;
             switch (program)
             {
-            case "cd", "pushd": changeDir(args); break;
+            case "cd", "pushd": changeDir(args, program == "pushd"); break;
             case "popd": base = null; maybeBases = null; baseLost = true; break;
             default:
                 // Only commands that cannot create a symlink or move a path
@@ -261,15 +272,27 @@ struct Guard
         }
     }
 
-    void changeDir(const Word[] args)
+    void changeDir(const Word[] args, bool isPushd)
     {
         ptrdiff_t ti = -1;
+        bool stackIndex = false;
         foreach (i, a; args)
+        {
+            // `pushd +N`/`-N` picks a directory-stack entry, not a path.
+            if (isPushd && !a.quoted && a.text.length > 1 && (a.text[0] == '+' || a.text[0] == '-')
+                && a.text[1 .. $].all!(ch => ch >= '0' && ch <= '9'))
+                stackIndex = true;
             if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
+        }
         string next;
-        if (ti < 0) next = home;
+        // A bare `pushd` swaps the top two stack entries.
+        if (stackIndex || (ti < 0 && isPushd)) next = null;
+        else if (ti < 0) next = home;
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
+        // A missing target behind a dangling symlink lands wherever the link
+        // points once that exists, so it is not a literal path (issue #599).
+        if (next !is null && !isDir(next) && resolveFully(next) != next) next = null;
         if (baseLost || inSubshell || next is null || (!isDir(next) && directoryUncertain))
         {
             base = null;

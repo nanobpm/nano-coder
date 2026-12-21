@@ -2509,3 +2509,26 @@ unittest // issue #599 review round 5
     // `./mkdir` is any executable, not the inert `mkdir`.
     assert(blocked("./mkdir; cd nano599future; echo x > sda").canFind("can't determine"));
 }
+
+unittest // issue #599 review round 6
+{
+    import std.file : mkdir, rmdirRecurse, exists;
+    auto base = tmpDir("nano-perm-599-r6");
+    mkdirRecurse(joinPath(base, "build"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    foreach (cmd; ["cd build; cat <<'EOF'\ndon't\nEOF\n(cd /tmp); echo x > disk",
+            "cd build; echo \\ #x; (cd /tmp); echo x > disk"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+    // `pushd +N`/`-N` and a bare `pushd` select stack entries.
+    foreach (cmd; ["pushd /dev; pushd /tmp; pushd +1; echo x > sda",
+            "pushd /dev; pushd /tmp; pushd -0; echo x > sda",
+            "pushd /dev; pushd /tmp; pushd; echo x > sda"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+    // A dangling symlink target is not a literal missing directory.
+    auto missing = joinPath(base, "nano-599-missing");
+    if (exists(missing)) rmdirRecurse(missing);
+    symlink(missing ~ "/../../../../../../../../dev", joinPath(base, "future"));
+    auto r = Policy.init.checkIn("bash", cmdArgs("mkdir " ~ missing ~ "; cd future; echo x > sda"), base);
+    assert(r.isErr);
+}
