@@ -136,7 +136,14 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
         if (quote == '"')
         {
             if (c == '"') quote = 0;
-            else if (c == '`' || (c == '$' && i + 1 < raw.length && raw[i + 1] == '(')) return true;
+            else if (c == '`') return true;
+            else if (c == '$')
+            {
+                // Line continuations vanish before parsing: `$\<newline>(` is `$(`.
+                size_t j = i + 1;
+                while (j + 1 < raw.length && raw[j] == '\\' && raw[j + 1] == '\n') j += 2;
+                if (j < raw.length && raw[j] == '(') return true;
+            }
             continue;
         }
         if (c == '<' && i + 1 < raw.length && raw[i + 1] == '<')
@@ -363,6 +370,9 @@ struct Guard
             // The shell parses options after quote removal, so `'-L'` is an
             // option too, and `--` ends them: the next word is the target.
             if (a.text == "--") { if (i + 1 < args.length) ti = i + 1; break; }
+            // A word that expands at run time may turn into an option
+            // (`cd "$O" /dev` with `O=-L`), so which word is the target is unknown.
+            if (a.dynamic || a.glob) { stackIndex = true; break; }
             if (isPushd && a.text.startsWith("-") && a.text.length > 1 && a.text.canFind('n'))
                 stackIndex = true;
             if (!(a.text.startsWith("-") && a.text.length > 1)) { ti = i; break; }
@@ -393,9 +403,16 @@ struct Guard
             // Literal but missing: the write lands in `next` or, if the cd
             // fails, wherever it would have before (issue #599).
             string[] prior = base !is null ? [base] : maybeBases.dup;
-            if (prior.length)
-                foreach (v; visited)
-                    if (!prior.canFind(v)) prior ~= v;
+            // After an earlier `cd`, a skipped one (`false && cd a; cd b`)
+            // leaves later relative `cd`s resolved from a base not modelled
+            // here, so the candidates are not a bound: fail closed.
+            if (visited.any!(v => !prior.canFind(v)))
+            {
+                base = null;
+                maybeBases = null;
+                baseLost = true;
+                return;
+            }
             maybeBases = prior.length ? next ~ prior : null;
             base = null;
         }

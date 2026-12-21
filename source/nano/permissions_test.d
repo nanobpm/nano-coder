@@ -1186,6 +1186,13 @@ unittest // round11_guard_hardening
     assert(run("cd missing-dir; echo x > out").isOk);
     assert(run("cd missing-dir; echo x > disk").unwrapErr.canFind("device"));
     assert(run("cd \"$(pwd)\"; echo x > out").unwrapErr.canFind("can't determine"));
+    // A line continuation between `$` and `(` still makes a substitution.
+    assert(run("echo \"$\\\n(ln -s /dev future)\"; cd future; echo x > sda").isErr);
+    // A word that expands at run time may be an option, so the target is unknown.
+    assert(run("export O=-L; cd \"$O\" /dev; echo x > sda").isErr);
+    // A skipped earlier `cd` leaves later relative `cd`s unmodelled.
+    mkdirRecurse(joinPath(base, "safe/build"));
+    assert(run("false && cd safe; cd build; cd missing; echo x > disk").isErr);
     // An fd duplication or close writes no file, so an unknown directory is fine;
     // `>&word` with a file name is still checked.
     assert(run("cd missing-dir; echo x 2>&1").isOk);
@@ -2487,13 +2494,14 @@ unittest // issue #599 review round 3
     // A symlink-capable command after a missing `cd` drops the candidates.
     assert(blocked("mkdir nano599future; cd nano599future; ln -s /dev/sda disk; echo x > disk")
         .canFind("can't determine"));
-    // A later `cd` skipped by a failed missing `cd` keeps the earlier bases.
+    // A later `cd` skipped by a failed missing `cd` is still blocked (the
+    // candidates after a prior `cd` are not a bound, so it fails closed).
     auto base = tmpDir("nano-perm-599-r3");
     mkdirRecurse(joinPath(base, "build"));
     base = base.realPath;
     symlink("/dev/sda", joinPath(base, "build/disk"));
     auto r = Policy.init.checkIn("bash", cmdArgs("cd build; cd missing && cd /tmp; echo x > disk"), base);
-    assert(r.unwrapErr.canFind("device"));
+    assert(r.isErr);
     // Quoted parentheses are data, not a subshell.
     auto q = Policy.init.checkIn("bash", cmdArgs("cd build && printf 'fn()' > out.txt"), base);
     assert(q.isOk, q.unwrapErr);
