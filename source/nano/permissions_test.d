@@ -2699,6 +2699,25 @@ unittest // issue #599: `cd` with excess operands fails in bash and stays put, s
     assert(!approved.length, approved.join("\n"));
 }
 
+unittest // issue #599: an unmodelled `cd` option may make the shell stay put, so the directory is unknown
+{
+    auto base = tmpDir("nano-perm-599-opts");
+    mkdirRecurse(joinPath(base, "build"));
+    mkdirRecurse(joinPath(base, "safe"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    string[] approved;
+    foreach (c; ["cd -Q ../safe", "cd -@ ../safe", "cd -LQ ../safe", "cd -x -- ../safe", "pushd -Q ../safe",
+        "cd '-Q' ../safe", "cd -L -Q ../safe"])
+        foreach (t; ["; echo x > disk", "; for f in a; do echo x > /work/project/o; done; echo x > disk"])
+        {
+            auto cmd = "cd build; " ~ c ~ t;
+            if (Policy.init.checkIn("bash", cmdArgs(cmd), base).isOk) approved ~= cmd;
+        }
+    import std.array : join;
+    assert(!approved.length, approved.join("\n"));
+}
+
 unittest // issue #599: `~-`, `~+` and `~N` are unknown paths, as write targets too
 {
     foreach (t; ["~-/x", "~+/x", "~1/x", "~+2/x", "~-0", "~-"])
