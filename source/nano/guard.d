@@ -391,11 +391,12 @@ struct Guard
             if (a.dynamic || a.glob) { stackIndex = true; break; }
             if (isPushd && a.text.startsWith("-") && a.text.length > 1 && a.text.canFind('n'))
                 stackIndex = true;
-            // Only `-L`, `-P` and `-e` are modelled. Any other option (`-Q`,
-            // `-@`) may make the shell reject the `cd` and stay put, or act
+            // Only `cd -L`, `-P`, `-e` and `pushd -n` are modelled: bash's
+            // `pushd` rejects `-L`/`-P`/`-e` and stays put. Any other option
+            // (`-Q`, `-@`) may make the shell reject the command or act
             // differently, so the directory becomes unknown (fail closed).
             if (a.text.startsWith("-") && a.text.length > 1
-                && !a.text[1 .. $].all!(ch => ch == 'L' || ch == 'P' || ch == 'e' || (isPushd && ch == 'n')))
+                && !a.text[1 .. $].all!(ch => isPushd ? ch == 'n' : (ch == 'L' || ch == 'P' || ch == 'e')))
             { stackIndex = true; break; }
             if (!(a.text.startsWith("-") && a.text.length > 1)) { ti = i; break; }
         }

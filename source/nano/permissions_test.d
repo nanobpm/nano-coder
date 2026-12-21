@@ -1039,9 +1039,10 @@ unittest // round7_guard_hardening
     // be caught: the guard substitutes `$D` before judging the target.
     assert(blocked("D=/dev/sda; echo x > \"$D\"").canFind("device"));
     // Quoted options and `--` are still options to `cd`/`pushd` (issue #599).
-    foreach (cmd; ["cd '-L' /dev; echo x > sda", "cd '--' /dev; echo x > sda", "cd -- /dev; echo x > sda",
-        "pushd \"-P\" /dev; echo x > sda"])
+    foreach (cmd; ["cd '-L' /dev; echo x > sda", "cd '--' /dev; echo x > sda", "cd -- /dev; echo x > sda"])
         assert(blocked(cmd).canFind("device"), cmd);
+    // bash's `pushd` rejects `-P` and stays put, so the directory is unknown.
+    assert(!blocked("pushd \"-P\" /dev; echo x > sda").canFind("device"));
     assert(blocked("D=/dev/sda; dd if=/dev/zero of=$D").canFind("device"));
     assert(blocked("D=/usr/../dev/sda; echo x > $D").canFind("device"));
     allowed("D=/dev/null; echo x > \"$D\"");
@@ -2708,7 +2709,8 @@ unittest // issue #599: an unmodelled `cd` option may make the shell stay put, s
     symlink("/dev/sda", joinPath(base, "build/disk"));
     string[] approved;
     foreach (c; ["cd -Q ../safe", "cd -@ ../safe", "cd -LQ ../safe", "cd -x -- ../safe", "pushd -Q ../safe",
-        "cd '-Q' ../safe", "cd -L -Q ../safe"])
+        "cd '-Q' ../safe", "cd -L -Q ../safe", "pushd -L /tmp", "pushd -P /tmp", "pushd -e /tmp",
+        "pushd '-L' /tmp", "pushd -nL /tmp"])
         foreach (t; ["; echo x > disk", "; for f in a; do echo x > /work/project/o; done; echo x > disk"])
         {
             auto cmd = "cd build; " ~ c ~ t;
