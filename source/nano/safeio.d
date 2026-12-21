@@ -3237,20 +3237,19 @@ int parentOf(int pid) @trusted nothrow
 /// discovery rule is testable without real processes.
 int[] treeMembers(int sid, const(int)[] pids, const(int)[] sessions, const(int)[] parents) pure nothrow
 {
-    bool[int] inTree;
+    // Linear: index children by parent once, then walk breadth-first from
+    // the session's members (each pid is visited at most once).
+    size_t[][int] children;
     foreach (k, p; pids)
-        if (p > 1 && sessions[k] == sid) inTree[p] = true;
-    // Grow to a fixpoint: a descendant's parent may be listed after it.
-    for (bool grew = true; grew;)
-    {
-        grew = false;
-        foreach (k, p; pids)
-            if (p > 1 && p !in inTree && parents[k] > 1 && parents[k] in inTree)
-            {
-                inTree[p] = true;
-                grew = true;
-            }
-    }
+        if (p > 1 && parents[k] > 1) children[parents[k]] ~= k;
+    bool[int] inTree;
+    int[] queue;
+    foreach (k, p; pids)
+        if (p > 1 && sessions[k] == sid && p !in inTree) { inTree[p] = true; queue ~= p; }
+    for (size_t h = 0; h < queue.length; h++)
+        if (auto kids = queue[h] in children)
+            foreach (k; *kids)
+                if (pids[k] !in inTree) { inTree[pids[k]] = true; queue ~= pids[k]; }
     int[] r;
     foreach (p; pids) if (p in inTree) r ~= p;
     return r;
@@ -3264,6 +3263,25 @@ unittest // a descendant in its own session is in the tree; strangers are not
     const parents  = [12,  1, 10, 11,  1];
     assert(treeMembers(10, pids, sessions, parents) == [13, 10, 11, 12]);
     assert(treeMembers(20, pids, sessions, parents) == [20]);
+}
+
+unittest // a large chain listed child-first is discovered in one linear pass
+{
+    // 200_000 processes: leader 2, each next pid the child of the previous,
+    // each in its own session, listed in reverse (the old fixpoint's worst case).
+    enum n = 200_000;
+    auto pids = new int[n], sessions = new int[n], parents = new int[n];
+    foreach (i; 0 .. n)
+    {
+        immutable k = n - 1 - i;
+        pids[k] = 2 + i;
+        sessions[k] = 2 + i;
+        parents[k] = i == 0 ? 1 : 1 + i;
+    }
+    auto t = treeMembers(2, pids, sessions, parents);
+    assert(t.length == n && t[0] == n + 1 && t[$ - 1] == 2);
+    // A cycle in stale parent links can't loop forever.
+    assert(treeMembers(5, [5, 6], [5, 9], [6, 5]) == [5, 6]);
 }
 
 /// The summed resident size of a command tree (session `sid` and its

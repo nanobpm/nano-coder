@@ -32,6 +32,55 @@ struct RssSample
     bool complete = true;
 }
 
+/// The most bytes of unconsumed samples the sampler thread may queue for
+/// the lifecycle loop. If the loop stalls (it never should; it drains every
+/// 1-20 ms), the oldest samples are dropped so memory stays bounded.
+enum size_t maxQueuedSampleBytes = 4096;
+
+/// The result of `pushBounded`: the new queue and how many old samples
+/// were dropped to keep it under the cap.
+struct Pushed
+{
+    RssSample[] queue;
+    size_t dropped;
+}
+
+/// Append `s` to the unconsumed queue `q`, dropping the oldest samples
+/// while the queue would exceed `capBytes` bytes (at least one sample is
+/// always kept). The first sample kept after a drop is marked incomplete,
+/// so the integrated result is reported `partial` rather than silently
+/// bridging the lost readings. The queue is rebuilt, never grown in place,
+/// so a stalled consumer can't pin a growing backing array.
+Pushed pushBounded(const(RssSample)[] q, RssSample s, size_t capBytes = maxQueuedSampleBytes)
+{
+    immutable cap = capBytes / RssSample.sizeof > 0 ? capBytes / RssSample.sizeof : 1;
+    immutable total = q.length + 1;
+    import nano.arith : saturatingSub;
+    immutable drop = saturatingSub(total, cap);
+    auto r = new RssSample[total - drop];
+    r[0 .. $ - 1] = q[drop .. $];
+    r[$ - 1] = s;
+    if (drop) r[0].complete = false;
+    return Pushed(r, drop);
+}
+
+unittest // a stalled consumer: the queue stays under its byte cap and counts drops
+{
+    RssSample[] q;
+    size_t dropped;
+    foreach (i; 0 .. 100_000)
+    {
+        auto p = pushBounded(q, RssSample(i, 1, true), 256);
+        q = p.queue;
+        dropped += p.dropped;
+    }
+    assert(q.length * RssSample.sizeof <= 256);
+    assert(dropped == 100_000 - q.length);
+    assert(q[$ - 1].atUs == 99_999 && !q[0].complete);
+    auto one = pushBounded(null, RssSample(1, 1, true));
+    assert(one.dropped == 0 && one.queue.length == 1 && one.queue[0].complete);
+}
+
 /// The reported aggregate, `resources.memorySample` version 1.
 struct MemorySample
 {

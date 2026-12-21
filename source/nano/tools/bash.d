@@ -378,12 +378,13 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     import core.atomic : atomicStore;
     auto samples = Chan!RssSample.make;
     auto stopSampler = new shared(bool);
+    auto droppedSamples = new shared(long);
     Join!void sampler;
     immutable sampling = sampleMs > 0;
     int sidArg = sid;
     long msArg = sampleMs;
     if (sampling)
-        sampler = spawn(&sampleTree, sidArg, msArg, started, rssScanner, samples, stopSampler);
+        sampler = spawn(&sampleTree, sidArg, msArg, started, rssScanner, samples, stopSampler, droppedSamples);
     void drain()
     {
         RssSample s;
@@ -465,14 +466,16 @@ RssScanner rssScanner = &imported!"nano.safeio".sessionResidentBytes;
 
 /// The memory sampler thread of one command (issue #601): scans the tree of
 /// session `sid` every `sampleMs` and sends each reading to `outCh` until
-/// `stop` is set, timestamping samples from the command's start `started`. Off the lifecycle loop, so a slow scan can't delay the
+/// `stop` is set (dropping the oldest unconsumed ones past a byte cap and
+/// counting them in `droppedSamples`), timestamping samples from the command's start `started`. Off the lifecycle loop, so a slow scan can't delay the
 /// command's exit, timeout or cancel; a reading finished after `stop` is
 /// discarded.
 void sampleTree(int sid, long sampleMs, imported!"core.time".MonoTime started, RssScanner scan,
-    imported!"nano.safeio".Chan!(imported!"nano.memsample".RssSample) outCh, shared(bool)* stop)
+    imported!"nano.safeio".Chan!(imported!"nano.memsample".RssSample) outCh, shared(bool)* stop,
+    shared(long)* droppedSamples)
 {
-    import core.atomic : atomicLoad;
-    import nano.memsample : RssSample;
+    import core.atomic : atomicLoad, atomicOp;
+    import nano.memsample : RssSample, pushBounded;
     // `started` is the command's start, the origin `finish` also uses, so
     // a late-starting thread can't shift head or tail coverage.
     // The first sample waits a little: most commands finish in a few ms,
@@ -488,7 +491,16 @@ void sampleTree(int sid, long sampleMs, imported!"core.time".MonoTime started, R
         bool complete;
         immutable rss = scan(sid, seen, complete);
         if (atomicLoad(*stop)) break;
-        outCh.put(RssSample((now - started).total!"usecs", rss, complete));
+        // Bounded by bytes: a stalled consumer drops the oldest samples
+        // (counted; the result turns partial) instead of growing the queue.
+        immutable sample = RssSample((now - started).total!"usecs", rss, complete);
+        size_t dropped;
+        outCh.edit((ref RssSample[] q) {
+            auto p = pushBounded(q, sample);
+            q = p.queue;
+            dropped = p.dropped;
+        });
+        if (dropped) atomicOp!"+="(*droppedSamples, dropped);
         // Schedule from after the read, so a slow enumeration widens the
         // cadence instead of sampling back to back.
         next = monoNow + sampleMs.msecs;
