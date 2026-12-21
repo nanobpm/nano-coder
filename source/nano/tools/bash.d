@@ -366,38 +366,50 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     RunStatus r;
     auto started = monoNow;
     import nano.memsample : MemoryIntegrator, RssSample;
-    import nano.safeio : sessionResidentBytes;
     // Sampling reads only the session's members' resident sizes; the
     // integrator keeps a few numbers, never the samples.
     import nano.option : orElse;
     immutable sampleMs = memorySampleMs.orElse(0L);
     auto memory = MemoryIntegrator(sampleMs);
-    // The first sample waits a little: most commands finish in a few ms,
-    // and one sample alone yields nothing, so they pay no enumeration.
-    auto nextSample = started + (sampleMs < 50 ? sampleMs : 50).msecs;
-    // Members seen by earlier samples, so a reparented one isn't lost.
-    bool[int] seenMembers;
-    void sample(typeof(monoNow()) now)
+    // The host scan runs on its own thread, so a slow one never blocks the
+    // exit, deadline and cancel checks below: those keep their outcomes,
+    // and a sample still in flight when the command ends is dropped.
+    import nano.safeio : spawn, Chan, Join;
+    import core.atomic : atomicStore;
+    auto samples = Chan!RssSample.make;
+    auto stopSampler = new shared(bool);
+    Join!void sampler;
+    immutable sampling = sampleMs > 0;
+    int sidArg = sid;
+    long msArg = sampleMs;
+    if (sampling)
+        sampler = spawn(&sampleTree, sidArg, msArg, rssScanner, samples, stopSampler);
+    void drain()
     {
-        if (sampleMs <= 0 || now < nextSample) return;
-        bool complete;
-        immutable rss = sessionResidentBytes(sid, seenMembers, complete);
-        memory.add(RssSample((now - started).total!"usecs", rss, complete));
-        // Schedule from after the read, so a slow enumeration widens the
-        // cadence instead of sampling back to back.
-        nextSample = monoNow + sampleMs.msecs;
+        RssSample s;
+        while (samples.tryTake(s)) memory.add(s);
     }
+    // Stop the sampler before the reap (its pid is then free for reuse);
+    // only samples it delivered before the stop are integrated.
+    void stopSampling()
+    {
+        if (!sampling) return;
+        atomicStore(*stopSampler, true);
+        sampler.join();
+        drain();
+    }
+    scope (exit) if (sampling && sampler.running) { atomicStore(*stopSampler, true); sampler.join(); }
     // This owns the only reap. Never wait on the Phobos Pid again after a
     // successful wait4. On failure leave ordinary wait/error handling intact.
-    void finish()
+    void finish(long endUs)
     {
         import nano.safeio : reapWithUsage;
+        stopSampling();
         sweepThenReap();
-        immutable endUs = (monoNow - started).total!"usecs";
         auto child = reapWithUsage(sid, true);
         r.exitCode = child.measured ? child.exitCode : wait(pid);
         r.usage = BashUsage(child, (monoNow - started).total!"usecs");
-        if (sampleMs > 0) r.usage.memory = memory.finish(endUs);
+        if (sampling) r.usage.memory = memory.finish(endUs);
     }
     auto deadline = started + timeout;
     // The next heartbeat is due one interval in; it stops the moment the loop
@@ -406,16 +418,13 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // Poll fast at first (most commands finish in milliseconds), backing off
     // to 20 ms for long ones.
     auto poll = 1.msecs;
-    // The exit check always comes first. A sample's host scan can run past
-    // the deadline; the next iteration then reports a command that exited
-    // during the scan as exited (it finished; only our look was late) and
-    // kills one still running as timed out or cancelled. Telemetry never
-    // hides an exit and never extends a running command's deadline.
+    // The outcome is decided here, never delayed by sampling: an exit seen
+    // first wins, otherwise a cancel or the deadline kills the command.
     for (;;)
     {
         if (exitedUnreaped(sid))
         {
-            finish();
+            finish((monoNow - started).total!"usecs");
             break;
         }
         bool cancelled = cancelRequested();
@@ -423,15 +432,13 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         {
             import core.sys.posix.signal : SIGKILL;
             killPid(-sid, SIGKILL);
-            finish();
+            finish((monoNow - started).total!"usecs");
             r.cancelled = cancelled;
             r.timedOut = !cancelled;
             break;
         }
+        drain();
         auto now = monoNow;
-        sample(now);
-        if (sampleMs > 0 && (monoNow >= deadline || cancelRequested()))
-            continue; // stop (or see the exit) without sleeping another poll
         if (heartbeatSink !is null && now >= nextBeat)
         {
             heartbeatSink(heartbeatText(command, now - started));
@@ -441,6 +448,44 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         if (poll < 20.msecs) poll = poll * 2 > 20.msecs ? 20.msecs : poll * 2;
     }
     return r;
+}
+
+/// Reads a command tree's resident bytes (see `nano.safeio.sessionResidentBytes`);
+/// a parameter so tests can stand in a slow scan.
+alias RssScanner = long function(int sid, ref bool[int] seen, out bool complete) @safe;
+
+/// The scanner the bash tool's sampler uses (tests replace it).
+RssScanner rssScanner = &imported!"nano.safeio".sessionResidentBytes;
+
+/// The memory sampler thread of one command (issue #601): scans the tree of
+/// session `sid` every `sampleMs` and sends each reading to `outCh` until
+/// `stop` is set. Off the lifecycle loop, so a slow scan can't delay the
+/// command's exit, timeout or cancel; a reading finished after `stop` is
+/// discarded.
+void sampleTree(int sid, long sampleMs, RssScanner scan,
+    imported!"nano.safeio".Chan!(imported!"nano.memsample".RssSample) outCh, shared(bool)* stop)
+{
+    import core.atomic : atomicLoad;
+    import nano.memsample : RssSample;
+    auto started = monoNow;
+    // The first sample waits a little: most commands finish in a few ms,
+    // and one sample alone yields nothing, so they pay no enumeration.
+    auto next = started + (sampleMs < 50 ? sampleMs : 50).msecs;
+    // Members seen by earlier samples, so a reparented one isn't lost.
+    bool[int] seen;
+    immutable step = (sampleMs < 5 ? sampleMs : 5).msecs;
+    while (!atomicLoad(*stop))
+    {
+        auto now = monoNow;
+        if (now < next) { sleepFor(step); continue; }
+        bool complete;
+        immutable rss = scan(sid, seen, complete);
+        if (atomicLoad(*stop)) break;
+        outCh.put(RssSample((now - started).total!"usecs", rss, complete));
+        // Schedule from after the read, so a slow enumeration widens the
+        // cadence instead of sampling back to back.
+        next = monoNow + sampleMs.msecs;
+    }
 }
 
 private string tempStem()
@@ -1065,6 +1110,22 @@ unittest
     }
     auto t = runTo("sleep 5", 50.msecs);
     assert(t.timedOut && t.exitCode != 0);
+    // A slow scan (one blocks 120 ms from 10 ms in) can't change the
+    // outcome: a command exiting during it keeps its exit status, and one
+    // overrunning its timeout during it is still a timeout.
+    static long slowScan(int, ref bool[int], out bool complete)
+    {
+        complete = true;
+        sleepFor(120.msecs);
+        return 4096;
+    }
+    auto savedScan = rssScanner;
+    rssScanner = &slowScan;
+    auto onTime = runTo("sleep 0.03; exit 3", 80.msecs);
+    assert(onTime.exitCode == 3 && !onTime.timedOut && !onTime.cancelled);
+    auto over = runTo("sleep 0.1", 50.msecs);
+    assert(over.timedOut && !over.cancelled && over.exitCode != 0);
+    rssScanner = savedScan;
     memorySampleMs = none;
     auto off = runTo("true", 5.seconds);
     assert(off.exitCode == 0 && off.usage.memory.isNone && off.usage.child.measured);

@@ -16,3 +16,4 @@ nano.herdr 2000 real processes (sh, a missing binary) run through capture's poll
 nano.http_ca_test 2500 a real openssl s_server and key generation
 nano.bgproc_test 3000 real background processes started, tailed, stopped (one ignores SIGTERM into its grace period) and adopted
 nano.agent_process_test 3000 real background processes started, stopped at a restart and adopted on resume
+nano.tools.bash 2000 real shell commands run into their timeouts, some beside a deliberately slow memory scan (issue #601)
