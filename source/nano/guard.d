@@ -12,6 +12,7 @@ import std.array : join;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex, replaceAll;
 import std.string : strip, toLower, indexOf;
+import std.process : environment;
 import std.uni : asLowerCase;
 import nano.shell;
 import nano.result : orThrow;
@@ -120,11 +121,23 @@ struct Guard
     /// every directory a relative redirect could then resolve against, the
     /// `cd` target and, should the `cd` fail, the directories before it.
     string[] maybeBases;
+    /// Set once the line could make `maybeBases` wrong: a subshell (whose
+    /// `cd` the shell undoes but this tracking does not), a `CDPATH` (which
+    /// `cd` searches before the literal path), or a command before the `cd`
+    /// that could plant a symlink at the missing target.
+    bool directoryUncertain;
+    /// The line has a subshell or substitution: the shell undoes a `cd`
+    /// made inside it, which this flat tracking can't, so any `cd` leaves
+    /// the directory unknown.
+    bool inSubshell;
 
     void check(string raw, const Simple[] commands)
     {
         if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb", destructiveHint);
         bool scanSql = false;
+        if (raw.canFind('(') || raw.canFind('`')) inSubshell = true;
+        if (inSubshell || raw.canFind("CDPATH") || environment.get("CDPATH", "").length)
+            directoryUncertain = true;
         foreach (cmd; commands)
         {
             foreach (r; cmd.redirects)
@@ -167,7 +180,13 @@ struct Guard
             {
             case "cd", "pushd": changeDir(args); break;
             case "popd": base = null; maybeBases = null; break;
-            default: command(program, args);
+            default:
+                // Only commands that cannot create a symlink or move a path
+                // keep a missing `cd` target trustworthy (issue #599).
+                static immutable inert = ["mkdir", "echo", "printf", "true", "false", "test", "[", ":", "pwd",
+                    "ls", "cat", "export"];
+                if (!inert.canFind(program)) directoryUncertain = true;
+                command(program, args);
             }
         }
         if (scanSql)
@@ -186,7 +205,12 @@ struct Guard
         if (ti < 0) next = home;
         else if (args[ti].text == "-") next = null;
         else next = resolveDir(args[ti]);
-        if (next !is null && !isDir(next))
+        if (inSubshell || (next !is null && !isDir(next) && directoryUncertain))
+        {
+            base = null;
+            maybeBases = null;
+        }
+        else if (next !is null && !isDir(next))
         {
             // Literal but missing: the write lands in `next` or, if the cd
             // fails, wherever it would have before (issue #599).
@@ -207,7 +231,9 @@ struct Guard
         string text = word.dynamic ? substitute(word.text, known) : word.text;
         if (!known || word.glob) return null;
         text = expandHome(text);
-        if (text is null || base is null) return null;
+        if (text is null) return null;
+        if (text.startsWith("/")) return resolveSymlinks(text);
+        if (base is null) return null;
         return resolveSymlinks(joinPath(base, text));
     }
 

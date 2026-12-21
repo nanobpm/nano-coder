@@ -2462,3 +2462,15 @@ unittest // substitution_hints_on_hard_shell_forms
         assert(m.canFind("could not inspect") && m.canFind("Split it into simpler commands"), m);
     }
 }
+
+unittest // issue #599 review: a missing `cd` target is trusted only when nothing can redirect it
+{
+    // CDPATH makes `cd` search elsewhere first.
+    assert(blocked("CDPATH=/; cd dev; echo x > sda").canFind("can't determine"));
+    // An earlier command could plant a symlink at the missing target.
+    assert(blocked("ln -s /dev future; cd future; echo x > sda").canFind("can't determine"));
+    // A subshell's `cd` is undone by the shell, so the directory is unknown.
+    assert(blocked("cd /etc; (cd /tmp); echo x > out").canFind("can't determine"));
+    // A later absolute `cd` resolves on its own after a missing one.
+    allowed("mkdir -p /work/project/new; cd /work/project/new; cd /tmp; echo x > nano-599-out");
+}
