@@ -178,6 +178,9 @@ unittest
     assert(runsHiddenScope(p("command -- eval 'cd b'")));
     assert(runsHiddenScope(p("exec -- coproc cd /tmp")));
     assert(!runsHiddenScope(p("command -p printf eval")));
+    // An assignment's value is not a program name.
+    assert(!runsHiddenScope(p("LOG=/tmp/eval; cd build")));
+    assert(!runsHiddenScope(p("X=/bin/coproc true")));
 }
 
 unittest
@@ -218,6 +221,7 @@ bool runsHiddenScope(const Simple[] commands)
     foreach (cmd; commands)
         foreach (w; cmd.words)
         {
+            if (isAssignment(w.text)) continue;
             auto b = basename(w.text);
             if (b == "eval" || b == "coproc") return true;
             if (!isAssignment(w.text) && !prefixes.canFind(b) && !w.text.startsWith("-")) break;
@@ -356,9 +360,12 @@ struct Guard
                 stackIndex = true;
             // `pushd -n` only edits the stack: the directory stays put, but
             // which one is no longer worth modelling, so it becomes unknown.
-            if (isPushd && !a.quoted && a.text.startsWith("-") && a.text.length > 1 && a.text.canFind('n'))
+            // The shell parses options after quote removal, so `'-L'` is an
+            // option too, and `--` ends them: the next word is the target.
+            if (a.text == "--") { if (i + 1 < args.length) ti = i + 1; break; }
+            if (isPushd && a.text.startsWith("-") && a.text.length > 1 && a.text.canFind('n'))
                 stackIndex = true;
-            if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
+            if (!(a.text.startsWith("-") && a.text.length > 1)) { ti = i; break; }
         }
         if (base !is null && !visited.canFind(base)) visited ~= base;
         string next;
@@ -373,7 +380,7 @@ struct Guard
         // `..` after a symlink (dangling now, or under `cd -P`) climbs from the
         // link's target, which the normalized path has already erased.
         if (next !is null && ti >= 0 && args[ti].text.pathSplitter.canFind("..")
-            && (!isDir(next) || args[0 .. ti].any!(a => !a.quoted && a.text.startsWith("-") && a.text.canFind('P'))))
+            && (!isDir(next) || args[0 .. ti].any!(a => a.text.startsWith("-") && a.text != "--" && a.text.canFind('P'))))
             next = null;
         if (baseLost || inSubshell || next is null || (!isDir(next) && directoryUncertain))
         {

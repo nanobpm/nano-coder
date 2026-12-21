@@ -1038,6 +1038,10 @@ unittest // round7_guard_hardening
     // #1 A device write reached through a proven command-local assignment must
     // be caught: the guard substitutes `$D` before judging the target.
     assert(blocked("D=/dev/sda; echo x > \"$D\"").canFind("device"));
+    // Quoted options and `--` are still options to `cd`/`pushd` (issue #599).
+    foreach (cmd; ["cd '-L' /dev; echo x > sda", "cd '--' /dev; echo x > sda", "cd -- /dev; echo x > sda",
+        "pushd \"-P\" /dev; echo x > sda"])
+        assert(blocked(cmd).canFind("device"), cmd);
     assert(blocked("D=/dev/sda; dd if=/dev/zero of=$D").canFind("device"));
     assert(blocked("D=/usr/../dev/sda; echo x > $D").canFind("device"));
     allowed("D=/dev/null; echo x > \"$D\"");
