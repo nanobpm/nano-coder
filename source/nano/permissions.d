@@ -587,11 +587,27 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
+            immutable subshell = hasSubshellSyntax(command) || runsHiddenScope(e.guardSource);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
-            guard.inSubshell = hasSubshellSyntax(command) || runsHiddenScope(e.guardSource);
+            guard.inSubshell = subshell;
+            // A subshell's assignments do not reach the parent shell, and the
+            // flat assignment map cannot tell which scope bound a value, so a
+            // redirect on such a line cannot trust any assigned literal: its
+            // device-write check sees every assigned variable as unknown
+            // (fail closed). The other checks keep the literals, where a
+            // known value is the stricter reading (`rm -rf "$DIR"`).
+            auto writeGuard = guard;
+            if (subshell)
+            {
+                Known[string] uncertain;
+                foreach (name; assigned.keys) uncertain[name] = Known(false, null);
+                writeGuard = Guard(realCwd, homeDir(), protectedBranches, uncertain, loopBound,
+                    resolveSymlinks(base), 0);
+                writeGuard.inSubshell = true;
+            }
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (writesFile(r)) guard.deviceWrite(r.target.text);
+                    if (writesFile(r)) writeGuard.deviceWrite(r.target.text);
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);

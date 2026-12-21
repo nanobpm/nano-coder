@@ -211,6 +211,10 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
     // the wrong program/path. Every loop-bound name must fail closed.
     assert(blocked("c=echo; for c in rm; do :; done; \"$c\" -rf /etc").canFind("computed at run time"));
     assert(blocked("D=/dev/null; for D in /dev/sda; do :; done; echo x > \"$D\"").canFind("computed at run time"));
+    // A subshell's assignment never reaches the parent: the guard must not
+    // trust `(D=/tmp/safe)` over the parent's run-time `/dev/sda`.
+    assert(blocked("read D <<< /dev/sda; (D=/tmp/safe); for f in a; do echo x > /work/project/o; done; echo x > \"$D\"").length);
+    assert(blocked("D=/dev/sda; (D=/tmp/safe); echo x > \"$D\"").length);
 
     // #2 A negated `while`/`until` condition (`while ! grep ...`) must inspect
     // the command after the control keyword, not reject the loop outright.
