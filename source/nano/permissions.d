@@ -588,6 +588,7 @@ struct Policy
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
+            guard.inSubshell = hasSubshellSyntax(command);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
@@ -674,12 +675,27 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
     }
     foreach (t; e.loopWrites)
     {
-        auto real_ = resolveFully(t.isAbsolute ? t : joinPath(base.length ? base : cwd, t));
+        // `/proc/self/...` and `/dev/fd/...` links name this checker's own
+        // cwd and descriptors, not the shell's, so what they resolve to here
+        // says nothing about where the write lands.
+        bool magic = isProcessLink(t);
+        auto real_ = resolveFully(t.isAbsolute ? t : joinPath(base.length ? base : cwd, t),
+            (link, target) { magic |= isProcessLink(link) || isProcessLink(target); });
+        if (magic) throw refuse(t, "it goes through a per-process link under /proc or /dev/fd");
         if (real_ is null) throw refuse(t, "its symlinks loop");
         if (!roots.any!(r => real_.startsWith(r ~ "/")))
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
                 real_));
     }
+}
+
+/// Whether `path` is under `/proc` or `/dev/fd`, whose links resolve per
+/// process.
+bool isProcessLink(string path) pure nothrow @nogc
+{
+    import std.algorithm.searching : startsWith;
+    return path == "/proc" || path.startsWith("/proc/") || path == "/dev/fd" || path.startsWith("/dev/fd/")
+        || path.startsWith("/dev/std");
 }
 
 /// `b` with its hint naming the real command substitution from `command`:

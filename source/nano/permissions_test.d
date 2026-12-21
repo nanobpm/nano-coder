@@ -2474,3 +2474,21 @@ unittest // issue #599 review: a missing `cd` target is trusted only when nothin
     // A later absolute `cd` resolves on its own after a missing one.
     allowed("mkdir -p /work/project/new; cd /work/project/new; cd /tmp; echo x > nano-599-out");
 }
+
+unittest // issue #599 review round 3
+{
+    // A symlink-capable command after a missing `cd` drops the candidates.
+    assert(blocked("mkdir nano599future; cd nano599future; ln -s /dev/sda disk; echo x > disk")
+        .canFind("can't determine"));
+    // A later `cd` skipped by a failed missing `cd` keeps the earlier bases.
+    auto base = tmpDir("nano-perm-599-r3");
+    mkdirRecurse(joinPath(base, "build"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    auto r = Policy.init.checkIn("bash", cmdArgs("cd build; cd missing && cd /tmp; echo x > disk"), base);
+    assert(r.unwrapErr.canFind("device"));
+    // Quoted parentheses are data, not a subshell.
+    auto q = Policy.init.checkIn("bash", cmdArgs("cd build && printf 'fn()' > out.txt"), base);
+    assert(q.isOk, q.unwrapErr);
+    assert(isProcessLink("/proc/self/cwd/x") && isProcessLink("/dev/fd/3") && !isProcessLink("/procs/x"));
+}

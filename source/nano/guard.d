@@ -95,6 +95,40 @@ string currentBranch(string dir)
     catch (Exception) return null; // git missing or not a repository: no branch
 }
 
+/// Whether `raw` has a real subshell, command substitution or backtick:
+/// a `(` or backtick outside quotes, or a `$(` or backtick inside double
+/// quotes. Quoted data such as `printf 'fn()'` is not shell syntax.
+bool hasSubshellSyntax(string raw) pure nothrow @nogc
+{
+    char quote = 0;
+    for (size_t i = 0; i < raw.length; i++)
+    {
+        auto c = raw[i];
+        if (quote == '\'') { if (c == '\'') quote = 0; continue; }
+        if (c == '\\') { i++; continue; }
+        if (quote == '"')
+        {
+            if (c == '"') quote = 0;
+            else if (c == '`' || (c == '$' && i + 1 < raw.length && raw[i + 1] == '(')) return true;
+            continue;
+        }
+        if (c == '\'' || c == '"') quote = c;
+        else if (c == '(' || c == '`') return true;
+    }
+    return false;
+}
+
+unittest
+{
+    assert(!hasSubshellSyntax("printf 'fn()' > out.txt"));
+    assert(!hasSubshellSyntax(`echo "a (b)" 'it'"'"'s'`));
+    assert(hasSubshellSyntax("(cd /tmp)"));
+    assert(hasSubshellSyntax(`echo "$(id)"`));
+    assert(hasSubshellSyntax("echo `id`"));
+    assert(hasSubshellSyntax(`echo "x" (y)`));
+    assert(!hasSubshellSyntax(`echo \(`));
+}
+
 /// A resolved path operand.
 private struct Resolved
 {
@@ -128,14 +162,14 @@ struct Guard
     bool directoryUncertain;
     /// The line has a subshell or substitution: the shell undoes a `cd`
     /// made inside it, which this flat tracking can't, so any `cd` leaves
-    /// the directory unknown.
+    /// the directory unknown. The caller sets it from the original command
+    /// text (`hasSubshellSyntax`), since the rendered commands drop quotes.
     bool inSubshell;
 
     void check(string raw, const Simple[] commands)
     {
         if (!matchFirst(raw, forkBomb()).empty) throw new Blocked("this looks like a fork bomb", destructiveHint);
         bool scanSql = false;
-        if (raw.canFind('(') || raw.canFind('`')) inSubshell = true;
         if (inSubshell || raw.canFind("CDPATH") || environment.get("CDPATH", "").length)
             directoryUncertain = true;
         foreach (cmd; commands)
@@ -185,7 +219,14 @@ struct Guard
                 // keep a missing `cd` target trustworthy (issue #599).
                 static immutable inert = ["mkdir", "echo", "printf", "true", "false", "test", "[", ":", "pwd",
                     "ls", "cat", "export"];
-                if (!inert.canFind(program)) directoryUncertain = true;
+                if (!inert.canFind(program))
+                {
+                    // It could plant a symlink inside a candidate directory
+                    // right now, so the candidates checked before it ran no
+                    // longer bound where a relative write lands.
+                    directoryUncertain = true;
+                    maybeBases = null;
+                }
                 command(program, args);
             }
         }
@@ -216,6 +257,13 @@ struct Guard
             // fails, wherever it would have before (issue #599).
             string[] prior = base !is null ? [base] : maybeBases;
             maybeBases = prior.length ? next ~ prior : null;
+            base = null;
+        }
+        else if (next !is null && maybeBases.length)
+        {
+            // An earlier missing `cd` may fail and skip this one (`&&`), so
+            // the earlier candidates stay possible.
+            maybeBases = next ~ maybeBases;
             base = null;
         }
         else
