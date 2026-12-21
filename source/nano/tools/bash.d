@@ -348,9 +348,9 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // its pid (= sid) can be reused by an unrelated session leader.
     import nano.safeio : exitedUnreaped;
     bool reaped;
-    void sweepThenReap()
+    void sweepThenReap(bool alreadySwept = false)
     {
-        sweepSession(sid);
+        if (!alreadySwept) sweepSession(sid);
         untrack(sid);
         reaped = true;
     }
@@ -409,7 +409,9 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         import nano.safeio : reapWithUsage;
         stopSampling();
-        sweepThenReap();
+        // The stop already swept the session (a sampling run): one host
+        // enumeration per command, not two.
+        sweepThenReap(sampling);
         auto child = reapWithUsage(sid, true);
         r.exitCode = child.measured ? child.exitCode : wait(pid);
         r.usage = BashUsage(child, (monoNow - started).total!"usecs");
