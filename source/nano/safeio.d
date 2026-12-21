@@ -3296,6 +3296,8 @@ long sessionResidentBytes(int sid, ref bool[int] seen, out bool complete)
     complete = true;
     bool[int] next;
     long total;
+    size_t readOk;
+    bool anyUnreadableLive;
     foreach (k, p; pids)
     {
         if (p !in member)
@@ -3316,18 +3318,35 @@ long sessionResidentBytes(int sid, ref bool[int] seen, out bool complete)
         // coverage either unless the process is gone.
         if (sessionOf(p) != sessions[k] || parentOf(p) != parents[k])
         {
-            if (!processExitedRaw(p)) complete = false;
+            if (!processExitedRaw(p)) { complete = false; anyUnreadableLive = true; }
             continue;
         }
         if (rss < 0)
         {
-            if (!processExitedRaw(p)) complete = false;
+            if (!processExitedRaw(p)) { complete = false; anyUnreadableLive = true; }
             continue;
         }
         total = rss > long.max - total ? long.max : total + rss;
+        readOk++;
     }
     seen = next;
-    return total;
+    return sampleTotal(total, readOk, anyUnreadableLive);
+}
+
+/// The value a session poll reports: -1 (no measurement) when a live member
+/// could not be read and none was, so an unreadable poll never counts as zero
+/// usage; otherwise the summed total (0 for an empty or fully exited tree).
+long sampleTotal(long total, size_t readOk, bool anyUnreadableLive) pure nothrow @nogc
+{
+    return readOk == 0 && anyUnreadableLive ? -1 : total;
+}
+
+unittest // no successful read with an unreadable live member is no measurement
+{
+    assert(sampleTotal(0, 0, true) == -1);
+    assert(sampleTotal(4096, 1, true) == 4096);
+    assert(sampleTotal(8192, 2, false) == 8192);
+    assert(sampleTotal(0, 0, false) == 0);
 }
 
 unittest // this process has a resident size; a gone pid has none

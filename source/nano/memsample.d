@@ -250,6 +250,14 @@ unittest // unavailable readings never integrate as zero usage
     assert(r.coveredMs == 100 && r.rssMiBMs == 100 && r.partial);
 }
 
+unittest // a run unreadable after its first sample is no measurement
+{
+    auto m = MemoryIntegrator(100);
+    m.add(RssSample(0, 1 << 20));
+    foreach (i; 1 .. 6) m.add(RssSample(i * 100_000, -1));
+    assert(m.finish(500_000).isNone);
+}
+
 unittest // fields stay nonnegative safe integers
 {
     auto m = MemoryIntegrator(60_000);
