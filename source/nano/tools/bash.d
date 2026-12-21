@@ -406,13 +406,14 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // Poll fast at first (most commands finish in milliseconds), backing off
     // to 20 ms for long ones.
     auto poll = 1.msecs;
-    // Set when a sample's host scan ran past the deadline or a cancel
-    // arrived during it: the stop is then handled before the exit check,
-    // so slow optional telemetry can't turn a timeout into a normal exit.
-    bool stopDuringSample;
+    // The exit check always comes first. A sample's host scan can run past
+    // the deadline; the next iteration then reports a command that exited
+    // during the scan as exited (it finished; only our look was late) and
+    // kills one still running as timed out or cancelled. Telemetry never
+    // hides an exit and never extends a running command's deadline.
     for (;;)
     {
-        if (!stopDuringSample && exitedUnreaped(sid))
+        if (exitedUnreaped(sid))
         {
             finish();
             break;
@@ -430,10 +431,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         auto now = monoNow;
         sample(now);
         if (sampleMs > 0 && (monoNow >= deadline || cancelRequested()))
-        {
-            stopDuringSample = true;
-            continue;
-        }
+            continue; // stop (or see the exit) without sleeping another poll
         if (heartbeatSink !is null && now >= nextBeat)
         {
             heartbeatSink(heartbeatText(command, now - started));
