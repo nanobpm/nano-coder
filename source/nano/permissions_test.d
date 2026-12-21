@@ -2532,3 +2532,26 @@ unittest // issue #599 review round 6
     auto r = Policy.init.checkIn("bash", cmdArgs("mkdir " ~ missing ~ "; cd future; echo x > sda"), base);
     assert(r.isErr);
 }
+
+unittest // issue #599 review round 8
+{
+    import std.file : rmdirRecurse, exists;
+    auto base = tmpDir("nano-perm-599-r8");
+    mkdirRecurse(joinPath(base, "build"));
+    base = base.realPath;
+    symlink("/dev/sda", joinPath(base, "build/disk"));
+    foreach (cmd; ["cd build; \\\n# don't\n(cd /tmp); echo x > disk",
+            "cd build; true | cd /tmp; cd missing; echo x > disk",
+            "cd build; cd /tmp & cd missing; echo x > disk",
+            "pushd /dev; pushd /tmp; pushd '+1'; echo x > sda",
+            "pushd /dev; pushd /tmp; pushd \\+1; echo x > sda"])
+        assert(Policy.init.checkIn("bash", cmdArgs(cmd), base).isErr, cmd);
+    // `..` past a link that dangles now climbs from wherever it will point.
+    auto missing = joinPath(base, "nano-599-r8-missing");
+    if (exists(missing)) rmdirRecurse(missing);
+    mkdirRecurse(joinPath(base, "work"));
+    symlink(missing, joinPath(base, "work/future"));
+    auto r = Policy.init.checkIn("bash", cmdArgs("mkdir " ~ missing ~ "; cd -P future/../../../dev; echo x > sda"),
+        joinPath(base, "work"));
+    assert(r.isErr);
+}

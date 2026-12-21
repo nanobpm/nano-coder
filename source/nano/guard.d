@@ -9,6 +9,7 @@ module nano.guard;
 
 import std.algorithm : canFind, any, startsWith, endsWith, all;
 import std.array : join;
+import std.path : pathSplitter;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex, replaceAll;
 import std.string : strip, toLower, indexOf;
@@ -97,7 +98,8 @@ string currentBranch(string dir)
 
 /// Whether `raw` has a real subshell, command substitution or backtick:
 /// a `(` or backtick outside quotes, or a `$(` or backtick inside double
-/// quotes. Quoted data such as `printf 'fn()'` is not shell syntax.
+/// quotes, or a pipeline or backgrounded command (both run in a subshell).
+/// Quoted data such as `printf 'fn()'` is not shell syntax.
 bool hasSubshellSyntax(string raw) pure nothrow @nogc
 {
     char quote = 0;
@@ -111,7 +113,13 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
         wordStart = quote == 0 && (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|'
             || c == ')');
         if (quote == '\'') { if (c == '\'') quote = 0; continue; }
-        if (c == '\\') { i++; continue; }
+        if (c == '\\')
+        {
+            // A line continuation joins lines; it does not end a word.
+            if (i + 1 < raw.length && raw[i + 1] == '\n') wordStart = startsWord;
+            i++;
+            continue;
+        }
         if (quote == '"')
         {
             if (c == '"') quote = 0;
@@ -135,6 +143,11 @@ bool hasSubshellSyntax(string raw) pure nothrow @nogc
         }
         if (c == '\'' || c == '"') quote = c;
         else if (c == '(' || c == '`') return true;
+        else if (c == '|' && !(i + 1 < raw.length && raw[i + 1] == '|') && !(i > 0 && raw[i - 1] == '|'))
+            return true; // each pipeline stage runs in its own subshell
+        else if (c == '&' && !(i + 1 < raw.length && (raw[i + 1] == '&' || raw[i + 1] == '>'))
+            && !(i > 0 && (raw[i - 1] == '&' || raw[i - 1] == '>' || raw[i - 1] == '<')))
+            return true; // a backgrounded command runs in a subshell
     }
     return false;
 }
@@ -156,6 +169,12 @@ unittest
     assert(hasSubshellSyntax("echo \\ #x; (cd /tmp)"));
     assert(hasSubshellSyntax("cat <<'EOF'\ndon't\nEOF\n(cd /tmp)"));
     assert(hasSubshellSyntax("cat <<EOF\nx\nEOF"));
+    // A line continuation keeps the word boundary before a comment.
+    assert(hasSubshellSyntax("cd b; \\\n# don't\n(cd /tmp)"));
+    // Pipelines and background jobs run in subshells; `||`, `&&`, `2>&1` don't.
+    assert(hasSubshellSyntax("true | cd /tmp"));
+    assert(hasSubshellSyntax("cd /tmp & true"));
+    assert(!hasSubshellSyntax("a || b && c 2>&1 &> f"));
 }
 
 /// A resolved path operand.
@@ -279,7 +298,8 @@ struct Guard
         foreach (i, a; args)
         {
             // `pushd +N`/`-N` picks a directory-stack entry, not a path.
-            if (isPushd && !a.quoted && a.text.length > 1 && (a.text[0] == '+' || a.text[0] == '-')
+            // Quoting doesn't change that: `pushd '+1'` rotates the stack too.
+            if (isPushd && a.text.length > 1 && (a.text[0] == '+' || a.text[0] == '-')
                 && a.text[1 .. $].all!(ch => ch >= '0' && ch <= '9'))
                 stackIndex = true;
             if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
@@ -293,6 +313,11 @@ struct Guard
         // A missing target behind a dangling symlink lands wherever the link
         // points once that exists, so it is not a literal path (issue #599).
         if (next !is null && !isDir(next) && resolveFully(next) != next) next = null;
+        // `..` after a symlink (dangling now, or under `cd -P`) climbs from the
+        // link's target, which the normalized path has already erased.
+        if (next !is null && ti >= 0 && args[ti].text.pathSplitter.canFind("..")
+            && (!isDir(next) || args[0 .. ti].any!(a => !a.quoted && a.text.startsWith("-") && a.text.canFind('P'))))
+            next = null;
         if (baseLost || inSubshell || next is null || (!isDir(next) && directoryUncertain))
         {
             base = null;
