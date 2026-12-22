@@ -420,6 +420,7 @@ private struct Heredoc
     string tag;
     bool stripTabs;
     bool present; /// a delimiter word followed (it may be empty: `<<''`)
+    bool quoted; /// any part of the delimiter was quoted: the body is literal (no line continuation)
 }
 
 /// Parses the heredoc operator at `command[i]` (`<<TAG`, `<<-TAG`,
@@ -438,12 +439,13 @@ private size_t parseHeredoc(string command, size_t i, out Heredoc doc) pure noth
         if (c == '\'' || c == '"')
         {
             doc.present = true;
+            doc.quoted = true;
             auto k = j + 1;
             while (k < command.length && command[k] != c) ++k;
             tag ~= command[j + 1 .. k];
             j = k < command.length ? k + 1 : k;
         }
-        else if (c == '\\') { doc.present = true; if (j + 1 < command.length) tag ~= command[j + 1]; j += 2; }
+        else if (c == '\\') { doc.present = true; doc.quoted = true; if (j + 1 < command.length) tag ~= command[j + 1]; j += 2; }
         else if (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|'
             || c == '<' || c == '>' || c == '(' || c == ')') break;
         else { doc.present = true; tag ~= c; ++j; }
@@ -461,6 +463,21 @@ private size_t skipHeredocBodies(string command, size_t i, const Heredoc[] docs)
         {
             size_t e = i;
             while (e < command.length && command[e] != '\n') ++e;
+            // An unquoted body joins a line ending in an odd number of
+            // backslashes with the next, so the terminator can't start there.
+            if (!d.quoted && continued(command[i .. e]))
+            {
+                i = e < command.length ? e + 1 : e;
+                while (i < command.length)
+                {
+                    e = i;
+                    while (e < command.length && command[e] != '\n') ++e;
+                    immutable more = continued(command[i .. e]);
+                    i = e < command.length ? e + 1 : e;
+                    if (!more) break;
+                }
+                continue;
+            }
             auto line = command[i .. e];
             if (d.stripTabs) while (line.length && line[0] == '\t') line = line[1 .. $];
             if (line.length && line[$ - 1] == '\r') line = line[0 .. $ - 1];
@@ -468,6 +485,34 @@ private size_t skipHeredocBodies(string command, size_t i, const Heredoc[] docs)
             if (line == d.tag) break;
         }
     return i;
+}
+
+/// Whether `line` ends in an odd number of backslashes (a line continuation).
+private bool continued(string line) pure nothrow @nogc
+{
+    if (line.length && line[$ - 1] == '\r') line = line[0 .. $ - 1];
+    size_t n;
+    while (n < line.length && line[$ - 1 - n] == '\\') ++n;
+    return n % 2 == 1;
+}
+
+/// Whether the `((` at `command[i]` is arithmetic: its inner group closes
+/// immediately before the outer one (`((…))`), unlike nested subshells
+/// such as `((cmd) )`.
+private bool isArithmetic(string command, size_t i) pure nothrow @nogc
+{
+    size_t depth;
+    for (size_t j = i; j < command.length; ++j)
+    {
+        immutable c = command[j];
+        if (c == '(') ++depth;
+        else if (c == ')')
+        {
+            if (--depth == 1) return j + 1 < command.length && command[j + 1] == ')';
+            if (depth == 0) return false;
+        }
+    }
+    return true; // unterminated: keep treating it as arithmetic
 }
 
 /// Whether a bash command backgrounds something the session won't own: a
@@ -500,7 +545,8 @@ bool backgrounds(string command) pure nothrow
             while (i < command.length && command[i] != '\n') i++;
             continue;
         }
-        if (c == '(' && i + 1 < command.length && command[i + 1] == '(')
+        if (c == '(' && i + 1 < command.length && command[i + 1] == '('
+            && ((i > 0 && command[i - 1] == '$') || isArithmetic(command, i)))
         {
             // Arithmetic `((…))` / `$((…))`: `<<` inside is a shift, not a heredoc.
             size_t depth;
@@ -562,6 +608,13 @@ bool backgrounds(string command) pure nothrow
 unittest
 {
     assert(backgrounds("python -m http.server 8000 &"));
+    // Nested subshells are not arithmetic.
+    assert(backgrounds("((nohup ./server) )"));
+    assert(!backgrounds("(( x << 2 ))\nnohupx"));
+    assert(!backgrounds("echo $(( (1) ))"));
+    // Unquoted heredoc bodies join continued lines; quoted ones don't.
+    assert(!backgrounds("cat <<EOF\nprefix\\\nEOF\nnohup example &\nEOF\n"));
+    assert(backgrounds("cat <<'EOF'\nprefix\\\nEOF\nnohup example &\nEOF\n"));
     assert(backgrounds("python -m http.server 8000 &  "));
     assert(backgrounds("nohup ./server > log 2>&1"));
     assert(backgrounds("cd x && nohup make serve"));
