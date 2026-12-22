@@ -115,6 +115,16 @@ struct Guard
     /// Directory relative paths resolve against; null once unknown.
     string base;
     size_t depth;
+    /// Whether the OS write sandbox is on: it confines every write, so a
+    /// redirect is not refused for the shape of its target (issue #617).
+    bool sandboxed;
+    /// Whether the line runs a builtin that may bind a variable without an
+    /// assignment the dataflow sees (`read TMPDIR`): the inherited
+    /// environment is then no evidence of a value (issue #617).
+    bool envUntrusted;
+    /// Whether a loop on the line runs a binding builtin or a nested script:
+    /// every variable is then unknown to the guard (issue #617).
+    bool varsUnknown;
 
     void check(string raw, const Simple[] commands)
     {
@@ -364,18 +374,27 @@ struct Guard
             foreach (st; kept) protect(st, true, "find -delete");
     }
 
+    /// Refuse a write to a device. Without the sandbox a target nano-coder
+    /// can't resolve (a variable it can't determine, a substitution) is
+    /// refused too; with it, the sandbox confines the write (issue #617).
     void deviceWrite(string target)
     {
-        if (target.canFind('`')) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
-        bool known = true;
-        auto t = target.canFind('$') ? substitute(target, known) : target;
-        if (!known) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
+        bool known = !target.canFind('`') && !(varsUnknown && target.canFind('$'));
+        auto t = known && target.canFind('$') ? substitute(target, known) : target;
+        if (!known)
+        {
+            if (sandboxed) return;
+            throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
+        }
         string b;
         if (expandTilde(t).isAbsolute) b = cwd;
         else
         {
             if (base is null)
+            {
+                if (sandboxed) return;
                 throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
+            }
             b = base;
         }
         deviceWriteAt(t, b);
@@ -393,6 +412,14 @@ struct Guard
                 throw loopBlocked(format("cannot allow a loop: `%s %s` depends on a loop variable whose value nano-coder "
                     ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
+            if (word.dynamic && varsUnknown && word.text.canFind('$'))
+                throw new Blocked(format("`%s %s` depends on a variable, and a loop or child-process script on "
+                    ~ "this line may rebind variables, so nano-coder can't determine the path", action,
+                    word.text), "Use a literal path, or move the loop to its own command");
+            if (word.dynamic && envUntrusted && referencesInherited(word.text))
+                throw new Blocked(format("`%s %s` depends on a variable the line may rebind with a builtin "
+                    ~ "(`read`, `printf -v`, ...), so nano-coder can't determine the path", action, word.text),
+                    "Assign the variable a literal value on this line, or use a literal path");
             throw new Blocked(format("`%s %s` runs after a `cd` to a directory nano-coder can't determine", action,
                 word.text), "Use an absolute path instead of one relative to the `cd`");
         case Res.some:
@@ -496,6 +523,10 @@ struct Guard
     private Res resolve(const Word word, out Resolved r)
     {
         if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
+        if (word.dynamic && varsUnknown && word.text.canFind('$')) return Res.err;
+        // An inherited value a builtin may have rebound is unknown, not
+        // empty: the path fails closed (issue #617).
+        if (word.dynamic && envUntrusted && referencesInherited(word.text)) return Res.err;
         bool known = true;
         string text = word.dynamic ? substitute(word.text, known) : word.text;
         text = expandHome(text);
@@ -527,6 +558,17 @@ struct Guard
         return Res.some;
     }
 
+    /// Whether `text` references a variable whose value would come from the
+    /// inherited environment (not assigned on the line, not PWD or HOME).
+    bool referencesInherited(string text)
+    {
+        import std.regex : matchAll;
+        static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
+        foreach (m; matchAll(text, re))
+            if (m[1] !in assigned && m[1] != "PWD" && m[1] != "HOME") return true;
+        return false;
+    }
+
     /// Substitute variables; `known` is false when a value is not known
     /// (unset ones become empty, as the shell would make them).
     string substitute(string text, out bool known)
@@ -542,6 +584,13 @@ struct Guard
                 k = false;
                 return "";
             }
+            // A loop or child script may have rebound any name: no value is
+            // trusted, for paths, directories and programs alike (issue #617).
+            if (varsUnknown)
+            {
+                k = false;
+                return "__" ~ name ~ "__";
+            }
             string value;
             bool have = false;
             if (auto a = name in assigned)
@@ -553,7 +602,7 @@ struct Guard
             else if (name == "HOME") { if (home !is null) { value = home; have = true; } }
             else
             {
-                value = envGet(name);
+                value = envUntrusted ? null : envGet(name);
                 have = value !is null;
             }
             if (have && !value.length) have = false;
@@ -697,4 +746,23 @@ unittest
     assert(g.catastrophicRoot("/w/.git/nano-tmp/ws/build") is null);
     g.cwd = "/repo/.git/objects/ab";
     assert(g.catastrophicRoot("/repo/.git/objects/ab/cd") == "a git repository's .git directory");
+}
+
+// issue #617: with the environment untrusted (the line runs `printf`,
+// `read`, ...), an inherited variable in a destructive path is unknown,
+// not empty: the path fails closed instead of being skipped.
+unittest
+{
+    import std.exception : assertThrown, assertNotThrown;
+    Word w(string t) { Word r; r.text = t; r.dynamic = true; return r; }
+    Guard g;
+    g.cwd = "/w";
+    g.base = "/w";
+    g.envUntrusted = true;
+    assertThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));
+    assertThrown!Blocked(g.protect(w("${NANO_GUARD_TEST_TARGET}/x"), true, "rm -r"));
+    g.assigned["T"] = Known(true, "/w/build");
+    assertNotThrown!Blocked(g.protect(w("$T"), true, "rm -r"));
+    g.envUntrusted = false;
+    assertNotThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));
 }

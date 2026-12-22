@@ -246,6 +246,16 @@ unittest
     size_t[string] m;
     foreach (i; 0 .. maxRefusalReasons) m[format("r%s", i)] = 1;
     assert(reasonKey(m, "r1") == "r1" && reasonKey(m, "new") == otherReason);
+    // Loop refusals and redirect refusals stay apart (issue #617), and each
+    // groups across the commands it quotes.
+    enum pre = "Blocked by nano-coder permissions: ";
+    auto loopW = refusalReason(pre ~ "cannot allow the loop's write redirect to `$f.out`: without the sandbox a loop "
+        ~ "may only write to a literal absolute path. Hint");
+    auto redir = refusalReason(pre ~ "it redirects to `$OUT`, a target computed at run time. Hint");
+    auto loopC = refusalReason(pre ~ "cannot allow `for` loop: body command `$c` is computed at run time. Hint");
+    assert(loopW != redir && loopW != loopC && redir != loopC);
+    assert(redir == refusalReason(pre ~ "it redirects to `$X/y`, a target computed at run time. Hint"));
+    assert(loopC.canFind("loop") && loopW.canFind("loop") && !redir.canFind("loop"));
 }
 
 /// Seconds in a `timer_set` `after` value, read by the timer tool's own

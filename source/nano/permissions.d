@@ -21,12 +21,12 @@ import nano.safeio : jsonText, jsonPretty;
 import std.json;
 import std.format : format;
 import std.regex : regex, matchFirst, Regex;
-import std.string : strip, indexOf, toLower;
+import std.string : strip, indexOf, indexOfAny, toLower;
 import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
 import std.sumtype : SumType, match;
-import nano.shell : parse, Simple;
+import nano.shell : parse, Simple, Word;
 import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.guard;
@@ -66,6 +66,8 @@ struct Rule
     string patternSource;
     /// The host pattern of a `domain` rule.
     string domain;
+    /// The glob of a command rule as written (`git push *`), null for none.
+    string commandPattern;
     Regex!char pattern;
 
     bool appliesTo(string tool) pure const { return tools.canFind(tool); }
@@ -84,6 +86,20 @@ struct Rule
         auto re = patternSource in compiled;
         if (re is null) { compiled[patternSource] = regex(patternSource, "s"); re = patternSource in compiled; }
         return !matchFirst(text, *re).empty;
+    }
+
+    /// Whether this rule may match some command whose text starts with
+    /// `prefix` and continues with run-time values (a loop command,
+    /// issue #617). A command rule matches from the start of the text, so
+    /// it can only when its literal lead (up to the first wildcard) and
+    /// `prefix` agree where both are defined. Errs towards true.
+    bool mayMatchPrefix(string prefix) const
+    {
+        if (subject != Subject.command || commandPattern is null) return true;
+        auto body = commandPattern.endsWith(":*") ? commandPattern[0 .. $ - 2] : commandPattern;
+        auto wild = body.indexOfAny("*?");
+        auto lead = wild < 0 ? body : body[0 .. wild];
+        return lead.startsWith(prefix) || prefix.startsWith(lead);
     }
 }
 
@@ -131,6 +147,7 @@ Rule parseRule(string src)
     if (hasPattern && p.length && p != "*" && p != "**")
     {
         r.patternSource = r.subject == Subject.path ? pathGlob(p) : commandGlob(p);
+        if (r.subject == Subject.command) r.commandPattern = p;
         try r.pattern = regex(r.patternSource, "s");
         catch (Exception e) throw new RuleError(format("bad pattern %s: %s", quoted(p), e.msg));
     }
@@ -548,12 +565,19 @@ struct Policy
         // A line with a directory-changing construct is not judged on the
         // write target's path alone: it goes to a prompt (issue #605).
         string constructAsk;
-        if (e.loopWrites.length)
+        // With the OS write sandbox on, it confines a loop's writes; without
+        // it, only a literal absolute target that resolves inside the
+        // workspace or the temp dir passes (issue #617).
+        if (!sandbox.active && e.loopWrites.length)
         {
-            auto why = directoryConstruct(command, e.guardSource);
+            foreach (t; e.loopWrites)
+                if (!isLiteralAbsoluteTarget(t))
+                    throw new Blocked(format("cannot allow the loop's write redirect to `%s`: without the sandbox a "
+                        ~ "loop may only write to a literal absolute path", t.text), redirectHint(t.text));
+            auto why = directoryConstruct(command, e.guardSource ~ e.commands);
             if (why is null) confineLoopWrites(command, e, cwd, base);
             else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
-                e.loopWrites[0], why, loopHint);
+                e.loopWrites[0].text, why, loopHint);
         }
         auto commands = e.commands;
         foreach (cmd; commands)
@@ -574,18 +598,23 @@ struct Policy
             foreach (r; denyRules)
                 if (r.matches(text))
                     throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
-            if (runtime(item.command) && denyRules.length)
-                throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
-                    text));
+            if (!runtime(item.command)) continue;
+            refuseRuntimeName(item.command);
+            // Only the words before the first run-time one are known: a rule
+            // whose literal lead disagrees with them can't match any value.
+            auto words = item.command.words;
+            size_t k = 0;
+            while (k < words.length && !words[k].dynamic && !words[k].glob) ++k;
+            foreach (start; programStarts(words[0 .. k]))
+            {
+                auto prefix = commandText(withWords(item.command, words[start .. k]));
+                foreach (r; denyRules)
+                    if (r.mayMatchPrefix(prefix))
+                        throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source,
+                            text));
+            }
         }
         string ask = constructAsk;
-        if (ask is null)
-            foreach (item; e.unverified)
-                if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
-                {
-                    ask = item.reason ~ ". " ~ loopHint;
-                    break;
-                }
         Guard guard;
         if (builtinRules)
         {
@@ -597,16 +626,20 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
-            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
+            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
+                sandbox.active, rebindsVariables(e.guardSource ~ e.commands), e.loopRebinds);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
             // A loop's closing redirect is not in `commands`: check it too,
             // or a construct that sends the line to a prompt would skip the
             // hard device-write denial (issue #605).
-            foreach (t; e.loopWrites) guard.deviceWrite(t);
+            foreach (t; e.loopWrites) guard.deviceWrite(t.text);
         }
-        if (allowRules.length && commands.all!((cmd) {
+        // An allow rule matching a loop command's placeholder text can't
+        // cover every value the loop binds: such a line still faces the
+        // built-in guards.
+        if (allowRules.length && !e.unverified.any!(item => runtime(item.command)) && commands.all!((cmd) {
                 auto text = commandText(cmd);
                 // An assignment-only command has no program an allow rule
                 // must cover.
@@ -649,7 +682,7 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
         return new Blocked(format("cannot allow the loop's write redirect to `%s`: %s", target, why),
             loopHint);
     }
-    auto first = e.loopWrites[0];
+    auto first = e.loopWrites[0].text;
     // The confinement below reads the filesystem before the line runs, so
     // any command on the same line that could create, move or replace a
     // path (a symlink in particular) would change what the write resolves
@@ -678,14 +711,149 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
         auto r = resolveFully(root);
         if (r !is null && r != "/") roots ~= r;
     }
-    foreach (t; e.loopWrites)
+    foreach (w; e.loopWrites)
     {
+        auto t = w.text;
         auto real_ = resolveFully(t.isAbsolute ? t : joinPath(base.length ? base : cwd, t));
         if (real_ is null) throw refuse(t, "its symlinks loop");
         if (!roots.any!(r => real_.startsWith(r ~ "/")))
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
                 real_));
     }
+}
+
+/// Where the effective program of a command may start within its static
+/// lead `words` (issue #617): after leading assignments, and, once a
+/// wrapper (`command`, `env`, `timeout`, ...) appears, at every later word,
+/// since the wrapper's options are not modeled here. Errs towards more
+/// starts, so a deny rule's prefix check fails closed.
+size_t[] programStarts(const Word[] words)
+{
+    static immutable wrappers = ["command", "builtin", "exec", "env", "nohup", "nice", "timeout", "stdbuf", "setsid",
+        "sudo", "doas", "ionice", "chrt", "time", "caffeinate", "unbuffer", "busybox", "xargs"];
+    size_t i = 0;
+    while (i < words.length && isAssignment(words[i].text)) ++i;
+    size_t[] starts = [i];
+    // After a wrapper, the program may follow any run of wrappers, options,
+    // option values, assignments and durations (`nice -n 5 touch`).
+    if (i >= words.length || !wrappers.canFind(basename(words[i].text))) return starts;
+    foreach (j; i + 1 .. words.length + 1)
+    {
+        auto prev = words[j - 1].text;
+        bool optionValue = j >= 2 && words[j - 2].text.startsWith("-");
+        bool lead = wrappers.canFind(basename(prev)) || isAssignment(prev) || prev.startsWith("-") || optionValue
+            || (prev.length && prev[0] >= '0' && prev[0] <= '9');
+        if (!lead) break;
+        starts ~= j;
+    }
+    return starts;
+}
+
+unittest
+{
+    static Word w(string t) { Word r; r.text = t; return r; }
+    assert(programStarts([w("touch"), w("a")]) == [0]);
+    assert(programStarts([w("X=1"), w("touch")]) == [1]);
+    assert(programStarts([w("command"), w("touch")]) == [0, 1]);
+    assert(programStarts([w("command"), w("cat"), w("x")]) == [0, 1]);
+    assert(programStarts([w("X=1"), w("env"), w("-i"), w("touch")]) == [1, 2, 3, 4]);
+    assert(programStarts([w("nice"), w("-n"), w("5"), w("touch"), w("x")]) == [0, 1, 2, 3]);
+    assert(programStarts([w("timeout"), w("5")]) == [0, 1, 2]);
+    assert(programStarts([]) == [0]);
+}
+
+/// Builtins that assign a variable they may name from an argument.
+private immutable assigningBuiltins = ["read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset",
+    "local", "export", "readonly", "let", "unset"];
+
+/// Whether any of `commands` runs a builtin that may bind a variable other
+/// than by a leading `NAME=value` (`read TMPDIR`, `printf -v`, `eval`):
+/// the guard then distrusts inherited environment values (issue #617).
+bool rebindsVariables(const Simple[] commands)
+{
+    static immutable more = ["eval", "source", ".", "getopts", "wait"];
+    // Only a word in an executable position (after any wrappers) runs a
+    // builtin: `find . -type f` passes `.` as data.
+    static bool rebinds(const Simple c)
+    {
+        auto words = c.words;
+        return programStarts(words).any!(i => i < words.length
+            && (assigningBuiltins.canFind(words[i].text) || more.canFind(words[i].text)));
+    }
+    return commands.any!(c => rebinds(c));
+}
+
+unittest
+{
+    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
+    foreach (c; ["read TMPDIR", "printf -v X y", "\"read\" X", "export X", "eval x"])
+        assert(rebindsVariables(p(c)), c);
+    assert(!rebindsVariables(p("echo x > \"$TMPDIR/a\"")));
+    foreach (c; ["find . -type f > \"$TMPDIR/files\"", "echo read export", "grep -e eval x"])
+        assert(!rebindsVariables(p(c)), c);
+    foreach (c; ["command read X", "env A=1 printf -v X y", "nice -n 5 export X"])
+        assert(rebindsVariables(p(c)), c);
+}
+
+/// Refuse a loop command with run-time words (issue #617) whose program,
+/// or a program a wrapper runs, is computed at run time, or whose assigning
+/// builtin may name its variable at run time (`read "$n"`, `printf -v "$n"`,
+/// `export "$n=x"`): the loop could then rebind `PATH` or any other name.
+/// Generic over wrappers: every position `programStarts` allows is checked.
+void refuseRuntimeName(const Simple cmd)
+{
+    static bool runtimeWord(const Word w) { return w.dynamic || w.glob; }
+    // `NAME=value` with a literal name only sets that name.
+    static bool staticAssignment(const Word w)
+    {
+        auto eq = w.text.indexOf('=');
+        return eq > 0 && isAssignment(w.text) && !w.text[0 .. eq].canFind('$');
+    }
+    auto words = cmd.words;
+    auto rendered = commandText(cmd);
+    foreach (start; programStarts(words))
+    {
+        if (start >= words.length) continue;
+        auto w = words[start];
+        // `[` and `[[` lex as globs but name the test builtins.
+        if ((w.dynamic || (w.glob && w.text != "[" && w.text != "[[")) && !staticAssignment(w))
+            throw loopBlocked(format("cannot allow loop command `%s`: the program it runs is computed at run time",
+                rendered));
+        if (!assigningBuiltins.canFind(w.text)) continue;
+        auto args = words[start + 1 .. $];
+        // Builtins whose destinations sit among options and data reuse the
+        // loop checkers that tell them apart (a computed or dangerous name
+        // is refused, an option value or a printed operand is not).
+        switch (w.text)
+        {
+        case "read": checkLoopReadDestinations(args, "loop", "body", rendered); continue;
+        case "printf": checkLoopPrintfDestination(args, "loop", "body", rendered); continue;
+        case "getopts":
+            if (args.length < 2) throw loopBlocked(format("cannot allow loop command `%s`: `getopts` names no "
+                ~ "destination", rendered));
+            rejectDangerousLoopDestination(args[1], "loop", "body", rendered, "getopts");
+            continue;
+        default:
+        }
+        bool computed = args.any!(a => runtimeWord(a) && !staticAssignment(a));
+        if (computed)
+            throw loopBlocked(format("cannot allow loop command `%s`: `%s` may assign a variable named at run time",
+                rendered, w.text));
+    }
+}
+
+unittest
+{
+    import std.exception : assertThrown, assertNotThrown;
+    static Simple c(string s) { return parse(s).orThrow!(m => new Exception(m))[0]; }
+    foreach (bad; ["read -r \"$n\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "export \"$n=1\"", "unset \"$n\"",
+            "env \"$c\" x", "command \"$c\"", "nice -n 5 \"$c\"", "sudo \"$c\"", "let \"$e\"", "mapfile -t *", "getopts ab \"$n\"",
+            "read -p x PATH \"$f\"", "printf -v PATH \"$f\"",
+            "mapfile -n \"$n\" arr"])
+        assertThrown!Blocked(refuseRuntimeName(c(bad)), bad);
+    foreach (ok; ["cat \"$f\"", "printf '%s' \"$f\"", "env FOO=\"$f\" make", "export X=\"$f\"", "read -r line",
+            "grep -e x \"$f\"", "printf '%s\\n' -v \"$f\"", "read -p \"$p\" answer", "getopts ab opt \"$@\""])
+        assertNotThrown!Blocked(refuseRuntimeName(c(ok)), ok);
 }
 
 /// Why the line may not be judged on a write target's path alone, or null
