@@ -1373,6 +1373,32 @@ string listEntities(Store store, Scope s, string entity)
     return out_;
 }
 
+/// The memory directory: `NANO_CODER_MEMORY_DIR`, else the configured
+/// `memory_dir`, else `defaultDir()`. Every caller resolves it here so a
+/// launcher can point nano-coder at its own store without rewriting the
+/// config. An empty value counts as unset; `~` is expanded.
+string resolveDir(string configured)
+{
+    import std.process : environment;
+    return chooseDir(environment.get("NANO_CODER_MEMORY_DIR", null), configured, defaultDir());
+}
+
+/// The precedence of `resolveDir`, without reading the environment.
+string chooseDir(string fromEnv, string configured, string fallback)
+{
+    import std.path : expandTilde;
+    if (fromEnv.length) return expandTilde(fromEnv);
+    if (configured.length) return expandTilde(configured);
+    return fallback;
+}
+
+unittest
+{
+    assert(chooseDir("/env/mem", "/cfg/mem", "/def") == "/env/mem");
+    assert(chooseDir("", "/cfg/mem", "/def") == "/cfg/mem");
+    assert(chooseDir(null, null, "/def") == "/def");
+}
+
 /// `<data>/nano-coder/memory`, the Rust default (shared with it).
 string defaultDir()
 {

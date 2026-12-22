@@ -58,6 +58,7 @@ show_release_notes = true               # after an update, show what changed (se
 banner_art = true                       # ASCII-art logo above a new interactive session's banner
 memory = "on"                           # on | read_only | off — cross-session memory (see Memory)
 # memory_dir = "/path/to/memory"        # default: <platform data dir>/nano-coder/memory
+                                        # (NANO_CODER_MEMORY_DIR overrides it)
 memory_expiry_days = 90                 # expire memories unused this long (0 = never)
 memory_recall = "entity"                # entity | anchor — how tool calls recall memories (see Memory)
 
