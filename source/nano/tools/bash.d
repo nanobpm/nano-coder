@@ -490,10 +490,12 @@ void sampleTree(int sid, long sampleMs, imported!"core.time".MonoTime started, R
         if (now < next) { sleepFor(step); continue; }
         bool complete;
         immutable rss = scan(sid, seen, complete);
+        immutable done = monoNow;
         if (atomicLoad(*stop)) break;
         // Bounded by bytes: a stalled consumer drops the oldest samples
         // (counted; the result turns partial) instead of growing the queue.
-        immutable sample = RssSample((now - started).total!"usecs", rss, complete);
+        immutable sample = stampSample((now - started).total!"usecs",
+            (done - started).total!"usecs", sampleMs, rss, complete);
         size_t dropped;
         outCh.edit((ref RssSample[] q) {
             auto p = pushBounded(q, sample);
@@ -503,8 +505,53 @@ void sampleTree(int sid, long sampleMs, imported!"core.time".MonoTime started, R
         if (dropped) atomicOp!"+="(*droppedSamples, dropped);
         // Schedule from after the read, so a slow enumeration widens the
         // cadence instead of sampling back to back.
-        next = monoNow + sampleMs.msecs;
+        next = done + sampleMs.msecs;
     }
+}
+
+/// The sample for a scan that ran from `beforeUs` to `afterUs` (µs since the
+/// command started), issue #603. A reading is credited to the scan's midpoint,
+/// not to when it began, so a slow scan doesn't place it up to a scan's
+/// length too early; and a scan longer than the sample interval `sampleMs`
+/// marks the sample partial, since the tree changed while it was read.
+imported!"nano.memsample".RssSample stampSample(long beforeUs, long afterUs, long sampleMs, long rss,
+    bool complete) pure nothrow @nogc
+{
+    import nano.memsample : RssSample;
+    immutable took = saturatingSub(afterUs, beforeUs);
+    immutable slow = took > (sampleMs > 0 ? sampleMs : 0) * 1000;
+    return RssSample(beforeUs + took / 2, rss, complete && !slow);
+}
+
+// Issue #603: samples are stamped at the scan's midpoint and a scan longer
+// than the interval makes the integrated result partial.
+unittest
+{
+    import nano.memsample : MemoryIntegrator;
+    import nano.option : unwrap;
+    auto fast = stampSample(10_000, 12_000, 10, 4096, true);
+    assert(fast.atUs == 11_000 && fast.complete);
+    assert(!stampSample(10_000, 12_000, 10, 4096, false).complete);
+    assert(stampSample(5, 3, 10, 1, true).atUs == 5);
+    // A slow scanner: each scan takes 15 ms against a 10 ms interval.
+    auto slowM = MemoryIntegrator(10);
+    long t = 10_000;
+    foreach (i; 0 .. 4)
+    {
+        slowM.add(stampSample(t, t + 15_000, 10, 1 << 20, true));
+        t += 15_000 + 5_000;
+    }
+    auto sm = slowM.finish(t).unwrap("four samples cover three intervals");
+    assert(sm.partial && sm.sampleCount == 4);
+    // The same cadence with quick scans stays complete.
+    auto quick = MemoryIntegrator(10);
+    t = 10_000;
+    foreach (i; 0 .. 4)
+    {
+        quick.add(stampSample(t, t + 1_000, 10, 1 << 20, true));
+        t += 1_000 + 10_000;
+    }
+    assert(!quick.finish(t).unwrap("four samples cover three intervals").partial);
 }
 
 private string tempStem()
