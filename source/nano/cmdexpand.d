@@ -1443,7 +1443,17 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     case "getopts":
         // `getopts OPTSTRING NAME [ARGS]` assigns NAME, literal or not.
         if (args.length < 2) throw loopBlocked(fail("runs `getopts` without a destination to inspect"));
+        // A splitting option string could shift a different word into NAME.
+        if (args[0].splits || args[0].glob)
+            throw loopBlocked(fail("passes `getopts` an option string that may split into several arguments"));
         rejectDangerousLoopDestination(args[1], kind, phase, rendered, "getopts");
+        break;
+    case "let":
+        // `let NAME=...` writes a variable (e.g. `PATH`) that changes how
+        // the loop's later commands resolve; its target is not modelled.
+        foreach (w; args)
+            if (w.dynamic || w.glob || arithmeticAssigns(w.text))
+                throw loopBlocked(fail(format("runs `let` whose operand `%s` may assign a shell variable", w.text)));
         break;
     case "mapfile", "readarray": checkLoopMapfileDestination(args, kind, phase, rendered, program); break;
     default:
@@ -1535,7 +1545,10 @@ void checkLoopMapfileDestination(const Word[] args, string kind, string phase, s
         if (k == text.length) { ++i; continue; }
         // `-C` runs a callback the loop can't show: unmodelled.
         if (!"dnOsuc".canFind(text[k])) throw loopBlocked(uninspectable);
-        // The value is attached or the next word.
+        // The value is attached or the next word; a splitting value could
+        // inject options (`-C`) or shift the destination.
+        if (k + 1 >= text.length && (i + 1 >= args.length || args[i + 1].splits || args[i + 1].glob))
+            throw loopBlocked(uninspectable);
         i += k + 1 < text.length ? 1 : 2;
     }
     if (i > args.length) throw loopBlocked(uninspectable);
@@ -2104,6 +2117,40 @@ string[] nestedScripts(const Simple simple) pure
             try scripts ~= scriptText(i + 1 < words.length ? words[i + 1 .. $] : []);
             catch (Blocked) {}
             break;
+        }
+        // Every wrapper whose operands `expandCommand` runs as a script
+        // (`watch`, `ssh HOST`, `env -S`) contributes its loop bindings too,
+        // so the guard sees a nested `for d in ...` as loop-bound.
+        if (b == "watch" || b == "ssh")
+        {
+            auto j = b == "watch" ? skipOptions(words, i + 1, "nq", [])
+                : skipOptions(words, i + 1, "bcDEeFIiJLlmOoPpQRSWw", []) + 1;
+            if (j < words.length)
+            {
+                try scripts ~= scriptText(words[j .. $]);
+                catch (Blocked) {}
+            }
+            break;
+        }
+        if (b == "env")
+        {
+            foreach (j; i + 1 .. words.length)
+            {
+                auto t = words[j].text;
+                string script;
+                if (t == "-S" || t == "--split-string")
+                {
+                    if (j + 1 < words.length)
+                    {
+                        try scripts ~= scriptText(words[j + 1 .. $]);
+                        catch (Blocked) {}
+                    }
+                    break;
+                }
+                if (t.startsWith("-S") && t.length > 2) script = t[2 .. $];
+                else if (t.startsWith("--split-string=")) script = t["--split-string=".length .. $];
+                if (script.length) { scripts ~= script; break; }
+            }
         }
         if (["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"].canFind(b))
         {

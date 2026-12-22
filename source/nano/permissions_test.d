@@ -2525,6 +2525,12 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     auto rmOk = policy(["Bash(rm *)"], []);
     foreach (c; ["eval 'for d in /*; do rm -rf \"$d\"; done'", "bash -c 'for d in /*; do rm -rf \"$d\"; done'"])
         assert(check(rmOk, c) !is null, c);
+    foreach (c; ["watch 'for d in /*; do rm -rf \"$d\"; done'", "env -S 'for d in /*; do rm -rf \"$d\"; done'"])
+        assert(check(rmOk, c) !is null, c);
+    // Loop builtins that assign variables fail closed on split values and `let`.
+    foreach (c; ["for f in *; do getopts $f safe -p; ls; done", "while read -r n; do mapfile -n $n arr <<< x; done",
+            "for f in a; do let PATH=0; ls; done"])
+        assert(check(p, c) !is null, c);
     // A nested loop's write redirects reach the sandbox-aware policy.
     auto nested = "bash -c 'for f in *.log; do grep x \"$f\" > \"$f.out\"; done'";
     assert(onSandbox(nested) is null, onSandbox(nested));
