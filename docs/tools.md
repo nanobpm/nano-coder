@@ -68,10 +68,15 @@ The agent works through tools. This page describes them; the generated reference
   touched path (both ends of a move) passes the permission rules, plan mode, sandbox and the
   `Edit`/`Write` hooks exactly as a direct edit would. Returns the applied unified diff;
   `dry_run` returns it and writes nothing. A file read earlier that has changed on disk since
-  must be read again first. Prefer `edit_file` for one surgical edit.
-- `edit_file`, and `write_file` over an existing file, require the file to have been read with
-  `read_file` (or written by these tools) in this process, and to be unchanged on disk since.
-  Otherwise they ask the model to read it again, so an edit can't land on stale text.
+  is still patched, with a note in the result. Prefer `edit_file` for one surgical edit.
+- `edit_file` and `apply_patch` don't require an earlier `read_file`: the exact match of the old
+  text already proves the model saw what it changes, and a wrong one fails with the closest
+  lines. When the file changed on disk since it was last read (by a command, a tool or the
+  user), the edit still applies and the result ends with a
+  `note: <path> changed on disk since you last read it` line so the model checks the result.
+- `write_file` creates a file or overwrites one, read or not, but refuses to overwrite a file
+  that was read and has changed on disk since: a whole-file overwrite would silently discard
+  those changes. Reading it again lifts the refusal.
 - `plan_add`, `plan_update`, `plan_show` - The agent's task plan (see [Task Plans](plans-outcomes.md#task-plans)).
 - `timer_set`, `timer_list`, `timer_cancel`, `timer_done` - Timers the agent sets to come back
   to something later in the session. A fired timer is restated until `timer_done`; at most 10
@@ -241,11 +246,11 @@ the prompt and transcript.
 |---|---|---|
 | [apply_patch](#apply_patch) | no | Apply a patch that changes one or more files at once, atomically: every hunk must apply or nothing is written. |
 | [bash](#bash) | no | Run a shell command with `bash -c` and return its stdout, stderr and exit code. |
-| [edit_file](#edit_file) | no | Replace text in a file you have read (read it again if it changed since). |
+| [edit_file](#edit_file) | no | Replace text in a file. |
 | [glob](#glob) | yes | List files under a path whose name matches a glob pattern. |
 | [grep](#grep) | yes | Search file contents under a path for a regular expression. |
 | [read_file](#read_file) | yes | Read a file. |
-| [write_file](#write_file) | no | Create a file, or overwrite one you have read, creating parent directories. |
+| [write_file](#write_file) | no | Create or overwrite a file, creating parent directories. |
 | [web_search](#web_search) | yes | Search the web. |
 | [web_fetch](#web_fetch) | yes | Fetch an http(s) URL and return it as readable text (HTML converted to markdown; text and JSON as is). |
 | [load_skill](#load_skill) | yes | Load a skill: step-by-step instructions for a kind of task, listed under "Skills" in the system prompt. |
@@ -317,7 +322,7 @@ Available in plan mode: no.
 
 ### edit_file
 
-Replace text in a file you have read (read it again if it changed since). old_string must match exactly once unless replace_all is true; if there is no exact match, a unique match ignoring trailing whitespace or indentation is used. Returns the edited lines with context. Best for one surgical edit; for changes in several places or files, use apply_patch.
+Replace text in a file. old_string must match exactly once unless replace_all is true; if there is no exact match, a unique match ignoring trailing whitespace or indentation is used. Returns the edited lines with context. Best for one surgical edit; for changes in several places or files, use apply_patch.
 
 Available in plan mode: no.
 
@@ -368,7 +373,7 @@ Available in plan mode: yes (read-only).
 
 ### write_file
 
-Create a file, or overwrite one you have read, creating parent directories. Prefer edit_file (one change) or apply_patch (several) for changes to existing files.
+Create or overwrite a file, creating parent directories. Overwriting a file that changed on disk since you last read it is refused (read it again first). Prefer edit_file (one change) or apply_patch (several) for changes to existing files.
 
 Available in plan mode: no.
 

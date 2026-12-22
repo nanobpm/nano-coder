@@ -306,8 +306,8 @@ unittest
     assert(!a.offeredTools.canFind!(t => t.name == "agent"));
 }
 
-// A child's read_file never authorizes a parent write: it runs on the
-// child's own ReadState, so the parent's registry records nothing.
+// A child's read_file runs on the child's own ReadState, so the parent's
+// registry records nothing.
 unittest
 {
     import nano.tools.files : registerFiles = register, ReadState;
@@ -324,8 +324,6 @@ unittest
     auto parent = new MockClient([
         LLMResponse("", "", [ToolCall.fromRaw("c", "agent",
             `{"task":"read it","model":"mock/read"}`)]),
-        LLMResponse("", "", [ToolCall.fromRaw("w", "write_file",
-            JSONValue(["path": target, "content": "two\n"]).toString)]),
         LLMResponse("done")]);
     final class ReadScript : SubClientFactory
     {
@@ -342,10 +340,10 @@ unittest
     auto answer = agent.run("go", new NullEvents);
     // The child read the file (its report says so)...
     assert(toolResultText(agent, "c").canFind("saw one"));
-    // ...but the parent's write_file must still demand the parent read it.
-    auto w = toolResultText(agent, "w");
-    assert(w.canFind("read") && w.canFind("before"), w);
-    assert(readText(target) == "one\n", "the write was refused");
+    // ...but the parent's ReadState recorded nothing: a changed file is not
+    // stale for the parent, which never saw it.
+    import std.string : representation;
+    assert(!parentState.staleRead(target, "changed\n".representation));
 }
 
 string toolResultText(Agent agent, string id)

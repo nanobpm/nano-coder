@@ -395,12 +395,12 @@ files.rs::bare_blank_line_in_numbered_old_is_not_stripped	test
 files.rs::consecutive_tsv_numbers_do_not_retarget_an_unrelated_block	test
 files.rs::crossing_crlf_and_lf_ranges_are_ambiguous_not_collapsed	test
 files.rs::dedent_across_multibyte_whitespace_does_not_panic	test
-files.rs::edit_fails_when_file_changes_mid_call	test
+files.rs::edit_fails_when_file_changes_mid_call	na	D dropped the read-before-edit guard (issue 611): an edit after a concurrent change succeeds with a stale-read note instead of failing
 files.rs::edit_in_crlf_region_of_mixed_file_converts_replacement_to_crlf	test
 files.rs::edit_in_lf_region_of_mixed_file_keeps_lf_replacement	test
 files.rs::edit_matches_crlf_files_as_read	test
 files.rs::edit_result_shows_the_changed_lines_in_context	test
-files.rs::edits_and_overwrites_require_a_current_read	test
+files.rs::edits_and_overwrites_require_a_current_read	na	D dropped the read-before-edit guard (issue 611): edits and overwrites no longer require an earlier read
 files.rs::failed_pre_rename_validation_removes_the_temp_file	test
 files.rs::image_reads_authorize_writes_only_once_dispatched_to_the_model	test
 files.rs::incompatible_indentation_rejects_the_relaxed_match	test
