@@ -601,6 +601,10 @@ struct Policy
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
+            // A loop's closing redirect is not in `commands`: check it too,
+            // or a construct that sends the line to a prompt would skip the
+            // hard device-write denial (issue #605).
+            foreach (t; e.loopWrites) guard.deviceWrite(t);
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);
@@ -706,7 +710,8 @@ string directoryConstruct(string command, const Simple[] commands) pure
                 return format("the command runs `%s`", w.text);
             if (w.text == "function") return "the command defines a function";
             foreach (v; dirVars)
-                if (w.text == v || w.text.startsWith(v ~ "=") || w.text.startsWith(v ~ "+="))
+                if (w.text == v || w.text.startsWith(v ~ "=") || w.text.startsWith(v ~ "+=")
+                        || w.text.startsWith(v ~ "["))
                     return format("the command sets `%s`", v);
         }
     return null;
@@ -717,7 +722,7 @@ unittest
     static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
     assert(directoryConstruct("echo x > /a", p("echo x > /a")) is null);
     foreach (c; ["cd -- /etc", "cd -", "cd", "pushd /x", "popd", "HOME=/etc", "export CDPATH=/x", "OLDPWD=/etc",
-            "PWD=/x", "read HOME", "eval x", "source f", ". f", "(true)", "f() { true; }", "function f { true; }"])
+            "PWD=/x", "HOME[0]=/etc", "CDPATH[1]+=/x", "read HOME", "eval x", "source f", ". f", "(true)", "f() { true; }", "function f { true; }"])
         assert(directoryConstruct(c, p(c)) !is null, c);
 }
 

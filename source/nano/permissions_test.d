@@ -2442,9 +2442,16 @@ unittest
     assert(blocked("echo x > /dev/sda").canFind("device"));
     foreach (pre; ["cd -- /etc; ", "cd -; ", "cd; ", "HOME=/etc; ", "export HOME=/etc; ", "CDPATH=/etc; ",
             "export CDPATH=/etc; ", "OLDPWD=/etc; ", "PWD=/etc; ", "(true); ", "f() { true; }; ",
-            "function f { true; }; ", "eval true; ", "source x; ", ". x; "])
+            "function f { true; }; ", "HOME[0]=/etc; ", "CDPATH[1]=/etc; ", "eval true; ", "source x; ", ". x; "])
     {
         auto c = pre ~ "for f in a; do echo x > /work/project/o; done";
         assert(asksWith(Policy.init, c), c ~ ": " ~ decideWith(Policy.init, c).to!string);
+    }
+    // A construct that sends the line to a prompt must not skip the hard
+    // device-write denial on the loop's closing redirect.
+    foreach (pre; ["HOME=/etc; ", "cd /tmp; ", "eval true; "])
+    {
+        auto c = pre ~ "while false; do echo x; done > /dev/sda";
+        assert(blocked(c).canFind("device"), c);
     }
 }
