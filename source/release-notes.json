@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.73.3", "date": "2026-12-22", "items": [
+      {"type":"fix","scope":"process","title":"count background starts with the live detector, and say they were stopped","pr":616}
+    ]},
     {"version": "1.73.2", "date": "2026-12-22", "items": [
       {"type":"fix","scope":"memory","title":"cut recall noise with specific triggers and a window that survives compaction","pr":614}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.31.2", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"plan","title":"stop restating a finished plan; bound plan notes and pending timers","pr":353}
-    ]},
-    {"version": "1.31.1", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"ui","title":"don't print the plan after the replay on resume and relaunch","pr":356}
     ]}
   ]
 }
