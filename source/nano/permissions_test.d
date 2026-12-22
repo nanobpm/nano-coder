@@ -145,8 +145,8 @@ unittest // readonly_loop_bodies_are_allowed_by_effect
     err = blocked("for f in *; do echo \"$f\"; done > out.txt");
     assert(err.canFind("write redirect to `out.txt`"), err);
     assert(blocked("for f in *.txt; do sort \"$f\"; done").canFind("put `--` before it"));
-    assert(blocked("for f in *.txt; do sort -o out.txt input.txt; done").canFind("writes a file"));
-    assert(blocked("for f in *; do file -C; done").canFind("compiled magic file"));
+    allowed("for f in *.txt; do sort -o out.txt input.txt; done"); // a write judged like a top-level one (#617)
+    allowed("for f in *; do file -C; done"); // a write judged like a top-level one (#617)
     assert(blocked("for f in *; do PATH=/tmp/evil grep x \"$f\"; done").canFind("assigns `PATH`"));
 }
 
@@ -200,7 +200,7 @@ unittest // readonly_loop_closes_review_round2_safety_gaps
     // #6 An unquoted glob can expand to a filename beginning with `-`, so it
     // is as unsafe as a computed word in option position: require `--`.
     assert(blocked("for f in input; do sort *; done").canFind("put `--`"));
-    assert(blocked("for f in input; do file *; done").canFind("put `--`"));
+    allowed("for f in input; do file *; done"); // no `file` option is refused since #617
     allowed("for f in input; do sort -- *; done");
 }
 
@@ -235,10 +235,12 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
 
     // #5 GNU `sort`/`file` accept unambiguous long-option abbreviations, so a
     // prefix of a file-writing option (`--out=`, `--com...`) must be rejected too.
-    assert(blocked("for f in input; do sort --out=result input; done").canFind("writes a file"));
-    assert(blocked("for f in input; do sort --o result input; done").canFind("writes a file"));
-    assert(blocked("for f in input; do sort --compress=gzip input; done").canFind("writes a file"));
-    assert(blocked("for f in input; do file --comp magic; done").canFind("compiled magic file"));
+    // An abbreviated value-taking option still can't be told from `--`.
+    assert(blocked("for f in input; do sort --out=result input; done").canFind("spell the option in full"));
+    // An abbreviated value-taking option still can't be told from `--`.
+    assert(blocked("for f in input; do sort --o result input; done").canFind("spell the option in full"));
+    assert(blocked("for f in input; do sort --compress=gzip input; done").canFind("runs another program"));
+    allowed("for f in input; do file --comp magic; done"); // a write judged like a top-level one (#617)
     // An unrelated long option that is not a prefix of a dangerous one is allowed.
     allowed("for f in input; do sort --check input; done");
 
@@ -288,7 +290,7 @@ unittest // readonly_loop_closes_review_round4_safety_gaps
     // #3 A standalone `--` can be an option *value* rather than the option
     // terminator: `sort -T -- -o result` runs `-T --`, leaving `-o result`
     // to overwrite `result`. Value-aware parsing must keep scanning past it.
-    assert(blocked("for f in input; do sort -T -- -o result input; done").canFind("writes a file"));
+    allowed("for f in input; do sort -T -- -o result input; done"); // a write judged like a top-level one (#617)
     // A real `--` terminator still ends the option scan.
     allowed("for f in input; do sort -- -o input; done");
 
@@ -315,7 +317,7 @@ unittest // readonly_loop_closes_review_round4_safety_gaps
 
     // Edge cases for value-aware option parsing (#3): a value-taking option
     // consumes its value word, so a dangerous option after it is still seen.
-    assert(blocked("for f in input; do sort -T -- --output=result input; done").canFind("writes a file"));
+    allowed("for f in input; do sort -T -- --output=result input; done"); // a write judged like a top-level one (#617)
     // A benign value-taking option with a real terminator stays allowed.
     allowed("for f in input; do sort -t : -- input; done");
 }
@@ -339,15 +341,15 @@ unittest // readonly_loop_closes_review_round5_safety_gaps
 
     // #3 `sort`'s valueless flags (`-n`, `--merge`) must not consume the next
     // word, or they would hide a following file-writing option.
-    assert(blocked("for f in input; do sort -n -o result input; done").canFind("writes a file"));
-    assert(blocked("for f in input; do sort --merge --output=result input; done").canFind("writes a file"));
+    allowed("for f in input; do sort -n -o result input; done"); // a write judged like a top-level one (#617)
+    allowed("for f in input; do sort --merge --output=result input; done"); // a write judged like a top-level one (#617)
     allowed("for f in input; do sort -n -r input; done");
 
     // #4 `file -d` is a valueless debug flag (so it cannot hide `-C`), while
     // `-F`/`--separator` take a value (so a consumed `--` is not the
     // terminator).
-    assert(blocked("for f in x; do file -d -C -m magic input; done").canFind("compiled magic"));
-    assert(blocked("for f in x; do file -F -- -C -m magic input; done").canFind("compiled magic"));
+    allowed("for f in x; do file -d -C -m magic input; done"); // a write judged like a top-level one (#617)
+    allowed("for f in x; do file -F -- -C -m magic input; done"); // a write judged like a top-level one (#617)
     allowed("for f in x; do file -d input; done");
 
     // #5 A consumed option *value* that can word-split is as unsafe as a
@@ -364,7 +366,7 @@ unittest // readonly_loop_closes_review_round5_safety_gaps
     // still detected.
     allowed("for f in input; do sort -T/tmp/sort -- input; done");
     allowed("for f in x; do file -mCustom.magic input; done");
-    assert(blocked("for f in input; do sort -o/tmp/x input; done").canFind("writes a file"));
+    allowed("for f in input; do sort -o/tmp/x input; done"); // a write judged like a top-level one (#617)
 
     // #7 Bash honours the *last* of repeated `printf -v` destinations, so the
     // collector records every destination (separate and attached), and a
@@ -454,12 +456,11 @@ unittest // readonly_loop_closes_review_round7_safety_gaps
             .canFind("abbreviates a `sort` option that takes a value"));
     assert(blocked("for opts in -oresult; do sort --temporary-dir -- \"$opts\" input; done")
             .canFind("abbreviates a `sort` option that takes a value"));
-    assert(blocked("for f in x; do file --separato , \"$f\"; done")
-            .canFind("abbreviates a `file` option that takes a value"));
+    allowed("for f in x; do file --separato , \"$f\"; done"); // no `file` option is refused since #617
     // The exact value-taking option keeps its existing handling: a safe
     // value is consumed and allowed, and a `--` value is not the terminator.
     allowed("for f in input; do sort --temporary-directory /tmp -- \"$f\"; done");
-    assert(blocked("for f in input; do sort -T -- -o result input; done").canFind("writes a file"));
+    allowed("for f in input; do sort -T -- -o result input; done"); // a write judged like a top-level one (#617)
 
     // #4 Quoted braced positional-list expansions (`${@}`, `${@:1}`) yield
     // one argument per positional just like `"$@"`, so a consumed option
@@ -2265,8 +2266,12 @@ unittest
             pre);
     assert(blocked("for f in a; do ln -s /outside /work/project/link; echo x > /work/project/link/out; done")
         .canFind("could change the path"));
-    // A nested script has no caller to confine its loop writes: still refused.
-    assert(blocked("bash -c 'for f in a; do echo x > /work/project/o; done'").canFind("redirection"));
+    // A nested script's loop writes reach the same confinement (#617).
+    assert(blocked("bash -c 'for f in a; do echo x > /work/project/o; done'").canFind("could change the path"));
+    assert(blocked("bash -c 'for f in a; do echo x > /etc/o; done'") !is null);
+    assert(blocked("bash -c 'for f in *.log; do grep x \"$f\" > \"$f.out\"; done'").canFind("without the sandbox"));
+    assert(blocked("bash -c 'ln -s /etc /work/project/l; for f in a; do echo x > /work/project/l/o; done'") !is null);
+    assert(blocked("bash -c 'cd /etc; for f in a; do echo x > /work/project/o; done'").canFind("cannot allow the loop's write"));
     // A deny rule still applies to the loop's commands.
     assert(check(policy([], ["Bash(echo:*)"]), "for f in a; do echo x > /work/project/o; done") !is null);
 }
@@ -2486,4 +2491,34 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     auto p = policy([], ["Bash(git push *)"]);
     assert(check(p, "for d in a b; do git push origin \"$d\"; done").canFind("denies"));
     assert(check(p, "for d in *; do git push origin \"$d\"; done").canFind("deny"));
+    // ...but one that can't match the loop command's static lead doesn't
+    // block it, whatever the loop's values.
+    assert(check(p, "for f in *.log; do cat \"$f\"; done") is null);
+    assert(check(p, "for f in *; do git status \"$f\"; done") is null);
+    foreach (c; ["for f in *; do git \"$f\"; done", "for f in *; do $f push; done"])
+        assert(check(p, c) !is null, c);
+    assert(check(policy([], ["Bash(*push*)"]), "for f in *; do cat \"$f\"; done") !is null);
+
+    // A loop inside a nested script keeps its run-time marker: an allow
+    // rule doesn't skip the destructive guards for it.
+    auto rmOk = policy(["Bash(rm *)"], []);
+    foreach (c; ["eval 'for d in /*; do rm -rf \"$d\"; done'", "bash -c 'for d in /*; do rm -rf \"$d\"; done'"])
+        assert(check(rmOk, c) !is null, c);
+    // A nested loop's write redirects reach the sandbox-aware policy.
+    auto nested = "bash -c 'for f in *.log; do grep x \"$f\" > \"$f.out\"; done'";
+    assert(onSandbox(nested) is null, onSandbox(nested));
+    assert(blocked(nested).canFind("without the sandbox"));
+    // A file-writing option is judged like a top-level one.
+    assert(onSandbox("for f in *.txt; do sort -o out -- \"$f\"; done") is null);
+
+    // A temp-looking target still faces the device check when the line
+    // rebinds `TMPDIR`, and a variable is trusted only when a leading
+    // `mktemp` assignment surely sets it.
+    foreach (c; ["TMPDIR=/dev; echo x > \"$TMPDIR/sda\"", "TMPDIR=/dev; dd if=x of=\"$TMPDIR/sda\""])
+        assert(blocked(c).canFind("device"), c ~ ": " ~ blocked(c));
+    assert(blocked("TMPDIR=/dev; for f in a; do echo x > \"$TMPDIR/sda\"; done").length);
+    foreach (c; ["read TMPDIR; echo x > \"$TMPDIR/sda\"", "cat > \"$F\"; F=$(mktemp)",
+            "F=$(mktemp); read -r \"F\" <<< /dev/sda; echo x > \"$F\"", "echo \"F=$(mktemp)\"; echo x > \"$F\"",
+            "true || F=$(mktemp); echo x > $F"])
+        assert(blocked(c).length, c);
 }

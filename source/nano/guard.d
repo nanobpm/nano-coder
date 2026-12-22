@@ -57,7 +57,8 @@ void deviceWriteAt(string target, string cwd)
 /// Whether a redirect target surely lands in the temp dir: `$TMPDIR/...`,
 /// `${TMPDIR}/...`, or a variable of `tempVars` (assigned from `mktemp`)
 /// alone or followed by `/...`. A `..` component, a substitution or a
-/// second expansion fails closed (issue #617).
+/// second expansion fails closed, and so does `$TMPDIR` when `tempVars`
+/// maps `TMPDIR` to false (the line rebinds it), issue #617.
 bool isTempTarget(string target, const bool[string] tempVars)
 {
     import std.regex : ctRegex, matchFirst;
@@ -65,9 +66,9 @@ bool isTempTarget(string target, const bool[string] tempVars)
     auto m = matchFirst(target, re);
     if (m.empty) return false;
     auto rest = m[4];
-    if (rest.canFind("..") || rest.canFind('"') && !rest.endsWith("\"")) return false;
+    if (rest.canFind("..") || (rest.canFind('"') && !rest.endsWith("\""))) return false;
     auto name = m[2].length ? m[2] : m[3];
-    if (name == "TMPDIR") return rest.length > 1;
+    if (name == "TMPDIR") return rest.length > 1 && tempVars.get("TMPDIR", true);
     return (name in tempVars) !is null;
 }
 
@@ -76,6 +77,8 @@ unittest
     bool[string] t = ["F": true];
     assert(isTempTarget("$F", t) && isTempTarget("${F}", t) && isTempTarget("\"$F\"", t) && isTempTarget("$F/x", t));
     assert(isTempTarget("$TMPDIR/x.log", t) && isTempTarget("${TMPDIR}/a/b", t));
+    bool[string] rebound = ["TMPDIR": false];
+    assert(!isTempTarget("$TMPDIR/x", rebound));
     foreach (bad; ["$TMPDIR", "$G", "$F$G", "$TMPDIR/../etc/x", "$TMPDIR/$(id)", "/tmp/$F", "$TMPDIR/`id`"])
         assert(!isTempTarget(bad, t), bad);
 }
@@ -410,20 +413,34 @@ struct Guard
             else if (base !is null) deviceWriteAt(v, base);
             return;
         }
-        if (isTempTarget(target, tempVars)) return;
-        if (target.canFind('`')) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
-        bool known = true;
-        auto t = target.canFind('$') ? substitute(target, known) : target;
-        if (!known) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
-        string b;
-        if (expandTilde(t).isAbsolute) b = cwd;
-        else
+        // A destination nano-coder can resolve is checked first, whatever its
+        // shape: `TMPDIR=/dev; echo > "$TMPDIR/sda"` is a device write.
+        if (!target.canFind('`'))
         {
-            if (base is null)
-                throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
-            b = base;
+            bool known = true;
+            auto t = target.canFind('$') ? substitute(target, known) : target;
+            // `read TMPDIR` and the like rebind it without an assignment the
+            // substitution would see: its environment value is no evidence.
+            if (known && target.canFind("TMPDIR") && "TMPDIR" !in assigned && !tempVars.get("TMPDIR", true))
+                known = false;
+            if (known)
+            {
+                string b;
+                if (expandTilde(t).isAbsolute) b = cwd;
+                else
+                {
+                    if (base is null)
+                        throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
+                    b = base;
+                }
+                deviceWriteAt(t, b);
+                return;
+            }
         }
-        deviceWriteAt(t, b);
+        // An unresolvable one passes only as a fresh temp file, never when
+        // the line itself rebinds `TMPDIR`.
+        if (("TMPDIR" !in assigned && "TMPDIR" !in loopBound) && isTempTarget(target, tempVars)) return;
+        throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
     }
 
     /// Refuse to delete, move or recursively re-permission a catastrophic path.

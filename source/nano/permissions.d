@@ -21,7 +21,7 @@ import nano.safeio : jsonText, jsonPretty;
 import std.json;
 import std.format : format;
 import std.regex : regex, matchFirst, Regex;
-import std.string : strip, indexOf, toLower;
+import std.string : strip, indexOf, indexOfAny, toLower;
 import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
@@ -66,6 +66,8 @@ struct Rule
     string patternSource;
     /// The host pattern of a `domain` rule.
     string domain;
+    /// The glob of a command rule as written (`git push *`), null for none.
+    string commandPattern;
     Regex!char pattern;
 
     bool appliesTo(string tool) pure const { return tools.canFind(tool); }
@@ -84,6 +86,20 @@ struct Rule
         auto re = patternSource in compiled;
         if (re is null) { compiled[patternSource] = regex(patternSource, "s"); re = patternSource in compiled; }
         return !matchFirst(text, *re).empty;
+    }
+
+    /// Whether this rule may match some command whose text starts with
+    /// `prefix` and continues with run-time values (a loop command,
+    /// issue #617). A command rule matches from the start of the text, so
+    /// it can only when its literal lead (up to the first wildcard) and
+    /// `prefix` agree where both are defined. Errs towards true.
+    bool mayMatchPrefix(string prefix) const
+    {
+        if (subject != Subject.command || commandPattern is null) return true;
+        auto body = commandPattern.endsWith(":*") ? commandPattern[0 .. $ - 2] : commandPattern;
+        auto wild = body.indexOfAny("*?");
+        auto lead = wild < 0 ? body : body[0 .. wild];
+        return lead.startsWith(prefix) || prefix.startsWith(lead);
     }
 }
 
@@ -131,6 +147,7 @@ Rule parseRule(string src)
     if (hasPattern && p.length && p != "*" && p != "**")
     {
         r.patternSource = r.subject == Subject.path ? pathGlob(p) : commandGlob(p);
+        if (r.subject == Subject.command) r.commandPattern = p;
         try r.pattern = regex(r.patternSource, "s");
         catch (Exception e) throw new RuleError(format("bad pattern %s: %s", quoted(p), e.msg));
     }
@@ -570,7 +587,7 @@ struct Policy
             }
             if (literal.loopWrites.length)
             {
-                auto why = directoryConstruct(command, e.guardSource);
+                auto why = directoryConstruct(command, e.guardSource ~ e.commands);
                 if (why is null) confineLoopWrites(command, literal, cwd, base);
                 else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
                     literal.loopWrites[0], why, loopHint);
@@ -595,9 +612,16 @@ struct Policy
             foreach (r; denyRules)
                 if (r.matches(text))
                     throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
-            if (runtime(item.command) && denyRules.length)
-                throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
-                    text));
+            if (!runtime(item.command)) continue;
+            // Only the words before the first run-time one are known: a rule
+            // whose literal lead disagrees with them can't match any value.
+            auto words = item.command.words;
+            size_t k = 0;
+            while (k < words.length && !words[k].dynamic && !words[k].glob) ++k;
+            auto prefix = commandText(withWords(item.command, words[0 .. k]));
+            foreach (r; denyRules)
+                if (r.mayMatchPrefix(prefix))
+                    throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
         }
         string ask = constructAsk;
         Guard guard;
@@ -706,39 +730,78 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
     }
 }
 
-/// The variables `command` assigns exactly once, from `$(mktemp ...)` or
-/// a backticked `mktemp`, and never binds otherwise (a loop variable, a
-/// `read`, a second assignment): a redirect to one lands in a fresh temp
-/// file (issue #617). Fails closed on any other mention that may write it.
+/// The variables a redirect may write to as fresh temp files (issue #617):
+/// those set by the leading statements of `command`, each exactly
+/// `NAME=$(mktemp ...)` (or a backticked `mktemp`) ended by `;` or a newline,
+/// and never mentioned again except as a plain `$NAME` / `${NAME}` reference.
+/// Leading and unconditional, such an assignment runs before every later
+/// redirect in the parent shell; any other mention (a second assignment, a
+/// loop variable, `read`, `export`, `printf -v`, quoted or not) fails closed.
+/// Maps `TMPDIR` to false when the line may rebind it.
 bool[string] tempVars(string command, const Simple[] commands)
 {
-    import std.regex : ctRegex, matchAll, regex;
+    import std.regex : ctRegex, matchFirst;
     bool[string] out_;
-    static re = ctRegex!(`(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=(?:"?\$\(\s*mktemp(?:\s+-[dtuq]+)*(?:\s+[A-Za-z0-9_./-]*X{3,}[A-Za-z0-9_.-]*)?\s*\)"?|\x60\s*mktemp(?:\s+-[dtuq]+)*\s*\x60)(?=$|[\s;&|)])`);
-    auto bound = loopBoundVars(commands);
-    foreach (m; matchAll(command, re))
+    if (mentionsVar(commands, "TMPDIR", size_t.max)) out_["TMPDIR"] = false;
+    enum opts = `(?:\s+-[dtq]+)*(?:\s+[A-Za-z0-9_./-]*X{3,}[A-Za-z0-9_.-]*)?\s*`;
+    static re = ctRegex!(`^[ \t]*([A-Za-z_][A-Za-z0-9_]*)=(?:"\$\(\s*mktemp` ~ opts ~ `\)"|\$\(\s*mktemp` ~ opts
+        ~ `\)|\x60\s*mktemp` ~ opts ~ `\x60)[ \t]*(?:;|\n)`);
+    auto rest = command;
+    size_t k = 0;
+    for (auto m = matchFirst(rest, re); !m.empty; m = matchFirst(rest, re))
     {
         auto name = m[1];
-        if (name in bound) continue;
-        // Exactly one assignment-looking mention, and no bare mention a
-        // builtin (`read`, `export`, `declare`, `unset`, ...) could write.
-        auto any_ = regex(`(?:^|[^A-Za-z0-9_$])` ~ name ~ `(?:\+?=|[\s;&|)]|$)`);
-        size_t n;
-        foreach (_; matchAll(command, any_)) ++n;
-        if (n == 1) out_[name] = true;
+        rest = rest[m.hit.length .. $];
+        // The parse must agree: `mktemp ...` lifted out of the substitution,
+        // then the assignment alone.
+        if (commands.length < k + 2) break;
+        auto sub = commands[k], assign = commands[k + 1];
+        if (!sub.words.length || sub.words[0].text != "mktemp" || sub.words.any!(w => w.dynamic || w.glob)
+                || sub.redirects.length || sub.heredocs.length || assign.words.length != 1
+                || assign.words[0].text != name ~ "=$(...)" || assign.redirects.length || assign.heredocs.length)
+            break;
+        if (name != "TMPDIR" && !mentionsVar(commands, name, k + 1)) out_[name] = true;
+        k += 2;
     }
     return out_;
+}
+
+/// Whether any command but `commands[skip]` mentions variable `name` other
+/// than as a plain `$name` / `${name}` reference: in a word, a redirect
+/// target or a here-document body. Errs towards a mention, to fail closed.
+bool mentionsVar(const Simple[] commands, string name, size_t skip)
+{
+    import std.regex : regex, replaceAll, matchFirst;
+    auto refs = regex(`\$` ~ name ~ `(?![A-Za-z0-9_])|\$\{` ~ name ~ `\}`);
+    // Bare, or attached to an option (`printf -vNAME`, `read -raNAME`).
+    auto bare = regex(`(?:^|[^A-Za-z0-9_])(?:-[A-Za-z]*)?` ~ name ~ `(?![A-Za-z0-9_])`);
+    bool hit(string text) { return !matchFirst(replaceAll(text, refs, ""), bare).empty; }
+    foreach (i, cmd; commands)
+    {
+        if (i == skip) continue;
+        if (cmd.words.any!(w => hit(w.text)) || cmd.redirects.any!(r => hit(r.target.text))
+                || cmd.heredocs.any!(h => hit(h.body)))
+            return true;
+    }
+    return false;
 }
 
 unittest
 {
     static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
     foreach (c; ["F=$(mktemp); cat > $F", "F=$(mktemp -d); x > $F/a", "F=`mktemp`; echo > $F",
-            "F=\"$(mktemp /tmp/x.XXXXXX)\"; echo > \"$F\""])
+            "F=\"$(mktemp /tmp/x.XXXXXX)\"; echo > \"$F\"", "F=$(mktemp)\necho > ${F}",
+            "G=$(mktemp); F=$(mktemp); echo > $F; echo > $G", "F=$(mktemp); cat > $F <<'EOF'\nbody\nEOF\ncat $F"])
         assert("F" in tempVars(c, p(c)), c);
     foreach (c; ["F=$(mktemp); F=/etc/passwd; echo > $F", "F=$(mktemp); read F; echo > $F",
-            "for F in a; do :; done; F=$(mktemp); echo > $F", "F=$(mktemp)$X; echo > $F", "F=$(mktemp; id)"])
+            "F=$(mktemp); read -r \"F\" <<< /dev/sda; echo x > \"$F\"", "F=$(mktemp); printf -vF x; echo > $F",
+            "for F in a; do :; done; F=$(mktemp); echo > $F", "F=$(mktemp)$X; echo > $F", "F=$(mktemp; id)",
+            "cat > \"$F\"; F=$(mktemp)", "echo \"F=$(mktemp)\"; echo > $F", "true || F=$(mktemp); echo > $F",
+            "F=$(mktemp) & echo > $F", "( F=$(mktemp) ); echo > $F", "F=$(mktemp) cat > $F",
+            "F=$(mktemp); echo ${F=x} > $F", "F=$(mktemp); export F; echo > $F"])
         assert("F" !in tempVars(c, p(c)), c);
+    foreach (c; ["TMPDIR=/dev; echo > $TMPDIR/sda", "read TMPDIR; echo > $TMPDIR/sda"])
+        assert(!tempVars(c, p(c)).get("TMPDIR", true), c);
 }
 
 /// Why the line may not be judged on a write target's path alone, or null

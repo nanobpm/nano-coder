@@ -43,7 +43,11 @@ the built-in destructive guards. A loop variable is an unknown value, treated li
 `$VAR` argument, so `for d in *; do rm -rf "$d"; done` is blocked wherever `rm -rf "$D"` is. A
 literal word list (`for d in a b c`, no globs or substitutions) is unrolled and each command is
 checked with its real value. An allow rule can't cover a loop command whose words depend on a
-run-time value: such a line still faces the built-in guards. A program computed at run time
+run-time value: such a line still faces the built-in guards; this holds for a loop inside
+`bash -c '...'` or `eval '...'` too. A deny rule blocks a loop command whose run-time words it could
+match: `Bash(git push *)` blocks `for d in *; do git push "$d"; done` but not
+`for f in *.log; do cat "$f"; done`, since no value turns `cat` into `git push`. File-writing
+options (`sort -o`, `file -C`) are judged as they are at top level. A program computed at run time
 (`$c` in command position, `eval "$CMD"`, `bash -c "$CMD"`) or an assignment to `PATH`,
 `LD_PRELOAD` and similar is still blocked.
 
@@ -51,8 +55,12 @@ run-time value: such a line still faces the built-in guards. A program computed 
 the shape of its target: the sandbox confines it. Only a redirect to a device (`/dev/sda`, ...)
 stays blocked. Without the sandbox:
 
-- A redirect to `$TMPDIR/...`, `${TMPDIR}/...` or a variable assigned once from `$(mktemp)` or
-  `$(mktemp -d)` earlier on the same line (`F=$(mktemp); cat > $F <<'EOF' ... EOF`) is allowed.
+- A redirect to `$TMPDIR/...` or `${TMPDIR}/...` is allowed, unless the line itself sets or reads
+  `TMPDIR`; a target nano-coder can resolve is still checked for a device first.
+- A redirect to a variable set by a leading statement `NAME=$(mktemp)` (or `$(mktemp -d)`, ended by
+  `;` or a newline: `F=$(mktemp); cat > $F <<'EOF' ... EOF`) is allowed, as long as the rest of the
+  line only reads it as `$NAME` or `${NAME}` (no second assignment, `read`, `export`, loop variable
+  or other mention).
 - A top-level redirect to a variable or `$(...)` whose value nano-coder can't determine is blocked.
 - A write redirect inside a loop, or on the whole loop (`done > out`), is otherwise allowed only
   when its target is a literal absolute path that, with every symlink followed, lands inside the
@@ -65,7 +73,7 @@ stays blocked. Without the sandbox:
   any form; an assignment, `export` or other write of `HOME`, `CDPATH`, `OLDPWD` or `PWD`;
   `eval`, `source` or `.`; a subshell, `$(...)` or backtick substitution, or a function
   definition. With any of them the guard asks instead. A loop with a write redirect inside a
-  nested script (`bash -c '...'`) is blocked too.
+  nested script (`bash -c '...'`) faces the same rules (with the sandbox on, it is allowed).
 
 **Every block message says how to proceed.** It names the offending fragment and gives the
 rewrite for its rule, then asks the model not to work around the block and to ask you instead:

@@ -87,7 +87,7 @@ string programHint(string word) pure
 string redirectHint(string target) pure
 {
     return format("Redirect to an absolute literal path under the workspace or `$TMPDIR`, `$TMPDIR/...` or a "
-        ~ "variable set from `mktemp` on the same line instead of `%s`", target);
+        ~ "variable set from `mktemp` at the start of the line instead of `%s`", target);
 }
 
 /// The commands inside the top-level `$(...)` and backtick substitutions
@@ -541,8 +541,8 @@ struct Expansion
 }
 
 /// Write redirects a loop may make, collected for the caller to confine.
-/// When `permitted` is false (a nested script, which has no caller that
-/// checks them) every write redirect in a loop is refused, as before.
+/// When `permitted` is false every write redirect in a loop is refused; the
+/// expansion of a command line (nested scripts included) permits them.
 struct LoopWrites
 {
     /// Whether a literal absolute target may be collected instead of refused.
@@ -589,12 +589,15 @@ Expansion expandAllChecked(const Simple[] parsed)
     return e;
 }
 
-void parseInner(string script, size_t depth, ref Simple[] out_)
+void parseInner(string script, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
     Simple[] parsed;
     parsed = parseNested(script, depth).orThrow!(e => new Blocked(e, simplifyHint));
-    expandSequence(parsed, depth + 1, out_);
+    // The nested script's loops share the caller's context: their commands
+    // stay marked as run-time dependent and their write redirects reach the
+    // caller's confinement (the OS sandbox, or the target checks), issue #617.
+    expandSequenceWith(parsed, depth + 1, out_, false, ctx);
 }
 
 /// Text of a script argument (`bash -c SCRIPT`, `eval ...`); throws when it is
@@ -612,15 +615,6 @@ private struct LoopFrame
 {
     string kind;
     bool inBody;
-}
-
-void expandSequence(const Simple[] parsed, size_t depth, ref Simple[] out_)
-{
-    // A nested script (`bash -c '...'`, `eval`, `ssh host ...`): its loop
-    // commands land in `out_` and face the caller's checks; its loop write
-    // redirects stay refused (`LoopWrites.permitted` is false).
-    ExpandCtx ctx;
-    expandSequenceWith(parsed, depth, out_, false, ctx);
 }
 
 /// Expand a parsed command sequence, classifying shell loops by effect: once
@@ -660,7 +654,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 foreach (cmd; run)
                 {
                     ctx.note(checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution", ctx.writes), cmd);
-                    expand(cmd, depth, out_);
+                    expand(cmd, depth, out_, ctx);
                 }
             continue;
         }
@@ -676,7 +670,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 auto effective = withWords(simple, simple.words[offset .. $]);
                 ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution", ctx.writes), effective);
             }
-            expand(simple, depth, out_);
+            expand(simple, depth, out_, ctx);
             continue;
         }
         if (loops.length && simple.words[0 .. offset].any!(w => w.text == "do"))
@@ -713,7 +707,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                     foreach (cmd; unrolled)
                     {
                         checkReadonlyLoopCommand(cmd, "for", "body", ctx.writes);
-                        expand(cmd, depth, out_);
+                        expand(cmd, depth, out_, ctx);
                     }
                 }
                 else
@@ -739,7 +733,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 auto condOffset = loopCommandOffset(condWords);
                 auto condition = withWords(simple, condWords[condOffset .. $]);
                 ctx.note(checkReadonlyLoopCommand(condition, kind, "condition", ctx.writes), condition);
-                expand(condition, depth, out_);
+                expand(condition, depth, out_, ctx);
             }
             continue;
         }
@@ -756,7 +750,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         auto phase = frame.inBody ? "body" : "condition";
         auto effective = withWords(simple, simple.words[offset .. $]);
         ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase, ctx.writes), effective);
-        expand(effective, depth, out_);
+        expand(effective, depth, out_, ctx);
     }
     if (loops.length)
         throw loopBlocked(format("unterminated `%s` loop cannot be inspected",
@@ -1406,20 +1400,12 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     switch (program)
     {
     case "sort":
-        if (hasShortOption(args, 'o', sortShortWithValue, sortLongWithValue)
-            || hasLongOption(args, "--output", sortShortWithValue, sortLongWithValue)
-            || hasLongOption(args, "--compress-program", sortShortWithValue, sortLongWithValue)
-            || hasAbbreviatedLongOption(args, ["output", "compress-program"], sortShortWithValue, sortLongWithValue))
-            throw loopBlocked(fail("uses a `sort` option that writes a file or runs another program"));
+        // A file `sort -o` writes is judged like a top-level one (issue #617);
+        // `--compress-program` runs another program, which the loop can't show.
+        if (hasLongOption(args, "--compress-program", sortShortWithValue, sortLongWithValue)
+            || hasAbbreviatedLongOption(args, ["compress-program"], sortShortWithValue, sortLongWithValue))
+            throw loopBlocked(fail("uses a `sort` option that runs another program"));
         if (hasAbbreviatedValueOption(args, sortLongWithValue)) throw loopBlocked(fail(format(abbrevValue, "sort")));
-        checkLoopDynamicOptionPosition(args, cmd, kind, phase, program);
-        break;
-    case "file":
-        if (hasShortOption(args, 'C', fileShortWithValue, fileLongWithValue)
-            || hasLongOption(args, "--compile", fileShortWithValue, fileLongWithValue)
-            || hasAbbreviatedLongOption(args, ["compile"], fileShortWithValue, fileLongWithValue))
-            throw loopBlocked(fail("uses a `file` option that writes a compiled magic file"));
-        if (hasAbbreviatedValueOption(args, fileLongWithValue)) throw loopBlocked(fail(format(abbrevValue, "file")));
         checkLoopDynamicOptionPosition(args, cmd, kind, phase, program);
         break;
     case "read": checkLoopReadDestinations(args, kind, phase, rendered); break;
@@ -1806,10 +1792,10 @@ size_t skipOptions(const Word[] words, size_t i, string withValue, const string[
 /// `xargs`, ...), and look inside `bash -c`, `eval`, `ssh host CMD`,
 /// `find -exec` and here-documents fed to a shell, so guards and rules see
 /// the commands that actually run.
-void expand(const Simple simple, size_t depth, ref Simple[] out_)
+void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     auto words = simple.words;
-    inspectHeredocs(simple, depth, out_);
+    inspectHeredocs(simple, depth, out_, ctx);
     size_t i = 0;
     void push(size_t from) { out_ ~= withWords(simple, words[(from < words.length ? from : words.length) .. $]); }
     const(Word)[] rest(size_t from) { return from < words.length ? words[from .. $] : []; }
@@ -1868,19 +1854,19 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
                 case "--": ++j; break envLoop;
                 case "-u", "-C", "--unset", "--chdir": j += 2; break;
                 case "-S", "--split-string":
-                    parseInner(scriptText(rest(j + 1)), depth, out_);
+                    parseInner(scriptText(rest(j + 1)), depth, out_, ctx);
                     return;
                 default:
                     // An attached or `=`-joined split-string carries its
                     // script in this same word.
                     if (t.startsWith("-S") && t.length > 2)
                     {
-                        parseInner(t[2 .. $], depth, out_);
+                        parseInner(t[2 .. $], depth, out_, ctx);
                         return;
                     }
                     if (t.startsWith("--split-string="))
                     {
-                        parseInner(t["--split-string=".length .. $], depth, out_);
+                        parseInner(t["--split-string=".length .. $], depth, out_, ctx);
                         return;
                     }
                     if (t.startsWith("-") || isAssignment(t)) ++j;
@@ -1892,19 +1878,19 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
         case "watch":
             auto j = skipOptions(words, i + 1, "nq", []);
             if (!rest(j).length) return;
-            parseInner(scriptText(rest(j)), depth, out_);
+            parseInner(scriptText(rest(j)), depth, out_, ctx);
             return;
         case "eval":
-            parseInner(scriptText(rest(i + 1)), depth, out_);
+            parseInner(scriptText(rest(i + 1)), depth, out_, ctx);
             return;
         case "ssh":
             auto j = skipOptions(words, i + 1, "bcDEeFIiJLlmOoPpQRSWw", []) + 1; // host
             push(i);
             if (!rest(j).length) return;
-            parseInner(scriptText(rest(j)), depth, out_);
+            parseInner(scriptText(rest(j)), depth, out_, ctx);
             return;
         case "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish":
-            expandShell(simple, i, depth, out_);
+            expandShell(simple, i, depth, out_, ctx);
             return;
         case "docker", "podman":
             push(i);
@@ -1915,7 +1901,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
                     "Remove the host bind mounts and the privileged, host-namespace, device and capability options");
             if (depth >= maxExpandDepth) return;
             size_t start;
-            if (containerCommandStart(words, i + 1, start)) expand(bare(words[start .. $]), depth + 1, out_);
+            if (containerCommandStart(words, i + 1, start)) expand(bare(words[start .. $]), depth + 1, out_, ctx);
             return;
         case "find":
             push(i);
@@ -1927,7 +1913,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
                     auto start = j + 1;
                     auto end = start;
                     while (end < words.length && words[end].text != ";" && words[end].text != "+") ++end;
-                    expand(bare(words[start .. end]), depth + 1, out_);
+                    expand(bare(words[start .. end]), depth + 1, out_, ctx);
                     j = end;
                 }
                 ++j;
@@ -1941,7 +1927,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_)
 }
 
 /// `bash [options] [-c SCRIPT | FILE | <<HEREDOC]`
-void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_)
+void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     auto words = simple.words;
     out_ ~= withWords(simple, words[at .. $]);
@@ -1963,14 +1949,14 @@ void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_
             auto attached = text[1 + pos + 1 .. $];
             if (!attached.length)
             {
-                if (j + 1 < words.length) parseInner(scriptText(words[j + 1 .. j + 2]), depth, out_);
+                if (j + 1 < words.length) parseInner(scriptText(words[j + 1 .. j + 2]), depth, out_, ctx);
             }
             else
             {
                 Word script;
                 script.text = attached;
                 script.dynamic = word.dynamic;
-                parseInner(scriptText([script]), depth, out_);
+                parseInner(scriptText([script]), depth, out_, ctx);
             }
             return;
         }
@@ -1981,13 +1967,13 @@ void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_
         bool inspectedStdin = false;
         foreach (h; simple.heredocs)
         {
-            parseInner(h.body, depth, out_);
+            parseInner(h.body, depth, out_, ctx);
             inspectedStdin = true;
         }
         foreach (r; simple.redirects)
             if (r.op == "<<<")
             {
-                parseInner(scriptText([r.target]), depth, out_);
+                parseInner(scriptText([r.target]), depth, out_, ctx);
                 inspectedStdin = true;
             }
         bool fromFile = simple.redirects.any!(r => r.op == "<" || r.op == "0<");
@@ -1999,11 +1985,11 @@ void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_
 
 /// Inspect expanding here-document bodies for command substitutions the
 /// parent shell runs before the command starts.
-void inspectHeredocs(const Simple simple, size_t depth, ref Simple[] out_)
+void inspectHeredocs(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     foreach (h; simple.heredocs)
         if (h.expand && (h.body.canFind("$(") || h.body.canFind('`')))
-            parseInner(h.body, depth, out_);
+            parseInner(h.body, depth, out_, ctx);
 }
 
 // ---- assignment / loop-binding collection (used by the guard) -------------------
