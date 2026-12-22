@@ -23,7 +23,7 @@ import nano.llm : Message, Role, ToolCall;
 
 /// The version of the `--json` schema (docs/sessions.md); bumped when a
 /// field changes meaning or is removed, not when one is added.
-enum int schemaVersion = 1;
+enum int schemaVersion = 2;
 
 /// Calls after an event in which a follow-up counts (as `stats reminders`).
 enum size_t followUpWindow = 2;
@@ -496,6 +496,94 @@ unittest
     assert(recallIds(n ~ n, 2) == ["mem-0123456789abcdef"]);
 }
 
+/// A call's decoded argument values, lowercased (as `nano.memory.argumentText`),
+/// so quotes in a command match a note's literal text; the raw encoding,
+/// lowercased, when it does not parse.
+private string callText(const ref ToolCall c) pure
+{
+    import std.uni : toLower;
+    import nano.memory : argumentText;
+    return c.invalidArguments.length ? c.invalidArguments.toLower : argumentText(c.arguments);
+}
+
+unittest // decoded arguments match a note's literal text (issue #613)
+{
+    ToolCall c;
+    c.arguments = parseJSON(`{"command":"export MODE=\"dev\""}`);
+    assert(callText(c).canFind(`mode="dev"`));
+    c.invalidArguments = "NOT JSON";
+    assert(callText(c) == "not json");
+}
+
+/// The text of the recall note for `id` in a tool result (its line), or null.
+private string recallLine(string s, string id) pure
+{
+    import std.string : indexOf, lastIndexOf;
+    // The trailing occurrence: the appended recall header, not quoted output.
+    auto at = s.lastIndexOf("[" ~ id ~ "]");
+    if (at < 0) return null;
+    auto start = s[0 .. at].lastIndexOf('\n') + 1;
+    auto rest = s[start .. $];
+    auto nl = rest.indexOf('\n');
+    return nl >= 0 ? rest[0 .. nl] : rest;
+}
+
+/// A recall note's distinctive strings, lowercased: backticked spans and
+/// path- or URL-like tokens (as `nano.memory.recallSpecifics`), at least 6
+/// characters. The memory id is matched separately.
+string[] noteSpecifics(string note) pure
+{
+    import std.array : split;
+    import std.string : strip;
+    import std.uni : toLower, isWhite;
+    string[] out_;
+    void add(string raw)
+    {
+        auto t = raw.strip.strip(".,;:)(").toLower;
+        if (t.length >= 6 && t.length <= 200 && !t.startsWith("mem-") && !out_.canFind(t)) out_ ~= t;
+    }
+    foreach (i, span; note.split('`')) if (i % 2 == 1) add(span);
+    string token;
+    void flush()
+    {
+        if (token.startsWith("/") || token.startsWith("~/") || token.startsWith("http://") || token.startsWith("https://"))
+            add(token);
+        token = null;
+    }
+    foreach (dchar c; note)
+    {
+        if (isWhite(c) || c == '`' || c == '"' || c == '\'' || c == '(' || c == ')'
+            || c == '[' || c == ']' || c == '<' || c == '>') flush();
+        else token ~= c;
+    }
+    flush();
+    return out_;
+}
+
+/// Whether `text` uses a recalled note: names its id or one of its specifics.
+private bool usesNote(string text, string id, const string[] specifics) pure
+{
+    import std.uni : toLower;
+    if (text.canFind(id)) return true;
+    if (!specifics.length) return false;
+    auto l = text.toLower;
+    foreach (x; specifics) if (l.canFind(x)) return true;
+    return false;
+}
+
+unittest // issue #613: a note's specifics
+{
+    import std.array : join;
+    auto n = "📌 note (verify; user): [mem-0123456789abcdef] Run `nano-speak here on`; see ~/.local/bin/nano-speak. (check: https://example.com/docs)";
+    assert(noteSpecifics(n) == ["nano-speak here on", "~/.local/bin/nano-speak", "https://example.com/docs"], noteSpecifics(n).join("|"));
+    assert(noteSpecifics("Read [config](/etc/demo/settings.toml) now") == ["/etc/demo/settings.toml"]);
+    assert(noteSpecifics("see (~/.config/demo.toml) and <https://example.com/x>") == ["~/.config/demo.toml", "https://example.com/x"]);
+    assert(recallLine("a\n" ~ n ~ "\nb", "mem-0123456789abcdef") == n);
+    assert(recallLine("old [mem-0123456789abcdef] `stale-thing`\n" ~ n, "mem-0123456789abcdef") == n,
+        "the trailing recall header, not earlier quoted output");
+    assert(usesNote("NANO-SPEAK HERE ON", "mem-x", noteSpecifics(n)) && !usesNote("git status", "mem-x", noteSpecifics(n)));
+}
+
 private string strArg(const ref ToolCall c, string key) pure
 {
     if (c.arguments.type != JSONType.object) return null;
@@ -535,6 +623,7 @@ struct SessionTally
         string reason; /// refusal: its reason
         string id; /// recall: the memory id recalled
         size_t left; /// steps left in the window
+        string[] specifics; /// recall: the note's distinctive strings (lowercased)
     }
     private Await[] awaits;
     // A call waiting for its result; its outcomes count only once the
@@ -549,6 +638,7 @@ struct SessionTally
         bool delayFromResult; /// timer_set with `at`: its delay is read from the result's `(in …)`
         bool outcome; /// report_outcome: the harness echoes its answer as an assistant message
         size_t secretsRequested; /// names in the call's `secrets` argument (older logs only)
+        string args; /// the call's decoded argument text, lowercased (recall follow-up)
     }
     private Pending[string] pending; // call id -> call, for the latest step only
     private bool compacted, planMade, planUpdated, usedProcess;
@@ -658,8 +748,10 @@ struct SessionTally
                     ++refusals.require(reasonKey(refusals, a.reason), null).require(nextAction(m.toolCalls, a.tool), 0);
                     continue;
                 case Await.Kind.recall:
-                    bool acted = m.content.canFind(a.id);
-                    foreach (ref c; m.toolCalls) if (c.encodedArguments.canFind(a.id)) acted = true;
+                    // Acted on: the reply or a call uses the id or one of the
+                    // note's distinctive strings (issue #613).
+                    bool acted = usesNote(m.content, a.id, a.specifics);
+                    foreach (ref c; m.toolCalls) if (usesNote(callText(c), a.id, a.specifics)) acted = true;
                     if (acted) { bump("memory", "recalls_acted_on"); continue; }
                     break;
                 case Await.Kind.historyRead:
@@ -682,6 +774,8 @@ struct SessionTally
     private Pending called(const ref ToolCall c) pure
     {
         auto p = Pending(c.name, model);
+        import std.uni : toLower;
+        p.args = callText(c);
         switch (c.name)
         {
             case "bash":
@@ -800,7 +894,13 @@ struct SessionTally
             auto tags = m.reminders.count("memory_recall");
             auto ids = recallIds(m.content, tags);
             bump("memory", "recalls", tags ? tags : ids.length ? ids.length : 1);
-            foreach (id; ids) awaits ~= Await(Await.Kind.recall, null, null, id, followUpWindow);
+            foreach (id; ids)
+            {
+                // Strings the firing call already had prove nothing.
+                string[] fresh;
+                foreach (x; noteSpecifics(recallLine(m.content, id))) if (!p.args.canFind(x)) fresh ~= x;
+                awaits ~= Await(Await.Kind.recall, null, null, id, followUpWindow, fresh);
+            }
         }
         switch (name)
         {

@@ -81,6 +81,26 @@ tagged. Broad tags — `tool:…` (any `gh` call) and `repo:…` (`-R o/r` or th
 directory's repository) — never push a memory on their own: a memory tagged only with them and
 with no matching anchor is found through `memory_search` and the index instead.
 
+**Which strings trigger.** Explicit `anchors` are used as given. Without them, a backticked
+span, path or host in the text or evidence becomes a trigger only when it is distinctive: at
+least 5 characters, containing a `/`, `.`, `-`, `_` or `:`, with at least three letters, and
+not a generic system path (`/dev/null`, `/tmp`, `/usr/bin`, `~/.config` on its own, …). So a
+note that mentions `` `status` `` is not recalled by `git status`, and one that mentions
+`/dev/null` is not recalled by `2>/dev/null`. Give a memory explicit `anchors` when a single
+word should recall it.
+
+**Headless sessions.** In a `-p`, ACP or other non-interactive session, a user-scope memory
+tagged with a `host:` entity is pushed only when the call names that host or one of its
+aliases (a URL, an `ssh` target, …): it is usually the operator's note about their own machine,
+not about the worker's task. Project memories and rules are unaffected, and `memory_search` and
+the index still find everything.
+
+**The recall window.** A hint is shown once per context. A compaction drops recalled notes from
+the context but remembers when each was last shown, so after a compaction a hint returns only
+once 200 tool calls or 4 hours have passed since it was last shown, whichever comes first. The
+window is saved in the session log, so a resume keeps it; a new session starts empty. Rules
+fire on every matching call.
+
 A memory recalled 20 times and never used is **muted**: it stops being recalled (rules still
 fire), stays in the index and `memory_search`, and `/memory` marks it `[muted: no longer
 recalled]` until it is used again (a use lifts the mute). A recall counts as used when `memory_search` shows the memory, when one of its

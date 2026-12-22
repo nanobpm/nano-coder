@@ -26,7 +26,7 @@ import std.algorithm : any, canFind, count, countUntil, filter, map, sort, start
 import std.array : array, join, appender, split;
 import std.conv : to;
 import std.datetime.systime : SysTime, Clock;
-import core.time : days;
+import core.time : days, hours;
 import std.file;
 import std.format : format;
 import std.json;
@@ -1702,6 +1702,9 @@ string[] anchorsOf(const Entry entry)
         auto n = a.byDchar.count;
         if (n < minAnchorChars || n > maxAnchorChars || a.byDchar.any!isLineBreak) return;
         if (stopAnchors.any!(st => asciiEqualFold(st, a))) return;
+        // Explicit anchors are the user's choice; extracted ones must be
+        // distinctive, or worker boilerplate recalls them (issue #613).
+        if (!entry.hasAnchors && !isDistinctiveAnchor(a)) return;
         if (!out_.canFind(a)) out_ ~= a;
     }
     if (entry.hasAnchors)
@@ -1731,6 +1734,44 @@ string[] anchorsOf(const Entry entry)
         flush();
     }
     return out_;
+}
+
+/// Generic system paths and fragments too common to recall anything by
+/// themselves (lowercased, without a trailing `/`).
+private immutable string[] genericPaths = [
+    "/dev/null", "2>/dev/null", "&>/dev/null", ">/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/tmp",
+    "/private/tmp", "/var/tmp", "/var", "/etc", "/usr", "/usr/bin", "/usr/local", "/usr/local/bin", "/bin",
+    "/sbin", "/opt", "/opt/homebrew", "/opt/homebrew/bin", "~/.config", "~/.local", "~/.local/bin",
+    "~/.local/share", "~/.local/state", "~/.cache", "$home", "$home/.config", "~/library", "/users",
+    "/home", "http://", "https://", "localhost", "127.0.0.1", "0.0.0.0",
+];
+
+/// Whether an extracted (not explicit) recall trigger is distinctive enough
+/// to recall a memory (issue #613): at least `minDistinctiveChars` long,
+/// with a `/`, `.`, `-`, `_` or `:` and at least three letters, and not a generic system path. Single words (`status`, `default`) and
+/// `/dev/null` match far too many commands.
+bool isDistinctiveAnchor(string a) pure
+{
+    import std.ascii : isAlpha;
+    import std.string : stripRight;
+    if (a.length < minDistinctiveChars) return false;
+    if (!a.any!(c => c == '/' || c == '.' || c == '-' || c == '_' || c == ':')) return false;
+    if (a.count!(c => isAlpha(c)) < 3) return false;
+    auto bare = a.length > 1 ? a.stripRight("/") : a;
+    return !genericPaths.canFind(bare);
+}
+
+/// The shortest extracted recall trigger (issue #613).
+enum minDistinctiveChars = 5;
+
+unittest // issue #613: extracted triggers are distinctive
+{
+    assert(!isDistinctiveAnchor("status") && !isDistinctiveAnchor("default") && !isDistinctiveAnchor("start"));
+    assert(!isDistinctiveAnchor("/dev/null") && !isDistinctiveAnchor("/tmp/") && !isDistinctiveAnchor("~/.config"));
+    assert(!isDistinctiveAnchor("git status") && !isDistinctiveAnchor("1.2.3") && !isDistinctiveAnchor("-f"));
+    assert(isDistinctiveAnchor("pkill -f"));
+    assert(isDistinctiveAnchor("~/.zprofile") && isDistinctiveAnchor("kokoro-say") && isDistinctiveAnchor("merlin.local"));
+    assert(isDistinctiveAnchor("~/.config/nano-coder/config.toml"));
 }
 
 private bool isPathLike(string token) pure
@@ -2211,10 +2252,31 @@ string[] resolveCallEntities(const EntityRecord[] records, const string[] entiti
     return out_.keys;
 }
 
-/// Which memories' full text is already in this context. Persisted in the
-/// session log (`recall` records); a compaction resets it.
+/// When a memory was last shown: the session's tool-call count and the
+/// wall-clock time then (issue #613).
+struct Shown
+{
+    ulong call;
+    SysTime at;
+}
+
+/// Tool calls after which a hint shown before a compaction may be shown again.
+enum recallWindowCalls = 200;
+/// ditto, by time: whichever of the two passes first reopens the hint.
+enum recallWindowTime = 4.hours;
+
+/// Which memories' full text is already in this context, and when each was
+/// last shown in this session. Persisted in the session log (`recall`
+/// records); a compaction clears `seen` but keeps `shown`, so a hint comes
+/// back only once `recallWindowCalls` calls or `recallWindowTime` passed.
 struct Recall
 {
+    /// Tool calls this session has made that could recall (the window clock).
+    ulong calls;
+    /// Memory id -> when it was last shown (by a recall note). Survives a
+    /// compaction; bounded by the store's ids.
+    Shown[string] shown;
+
     /// Shown in full (by a recall note or a memory tool result).
     bool[string] seen;
     /// Recalled by a note and not yet followed by a `memory_search` hit.
@@ -2232,7 +2294,47 @@ struct Recall
     /// ditto
     size_t[string] useCallsLeft;
 
-    bool empty() pure const { return !seen.length && !fired.length; }
+    bool empty() pure const { return !seen.length && !fired.length && !shown.length; }
+
+    /// Count one tool call (the window's call clock).
+    void tick() pure nothrow @nogc { calls++; }
+
+    /// Whether hint `id` must not be recalled now: its full text is in
+    /// context (`seen`), or it was shown within the window before a compaction.
+    bool quiet(string id, SysTime now) pure const
+    {
+        if (id in seen) return true;
+        if (auto s = id in shown)
+            return saturatingSub(calls, s.call) < recallWindowCalls && now - s.at < recallWindowTime;
+        return false;
+    }
+
+    /// How often (in calls) a live recall window's call counter is persisted.
+    enum size_t recallCallsCheckpoint = 16;
+
+    /// Record that a note showed `id` now.
+    void markShown(string id, SysTime now) pure
+    {
+        seen[id] = true;
+        fired[id] = true;
+        shown[id] = Shown(calls, now);
+    }
+
+    /// A compaction dropped every note's text from context: clear what is
+    /// seen, keep when each was shown (dropping those past the window).
+    void compacted(SysTime now) pure
+    {
+        seen = null;
+        fired = null;
+        entityFired = null;
+        entityCooldown = null;
+        useSpecifics = null;
+        useCallsLeft = null;
+        string[] old;
+        foreach (id, s; shown)
+            if (saturatingSub(calls, s.call) >= recallWindowCalls || now - s.at >= recallWindowTime) old ~= id;
+        foreach (id; old) shown.remove(id);
+    }
 
     /// Start watching the next `recallUseWindowCalls` calls for `specifics`
     /// of a just-fired note; those already in the firing call's `haystack`
@@ -2272,12 +2374,39 @@ struct Recall
 
     bool opEquals(const Recall o) pure const
     {
+        // `calls` moves on every call; persisting each step would write a
+        // record per call. While a recall window is live it is checkpointed
+        // every `recallCallsCheckpoint` calls, so a resume after a
+        // compaction cannot restore a stale counter that keeps a hint quiet
+        // past its window (by more than one checkpoint).
+        if (shown.length && calls / recallCallsCheckpoint != o.calls / recallCallsCheckpoint) return false;
+        if (shown.length != o.shown.length) return false;
+        foreach (k, v; shown) if (auto w = k in o.shown) { if (*w != v) return false; } else return false;
         return sortedKeys(seen) == sortedKeys(o.seen) && sortedKeys(fired) == sortedKeys(o.fired);
+    }
+
+    unittest // the call counter is checkpointed while a window is live (issue #613)
+    {
+        import std.datetime : SysTime;
+        Recall a;
+        auto b = a.dup;
+        foreach (_; 0 .. recallCallsCheckpoint) b.tick();
+        assert(a == b, "no window: the counter alone is not persisted");
+        a.markShown("mem-1", SysTime(0));
+        b = a.dup;
+        b.tick();
+        if (a.calls / recallCallsCheckpoint == b.calls / recallCallsCheckpoint)
+        {
+            foreach (_; 0 .. recallCallsCheckpoint) b.tick();
+        }
+        assert(a != b, "a live window checkpoints the counter");
     }
 
     Recall dup() pure const
     {
         Recall r;
+        r.calls = calls;
+        foreach (k, v; shown) r.shown[k] = v;
         foreach (k, _; seen) r.seen[k] = true;
         foreach (k, _; fired) r.fired[k] = true;
         foreach (k, v; entityFired) r.entityFired[k] = v.dup;
@@ -2315,10 +2444,15 @@ struct Recall
         return used;
     }
 
-    /// `{"seen":[...],"fired":[...]}`, sorted (Rust `BTreeSet`).
+    /// `{"seen":[...],"fired":[...],"calls":N,"shown":{id:[call,unix]}}`,
+    /// sorted (Rust `BTreeSet`).
     JSONValue toJSON() pure const
     {
         JSONValue j = ["seen": JSONValue(sortedKeys(seen)), "fired": JSONValue(sortedKeys(fired))];
+        j["calls"] = JSONValue(calls);
+        JSONValue sh = JSONValue.emptyObject;
+        foreach (k, v; shown) sh[k] = JSONValue([JSONValue(v.call), JSONValue(v.at.toUnixTime)]);
+        j["shown"] = sh;
         return j;
     }
 
@@ -2328,8 +2462,25 @@ struct Recall
         if (j.type != JSONType.object) return r;
         if (auto v = "seen" in j) if (v.type == JSONType.array) foreach (x; v.arrayNoRef) if (x.type == JSONType.string) r.seen[x.str] = true;
         if (auto v = "fired" in j) if (v.type == JSONType.array) foreach (x; v.arrayNoRef) if (x.type == JSONType.string) r.fired[x.str] = true;
+        ulong u;
+        if (auto v = "calls" in j) if (jsonCount(*v, u)) r.calls = u;
+        if (auto v = "shown" in j) if (v.type == JSONType.object)
+            foreach (k, x; v.objectNoRef)
+            {
+                ulong c, t;
+                if (x.type == JSONType.array && x.arrayNoRef.length == 2 && jsonCount(x.arrayNoRef[0], c) && jsonCount(x.arrayNoRef[1], t))
+                    r.shown[k] = Shown(c, SysTime.fromUnixTime(t.to!long));
+            }
         return r;
     }
+}
+
+/// A non-negative JSON integer.
+private bool jsonCount(const JSONValue v, out ulong n) pure
+{
+    if (v.type == JSONType.uinteger) { n = v.uinteger; return true; }
+    if (v.type == JSONType.integer && v.integer >= 0) { n = v.integer; return true; }
+    return false;
 }
 
 private string[] sortedKeys(const bool[string] set) pure
@@ -2352,7 +2503,8 @@ struct RecallNote
 /// rules first, at most `budget`. A hint already `seen` (or rendered in full
 /// by the installed index, `shown`) is skipped; a rule fires on every match.
 /// Marks each returned memory seen and fired.
-RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall state, const bool[string] shown, size_t budget)
+RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall state, const bool[string] shown, size_t budget,
+    bool headless = false)
 {
     if (budget == 0 || isMemoryTool(tool)) return null;
     // No empty-argument early return: the tool and the working directory's
@@ -2360,19 +2512,20 @@ RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall s
     // only feeds the legacy anchor fallback, which can't match when empty.
     auto haystack = argumentText(args);
     Store.Scoped[] all_ = store.allForRecall();
+    auto now = wallNow;
+    auto byScope = headless ? store.entitiesByScope() : null;
     Store.Scoped[] matched;
     foreach (x; all_)
-        if ((x.e.isRule || (x.e.id !in state.seen && x.e.id !in shown))
+        if ((x.e.isRule || (!state.quiet(x.e.id, now) && x.e.id !in shown))
+                && !(headless && hostElsewhere(x, byScope, haystack))
                 && anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
             matched ~= x;
     import std.algorithm : SwapStrategy;
     matched.sort!((a, b) => a.e.isRule && !b.e.isRule, SwapStrategy.stable);
-    auto now = wallNow;
     RecallNote[] notes;
     foreach (x; matched[0 .. matched.length < budget ? $ : budget])
     {
-        state.seen[x.e.id] = true;
-        state.fired[x.e.id] = true;
+        state.markShown(x.e.id, now);
         notes ~= RecallNote(x.e.id, recallNoteText(x.s, x.e, now), null, recallSpecifics(x.e));
     }
     return notes;
@@ -2386,7 +2539,7 @@ RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall s
 /// none), resolved once per session by the caller. Marks each returned
 /// memory seen and fired, and its entity recalled (cooldown).
 RecallNote[] recallEntities(Store store, string tool, const JSONValue args, string repoName,
-    ref Recall state, const bool[string] shown, size_t budget)
+    ref Recall state, const bool[string] shown, size_t budget, bool headless = false)
 {
     if (budget == 0 || isMemoryTool(tool)) return null;
     // No empty-argument early return: the tool and the working directory's
@@ -2416,7 +2569,8 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
     Cand[] cands;
     foreach (x; all_)
     {
-        if (!x.e.isRule && (x.e.id in state.seen || x.e.id in shown)) continue;
+        if (!x.e.isRule && (state.quiet(x.e.id, now) || x.e.id in shown)) continue;
+        if (headless && hostElsewhere(x, byScope, haystack)) continue;
         // A memory's own anchors recall it whether or not it is tagged.
         if (anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
         {
@@ -2464,8 +2618,7 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
         auto text = recallNoteText(c.x.s, c.x.e, now, c.entity);
         if (bytes + text.length > recallEntityByteBudget) continue; // skip over-long, keep smaller ones
         bytes += text.length;
-        state.seen[c.x.e.id] = true;
-        state.fired[c.x.e.id] = true;
+        state.markShown(c.x.e.id, now);
         if (c.entity !is null)
         {
             // Once per entity/fact pair: a rule fires again and again, and
@@ -2477,6 +2630,72 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
         notes ~= RecallNote(c.x.e.id, text, c.entity, recallSpecifics(c.x.e));
     }
     return notes;
+}
+
+/// Whether a headless session must not push `x` for this call (issue #613):
+/// a user-scope memory about a `host:` entity is the operator's note about a
+/// machine, and stays quiet unless the call names that host or one of its
+/// aliases. Project memories and rules are unaffected; `memory_search` and
+/// the index still find everything.
+bool hostElsewhere(const Store.Scoped x, const EntityRecord[][Scope] byScope, string haystack)
+{
+    import std.uni : uniToLower = toLower;
+    if (x.s != Scope.user || x.e.isRule) return false;
+    bool tagged;
+    auto records = byScope.get(x.s, null);
+    foreach (en; x.e.entities)
+    {
+        if (!en.startsWith("host:")) continue;
+        tagged = true;
+        string[] names = [en["host:".length .. $]];
+        auto id = resolveEntity(records, en);
+        if (id.startsWith("host:")) names ~= id["host:".length .. $];
+        foreach (r; records) if (r.id == id || r.id == en) names ~= r.aliases;
+        foreach (n; names)
+        {
+            auto l = n.strip.uniToLower;
+            if (l.length && containsHostToken(haystack, l)) return false;
+        }
+    }
+    return tagged;
+}
+
+/// Whether `haystack` names the host `name` as a whole token: unlike
+/// `containsAnchor`, `-`, `_` and an inner `.` continue a hostname, so
+/// `devbox` does not match `other-devbox` or `devbox.lan` (issue #613).
+bool containsHostToken(string haystack, string name) pure nothrow @nogc
+{
+    import std.ascii : isAlphaNum;
+    static bool hostChar(string s, size_t i) pure nothrow @nogc
+    {
+        auto c = s[i];
+        if (isAlphaNum(c) || c == '-' || c == '_' || c >= 0x80) return true;
+        // A dot continues the name only when another name character follows.
+        return c == '.' && i + 1 < s.length && (isAlphaNum(s[i + 1]) || s[i + 1] >= 0x80);
+    }
+    if (!name.length || name.length > haystack.length) return false;
+    foreach (i; 0 .. haystack.length - name.length + 1)
+    {
+        if (haystack[i .. i + name.length] != name) continue;
+        if (i > 0 && hostChar(haystack, i - 1)) continue;
+        auto e = i + name.length;
+        if (e < haystack.length && hostChar(haystack, e)) continue;
+        return true;
+    }
+    return false;
+}
+
+unittest // issue #613: a host matches only as a whole token
+{
+    assert(containsHostToken("ssh devbox cat ~/.zprofile", "devbox"));
+    assert(containsHostToken("ssh user@devbox.", "devbox"));
+    assert(containsHostToken("ssh devbox:22", "devbox"));
+    assert(!containsHostToken("ssh other-devbox cat ~/.zprofile", "devbox"));
+    assert(!containsHostToken("ssh devbox-2 ls", "devbox"));
+    assert(!containsHostToken("ssh devbox.lan ls", "devbox"));
+    assert(!containsHostToken("ssh my.devbox ls", "devbox"));
+    assert(!containsHostToken("ssh devbox_old ls", "devbox"));
+    assert(containsHostToken("ssh devbox.lan ls", "devbox.lan"));
 }
 
 /// Whether an entity id is too broad to trigger a recall by itself: a

@@ -2795,7 +2795,13 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
             // resets here while decoding, not only in the empty record the
             // writer appends after it (a crash between the two must not
             // suppress those memories for good). A later record still wins.
-            r.recall = parseJSON(`{"seen":[],"fired":[]}`);
+            {
+                // The recall window (issue #613) outlives the compaction.
+                JSONValue kept = parseJSON(`{"seen":[],"fired":[]}`);
+                if (r.recall.type == JSONType.object)
+                    foreach (k; ["calls", "shown"]) if (auto v = k in r.recall) kept[k] = *v;
+                r.recall = kept;
+            }
             if ("pending_position" !in data || data["pending_position"].type == JSONType.null_)
             {
                 pendingId = null;

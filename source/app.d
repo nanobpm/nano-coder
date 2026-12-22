@@ -4944,6 +4944,7 @@ int runMain(string[] args)
     }
     agent.memory = memory;
     agent.memoryRecallMode = parseRecallMode(cfg.memoryRecall);
+    agent.recallHeadless = headless;
     // Resolve the repo entity once: a `cwd` never changes during a session,
     // and resolving per call would spawn git processes on the agent loop.
     auto recallKey = projectKey(cwd);
