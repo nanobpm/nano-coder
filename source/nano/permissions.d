@@ -566,6 +566,11 @@ struct Policy
         // write target's path alone: it goes to a prompt (issue #605).
         string constructAsk;
         auto temps = tempVars(command, e.guardSource);
+        // Bash expands an unset or empty `$TMPDIR/dev/sda` to `/dev/sda`.
+        {
+            import std.process : environment;
+            distrustTmpdirUnless(temps, environment.get("TMPDIR", ""));
+        }
         // With the OS write sandbox on, it confines a loop's writes; without
         // it, a temp-file target passes and a literal absolute one must
         // resolve inside the workspace or the temp dir (issue #617).
@@ -576,13 +581,10 @@ struct Policy
             foreach (t; e.loopWrites)
             {
                 if (isTempTarget(t, temps)) continue;
-                Word w;
-                w.text = t;
-                w.dynamic = t.canFind('$') || t.canFind('`');
-                if (!isLiteralAbsoluteTarget(w))
+                if (!isLiteralAbsoluteTarget(t))
                     throw new Blocked(format("cannot allow the loop's write redirect to `%s`: without the sandbox a "
-                        ~ "loop may only write to a literal absolute path, `$TMPDIR/...` or a `mktemp` file", t),
-                        redirectHint(t));
+                        ~ "loop may only write to a literal absolute path, `$TMPDIR/...` or a `mktemp` file", t.text),
+                        redirectHint(t.text));
                 literal.loopWrites ~= t;
             }
             if (literal.loopWrites.length)
@@ -590,7 +592,7 @@ struct Policy
                 auto why = directoryConstruct(command, e.guardSource ~ e.commands);
                 if (why is null) confineLoopWrites(command, literal, cwd, base);
                 else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
-                    literal.loopWrites[0], why, loopHint);
+                    literal.loopWrites[0].text, why, loopHint);
             }
         }
         auto commands = e.commands;
@@ -618,10 +620,14 @@ struct Policy
             auto words = item.command.words;
             size_t k = 0;
             while (k < words.length && !words[k].dynamic && !words[k].glob) ++k;
-            auto prefix = commandText(withWords(item.command, words[0 .. k]));
-            foreach (r; denyRules)
-                if (r.mayMatchPrefix(prefix))
-                    throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
+            foreach (start; programStarts(words[0 .. k]))
+            {
+                auto prefix = commandText(withWords(item.command, words[start .. k]));
+                foreach (r; denyRules)
+                    if (r.mayMatchPrefix(prefix))
+                        throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source,
+                            text));
+            }
         }
         string ask = constructAsk;
         Guard guard;
@@ -639,7 +645,7 @@ struct Policy
                 sandbox.active, temps);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (writesFile(r)) guard.deviceWrite(r.target.text);
+                    if (writesFile(r)) guard.deviceWrite(r.target);
             // A loop's closing redirect is not in `commands`: check it too,
             // or a construct that sends the line to a prompt would skip the
             // hard device-write denial (issue #605).
@@ -691,7 +697,7 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
         return new Blocked(format("cannot allow the loop's write redirect to `%s`: %s", target, why),
             loopHint);
     }
-    auto first = e.loopWrites[0];
+    auto first = e.loopWrites[0].text;
     // The confinement below reads the filesystem before the line runs, so
     // any command on the same line that could create, move or replace a
     // path (a symlink in particular) would change what the write resolves
@@ -720,14 +726,110 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
         auto r = resolveFully(root);
         if (r !is null && r != "/") roots ~= r;
     }
-    foreach (t; e.loopWrites)
+    foreach (w; e.loopWrites)
     {
+        auto t = w.text;
         auto real_ = resolveFully(t.isAbsolute ? t : joinPath(base.length ? base : cwd, t));
         if (real_ is null) throw refuse(t, "its symlinks loop");
         if (!roots.any!(r => real_.startsWith(r ~ "/")))
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
                 real_));
     }
+}
+
+/// Where the effective program of a command may start within its static
+/// lead `words` (issue #617): after leading assignments, and, once a
+/// wrapper (`command`, `env`, `timeout`, ...) appears, at every later word,
+/// since the wrapper's options are not modeled here. Errs towards more
+/// starts, so a deny rule's prefix check fails closed.
+size_t[] programStarts(const Word[] words)
+{
+    static immutable wrappers = ["command", "builtin", "exec", "env", "nohup", "nice", "timeout", "stdbuf", "setsid",
+        "sudo", "doas", "ionice", "chrt", "time", "caffeinate", "unbuffer", "busybox", "xargs"];
+    size_t i = 0;
+    while (i < words.length && isAssignment(words[i].text)) ++i;
+    size_t[] starts = [i];
+    // After a wrapper, the program may follow any run of wrappers, options,
+    // option values, assignments and durations (`nice -n 5 touch`).
+    if (i >= words.length || !wrappers.canFind(basename(words[i].text))) return starts;
+    foreach (j; i + 1 .. words.length + 1)
+    {
+        auto prev = words[j - 1].text;
+        bool optionValue = j >= 2 && words[j - 2].text.startsWith("-");
+        bool lead = wrappers.canFind(basename(prev)) || isAssignment(prev) || prev.startsWith("-") || optionValue
+            || (prev.length && prev[0] >= '0' && prev[0] <= '9');
+        if (!lead) break;
+        starts ~= j;
+    }
+    return starts;
+}
+
+unittest
+{
+    static Word w(string t) { Word r; r.text = t; return r; }
+    assert(programStarts([w("touch"), w("a")]) == [0]);
+    assert(programStarts([w("X=1"), w("touch")]) == [1]);
+    assert(programStarts([w("command"), w("touch")]) == [0, 1]);
+    assert(programStarts([w("command"), w("cat"), w("x")]) == [0, 1]);
+    assert(programStarts([w("X=1"), w("env"), w("-i"), w("touch")]) == [1, 2, 3, 4]);
+    assert(programStarts([w("nice"), w("-n"), w("5"), w("touch"), w("x")]) == [0, 1, 2, 3]);
+    assert(programStarts([w("timeout"), w("5")]) == [0, 1, 2]);
+    assert(programStarts([]) == [0]);
+}
+
+/// Mark `TMPDIR` untrusted in `temps` unless the inherited value `env` is
+/// nonempty: Bash expands an unset or empty `$TMPDIR/dev/sda` to
+/// `/dev/sda` (issue #617).
+void distrustTmpdirUnless(ref bool[string] temps, string env) pure
+{
+    if (!env.length) temps["TMPDIR"] = false;
+}
+
+unittest
+{
+    bool[string] t;
+    distrustTmpdirUnless(t, "");
+    assert(!t.get("TMPDIR", true));
+    bool[string] u;
+    distrustTmpdirUnless(u, "/tmp");
+    assert(u.get("TMPDIR", true));
+}
+
+/// Shell variables Bash rebinds by itself (`read` without a name sets
+/// `REPLY`, every command sets `_`): never trusted as temp files.
+private immutable autoBound = ["REPLY", "_", "MAPFILE", "OPTARG", "OPTIND", "COPROC", "PIPESTATUS", "RANDOM",
+    "SECONDS", "LINENO", "HISTCMD", "SRANDOM", "EPOCHSECONDS", "EPOCHREALTIME", "BASHPID", "IFS", "PWD", "OLDPWD"];
+
+/// Builtins that can assign a variable whose name they compute at run time.
+private immutable assigningBuiltins = ["read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset",
+    "local", "export", "readonly", "eval", "let", "unset", "source", ".", "wait"];
+
+/// Whether `commands` may bind a variable named only at run time: an
+/// assigning builtin with a computed argument (`read -r "$(...)"`). For
+/// `printf` only an option or a computed first argument counts (`-v`).
+bool bindsComputedName(const Simple[] commands)
+{
+    foreach (cmd; commands)
+        foreach (i, w; cmd.words)
+        {
+            if (w.dynamic || w.quoted || !assigningBuiltins.canFind(w.text)) continue;
+            auto args = cmd.words[i + 1 .. $];
+            if (w.text == "printf"
+                    ? args.length && (args[0].dynamic || args.any!(a => a.text.startsWith("-") && a.text.length > 1))
+                    : args.any!(a => a.dynamic))
+                return true;
+        }
+    return false;
+}
+
+unittest
+{
+    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
+    foreach (c; ["read -r \"$(printf F)\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "declare \"$n=1\"",
+            "while read \"$n\"; do :; done"])
+        assert(bindsComputedName(p(c)), c);
+    foreach (c; ["read -r line", "printf '%s' \"$x\"", "cat \"$F\""])
+        assert(!bindsComputedName(p(c)), c);
 }
 
 /// The variables a redirect may write to as fresh temp files (issue #617):
@@ -743,6 +845,12 @@ bool[string] tempVars(string command, const Simple[] commands)
     import std.regex : ctRegex, matchFirst;
     bool[string] out_;
     if (mentionsVar(commands, "TMPDIR", size_t.max)) out_["TMPDIR"] = false;
+    // A name computed at run time could be any of them, `TMPDIR` included.
+    if (bindsComputedName(commands))
+    {
+        out_["TMPDIR"] = false;
+        return out_;
+    }
     enum opts = `(?:\s+-[dtq]+)*(?:\s+[A-Za-z0-9_./-]*X{3,}[A-Za-z0-9_.-]*)?\s*`;
     static re = ctRegex!(`^[ \t]*([A-Za-z_][A-Za-z0-9_]*)=(?:"\$\(\s*mktemp` ~ opts ~ `\)"|\$\(\s*mktemp` ~ opts
         ~ `\)|\x60\s*mktemp` ~ opts ~ `\x60)[ \t]*(?:;|\n)`);
@@ -760,7 +868,7 @@ bool[string] tempVars(string command, const Simple[] commands)
                 || sub.redirects.length || sub.heredocs.length || assign.words.length != 1
                 || assign.words[0].text != name ~ "=$(...)" || assign.redirects.length || assign.heredocs.length)
             break;
-        if (name != "TMPDIR" && !mentionsVar(commands, name, k + 1)) out_[name] = true;
+        if (name != "TMPDIR" && !autoBound.canFind(name) && !mentionsVar(commands, name, k + 1)) out_[name] = true;
         k += 2;
     }
     return out_;

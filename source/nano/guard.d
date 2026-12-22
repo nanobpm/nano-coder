@@ -58,10 +58,14 @@ void deviceWriteAt(string target, string cwd)
 /// `${TMPDIR}/...`, or a variable of `tempVars` (assigned from `mktemp`)
 /// alone or followed by `/...`. A `..` component, a substitution or a
 /// second expansion fails closed, and so does `$TMPDIR` when `tempVars`
-/// maps `TMPDIR` to false (the line rebinds it), issue #617.
-bool isTempTarget(string target, const bool[string] tempVars)
+/// maps `TMPDIR` to false (the line rebinds it, or it is not inherited
+/// nonempty), issue #617. A `$` the shell keeps literally (`'$TMPDIR/x'`)
+/// is no expansion: such a word fails closed.
+bool isTempTarget(const Word word, const bool[string] tempVars)
 {
     import std.regex : ctRegex, matchFirst;
+    if (word.literalDollars.length) return false;
+    auto target = word.text;
     static re = ctRegex!(`^"?\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?(/[^$\x60]*)?$`);
     auto m = matchFirst(target, re);
     if (m.empty) return false;
@@ -74,6 +78,12 @@ bool isTempTarget(string target, const bool[string] tempVars)
 
 unittest
 {
+    static bool isTempTarget(string text, const bool[string] tv)
+    {
+        Word w;
+        w.text = text;
+        return .isTempTarget(w, tv);
+    }
     bool[string] t = ["F": true];
     assert(isTempTarget("$F", t) && isTempTarget("${F}", t) && isTempTarget("\"$F\"", t) && isTempTarget("$F/x", t));
     assert(isTempTarget("$TMPDIR/x.log", t) && isTempTarget("${TMPDIR}/a/b", t));
@@ -81,6 +91,33 @@ unittest
     assert(!isTempTarget("$TMPDIR/x", rebound));
     foreach (bad; ["$TMPDIR", "$G", "$F$G", "$TMPDIR/../etc/x", "$TMPDIR/$(id)", "/tmp/$F", "$TMPDIR/`id`"])
         assert(!isTempTarget(bad, t), bad);
+}
+
+/// `w` without its first `n` bytes, its literal-`$` offsets shifted to
+/// match (`dd of=...` names its target inside the word).
+Word dropPrefix(const Word w, size_t n) pure
+{
+    Word r;
+    r.text = w.text[n .. $];
+    r.dynamic = w.dynamic;
+    r.glob = w.glob;
+    r.quoted = w.quoted;
+    r.splits = w.splits;
+    r.assigns = w.assigns;
+    foreach (i; w.literalDollars)
+        if (i >= n) r.literalDollars ~= i - n;
+    foreach (i; w.expansionDollars)
+        if (i >= n) r.expansionDollars ~= i - n;
+    return r;
+}
+
+unittest
+{
+    Word w;
+    w.text = "of=$X";
+    w.literalDollars = [3];
+    auto d = dropPrefix(w, 3);
+    assert(d.text == "$X" && d.literalDollars == [0]);
 }
 
 /// Split arguments into flags and operands (everything after `--` is an operand).
@@ -158,7 +195,7 @@ struct Guard
         foreach (cmd; commands)
         {
             foreach (r; cmd.redirects)
-                if (writesFile(r)) deviceWrite(r.target.text);
+                if (writesFile(r)) deviceWrite(r.target);
             if (!cmd.words.length) continue;
             auto first = cmd.words[0];
             if (first.dynamic && !first.glob)
@@ -286,11 +323,11 @@ struct Guard
             break;
         case "dd":
             foreach (a; args)
-                if (a.text.startsWith("of=")) deviceWrite(a.text[3 .. $]);
+                if (a.text.startsWith("of=")) deviceWrite(dropPrefix(a, 3));
             break;
         case "shred", "blkdiscard":
             splitFlags(args, flags, targets);
-            foreach (t; targets) deviceWrite(t.text);
+            foreach (t; targets) deviceWrite(t);
             break;
         case "mke2fs", "mkswap", "wipefs", "fdisk", "sfdisk", "gdisk", "sgdisk", "cfdisk", "parted":
             throw new Blocked(format("`%s` rewrites disk partitions or filesystems", program), destructiveHint);
@@ -399,8 +436,9 @@ struct Guard
             foreach (st; kept) protect(st, true, "find -delete");
     }
 
-    void deviceWrite(string target)
+    void deviceWrite(const Word word)
     {
+        auto target = word.text;
         if (sandboxed)
         {
             // The sandbox confines the write; only a target known to be a
@@ -439,7 +477,7 @@ struct Guard
         }
         // An unresolvable one passes only as a fresh temp file, never when
         // the line itself rebinds `TMPDIR`.
-        if (("TMPDIR" !in assigned && "TMPDIR" !in loopBound) && isTempTarget(target, tempVars)) return;
+        if (("TMPDIR" !in assigned && "TMPDIR" !in loopBound) && isTempTarget(word, tempVars)) return;
         throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
     }
 

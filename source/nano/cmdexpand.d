@@ -536,8 +536,9 @@ struct Expansion
     Simple[] guardSource;
     /// Literal absolute targets of write redirects inside loops. The loop
     /// passes as verified only if the caller confines each one to the
-    /// workspace or the temp dir (`Policy.checkCommand`, issue #420).
-    string[] loopWrites;
+    /// workspace or the temp dir (`Policy.checkCommand`, issue #420). Kept
+    /// as parsed words so quoting (a literal `'$TMPDIR'`) is not lost.
+    Word[] loopWrites;
 }
 
 /// Write redirects a loop may make, collected for the caller to confine.
@@ -547,8 +548,8 @@ struct LoopWrites
 {
     /// Whether a literal absolute target may be collected instead of refused.
     bool permitted;
-    /// The collected targets, as written.
-    string[] targets;
+    /// The collected targets, as parsed (quoting metadata intact).
+    Word[] targets;
 }
 
 /// Most iterations a literal word list is unrolled into (issue #164).
@@ -568,6 +569,10 @@ struct ExpandCtx
     string[] bound;
     /// Loop write redirects to confine; refused when not `permitted`.
     LoopWrites writes;
+    /// How many loops enclose the command being expanded. A nested script
+    /// (`eval`, `bash -c`) run from a loop body runs once per iteration, so
+    /// its commands are recorded as unverified too (issue #617).
+    size_t loopDepth;
 
     void note(string verdict, const Simple command) pure
     {
@@ -665,7 +670,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         bool closesLoop = head == "done" && loops.length > 0;
         if (!loops.length && !startsLoop)
         {
-            if (readonly)
+            if (readonly || ctx.loopDepth)
             {
                 auto effective = withWords(simple, simple.words[offset .. $]);
                 ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution", ctx.writes), effective);
@@ -679,7 +684,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         // Issue #164: a `for` loop over a literal list is exactly the commands
         // it unrolls to. Not while an enclosing loop frame is active (the
         // unrolled body would drop the outer loop's read-only requirement).
-        if (startsLoop && ctx.unroll && head == "for" && !loops.length)
+        if (startsLoop && ctx.unroll && head == "for" && !loops.length && !ctx.loopDepth)
         {
             auto end = matchingDone(parsed, index - 1);
             if (end >= 0)
@@ -691,6 +696,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 scratch.writes.permitted = ctx.writes.permitted;
                 scratch.unroll = false;
                 scratch.budget = 0;
+                scratch.loopDepth = ctx.loopDepth;
                 Simple[] scratchOut;
                 expandSequenceWith(region, depth, scratchOut, readonly, scratch);
                 // Attempt the unroll even when the loop already classifies
@@ -733,6 +739,8 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 auto condOffset = loopCommandOffset(condWords);
                 auto condition = withWords(simple, condWords[condOffset .. $]);
                 ctx.note(checkReadonlyLoopCommand(condition, kind, "condition", ctx.writes), condition);
+                ++ctx.loopDepth;
+                scope (exit) --ctx.loopDepth;
                 expand(condition, depth, out_, ctx);
             }
             continue;
@@ -750,7 +758,11 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         auto phase = frame.inBody ? "body" : "condition";
         auto effective = withWords(simple, simple.words[offset .. $]);
         ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase, ctx.writes), effective);
-        expand(effective, depth, out_, ctx);
+        {
+            ++ctx.loopDepth;
+            scope (exit) --ctx.loopDepth;
+            expand(effective, depth, out_, ctx);
+        }
     }
     if (loops.length)
         throw loopBlocked(format("unterminated `%s` loop cannot be inspected",
@@ -1187,7 +1199,7 @@ void checkLoopSideEffects(const Simple cmd, string kind, string phase, ref LoopW
         // sandbox, or the target checks without one, issue #617).
         if (writes.permitted)
         {
-            writes.targets ~= r.target.text;
+            writes.targets ~= copyWord(r.target);
             continue;
         }
         throw loopBlocked(format("cannot allow `%s` loop: %s command `%s` writes via redirection `%s %s`; keep the "

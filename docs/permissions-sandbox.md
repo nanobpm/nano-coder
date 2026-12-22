@@ -55,12 +55,16 @@ options (`sort -o`, `file -C`) are judged as they are at top level. A program co
 the shape of its target: the sandbox confines it. Only a redirect to a device (`/dev/sda`, ...)
 stays blocked. Without the sandbox:
 
-- A redirect to `$TMPDIR/...` or `${TMPDIR}/...` is allowed, unless the line itself sets or reads
-  `TMPDIR`; a target nano-coder can resolve is still checked for a device first.
+- A redirect to `$TMPDIR/...` or `${TMPDIR}/...` is allowed, unless `TMPDIR` is unset or empty in
+  nano-coder's environment, the line itself sets or reads `TMPDIR`, or the `$` is quoted
+  (`'$TMPDIR/x'` is a literal relative path); a target nano-coder can resolve is still checked for
+  a device first.
 - A redirect to a variable set by a leading statement `NAME=$(mktemp)` (or `$(mktemp -d)`, ended by
   `;` or a newline: `F=$(mktemp); cat > $F <<'EOF' ... EOF`) is allowed, as long as the rest of the
   line only reads it as `$NAME` or `${NAME}` (no second assignment, `read`, `export`, loop variable
-  or other mention).
+  or other mention). Names Bash rebinds itself (`REPLY`, `_`, `MAPFILE`, `OPTARG`, ...) never
+  count, and a builtin that assigns a computed name (`read "$name"`, `printf -v "$n"`) drops every
+  such variable.
 - A top-level redirect to a variable or `$(...)` whose value nano-coder can't determine is blocked.
 - A write redirect inside a loop, or on the whole loop (`done > out`), is otherwise allowed only
   when its target is a literal absolute path that, with every symlink followed, lands inside the

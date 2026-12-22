@@ -2521,4 +2521,29 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
             "F=$(mktemp); read -r \"F\" <<< /dev/sda; echo x > \"$F\"", "echo \"F=$(mktemp)\"; echo x > \"$F\"",
             "true || F=$(mktemp); echo x > $F"])
         assert(blocked(c).length, c);
+
+    // Round-4 review: a nested script run from a loop body runs once per
+    // iteration, so its commands keep the loop's run-time marker.
+    foreach (c; ["for d in /*; do eval 'rm -rf \"$d\"'; done", "for d in /*; do bash -c 'rm -rf \"$d\"'; done",
+            "for d in /*; do eval 'for e in a; do rm -rf \"$d\"; done'; done"])
+        assert(check(rmOk, c) !is null, c);
+    // A single-quoted `'$TMPDIR/...'` is a literal relative path, not the
+    // temp dir.
+    foreach (c; ["for f in a b; do echo x > '$TMPDIR/out'; done", "for f in a b; do echo x > \\$TMPDIR/out; done"])
+        assert(blocked(c).length, c);
+    // A wrapper or leading assignment doesn't hide the program from a deny
+    // rule's prefix check.
+    auto touchDeny = policy([], ["Bash(touch secret.txt)"]);
+    foreach (c; ["for f in *; do command touch \"$f\"; done", "for f in *; do env touch \"$f\"; done",
+            "for f in *; do timeout 5 touch \"$f\"; done", "for f in *; do X=1 touch \"$f\"; done",
+            "for f in *; do nice -n 5 touch \"$f\"; done"])
+        assert(check(touchDeny, c) !is null, c);
+    assert(check(touchDeny, "for f in *; do command cat \"$f\"; done") is null);
+    // Variables Bash rebinds itself, and a computed builtin destination,
+    // drop the temp-file trust.
+    foreach (c; ["REPLY=$(mktemp); read -r <<< /dev/sda; echo x > \"$REPLY\"",
+            "_=$(mktemp); echo x > \"$_\"",
+            "F=$(mktemp); read -r \"$(printf '\\106')\" <<< /dev/sda; echo x > \"$F\"",
+            "F=$(mktemp); n=F; printf -v \"$n\" /dev/sda; echo x > \"$F\""])
+        assert(blocked(c).length, c);
 }
