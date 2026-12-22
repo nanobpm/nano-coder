@@ -2442,7 +2442,9 @@ unittest
     assert(blocked("echo x > /dev/sda").canFind("device"));
     foreach (pre; ["cd -- /etc; ", "cd -; ", "cd; ", "HOME=/etc; ", "export HOME=/etc; ", "CDPATH=/etc; ",
             "export CDPATH=/etc; ", "OLDPWD=/etc; ", "PWD=/etc; ", "(true); ", "f() { true; }; ",
-            "function f { true; }; ", "HOME[0]=/etc; ", "CDPATH[1]=/etc; ", "eval true; ", "source x; ", ". x; "])
+            "function f { true; }; ", "HOME[0]=/etc; ", "CDPATH[1]=/etc; ", "eval true; ", "source x; ", ". x; ",
+            "printf -vHOME %s /etc; ", "printf -v CDPATH %s /etc; ", "read -aHOME <<< /etc; ",
+            ": \"${CDPATH:=/etc}\"; ", ": \"${HOME:=/etc}\"; "])
     {
         auto c = pre ~ "for f in a; do echo x > /work/project/o; done";
         assert(asksWith(Policy.init, c), c ~ ": " ~ decideWith(Policy.init, c).to!string);

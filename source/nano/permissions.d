@@ -702,8 +702,23 @@ string directoryConstruct(string command, const Simple[] commands) pure
         return "the command uses a subshell or substitution, or defines a function";
     static immutable dirVars = ["HOME", "CDPATH", "OLDPWD", "PWD"];
     foreach (cmd; commands)
+    {
+        // Every name the command can write, attached forms included
+        // (`printf -vHOME`, `read -aHOME`), as the loop guard sees them.
+        bool[string] written;
         foreach (i, w; cmd.words)
         {
+            auto rest = cmd.words[i + 1 .. $];
+            if (w.text == "read") collectReadDestinations(rest, written);
+            else if (w.text == "printf") collectPrintfDestination(rest, written);
+        }
+        foreach (v; dirVars)
+            if (v in written) return format("the command sets `%s`", v);
+        foreach (i, w; cmd.words)
+        {
+            // `${CDPATH:=/etc}`, `$((HOME=1))`: the guard does not track
+            // which name an expansion assigns, so any assignment prompts.
+            if (w.assigns) return "the command assigns a shell variable through an expansion";
             if (["cd", "pushd", "popd"].canFind(w.text))
                 return format("the command changes directory with `%s`", w.text);
             if (["eval", "source", "."].canFind(w.text))
@@ -714,6 +729,7 @@ string directoryConstruct(string command, const Simple[] commands) pure
                         || w.text.startsWith(v ~ "["))
                     return format("the command sets `%s`", v);
         }
+    }
     return null;
 }
 
@@ -722,7 +738,8 @@ unittest
     static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
     assert(directoryConstruct("echo x > /a", p("echo x > /a")) is null);
     foreach (c; ["cd -- /etc", "cd -", "cd", "pushd /x", "popd", "HOME=/etc", "export CDPATH=/x", "OLDPWD=/etc",
-            "PWD=/x", "HOME[0]=/etc", "CDPATH[1]+=/x", "read HOME", "eval x", "source f", ". f", "(true)", "f() { true; }", "function f { true; }"])
+            "PWD=/x", "HOME[0]=/etc", "CDPATH[1]+=/x", "read HOME", "read -aHOME", "read -r -a CDPATH", "printf -vHOME %s /etc",
+            "printf -v PWD %s /x", ": \"${CDPATH:=/etc}\"", "unset OLDPWD", "eval x", "source f", ". f", "(true)", "f() { true; }", "function f { true; }"])
         assert(directoryConstruct(c, p(c)) !is null, c);
 }
 
