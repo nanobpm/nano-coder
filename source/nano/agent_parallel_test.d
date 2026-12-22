@@ -152,22 +152,39 @@ unittest
     scope (exit) rmdirRecurse(root);
     auto f = buildPath(root, "f.txt");
     write(f, "old\n");
+    // A barrier probe between the reads and the edit: the concurrent read
+    // must have recorded its digest (a missing receipt is not stale for any
+    // bytes, so it is checked against different bytes too).
+    auto st = new ReadState;
+    auto reg = new ToolRegistry;
+    registerFiles(reg, st);
+    registerSearch(reg);
+    bool probed;
+    reg.register(def("probe"), (JSONValue a) {
+        import std.string : representation;
+        assert(!st.staleRead(f, "old\n".representation), "read digest not current");
+        assert(st.staleRead(f, "other\n".representation), "concurrent read recorded no digest");
+        probed = true;
+        return "ok";
+    });
     auto agent = new Agent(new MockClient([
         reply([
             call("1", "read_file", `{"path":"` ~ f ~ `"}`),
             call("2", "glob", `{"pattern":"*.txt","path":"` ~ root ~ `"}`),
+            call("p", "probe", `{}`),
             call("3", "edit_file", `{"path":"` ~ f ~ `","old_string":"old","new_string":"new"}`),
             call("4", "read_file", `{"path":"` ~ f ~ `"}`),
             call("5", "grep", `{"pattern":"new","path":"` ~ root ~ `"}`),
         ]),
         LLMResponse("done"),
-    ]), concurrentFiles, Policy.init, "sys");
+    ]), reg, Policy.init, "sys");
     assert(agent.run("go", new NullEvents) == "done");
+    assert(probed);
     string[] tool;
     foreach (ref m; agent.messages) if (m.role == Role.tool) tool ~= m.content;
     import std.algorithm : canFind;
-    assert(tool[0].canFind("old") && !tool[2].canFind("note:"), tool[2]);
-    assert(tool[3].canFind("new") && tool[4].canFind("f.txt:1:new"), tool.to!string);
+    assert(tool[0].canFind("old") && tool[2] == "ok" && !tool[3].canFind("note:"), tool.to!string);
+    assert(tool[4].canFind("new") && tool[5].canFind("f.txt:1:new"), tool.to!string);
     assert(readText(f) == "new\n");
 }
 
