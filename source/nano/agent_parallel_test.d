@@ -166,7 +166,7 @@ unittest
     string[] tool;
     foreach (ref m; agent.messages) if (m.role == Role.tool) tool ~= m.content;
     import std.algorithm : canFind;
-    assert(tool[0].canFind("old") && !tool[2].canFind("has not been read"), tool[2]);
+    assert(tool[0].canFind("old") && !tool[2].canFind("note:"), tool[2]);
     assert(tool[3].canFind("new") && tool[4].canFind("f.txt:1:new"), tool.to!string);
     assert(readText(f) == "new\n");
 }

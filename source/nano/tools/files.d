@@ -1,7 +1,9 @@
-/// File tools: `read_file`, `write_file`, `edit_file`. Writes and edits of an
-/// existing file require that it was read first and has not changed since, so
-/// the model never overwrites content it hasn't seen. Writes go through a temp
-/// file + rename, re-validated just before the rename.
+/// File tools: `read_file`, `write_file`, `edit_file`, `apply_patch`. Edits
+/// need no earlier read: exact matching of the old text proves the model saw
+/// what it changes. An edit or patch of a file that changed on disk since it
+/// was last read applies with a note; `write_file` refuses to overwrite such a
+/// file, since a whole-file overwrite would silently drop those changes.
+/// Writes go through a temp file + rename, re-validated just before the rename.
 module nano.tools.files;
 
 @safe:
@@ -52,15 +54,13 @@ class ReadState
         return s !is null && *s != sha256Of(current);
     }
 
-    /// Fail unless `current` (the file's bytes on disk) is what the model last saw.
-    void checkFresh(string path, const(ubyte)[] current, string tool)
+    /// Fail when the model read `path` and `current` (its bytes on disk) has
+    /// changed since. A file never read passes: only a stale view is refused.
+    void checkNotStale(string path, const(ubyte)[] current, string tool)
     {
-        auto s = key(path) in seen;
-        if (s is null)
-            throw new ToolError(format("%s: %s has not been read yet; read it with read_file before changing it", tool, path));
-        if (*s != sha256Of(current))
+        if (staleRead(path, current))
             throw new ToolError(format("%s: %s has changed since it was last read (by a command, a tool or the user); "
-                    ~ "read it again before changing it", tool, path));
+                    ~ "read it again before overwriting it", tool, path));
     }
 }
 
@@ -387,7 +387,6 @@ void writeAtomically(string path, const(char)[] content, Expect expect, ReadStat
         ubyte[] current;
         try current = readBytes(path);
         catch (Exception e) throw new ToolError(format("%s: re-read %s: %s", tool, path, e.msg));
-        state.checkFresh(path, current, tool);
         if (current != expect.bytes)
             throw new ToolError(format("%s: %s changed while the edit was being prepared; read it again before changing it", tool, path));
     }
@@ -410,7 +409,7 @@ string writeFile(JSONValue args, ReadState state)
         ubyte[] current;
         try current = readBytes(path);
         catch (Exception e) throw new ToolError(format("write_file: read %s: %s", path, e.msg));
-        state.checkFresh(path, current, "write_file");
+        state.checkNotStale(path, current, "write_file");
         expect = Expect.was(current);
     }
     writeAtomically(path, content, expect, state, "write_file");
@@ -867,7 +866,7 @@ string editFile(JSONValue args, ReadState state)
     ubyte[] bytes;
     try bytes = readBytes(path);
     catch (Exception e) throw new ToolError(format("edit_file: read %s: %s", path, e.msg));
-    state.checkFresh(path, bytes, "edit_file");
+    immutable stale = state.staleRead(path, bytes);
     import std.utf : UTFException;
     string text;
     try text = utf8Text(bytes);
@@ -890,7 +889,15 @@ string editFile(JSONValue args, ReadState state)
     writeAtomically(path, updated, Expect.was(bytes), state, "edit_file");
     state.record(path, updated);
     return format("Replaced %s occurrence(s) in %s%s:\n%s", found.ranges.length, path,
-            found.how.length ? " (matched " ~ found.how ~ ")" : "", snippet(updated, newRanges));
+            found.how.length ? " (matched " ~ found.how ~ ")" : "", snippet(updated, newRanges))
+        ~ (stale ? staleNote(path) : "");
+}
+
+/// The note added to an edit of a file that changed on disk since the model
+/// last read it: the edit applied, but the model should check the result.
+string staleNote(string display) pure
+{
+    return format("\nnote: %s changed on disk since you last read it; check the lines above", display);
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,6 +1568,7 @@ string applyPatch(JSONValue args, ReadState state, PatchSnapshot[] originals = n
     auto files = parsePatch(patch);
     Staged[] staged;
     size_t[string] index;
+    string[] staleNotes;
     size_t at(string raw)
     {
         auto path = resolvePath(raw);
@@ -1575,8 +1583,7 @@ string applyPatch(JSONValue args, ReadState state, PatchSnapshot[] originals = n
             try bytes = readBytes(path);
             catch (FileException e) throw new ToolError(format("apply_patch: read %s: %s", s.display, e.msg));
             if (state.staleRead(path, bytes))
-                throw new ToolError(format("apply_patch: %s has changed since it was last read (by a command, a tool or the user); "
-                        ~ "read it again before patching it", s.display));
+                staleNotes ~= staleNote(s.display)[1 .. $];
             s.existed = s.present = true;
             s.before = bytes;
             if (isLink(path))
@@ -1762,6 +1769,7 @@ string applyPatch(JSONValue args, ReadState state, PatchSnapshot[] originals = n
     if (!dry) commitStaged(staged, state);
     auto head = dry ? format("Dry run: the patch applies cleanly; nothing was written. It would change %s file(s):\n", changedFiles)
         : format("Applied patch to %s file(s):\n", changedFiles);
+    notes = staleNotes ~ notes;
     auto noteText = notes.length ? "\n" ~ notes.join("\n") ~ "\n" : "";
     return head ~ summary ~ noteText ~ "\n" ~ diff;
 }
@@ -1803,11 +1811,11 @@ void register(ToolRegistry tools, ReadState state)
             "required":["path"]}`)),
         (JSONValue a) => readFile(a, state), readConcurrency(state));
     tools.register(ToolDefinition("write_file",
-        "Create a file, or overwrite one you have read, creating parent directories. Prefer edit_file (one change) or apply_patch (several) for changes to existing files.",
+        "Create or overwrite a file, creating parent directories. Overwriting a file that changed on disk since you last read it is refused (read it again first). Prefer edit_file (one change) or apply_patch (several) for changes to existing files.",
         parseJSON(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`)),
         (JSONValue a) => writeFile(a, state));
     tools.register(ToolDefinition("edit_file",
-        "Replace text in a file you have read (read it again if it changed since). old_string must match exactly once unless replace_all is true; "
+        "Replace text in a file. old_string must match exactly once unless replace_all is true; "
         ~ "if there is no exact match, a unique match ignoring trailing whitespace or indentation is used. Returns the edited lines with context. "
         ~ "Best for one surgical edit; for changes in several places or files, use apply_patch.",
         parseJSON(`{"type":"object","properties":{
@@ -1928,36 +1936,52 @@ unittest
     assert(writeFile(j("path", p, "content", "new"), st).startsWith("Overwrote"));
 }
 
-// rust: files.rs::edits_and_overwrites_require_a_current_read
-// rust: files.rs::edit_fails_when_file_changes_mid_call
-unittest
+unittest // edits need no earlier read; a stale read only adds a note
 {
     auto st = new ReadState;
     auto p = tmpFile("s.txt", "one\n");
-    assert(editErr(st, "path", p, "old_string", "one", "new_string", "two").indexOf("has not been read") >= 0);
+    auto r = editFile(j("path", p, "old_string", "one", "new_string", "two"), st);
+    assert(readText(p) == "two\n" && r.indexOf("note:") < 0, r);
+    readFile(j("path", p), st);
+    write(p, "two\nmore\n");
+    r = editFile(j("path", p, "old_string", "more", "new_string", "less"), st);
+    assert(readText(p) == "two\nless\n", readText(p));
+    assert(r.indexOf("note: " ~ p ~ " changed on disk since you last read it") >= 0, r);
+    // The edit recorded what it wrote, so the next one carries no note.
+    r = editFile(j("path", p, "old_string", "less", "new_string", "fewer"), st);
+    assert(r.indexOf("note:") < 0, r);
+    // A wrong old_string still fails, stale or not.
+    write(p, "other\n");
+    assert(editErr(st, "path", p, "old_string", "fewer", "new_string", "x").length > 0);
+    assert(readText(p) == "other\n");
+}
+
+unittest // write_file: a never-read file may be overwritten, a stale read one may not
+{
+    auto st = new ReadState;
+    auto p = tmpFile("w.txt", "one\n");
+    assert(writeFile(j("path", p, "content", "x\n"), st).startsWith("Overwrote"));
+    assert(readText(p) == "x\n");
+    write(p, "changed by a command\n");
     bool threw;
-    try writeFile(j("path", p, "content", "x"), st); catch (ToolError e) threw = e.msg.indexOf("has not been read") >= 0;
+    try writeFile(j("path", p, "content", "y\n"), st);
+    catch (ToolError e) threw = e.msg.indexOf("changed since it was last read") >= 0;
     assert(threw);
+    assert(readText(p) == "changed by a command\n");
     readFile(j("path", p), st);
-    write(p, "one\nmore\n");
-    assert(editErr(st, "path", p, "old_string", "one", "new_string", "two").indexOf("changed since it was last read") >= 0);
-    assert(readText(p) == "one\nmore\n");
-    readFile(j("path", p), st);
-    editFile(j("path", p, "old_string", "one", "new_string", "two"), st);
-    editFile(j("path", p, "old_string", "more", "new_string", "less"), st);
-    writeFile(j("path", p, "content", "replaced\n"), st);
-    assert(readText(p) == "replaced\n");
+    writeFile(j("path", p, "content", "y\n"), st);
+    assert(readText(p) == "y\n");
 }
 
 // rust: files.rs::a_failed_read_does_not_authorize_edits
-unittest
+unittest // a failed read records nothing: the file is not treated as read
 {
     auto st = new ReadState;
     auto p = tmpFile("f.txt", "one\ntwo\n");
     bool threw;
     try readFile(j("path", p, "offset", 99), st); catch (ToolError) threw = true;
     assert(threw);
-    assert(editErr(st, "path", p, "old_string", "one", "new_string", "x").indexOf("has not been read") >= 0);
+    assert(!st.staleRead(p, "changed".representation));
 }
 
 // rust: files.rs::edit_matches_crlf_files_as_read
@@ -2393,10 +2417,11 @@ unittest
     auto stored = parseJSON(readFile(JSONValue(["path": "sub/rel.png"]), st))["image"]["path"].str;
     assert(stored.isAbsolute && stored.endsWith("sub/rel.png"), stored);
 
-    // Reading an image doesn't authorize a write; delivering it does (the
-    // agent's markRead, once the model can view it).
+    // Delivering an image records it (the agent's markRead, once the model
+    // can view it): a stale record refuses an overwrite, a current one allows it.
     auto pic = buildPath(dir, "a.png");
-    assert(msg(JSONValue(["path": pic, "content": "x"]).toString).canFind("has not been read"));
+    st.record(pic, fakePng(41, 20));
+    assert(msg(JSONValue(["path": pic, "content": "x"]).toString).canFind("changed since it was last read"));
     st.record(pic, fakePng(40, 20));
     writeFile(JSONValue(["path": pic, "content": "replaced"]), st);
     assert(readText(pic) == "replaced");
@@ -2517,11 +2542,12 @@ unittest // atomic: one failing hunk or file writes nothing; dry run writes noth
     auto out_ = applyPatch(j("patch", pt("*** Update File: " ~ a, "@@", "-one", "+ONE", "*** Delete File: " ~ b), "dry_run", true), st);
     assert(out_.startsWith("Dry run:") && out_.indexOf("-one\n+ONE\n") >= 0 && out_.indexOf("  D ") >= 0, out_);
     assert(readText(a) == "one\n" && b.exists);
-    // A file read and changed since is stale, as with edit_file.
+    // A file read and changed since applies, with a note, as with edit_file.
     readFile(j("path", a), st);
     write(a, "changed\n");
-    assert(patchErr(st, pt("*** Update File: " ~ a, "@@", "-changed", "+x")).indexOf("changed since it was last read") >= 0);
-    assert(readText(a) == "changed\n");
+    auto stale = applyPatch(j("patch", pt("*** Update File: " ~ a, "@@", "-changed", "+x")), st);
+    assert(readText(a) == "x\n", readText(a));
+    assert(stale.indexOf("\nnote: " ~ displayPath(a) ~ " changed on disk since you last read it") >= 0, stale);
 }
 
 unittest // a move keeps the source's permission bits and carries binary bytes through
@@ -2945,7 +2971,7 @@ unittest
         assert(head.indexOf("[line truncated]") < 0, "CRLF line at maxLineChars must not be truncated");
         assert(head.indexOf("     1\t" ~ "a".replicate(maxLineChars) ~ "\n") == 0);
         // Freshness check confirms ReadState received the exact full-file SHA-256.
-        st.checkFresh(p, readBytes(p), "edit_file");
+        assert(!st.staleRead(p, readBytes(p)) && st.staleRead(p, readBytes(p) ~ ubyte(1)));
         // The line holding the split '€' must come out whole, with no carried byte lost or doubled.
         size_t lastLine = readBytes(p).count('\n');
         auto tail = readFile(j("path", p, "offset", lastLine, "limit", 1), st);
