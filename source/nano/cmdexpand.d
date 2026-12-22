@@ -1339,6 +1339,12 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         // variable (`export "$name=..."` with `name=PATH`).
         foreach (w; cmd.words[i + 1 .. $])
         {
+            // `-n` makes a nameref: writes through it reach another variable
+            // (`declare -n ref=PATH; ref=...`), which is not modelled.
+            if ((w.dynamic && w.text.startsWith("-")) || (w.text.length > 1 && (w.text[0] == '-' || w.text[0] == '+')
+                    && !w.text.startsWith("--") && w.text[1 .. $].canFind('n')
+                    && basename(first.text) != "export"))
+                throw loopBlocked(fail("declares a name reference, whose writes reach another variable"));
             // A glob may expand to any name too (a file named `PATH=.`).
             if ((w.dynamic || w.glob) && !w.text.startsWith("-") && (w.text.indexOf('=') < 0
                     || !isAssignment(w.text) || w.text[0 .. w.text.indexOf('=')].canFind('$')))
@@ -1449,12 +1455,9 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         rejectDangerousLoopDestination(args[1], kind, phase, rendered, "getopts");
         break;
     case "let":
-        // `let NAME=...` writes a variable (e.g. `PATH`) that changes how
-        // the loop's later commands resolve; its target is not modelled.
-        foreach (w; args)
-            if (w.dynamic || w.glob || arithmeticAssigns(w.text))
-                throw loopBlocked(fail(format("runs `let` whose operand `%s` may assign a shell variable", w.text)));
-        break;
+        // `let` evaluates its operands recursively: `let expr` with
+        // `expr=PATH=0` assigns `PATH`, so no operand can be proven inert.
+        throw loopBlocked(fail("runs `let`, whose arithmetic may assign any shell variable"));
     case "mapfile", "readarray": checkLoopMapfileDestination(args, kind, phase, rendered, program); break;
     default:
     }
@@ -2251,19 +2254,21 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
 bool[string] loopBoundVars(const Simple[] commands)
 {
     bool[string] out_;
-    collectLoopBoundVars(commands, 0, out_);
+    collectLoopBoundVars(commands, 0, 0, out_);
     return out_;
 }
 
-void collectLoopBoundVars(const Simple[] commands, size_t depth, ref bool[string] out_)
+/// `enclosingLoops` counts the loops still open around a nested script, so a
+/// write inside `for x in a; do eval 'read d'; done` is loop-bound too.
+void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosingLoops, ref bool[string] out_)
 {
-    size_t loopDepth = 0;
+    size_t loopDepth = enclosingLoops;
     foreach (cmd; commands)
     {
         auto offset = loopCommandOffset(cmd.words);
         string head = offset < cmd.words.length && isLoopKeyword(cmd.words[offset]) ? cmd.words[offset].text : null;
         bool startsLoop = head !is null && ["for", "select", "while", "until"].canFind(head);
-        bool closesLoop = head == "done" && loopDepth > 0;
+        bool closesLoop = head == "done" && loopDepth > enclosingLoops;
         if (startsLoop)
         {
             if ((head == "for" || head == "select") && offset + 1 < cmd.words.length)
@@ -2296,7 +2301,7 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, ref bool[string
             {
                 // An unparsable nested script binds no loop variables.
                 foreach (inner; parseNested(script, depth).toOption)
-                    collectLoopBoundVars(inner, depth + 1, out_);
+                    collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
             }
     }
 }

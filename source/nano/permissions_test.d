@@ -2529,8 +2529,14 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
         assert(check(rmOk, c) !is null, c);
     // Loop builtins that assign variables fail closed on split values and `let`.
     foreach (c; ["for f in *; do getopts $f safe -p; ls; done", "while read -r n; do mapfile -n $n arr <<< x; done",
-            "for f in a; do let PATH=0; ls; done"])
+            "for f in a; do let PATH=0; ls; done", "while read -r expr; do let expr; ls; done",
+            "for f in *; do declare -n ref=PATH; ref=/tmp/evil; ls; done",
+            "for f in *; do typeset -rn ref=PATH; ref=/tmp/evil; ls; done",
+            "for f in *; do local -n ref=PATH; ls; done"])
         assert(check(p, c) !is null, c);
+    // A write inside a nested script still counts as loop-bound when the
+    // nested script runs inside an outer loop.
+    assert(check(rmOk, "d=./scratch; for x in a; do eval 'read d <<< /etc'; rm -rf \"$d\"; done") !is null);
     // A nested loop's write redirects reach the sandbox-aware policy.
     auto nested = "bash -c 'for f in *.log; do grep x \"$f\" > \"$f.out\"; done'";
     assert(onSandbox(nested) is null, onSandbox(nested));
