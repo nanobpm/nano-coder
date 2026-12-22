@@ -635,6 +635,10 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         auto simple = parsed[index];
         if (simple.loopHeaderSub)
         {
+            // A header/condition substitution is a loop's runtime input: its
+            // nested scripts keep their runtime markers (issue #617).
+            ++ctx.loopDepth;
+            scope (exit) --ctx.loopDepth;
             auto start = index;
             while (index < parsed.length && parsed[index].loopHeaderSub) ++index;
             auto run = parsed[start .. index];
@@ -713,6 +717,10 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                     foreach (cmd; unrolled)
                     {
                         checkReadonlyLoopCommand(cmd, "for", "body", ctx.writes);
+                        // A nested script's single-quoted `$var` is not
+                        // substituted: keep it under the loop's context.
+                        ++ctx.loopDepth;
+                        scope (exit) --ctx.loopDepth;
                         expand(cmd, depth, out_, ctx);
                     }
                 }
@@ -1913,7 +1921,12 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx 
                     "Remove the host bind mounts and the privileged, host-namespace, device and capability options");
             if (depth >= maxExpandDepth) return;
             size_t start;
-            if (containerCommandStart(words, i + 1, start)) expand(bare(words[start .. $]), depth + 1, out_, ctx);
+            if (containerCommandStart(words, i + 1, start))
+            {
+                auto inner = bare(words[start .. $]);
+                if (ctx.loopDepth) ctx.note(checkReadonlyLoopCommand(inner, "loop", "body", ctx.writes), inner);
+                expand(inner, depth + 1, out_, ctx);
+            }
             return;
         case "find":
             push(i);
@@ -1925,7 +1938,10 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx 
                     auto start = j + 1;
                     auto end = start;
                     while (end < words.length && words[end].text != ";" && words[end].text != "+") ++end;
-                    expand(bare(words[start .. end]), depth + 1, out_, ctx);
+                    auto inner = bare(words[start .. end]);
+                    // Inside a loop the inner command runs per iteration.
+                    if (ctx.loopDepth) ctx.note(checkReadonlyLoopCommand(inner, "loop", "body", ctx.writes), inner);
+                    expand(inner, depth + 1, out_, ctx);
                     j = end;
                 }
                 ++j;

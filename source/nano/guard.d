@@ -72,8 +72,16 @@ bool isTempTarget(const Word word, const bool[string] tempVars)
     auto rest = m[4];
     if (rest.canFind("..") || (rest.canFind('"') && !rest.endsWith("\""))) return false;
     auto name = m[2].length ? m[2] : m[3];
+    // `"$D"sda` flattens to `$Dsda`: trust the lexer's span over the text.
+    if (m[3].length)
+    {
+        auto at = target.indexOf('$');
+        if (word.expansionSpans.any!(sp => sp[0] == at && sp[1] != at + 1 + name.length)) return false;
+    }
     if (name == "TMPDIR") return rest.length > 1 && tempVars.get("TMPDIR", true);
-    return (name in tempVars) !is null;
+    // A failed `mktemp` leaves the variable empty, so `$D/dev/sda` would be
+    // `/dev/sda`: only the bare variable is trusted.
+    return rest.length == 0 && (name in tempVars) !is null;
 }
 
 unittest
@@ -85,8 +93,13 @@ unittest
         return .isTempTarget(w, tv);
     }
     bool[string] t = ["F": true];
-    assert(isTempTarget("$F", t) && isTempTarget("${F}", t) && isTempTarget("\"$F\"", t) && isTempTarget("$F/x", t));
+    assert(isTempTarget("$F", t) && isTempTarget("${F}", t) && isTempTarget("\"$F\"", t) && !isTempTarget("$F/x", t));
     assert(isTempTarget("$TMPDIR/x.log", t) && isTempTarget("${TMPDIR}/a/b", t));
+    Word split;
+    split.text = "$Dsda";
+    size_t[2] sp = [0, 2];
+    split.expansionSpans ~= sp;
+    assert(!.isTempTarget(split, ["Dsda": true]));
     bool[string] rebound = ["TMPDIR": false];
     assert(!isTempTarget("$TMPDIR/x", rebound));
     foreach (bad; ["$TMPDIR", "$G", "$F$G", "$TMPDIR/../etc/x", "$TMPDIR/$(id)", "/tmp/$F", "$TMPDIR/`id`"])

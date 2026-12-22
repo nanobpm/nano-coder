@@ -812,7 +812,7 @@ bool bindsComputedName(const Simple[] commands)
     foreach (cmd; commands)
         foreach (i, w; cmd.words)
         {
-            if (w.dynamic || w.quoted || !assigningBuiltins.canFind(w.text)) continue;
+            if (w.dynamic || !assigningBuiltins.canFind(w.text)) continue;
             auto args = cmd.words[i + 1 .. $];
             if (w.text == "printf"
                     ? args.length && (args[0].dynamic || args.any!(a => a.text.startsWith("-") && a.text.length > 1))
@@ -825,7 +825,7 @@ bool bindsComputedName(const Simple[] commands)
 unittest
 {
     static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
-    foreach (c; ["read -r \"$(printf F)\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "declare \"$n=1\"",
+    foreach (c; ["read -r \"$(printf F)\"", "\"read\" -r \"$(printf F)\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "declare \"$n=1\"",
             "while read \"$n\"; do :; done"])
         assert(bindsComputedName(p(c)), c);
     foreach (c; ["read -r line", "printf '%s' \"$x\"", "cat \"$F\""])

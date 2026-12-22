@@ -1655,6 +1655,16 @@ unittest // unverifiable_loops_fail_closed_on_rules_bindings_and_builtins
     p = policy([], ["Bash(touch $f)"]);
     err = check(p, "for f in *; do touch \"$f\"; done").unwrapErr;
     assert(err.canFind("denies"));
+    // Runtime-dependent inner commands keep their loop context: a header
+    // substitution's nested script, an unrolled body's nested script and a
+    // `find -exec` inside a loop (issue #617).
+    p = policy(["Bash(*)"], ["Bash(touch secret.txt)"]);
+    foreach (c; ["for x in \"$(eval 'touch \"$TARGET\"')\"; do :; done",
+            "for d in a; do eval 'touch \"$d\"'; done",
+            "for f in *; do find . -maxdepth 0 -exec touch \"$f\" \\;; done"])
+        assert(check(p, c).isErr, c);
+    p = policy(["Bash(rm *)"], []);
+    assert(check(p, "for d in /etc; do eval 'rm -rf \"$d\"'; done").isErr);
     // With no deny rule, the loop runs: its commands face the top-level
     // checks (issue #617).
     p = policy(["Bash(touch *)"], []);
@@ -2469,7 +2479,12 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     // Without the sandbox, `$TMPDIR/...` and a `mktemp` variable are fine.
     allowed("echo x > \"$TMPDIR/out.txt\"");
     allowed("for f in a b; do echo \"$f\" >> \"${TMPDIR}/list\"; done");
-    allowed("D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D/out\"; done");
+    allowed("D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D\"; done");
+    // A failed `mktemp` leaves `$D` empty: a suffixed target isn't trusted.
+    assert(blocked("D=$(mktemp -d /dev/null/n.XXXXXX); echo x > \"$D/dev/sda\"").length);
+    assert(blocked("D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D/out\"; done").length);
+    assert(blocked("Dsda=$(mktemp); D=/dev/; echo x > \"$D\"sda").length);
+    assert(blocked("F=$(mktemp); \"read\" -r \"$(printf '\\106')\" <<< /dev/sda; echo x > \"$F\"").length);
     allowed("F=`mktemp`; echo x > \"$F\"");
     // ...but not a variable that may have been reassigned, or `..`.
     assert(blocked("F=$(mktemp); F=$OUT; echo x > $F").canFind("computed at run time"));

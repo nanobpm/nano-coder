@@ -62,7 +62,8 @@ stays blocked. Without the sandbox:
 - A redirect to a variable set by a leading statement `NAME=$(mktemp)` (or `$(mktemp -d)`, ended by
   `;` or a newline: `F=$(mktemp); cat > $F <<'EOF' ... EOF`) is allowed, as long as the rest of the
   line only reads it as `$NAME` or `${NAME}` (no second assignment, `read`, `export`, loop variable
-  or other mention). Names Bash rebinds itself (`REPLY`, `_`, `MAPFILE`, `OPTARG`, ...) never
+  or other mention). Only the bare `$NAME` is trusted: a failed `mktemp` leaves it empty, so a
+  suffixed `$NAME/...` could land anywhere. Names Bash rebinds itself (`REPLY`, `_`, `MAPFILE`, `OPTARG`, ...) never
   count, and a builtin that assigns a computed name (`read "$name"`, `printf -v "$n"`) drops every
   such variable.
 - A top-level redirect to a variable or `$(...)` whose value nano-coder can't determine is blocked.
