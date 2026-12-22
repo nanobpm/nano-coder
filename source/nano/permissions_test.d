@@ -1550,6 +1550,10 @@ unittest // literal_loop_lists_are_unrolled_and_checked_as_standalone_commands
     assert(err.canFind("denies"));
     // ...and one whose unrolled commands are all allow-ruled is approved.
     check(p, "for f in a b; do wc -l \"$f\"; done").unwrapOk;
+    // Review of #617: an unrolled command keeping a run-time word still
+    // faces the conservative deny check (`$TARGET` may be `secret.txt`).
+    p = policy([], ["Bash(touch secret.txt)"]);
+    assert(check(p, "TARGET=secret.txt; for x in a; do exec touch \"$TARGET\"; done").isErr);
 
     // A denied value must be caught even when the loop variable is used
     // mid-word (`/tmp/nw-$p.json`).

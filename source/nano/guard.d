@@ -121,6 +121,12 @@ Word dropPrefix(const Word w, size_t n) pure
         if (i >= n) r.literalDollars ~= i - n;
     foreach (i; w.expansionDollars)
         if (i >= n) r.expansionDollars ~= i - n;
+    foreach (sp; w.expansionSpans)
+        if (sp[0] >= n)
+        {
+            size_t[2] shifted = [sp[0] - n, sp[1] - n];
+            r.expansionSpans ~= shifted;
+        }
     return r;
 }
 
@@ -131,6 +137,15 @@ unittest
     w.literalDollars = [3];
     auto d = dropPrefix(w, 3);
     assert(d.text == "$X" && d.literalDollars == [0]);
+    // Review of #617: the quote-boundary spans survive, so `of="$D"sda`
+    // is not the temp variable `$Dsda`.
+    Word q;
+    q.text = "of=$Dsda";
+    size_t[2] sp = [3, 5];
+    q.expansionSpans ~= sp;
+    auto dq = dropPrefix(q, 3);
+    assert(dq.expansionSpans.length == 1 && dq.expansionSpans[0][0] == 0 && dq.expansionSpans[0][1] == 2);
+    assert(!.isTempTarget(dq, ["Dsda": true]));
 }
 
 /// Split arguments into flags and operands (everything after `--` is an operand).

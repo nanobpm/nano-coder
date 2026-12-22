@@ -721,7 +721,13 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                         // substituted: keep it under the loop's context.
                         ++ctx.loopDepth;
                         scope (exit) --ctx.loopDepth;
+                        auto before = out_.length;
                         expand(cmd, depth, out_, ctx);
+                        // A command still carrying run-time words (`touch
+                        // "$TARGET"`) keeps the conservative deny checks and
+                        // blocks allow rules from skipping the built-in guards.
+                        foreach (c; out_[before .. $])
+                            if (c.words.any!(w => w.dynamic || w.glob)) ctx.note(null, c);
                     }
                 }
                 else
@@ -1340,8 +1346,9 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         // variable (`export "$name=..."` with `name=PATH`).
         foreach (w; cmd.words[i + 1 .. $])
         {
-            if (w.dynamic && !w.text.startsWith("-") && (w.text.indexOf('=') < 0
-                    || w.text[0 .. w.text.indexOf('=')].canFind('$')))
+            // A glob may expand to any name too (a file named `PATH=.`).
+            if ((w.dynamic || w.glob) && !w.text.startsWith("-") && (w.text.indexOf('=') < 0
+                    || !isAssignment(w.text) || w.text[0 .. w.text.indexOf('=')].canFind('$')))
                 throw loopBlocked(fail("declares a variable whose name is computed at run time"));
             if (!isAssignment(w.text)) continue;
             checkArithSubscript(w.text);

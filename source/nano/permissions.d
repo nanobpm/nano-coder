@@ -815,8 +815,9 @@ bool bindsComputedName(const Simple[] commands)
             if (w.dynamic || !assigningBuiltins.canFind(w.text)) continue;
             auto args = cmd.words[i + 1 .. $];
             if (w.text == "printf"
-                    ? args.length && (args[0].dynamic || args.any!(a => a.text.startsWith("-") && a.text.length > 1))
-                    : args.any!(a => a.dynamic))
+                    ? args.length && (args[0].dynamic || args[0].glob
+                        || args.any!(a => a.text.startsWith("-") && a.text.length > 1))
+                    : args.any!(a => a.dynamic || a.glob))
                 return true;
         }
     return false;
@@ -826,7 +827,7 @@ unittest
 {
     static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
     foreach (c; ["read -r \"$(printf F)\"", "\"read\" -r \"$(printf F)\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "declare \"$n=1\"",
-            "while read \"$n\"; do :; done"])
+            "while read \"$n\"; do :; done", "read -r *", "printf * x", "export *"])
         assert(bindsComputedName(p(c)), c);
     foreach (c; ["read -r line", "printf '%s' \"$x\"", "cat \"$F\""])
         assert(!bindsComputedName(p(c)), c);
@@ -868,10 +869,42 @@ bool[string] tempVars(string command, const Simple[] commands)
                 || sub.redirects.length || sub.heredocs.length || assign.words.length != 1
                 || assign.words[0].text != name ~ "=$(...)" || assign.redirects.length || assign.heredocs.length)
             break;
-        if (name != "TMPDIR" && !autoBound.canFind(name) && !mentionsVar(commands, name, k + 1)) out_[name] = true;
+        if (name != "TMPDIR" && !autoBound.canFind(name) && !mentionsVar(commands, name, k + 1)
+                && !mayReplacePath(commands, name))
+            out_[name] = true;
         k += 2;
     }
     return out_;
+}
+
+/// Programs that only read a path argument: passing `$name` to any other
+/// command may replace the temp file (`rm "$F"; ln -s /dev/sda "$F"`).
+private immutable pathReaders = ["cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "sort", "uniq", "diff",
+    "cmp", "test", "[", "echo", "printf", "ls", "stat", "file", "jq", "md5sum", "sha256sum", "shasum", "true", ":"];
+
+/// Whether a command whose program is not a known path reader takes a
+/// reference to `name` as an argument before (or with) the last redirect
+/// to it, so the temp file it names may be removed or replaced first
+/// (issue #617). Fails closed on any other program; cleanup after the last
+/// redirect (`rm "$F"`) cannot redirect a write.
+bool mayReplacePath(const Simple[] commands, string name)
+{
+    import std.regex : regex, matchFirst;
+    auto refs = regex(`\$` ~ name ~ `(?![A-Za-z0-9_])|\$\{` ~ name ~ `\}`);
+    size_t last = 0;
+    bool any_ = false;
+    foreach (j, cmd; commands)
+        if (cmd.redirects.any!(r => !matchFirst(r.target.text, refs).empty)) { last = j; any_ = true; }
+    if (!any_) return false;
+    foreach (cmd; commands[0 .. last + 1])
+    {
+        size_t i = 0;
+        while (i < cmd.words.length && isAssignment(cmd.words[i].text)) ++i;
+        if (i >= cmd.words.length) continue;
+        if (!cmd.words[i + 1 .. $].any!(w => !matchFirst(w.text, refs).empty)) continue;
+        if (cmd.words[i].dynamic || !pathReaders.canFind(cmd.words[i].text)) return true;
+    }
+    return false;
 }
 
 /// Whether any command but `commands[skip]` mentions variable `name` other
@@ -906,7 +939,8 @@ unittest
             "for F in a; do :; done; F=$(mktemp); echo > $F", "F=$(mktemp)$X; echo > $F", "F=$(mktemp; id)",
             "cat > \"$F\"; F=$(mktemp)", "echo \"F=$(mktemp)\"; echo > $F", "true || F=$(mktemp); echo > $F",
             "F=$(mktemp) & echo > $F", "( F=$(mktemp) ); echo > $F", "F=$(mktemp) cat > $F",
-            "F=$(mktemp); echo ${F=x} > $F", "F=$(mktemp); export F; echo > $F"])
+            "F=$(mktemp); echo ${F=x} > $F", "F=$(mktemp); export F; echo > $F",
+            "F=$(mktemp); rm \"$F\"; ln -s /dev/sda \"$F\"; echo x > \"$F\"", "F=$(mktemp); mv x $F; echo > $F"])
         assert("F" !in tempVars(c, p(c)), c);
     foreach (c; ["TMPDIR=/dev; echo > $TMPDIR/sda", "read TMPDIR; echo > $TMPDIR/sda"])
         assert(!tempVars(c, p(c)).get("TMPDIR", true), c);
