@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.72.1", "date": "2026-12-22", "items": [
+      {"type":"fix","scope":"guard","title":"judge absolute redirects by path only when no directory change is present","pr":606}
+    ]},
     {"version": "1.72.0", "date": "2026-12-22", "items": [
       {"type":"feat","scope":"telemetry","title":"sample foreground command tree RSS over time","pr":602}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.29.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"acp","title":"report AI Credits in PromptResponse usage","pr":345}
-    ]},
-    {"version": "1.28.1", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"build","title":"pass -lowmem to LDC to cut build peak memory","pr":343}
     ]}
   ]
 }
