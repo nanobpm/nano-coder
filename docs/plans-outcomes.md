@@ -103,7 +103,7 @@ record):
 | `loop_warning` | the same call repeated with the same result |
 | `loop_hard_stop` | the repeat went on after the warnings: the turn ends as blocked |
 | `verify_before_complete` | `report_outcome(completed)` after edits with no later check, bounced once |
-| `background_hint` | a `bash` command backgrounded a process (`&`, `nohup`): use the [process tool](tools.md#background-processes) |
+| `background_hint` | a `bash` command backgrounded a process (`&`, `nohup`): it was stopped when the call returned; use the [process tool](tools.md#background-processes) to keep it running |
 
 `reminders` also takes a table that switches kinds off one at a time, so the same tasks can be
 run with and without a kind; kinds it doesn't name keep their default (all on except

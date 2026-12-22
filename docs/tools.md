@@ -166,8 +166,11 @@ the processes still alive from its previous run, to you and to the model, matche
 session's end like the others. A fork does not inherit them. `/processes` lists them,
 `/processes stop ID` stops one and `/processes stop all` stops every running one.
 
-When a `bash` command ends with a lone `&` or uses `nohup`, its result carries a one-line hint
-to use the process tool instead (reminder kind `background_hint`, switched off with
+A `bash` call runs in a session of its own, and whatever it leaves running is killed when it
+returns. When a `bash` command ends with a lone `&` or uses `nohup` (outside quotes and heredoc
+bodies), its result carries a one-line hint: "Anything this command left running in the
+background was stopped when the call returned. To keep a server or watcher running, start it
+with the process tool." (reminder kind `background_hint`, switched off with
 `[reminders] background_hint = false`). Each `process` result is logged with
 `{"process": {"action": …, "id": …}}`, and the session's end logs
 `{"process_cleanup": {"stopped": N, "kept": M}}`. In ACP mode the processes killed when the

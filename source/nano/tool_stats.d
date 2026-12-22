@@ -23,7 +23,7 @@ import nano.llm : Message, Role, ToolCall;
 
 /// The version of the `--json` schema (docs/sessions.md); bumped when a
 /// field changes meaning or is removed, not when one is added.
-enum int schemaVersion = 2;
+enum int schemaVersion = 3;
 
 /// Calls after an event in which a follow-up counts (as `stats reminders`).
 enum size_t followUpWindow = 2;
@@ -343,84 +343,6 @@ unittest
     assert(intArg(c, "id") == 4);
     c.arguments = parseJSON(`{"id": "x"}`);
     assert(intArg(c, "id") == -1);
-}
-
-/// Whether a bash command starts a process it leaves behind: `nohup` in
-/// command position, or an unquoted, unescaped background `&` (not `&&`,
-/// `>&`, `&>` or `|&`). Quoted text and escapes launch nothing.
-bool backgrounds(string command) pure
-{
-    char quote = 0; // char.init is 0xFF, not "no quote"
-    bool cmdStart = true; // the next word is in command position
-    import nano.bgproc : classifyCommandWord, CommandWord, CommandState;
-    CommandState st;
-    for (size_t i = 0; i < command.length; ++i)
-    {
-        immutable ch = command[i];
-        if (quote)
-        {
-            if (ch == '\\' && quote == '"') ++i;
-            else if (ch == quote) quote = 0;
-            continue;
-        }
-        if (cmdStart && st.operand && (ch == '\\' || ch == '\'' || ch == '"'))
-        {
-            size_t end; // a quoted option operand: skip the whole word (an `env -S` string may run nohup)
-            if (classifyCommandWord(command, i, end, st) == CommandWord.nohup) return true;
-            i = end - 1;
-            continue;
-        }
-        switch (ch)
-        {
-            case '\\': ++i; cmdStart = false; break;
-            case '\'', '"': quote = ch; cmdStart = false; break;
-            case '&':
-                immutable prev = i ? command[i - 1] : ' ', next = i + 1 < command.length ? command[i + 1] : ' ';
-                if (next == '&') { ++i; cmdStart = true; st = CommandState.init; break; }
-                if (prev == '>' || prev == '<' || prev == '|' || next == '>') break;
-                return true;
-            case ';', '|', '(', '\n': cmdStart = true; st = CommandState.init; break;
-            case ' ', '\t': break;
-            default:
-                if (cmdStart)
-                {
-                    size_t end;
-                    final switch (classifyCommandWord(command, i, end, st))
-                    {
-                        case CommandWord.nohup: return true;
-                        case CommandWord.prefix: i = end - 1; continue;
-                        case CommandWord.other: break;
-                    }
-                }
-                cmdStart = false;
-                break;
-        }
-    }
-    return false;
-}
-
-unittest
-{
-    assert(backgrounds("nohup ./server > log") && backgrounds("python -m http.server &"));
-    assert(!backgrounds("make && make test") && !backgrounds("ls"));
-    assert(!backgrounds(`printf '%s\n' 'nohup server &'`) && !backgrounds(`printf '%s\n' done \&`));
-    assert(!backgrounds("echo nohup x") && !backgrounds("cmd 2>&1 | tee log") && !backgrounds("cmd &> log"));
-    assert(backgrounds("cd x && nohup ./s > log") && backgrounds("./s & echo started") && backgrounds("(sleep 9; x) &"));
-    // `nohup` as an argument is not a nohup invocation (#504).
-    assert(!backgrounds("grep nohup file") && !backgrounds("grep -r nohup src") && !backgrounds("cat nohup.out"));
-    assert(!backgrounds("FOO=nohup make") && !backgrounds("git log --grep nohup"));
-    assert(backgrounds("FOO=1 nohup ./s") && backgrounds("sudo nohup ./s") && backgrounds("then nohup ./s"));
-    // wrapper options: lookups and option operands (both consumers)
-    assert(!backgrounds("command -v nohup") && !backgrounds("command -V nohup") && !backgrounds("exec -a nohup sleep 1"));
-    assert(backgrounds("exec -a worker nohup ./s") && backgrounds("sudo -u bob nohup ./s") && backgrounds("exec -a 'my w' nohup ./s"));
-    assert(backgrounds("command nohup ./s") && backgrounds("env -u X nohup ./s") && !backgrounds("env -u nohup ls"));
-    // env long options, quoted assignments, env -S, assignment contexts (both consumers)
-    assert(!backgrounds("env --unset nohup /bin/true") && backgrounds("env --unset X nohup /bin/true"));
-    assert(backgrounds("env --chdir /tmp nohup ./s") && !backgrounds("env --chdir nohup ls"));
-    assert(backgrounds(`FOO="a b" nohup ./s`) && backgrounds("FOO='a b' BAR=1 nohup ./s") && !backgrounds(`FOO="a b" ls nohup`));
-    assert(backgrounds("env -S 'nohup ./server'") && backgrounds(`env -S "nohup ./server"`) && backgrounds("env -S nohup ./s"));
-    assert(!backgrounds("env -S 'ls -l' nohup") && backgrounds("env -S 'A=1' nohup ./s"));
-    assert(!backgrounds("command FOO=1 nohup true") && !backgrounds("exec FOO=1 nohup true") && backgrounds("env FOO=1 nohup true"));
 }
 
 /// The first unsigned number before `word` in `s` (`1234 tokens`), or -1.
@@ -780,7 +702,7 @@ struct SessionTally
         {
             case "bash":
                 auto cmd = strArg(c, "command");
-                p.background = cmd.length && backgrounds(cmd);
+                p.background = cmd.length && imported!"nano.bgproc".backgrounds(cmd);
                 break;
             case "timer_set":
                 bump("timer_set", "set");
@@ -973,8 +895,8 @@ struct SessionTally
         if (planMade && !planUpdated) bump("plan", "sessions_never_updated");
         if (backgrounded)
         {
-            bump("process", usedProcess ? "background_bash_with_process" : "orphans", backgrounded);
-            if (!usedProcess) bump("process", "sessions_with_orphans");
+            bump("process", usedProcess ? "background_bash_with_process" : "unowned_background_starts", backgrounded);
+            if (!usedProcess) bump("process", "sessions_with_unowned_background_starts");
         }
     }
 }
@@ -1343,7 +1265,7 @@ unittest // tool-specific outcomes: timers, plans, memories, history, agents, we
     assert(o["agent"]["background"] == 1 && o["agent"]["foreground"] == 1 && o["agent"]["timeouts"] == 1);
     assert(st.hists["agent.tokens"].quantile(1000) == 2047);
     assert(o["web"]["web_fetch_refused"] == 1 && "wait_for" !in o);
-    assert(o["process"]["orphans"] == 1 && o["process"]["sessions_with_orphans"] == 1);
+    assert(o["process"]["unowned_background_starts"] == 1 && o["process"]["sessions_with_unowned_background_starts"] == 1);
     assert(o["history"]["reads_before_compaction"] == 1 && o["history"]["reads_acted_on"] == 1);
     // Plan items done and dropped; a plan that is updated is not counted as never updated.
     ToolStats p;
@@ -1714,4 +1636,18 @@ unittest // issue #502: an aggregated provider or env tag counts every copy it s
     assert(o["secrets"]["masked"] == 1002, format("%s", o["secrets"]));
     assert(o["secrets_by_kind"]["known_value/env:GH_TOKEN"] == 1001, format("%s", o["secrets_by_kind"]));
     assert(o["secrets_by_kind"]["key_name/token"] == 1);
+}
+
+unittest // heredoc bodies and self-contained `&` are not unowned background starts (issue #615)
+{
+    ToolStats st;
+    st.addSession([
+        calls(tc("1", "bash", `{"command":"cat > a.rs <<'EOF'\nfn f(&self) { a & b }\nEOF"}`)), res("1", "bash", "ok"),
+        calls(tc("2", "bash", `{"command":"cat <<EOF > a.py\nx = a & b\nEOF"}`)), res("2", "bash", "ok"),
+        calls(tc("3", "bash", `{"command":"node srv.mjs & SP=$!; curl x; kill $SP"}`)), res("3", "bash", "ok"),
+        calls(tc("4", "bash", `{"command":"a & b & wait"}`)), res("4", "bash", "ok"),
+    ]);
+    assert("process" !in st.outcomes);
+    st.addSession([calls(tc("1", "bash", `{"command":"npm run dev &"}`)), res("1", "bash", "ok")]);
+    assert(st.outcomes["process"]["unowned_background_starts"] == 1);
 }
