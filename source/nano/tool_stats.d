@@ -552,7 +552,8 @@ string[] noteSpecifics(string note) pure
     }
     foreach (dchar c; note)
     {
-        if (isWhite(c) || c == '`' || c == '"' || c == '\'') flush();
+        if (isWhite(c) || c == '`' || c == '"' || c == '\'' || c == '(' || c == ')'
+            || c == '[' || c == ']' || c == '<' || c == '>') flush();
         else token ~= c;
     }
     flush();
@@ -575,6 +576,8 @@ unittest // issue #613: a note's specifics
     import std.array : join;
     auto n = "📌 note (verify; user): [mem-0123456789abcdef] Run `nano-speak here on`; see ~/.local/bin/nano-speak. (check: https://example.com/docs)";
     assert(noteSpecifics(n) == ["nano-speak here on", "~/.local/bin/nano-speak", "https://example.com/docs"], noteSpecifics(n).join("|"));
+    assert(noteSpecifics("Read [config](/etc/demo/settings.toml) now") == ["/etc/demo/settings.toml"]);
+    assert(noteSpecifics("see (~/.config/demo.toml) and <https://example.com/x>") == ["~/.config/demo.toml", "https://example.com/x"]);
     assert(recallLine("a\n" ~ n ~ "\nb", "mem-0123456789abcdef") == n);
     assert(recallLine("old [mem-0123456789abcdef] `stale-thing`\n" ~ n, "mem-0123456789abcdef") == n,
         "the trailing recall header, not earlier quoted output");

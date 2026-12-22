@@ -2654,10 +2654,48 @@ bool hostElsewhere(const Store.Scoped x, const EntityRecord[][Scope] byScope, st
         foreach (n; names)
         {
             auto l = n.strip.uniToLower;
-            if (l.length && containsAnchor(haystack, l)) return false;
+            if (l.length && containsHostToken(haystack, l)) return false;
         }
     }
     return tagged;
+}
+
+/// Whether `haystack` names the host `name` as a whole token: unlike
+/// `containsAnchor`, `-`, `_` and an inner `.` continue a hostname, so
+/// `devbox` does not match `other-devbox` or `devbox.lan` (issue #613).
+bool containsHostToken(string haystack, string name) pure nothrow @nogc
+{
+    import std.ascii : isAlphaNum;
+    static bool hostChar(string s, size_t i) pure nothrow @nogc
+    {
+        auto c = s[i];
+        if (isAlphaNum(c) || c == '-' || c == '_' || c >= 0x80) return true;
+        // A dot continues the name only when another name character follows.
+        return c == '.' && i + 1 < s.length && (isAlphaNum(s[i + 1]) || s[i + 1] >= 0x80);
+    }
+    if (!name.length || name.length > haystack.length) return false;
+    foreach (i; 0 .. haystack.length - name.length + 1)
+    {
+        if (haystack[i .. i + name.length] != name) continue;
+        if (i > 0 && hostChar(haystack, i - 1)) continue;
+        auto e = i + name.length;
+        if (e < haystack.length && hostChar(haystack, e)) continue;
+        return true;
+    }
+    return false;
+}
+
+unittest // issue #613: a host matches only as a whole token
+{
+    assert(containsHostToken("ssh devbox cat ~/.zprofile", "devbox"));
+    assert(containsHostToken("ssh user@devbox.", "devbox"));
+    assert(containsHostToken("ssh devbox:22", "devbox"));
+    assert(!containsHostToken("ssh other-devbox cat ~/.zprofile", "devbox"));
+    assert(!containsHostToken("ssh devbox-2 ls", "devbox"));
+    assert(!containsHostToken("ssh devbox.lan ls", "devbox"));
+    assert(!containsHostToken("ssh my.devbox ls", "devbox"));
+    assert(!containsHostToken("ssh devbox_old ls", "devbox"));
+    assert(containsHostToken("ssh devbox.lan ls", "devbox.lan"));
 }
 
 /// Whether an entity id is too broad to trigger a recall by itself: a
