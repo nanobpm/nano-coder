@@ -496,11 +496,31 @@ unittest
     assert(recallIds(n ~ n, 2) == ["mem-0123456789abcdef"]);
 }
 
+/// A call's decoded argument values, lowercased (as `nano.memory.argumentText`),
+/// so quotes in a command match a note's literal text; the raw encoding,
+/// lowercased, when it does not parse.
+private string callText(const ref ToolCall c) pure
+{
+    import std.uni : toLower;
+    import nano.memory : argumentText;
+    return c.invalidArguments.length ? c.invalidArguments.toLower : argumentText(c.arguments);
+}
+
+unittest // decoded arguments match a note's literal text (issue #613)
+{
+    ToolCall c;
+    c.arguments = parseJSON(`{"command":"export MODE=\"dev\""}`);
+    assert(callText(c).canFind(`mode="dev"`));
+    c.invalidArguments = "NOT JSON";
+    assert(callText(c) == "not json");
+}
+
 /// The text of the recall note for `id` in a tool result (its line), or null.
 private string recallLine(string s, string id) pure
 {
     import std.string : indexOf, lastIndexOf;
-    auto at = s.indexOf("[" ~ id ~ "]");
+    // The trailing occurrence: the appended recall header, not quoted output.
+    auto at = s.lastIndexOf("[" ~ id ~ "]");
     if (at < 0) return null;
     auto start = s[0 .. at].lastIndexOf('\n') + 1;
     auto rest = s[start .. $];
@@ -556,6 +576,8 @@ unittest // issue #613: a note's specifics
     auto n = "📌 note (verify; user): [mem-0123456789abcdef] Run `nano-speak here on`; see ~/.local/bin/nano-speak. (check: https://example.com/docs)";
     assert(noteSpecifics(n) == ["nano-speak here on", "~/.local/bin/nano-speak", "https://example.com/docs"], noteSpecifics(n).join("|"));
     assert(recallLine("a\n" ~ n ~ "\nb", "mem-0123456789abcdef") == n);
+    assert(recallLine("old [mem-0123456789abcdef] `stale-thing`\n" ~ n, "mem-0123456789abcdef") == n,
+        "the trailing recall header, not earlier quoted output");
     assert(usesNote("NANO-SPEAK HERE ON", "mem-x", noteSpecifics(n)) && !usesNote("git status", "mem-x", noteSpecifics(n)));
 }
 
@@ -613,7 +635,7 @@ struct SessionTally
         bool delayFromResult; /// timer_set with `at`: its delay is read from the result's `(in …)`
         bool outcome; /// report_outcome: the harness echoes its answer as an assistant message
         size_t secretsRequested; /// names in the call's `secrets` argument (older logs only)
-        string args; /// the call's encoded arguments, lowercased (recall follow-up)
+        string args; /// the call's decoded argument text, lowercased (recall follow-up)
     }
     private Pending[string] pending; // call id -> call, for the latest step only
     private bool compacted, planMade, planUpdated, usedProcess;
@@ -726,7 +748,7 @@ struct SessionTally
                     // Acted on: the reply or a call uses the id or one of the
                     // note's distinctive strings (issue #613).
                     bool acted = usesNote(m.content, a.id, a.specifics);
-                    foreach (ref c; m.toolCalls) if (usesNote(c.encodedArguments, a.id, a.specifics)) acted = true;
+                    foreach (ref c; m.toolCalls) if (usesNote(callText(c), a.id, a.specifics)) acted = true;
                     if (acted) { bump("memory", "recalls_acted_on"); continue; }
                     break;
                 case Await.Kind.historyRead:
@@ -750,7 +772,7 @@ struct SessionTally
     {
         auto p = Pending(c.name, model);
         import std.uni : toLower;
-        p.args = c.encodedArguments.toLower;
+        p.args = callText(c);
         switch (c.name)
         {
             case "bash":

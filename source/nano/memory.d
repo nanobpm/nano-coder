@@ -2309,6 +2309,9 @@ struct Recall
         return false;
     }
 
+    /// How often (in calls) a live recall window's call counter is persisted.
+    enum size_t recallCallsCheckpoint = 16;
+
     /// Record that a note showed `id` now.
     void markShown(string id, SysTime now) pure
     {
@@ -2371,11 +2374,32 @@ struct Recall
 
     bool opEquals(const Recall o) pure const
     {
-        // `calls` is left out: it moves on every call, and persisting it
-        // each time would write a record per call.
+        // `calls` moves on every call; persisting each step would write a
+        // record per call. While a recall window is live it is checkpointed
+        // every `recallCallsCheckpoint` calls, so a resume after a
+        // compaction cannot restore a stale counter that keeps a hint quiet
+        // past its window (by more than one checkpoint).
+        if (shown.length && calls / recallCallsCheckpoint != o.calls / recallCallsCheckpoint) return false;
         if (shown.length != o.shown.length) return false;
         foreach (k, v; shown) if (auto w = k in o.shown) { if (*w != v) return false; } else return false;
         return sortedKeys(seen) == sortedKeys(o.seen) && sortedKeys(fired) == sortedKeys(o.fired);
+    }
+
+    unittest // the call counter is checkpointed while a window is live (issue #613)
+    {
+        import std.datetime : SysTime;
+        Recall a;
+        auto b = a.dup;
+        foreach (_; 0 .. recallCallsCheckpoint) b.tick();
+        assert(a == b, "no window: the counter alone is not persisted");
+        a.markShown("mem-1", SysTime(0));
+        b = a.dup;
+        b.tick();
+        if (a.calls / recallCallsCheckpoint == b.calls / recallCallsCheckpoint)
+        {
+            foreach (_; 0 .. recallCallsCheckpoint) b.tick();
+        }
+        assert(a != b, "a live window checkpoints the counter");
     }
 
     Recall dup() pure const

@@ -11,7 +11,7 @@ so the fleet figures are exact to the same factor of two as each host's.
 import json
 import sys
 
-SCHEMA = 1
+SCHEMA = 2
 
 
 def quantile(hist, permille):
@@ -77,10 +77,10 @@ def merge(reports):
 
 
 def self_test():
-    a = {"schema": 1, "all": {"sessions": 1, "turns": 4, "tools": {"bash": {"calls": 2, "sessions": 1, "errors": 1,
+    a = {"schema": 2, "all": {"sessions": 1, "turns": 4, "tools": {"bash": {"calls": 2, "sessions": 1, "errors": 1,
          "refusals": 0, "hung": 0, "bytes_hist": {"7": 2}}}}, "outcomes": {"timer_set": {"set": 1}},
          "values": {"timer_set.delay_s": {"count": 1, "hist": {"1023": 1}}}, "refusals": {"a loop body": {"retried": 1}}}
-    b = {"schema": 1, "all": {"sessions": 2, "turns": 6, "tools": {"bash": {"calls": 1, "sessions": 1, "errors": 0,
+    b = {"schema": 2, "all": {"sessions": 2, "turns": 6, "tools": {"bash": {"calls": 1, "sessions": 1, "errors": 0,
          "refusals": 1, "hung": 1, "bytes_hist": {"1023": 1}}}}, "outcomes": {"timer_set": {"set": 2, "fired": 1}},
          "refusals": {"a loop body": {"retried": 1, "stopped": 1}}}
     m = merge([a, b])
@@ -90,6 +90,11 @@ def self_test():
     assert m["outcomes"]["timer_set"] == {"set": 3, "fired": 1}
     assert m["refusals"]["a loop body"] == {"retried": 2, "stopped": 1}
     assert m["values"]["timer_set.delay_s"]["median"] == 1023
+    try:
+        merge([a, dict(b, schema=1)])
+        raise AssertionError("mixed schemas must be rejected")
+    except SystemExit:
+        pass
     print("stats-merge self-test ok")
 
 
