@@ -545,7 +545,16 @@ struct Policy
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
         catch (Blocked b) throw b;
         catch (Exception ex) throw new Blocked(format("could not inspect this command (%s)", ex.msg), simplifyHint);
-        if (e.loopWrites.length) confineLoopWrites(command, e, cwd, base);
+        // A line with a directory-changing construct is not judged on the
+        // write target's path alone: it goes to a prompt (issue #605).
+        string constructAsk;
+        if (e.loopWrites.length)
+        {
+            auto why = directoryConstruct(command, e.guardSource);
+            if (why is null) confineLoopWrites(command, e, cwd, base);
+            else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
+                e.loopWrites[0], why, loopHint);
+        }
         auto commands = e.commands;
         foreach (cmd; commands)
         {
@@ -569,13 +578,14 @@ struct Policy
                 throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", denyRules[0].source,
                     text));
         }
-        string ask;
-        foreach (item; e.unverified)
-            if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
-            {
-                ask = item.reason ~ ". " ~ loopHint;
-                break;
-            }
+        string ask = constructAsk;
+        if (ask is null)
+            foreach (item; e.unverified)
+                if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
+                {
+                    ask = item.reason ~ ". " ~ loopHint;
+                    break;
+                }
         Guard guard;
         if (builtinRules)
         {
@@ -591,6 +601,10 @@ struct Policy
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
+            // A loop's closing redirect is not in `commands`: check it too,
+            // or a construct that sends the line to a prompt would skip the
+            // hard device-write denial (issue #605).
+            foreach (t; e.loopWrites) guard.deviceWrite(t);
         }
         if (allowRules.length && commands.all!((cmd) {
                 auto text = commandText(cmd);
@@ -636,12 +650,6 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
             loopHint);
     }
     auto first = e.loopWrites[0];
-    if (command.canFind('(') || command.canFind('`'))
-        throw refuseContext(first, "the command uses a subshell or substitution");
-    foreach (cmd; e.guardSource)
-        foreach (w; cmd.words)
-            if (["cd", "pushd", "popd"].canFind(w.text))
-                throw refuseContext(first, format("the command changes directory with `%s`", w.text));
     // The confinement below reads the filesystem before the line runs, so
     // any command on the same line that could create, move or replace a
     // path (a symlink in particular) would change what the write resolves
@@ -678,6 +686,61 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
                 real_));
     }
+}
+
+/// Why the line may not be judged on a write target's path alone, or null
+/// when it may (issue #605). A literal absolute target can't move, but
+/// these constructs change what the line does in ways the guard does not
+/// model: `cd`/`pushd`/`popd` in any form, a write to HOME, CDPATH, OLDPWD
+/// or PWD (an assignment, `export`, `read`, `unset`, ...), `eval`, `source`
+/// or `.`, and a subshell, substitution or function definition. Any of them
+/// sends the line to the full judgement (a prompt). Fails closed: a word
+/// merely naming one of the variables counts.
+string directoryConstruct(string command, const Simple[] commands) pure
+{
+    if (command.canFind('(') || command.canFind('`'))
+        return "the command uses a subshell or substitution, or defines a function";
+    static immutable dirVars = ["HOME", "CDPATH", "OLDPWD", "PWD"];
+    foreach (cmd; commands)
+    {
+        // Every name the command can write, attached forms included
+        // (`printf -vHOME`, `read -aHOME`), as the loop guard sees them.
+        bool[string] written;
+        foreach (i, w; cmd.words)
+        {
+            auto rest = cmd.words[i + 1 .. $];
+            if (w.text == "read") collectReadDestinations(rest, written);
+            else if (w.text == "printf") collectPrintfDestination(rest, written);
+        }
+        foreach (v; dirVars)
+            if (v in written) return format("the command sets `%s`", v);
+        foreach (i, w; cmd.words)
+        {
+            // `${CDPATH:=/etc}`, `$((HOME=1))`: the guard does not track
+            // which name an expansion assigns, so any assignment prompts.
+            if (w.assigns) return "the command assigns a shell variable through an expansion";
+            if (["cd", "pushd", "popd"].canFind(w.text))
+                return format("the command changes directory with `%s`", w.text);
+            if (["eval", "source", "."].canFind(w.text))
+                return format("the command runs `%s`", w.text);
+            if (w.text == "function") return "the command defines a function";
+            foreach (v; dirVars)
+                if (w.text == v || w.text.startsWith(v ~ "=") || w.text.startsWith(v ~ "+=")
+                        || w.text.startsWith(v ~ "["))
+                    return format("the command sets `%s`", v);
+        }
+    }
+    return null;
+}
+
+unittest
+{
+    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
+    assert(directoryConstruct("echo x > /a", p("echo x > /a")) is null);
+    foreach (c; ["cd -- /etc", "cd -", "cd", "pushd /x", "popd", "HOME=/etc", "export CDPATH=/x", "OLDPWD=/etc",
+            "PWD=/x", "HOME[0]=/etc", "CDPATH[1]+=/x", "read HOME", "read -aHOME", "read -r -a CDPATH", "printf -vHOME %s /etc",
+            "printf -v PWD %s /x", ": \"${CDPATH:=/etc}\"", "unset OLDPWD", "eval x", "source f", ". f", "(true)", "f() { true; }", "function f { true; }"])
+        assert(directoryConstruct(c, p(c)) !is null, c);
 }
 
 /// `b` with its hint naming the real command substitution from `command`:

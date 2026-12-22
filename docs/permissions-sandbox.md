@@ -45,9 +45,12 @@ Every other command on that line must also be one of `echo`, `printf`, `cat`, `t
 `test`, `[`, `[[`, `read`, `:` or `seq` (by its literal name), because any other program could
 create or replace a symlink before the write; so a loop that writes and also runs `grep` is blocked.
 Any other target is blocked: a relative path, a variable (`"$f"`, `$TMPDIR/x`), `~`, a glob
-or brace pattern, or a command substitution. The line is also blocked if it contains a
-`cd`/`pushd`/`popd`, a subshell or any `$(...)` or backtick substitution, and so is a loop with a write redirect inside a
-nested script (`bash -c '...'`).
+or brace pattern, or a command substitution. The target is judged on its path alone only when the
+line has none of these: `cd`, `pushd` or `popd` in any form (`cd --`, `cd -`, a bare `cd`); an
+assignment, `export` or other write of `HOME`, `CDPATH`, `OLDPWD` or `PWD`; `eval`, `source` or `.`;
+a subshell, `$(...)` or backtick substitution, or a function definition. With any of them the guard
+doesn't try to work out what they do: it asks instead. A loop with a write redirect inside a
+nested script (`bash -c '...'`) is blocked too.
 
 **Every block message says how to proceed.** It names the offending fragment and gives the
 rewrite for its rule, then asks the model not to work around the block and to ask you instead:
