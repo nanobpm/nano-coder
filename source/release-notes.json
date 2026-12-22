@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.73.4", "date": "2026-12-23", "items": [
+      {"type":"fix","scope":"permissions","title":"check loop bodies like top-level commands; leave redirects to the sandbox","pr":618}
+    ]},
     {"version": "1.73.3", "date": "2026-12-22", "items": [
       {"type":"fix","scope":"process","title":"count background starts with the live detector, and say they were stopped","pr":616}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.32.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"messages","title":"replace the peer-turn send block with a hop limit when confirmation is off","pr":359}
-    ]},
-    {"version": "1.31.2", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"plan","title":"stop restating a finished plan; bound plan notes and pending timers","pr":353}
     ]}
   ]
 }
