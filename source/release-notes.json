@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.73.0", "date": "2026-12-22", "items": [
+      {"type":"feat","scope":"memory","title":"set the memory directory with NANO_CODER_MEMORY_DIR","pr":610}
+    ]},
     {"version": "1.72.3", "date": "2026-12-22", "items": [
       {"type":"perf","scope":"bash","title":"measure RSS sampling overhead and start the sampler lazily","pr":608}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.30.2", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"peers","title":"move the peer listener to the recovered session id","pr":352}
-    ]},
-    {"version": "1.30.1", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"acp","title":"don't inherit session_messages in ACP sessions","pr":351}
     ]}
   ]
 }
