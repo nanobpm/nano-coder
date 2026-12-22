@@ -4,8 +4,8 @@
 /// `expandAll` turns parsed simple commands into the commands that actually
 /// run: wrappers (`sudo`, `env`, `timeout`, `xargs`, ...) are stripped and
 /// nested scripts (`bash -c`, `eval`, `ssh host CMD`, `find -exec`,
-/// here-documents fed to a shell) are parsed and inspected. Shell loops must
-/// be provably read-only. Anything that cannot be inspected throws `Blocked`
+/// here-documents fed to a shell) are parsed and inspected. Shell loop
+/// commands are checked like top-level ones. Anything that cannot be inspected throws `Blocked`
 /// (Rust: `Err(String)`), with the same wording as the Rust implementation.
 module nano.cmdexpand;
 
@@ -86,7 +86,8 @@ string programHint(string word) pure
 /// The rewrite for a redirect whose target is computed or relative.
 string redirectHint(string target) pure
 {
-    return format("Redirect to an absolute literal path under the workspace or `$TMPDIR` instead of `%s`", target);
+    return format("Redirect to an absolute literal path under the workspace or `$TMPDIR`, `$TMPDIR/...` or a "
+        ~ "variable set from `mktemp` on the same line instead of `%s`", target);
 }
 
 /// The commands inside the top-level `$(...)` and backtick substitutions
@@ -506,12 +507,15 @@ Simple[] expandAll(const Simple[] parsed)
     return expandAllChecked(parsed).commands;
 }
 
-/// A loop command whose program is static but not a known read-only utility,
-/// so the loop could not be verified automatically. An interactive session asks
-/// the user about the whole loop; anywhere else it is blocked with `reason`.
+/// A command run inside a loop (body, condition or header substitution).
+/// Its words may hold run-time values, so the caller matches deny rules
+/// against it conservatively and doesn't let an allow rule skip the
+/// built-in guards for it (issue #617).
 struct Unverified
 {
     Simple command;
+    /// Unused since issue #617 (loop bodies have no read-only allowlist):
+    /// always null.
     string reason;
 }
 
@@ -521,7 +525,7 @@ struct Expansion
 {
     /// Every command the line runs, with loops classified by effect.
     Simple[] commands;
-    /// Loop commands that could not be verified as read-only.
+    /// The commands run inside loops that were not unrolled.
     Unverified[] unverified;
     /// Variables of loops that were unrolled away: the loop still ran, so the
     /// name stays loop-bound for the destructive-path guard.
@@ -567,7 +571,7 @@ struct ExpandCtx
 
     void note(string verdict, const Simple command) pure
     {
-        if (verdict !is null) unverified ~= Unverified(withWords(command, command.words), verdict);
+        unverified ~= Unverified(withWords(command, command.words), verdict);
     }
 }
 
@@ -612,11 +616,11 @@ private struct LoopFrame
 
 void expandSequence(const Simple[] parsed, size_t depth, ref Simple[] out_)
 {
-    // A nested script (`bash -c '...'`, `eval`, `ssh host ...`) has no approval
-    // path of its own: an unverifiable loop inside it stays a hard block.
+    // A nested script (`bash -c '...'`, `eval`, `ssh host ...`): its loop
+    // commands land in `out_` and face the caller's checks; its loop write
+    // redirects stay refused (`LoopWrites.permitted` is false).
     ExpandCtx ctx;
     expandSequenceWith(parsed, depth, out_, false, ctx);
-    if (ctx.unverified.length) throw loopBlocked(ctx.unverified[0].reason);
 }
 
 /// Expand a parsed command sequence, classifying shell loops by effect: once
@@ -1185,7 +1189,9 @@ void checkLoopSideEffects(const Simple cmd, string kind, string phase, ref LoopW
     foreach (r; cmd.redirects)
     {
         if (!isWriteRedirect(r.op) || isSafeLoopRedirect(r)) continue;
-        if (writes.permitted && isLiteralAbsoluteTarget(r.target))
+        // Collected whatever its shape: the caller confines it (the OS
+        // sandbox, or the target checks without one, issue #617).
+        if (writes.permitted)
         {
             writes.targets ~= r.target.text;
             continue;
@@ -1230,30 +1236,22 @@ bool isSafeLoopRedirect(const Redirect r) pure
     return safeDevices.canFind(t) || (r.op == ">&" && (t == "-" || (t.length && allDigits(t))));
 }
 
-immutable string[] readonlyLoopCommands = ["echo", "printf", "grep", "egrep", "fgrep", "wc", "cat", "head", "tail",
-    "ls", "stat", "file", "basename", "dirname", "read", "test", "[", "[[", "true", "false", ":", "pwd", "break",
-    "continue", "sort"];
-
 immutable string[] dangerousLoopAssignments = ["PATH", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH",
     "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "GREP_OPTIONS"];
 
-immutable string[] loopExecCommands = ["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish", "eval", "exec",
-    "source", ".", "ssh", "xargs"];
-
 immutable string[] arithTestOps = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
 
-/// Classify one loop command. Throws `Blocked` for a hard block (a dynamic
-/// program, an interpreter, a dangerous assignment, a write, ...); returns the
-/// reason when the program is static but not a known read-only utility, so the
-/// loop cannot be verified automatically (an interactive session may ask);
-/// null when the command is provably read-only.
+/// Check what is specific to one loop command. Throws `Blocked` for a hard
+/// block (a program computed at run time, a dangerous assignment, a write the
+/// caller can't confine, ...); returns null otherwise. The command itself
+/// then faces the same checks as a top-level one (deny and allow rules, the
+/// built-in destructive guards), with the loop variable an unknown value
+/// (issue #617): there is no read-only allowlist for loop bodies.
 string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref LoopWrites writes)
 {
     checkLoopSideEffects(cmd, kind, phase, writes);
     auto rendered = commandText(cmd);
     string fail(string what) { return format("cannot allow `%s` loop: %s command `%s` %s", kind, phase, rendered, what); }
-    auto unknown = fail("is not a known read-only command; keep the loop body to read-only commands like "
-        ~ "`echo`, `grep`, `cat` and `wc`");
     string assignmentName(string text)
     {
         auto name = text[0 .. (text.indexOf('=') < 0 ? text.length : text.indexOf('='))];
@@ -1324,14 +1322,18 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         break;
     case "export", "local", "declare", "typeset", "readonly":
         // A declaration builtin's arguments are assignments: validate each
-        // exactly as a leading one before the unverifiable verdict.
+        // exactly as a leading one. A computed argument may name any
+        // variable (`export "$name=..."` with `name=PATH`).
         foreach (w; cmd.words[i + 1 .. $])
         {
+            if (w.dynamic && !w.text.startsWith("-") && (w.text.indexOf('=') < 0
+                    || w.text[0 .. w.text.indexOf('=')].canFind('$')))
+                throw loopBlocked(fail("declares a variable whose name is computed at run time"));
             if (!isAssignment(w.text)) continue;
             checkArithSubscript(w.text);
             checkDangerous(assignmentName(w.text));
         }
-        return unknown;
+        return null;
     case "env":
         // `env` applies `NAME=value` words then runs its argument; `--` ends
         // option processing, not the assignments.
@@ -1394,9 +1396,6 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
             throw loopBlocked(fail(format("runs path-qualified program `%s`, which cannot be verified as a read-only "
                 ~ "utility", programText)));
     }
-    if (loopExecCommands.canFind(program) || interpreters.any!(p => program.startsWith(p)))
-        throw loopBlocked(fail("runs an interpreter, shell, or other dynamic command"));
-    if (!readonlyLoopCommands.canFind(program)) return unknown;
     auto args = cmd.words[programIndex + 1 .. $];
     if ((program == "[[" || program == "[" || program == "test") && args.any!(w => arithTestOps.canFind(w.text)))
         foreach (w; args)

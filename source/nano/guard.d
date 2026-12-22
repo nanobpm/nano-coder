@@ -54,6 +54,32 @@ void deviceWriteAt(string target, string cwd)
     if (dev) throw new Blocked(format("it writes directly to the device %s", target), destructiveHint);
 }
 
+/// Whether a redirect target surely lands in the temp dir: `$TMPDIR/...`,
+/// `${TMPDIR}/...`, or a variable of `tempVars` (assigned from `mktemp`)
+/// alone or followed by `/...`. A `..` component, a substitution or a
+/// second expansion fails closed (issue #617).
+bool isTempTarget(string target, const bool[string] tempVars)
+{
+    import std.regex : ctRegex, matchFirst;
+    static re = ctRegex!(`^"?\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?(/[^$\x60]*)?$`);
+    auto m = matchFirst(target, re);
+    if (m.empty) return false;
+    auto rest = m[4];
+    if (rest.canFind("..") || rest.canFind('"') && !rest.endsWith("\"")) return false;
+    auto name = m[2].length ? m[2] : m[3];
+    if (name == "TMPDIR") return rest.length > 1;
+    return (name in tempVars) !is null;
+}
+
+unittest
+{
+    bool[string] t = ["F": true];
+    assert(isTempTarget("$F", t) && isTempTarget("${F}", t) && isTempTarget("\"$F\"", t) && isTempTarget("$F/x", t));
+    assert(isTempTarget("$TMPDIR/x.log", t) && isTempTarget("${TMPDIR}/a/b", t));
+    foreach (bad; ["$TMPDIR", "$G", "$F$G", "$TMPDIR/../etc/x", "$TMPDIR/$(id)", "/tmp/$F", "$TMPDIR/`id`"])
+        assert(!isTempTarget(bad, t), bad);
+}
+
 /// Split arguments into flags and operands (everything after `--` is an operand).
 void splitFlags(const Word[] args, out string[] flags, out const(Word)[] operands) pure nothrow
 {
@@ -115,6 +141,12 @@ struct Guard
     /// Directory relative paths resolve against; null once unknown.
     string base;
     size_t depth;
+    /// Whether the OS write sandbox is on: it confines every write, so a
+    /// redirect is not refused for the shape of its target (issue #617).
+    bool sandboxed;
+    /// Variables assigned once from `mktemp` on this line: a redirect to
+    /// one lands in a fresh temp file (issue #617).
+    bool[string] tempVars;
 
     void check(string raw, const Simple[] commands)
     {
@@ -366,6 +398,19 @@ struct Guard
 
     void deviceWrite(string target)
     {
+        if (sandboxed)
+        {
+            // The sandbox confines the write; only a target known to be a
+            // device is still refused.
+            if (target.canFind('`')) return;
+            bool k = true;
+            auto v = target.canFind('$') ? substitute(target, k) : target;
+            if (!k) return;
+            if (expandTilde(v).isAbsolute) deviceWriteAt(v, cwd);
+            else if (base !is null) deviceWriteAt(v, base);
+            return;
+        }
+        if (isTempTarget(target, tempVars)) return;
         if (target.canFind('`')) throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
         bool known = true;
         auto t = target.canFind('$') ? substitute(target, known) : target;

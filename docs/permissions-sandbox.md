@@ -37,20 +37,35 @@ wins. An allow rule approves a shell command only when *every* command in it mat
 that cannot be parsed, or a script computed at run time (`bash -c "$CMD"`,
 `eval "$(curl ...)"`), is blocked.
 
-**Loops** (`for`, `while`, `until`, `select`) run without asking only when every command in them is
-read-only. A write redirect inside a loop, or on the whole loop (`done > out`), is allowed only when
-its target is a literal absolute path that, with every symlink followed, lands inside the working
-directory or the temp dir: `for f in *.log; do cat "$f" >> /path/to/project/all.log; done`.
-Every other command on that line must also be one of `echo`, `printf`, `cat`, `true`, `false`,
-`test`, `[`, `[[`, `read`, `:` or `seq` (by its literal name), because any other program could
-create or replace a symlink before the write; so a loop that writes and also runs `grep` is blocked.
-Any other target is blocked: a relative path, a variable (`"$f"`, `$TMPDIR/x`), `~`, a glob
-or brace pattern, or a command substitution. The target is judged on its path alone only when the
-line has none of these: `cd`, `pushd` or `popd` in any form (`cd --`, `cd -`, a bare `cd`); an
-assignment, `export` or other write of `HOME`, `CDPATH`, `OLDPWD` or `PWD`; `eval`, `source` or `.`;
-a subshell, `$(...)` or backtick substitution, or a function definition. With any of them the guard
-doesn't try to work out what they do: it asks instead. A loop with a write redirect inside a
-nested script (`bash -c '...'`) is blocked too.
+**Loops** (`for`, `while`, `until`, `select`): every command in a loop's body, condition and
+header substitutions is checked like a top-level command, against your deny and allow rules and
+the built-in destructive guards. A loop variable is an unknown value, treated like a top-level
+`$VAR` argument, so `for d in *; do rm -rf "$d"; done` is blocked wherever `rm -rf "$D"` is. A
+literal word list (`for d in a b c`, no globs or substitutions) is unrolled and each command is
+checked with its real value. An allow rule can't cover a loop command whose words depend on a
+run-time value: such a line still faces the built-in guards. A program computed at run time
+(`$c` in command position, `eval "$CMD"`, `bash -c "$CMD"`) or an assignment to `PATH`,
+`LD_PRELOAD` and similar is still blocked.
+
+**Redirects.** With the OS write sandbox on, a redirect (in a loop or not) is never refused for
+the shape of its target: the sandbox confines it. Only a redirect to a device (`/dev/sda`, ...)
+stays blocked. Without the sandbox:
+
+- A redirect to `$TMPDIR/...`, `${TMPDIR}/...` or a variable assigned once from `$(mktemp)` or
+  `$(mktemp -d)` earlier on the same line (`F=$(mktemp); cat > $F <<'EOF' ... EOF`) is allowed.
+- A top-level redirect to a variable or `$(...)` whose value nano-coder can't determine is blocked.
+- A write redirect inside a loop, or on the whole loop (`done > out`), is otherwise allowed only
+  when its target is a literal absolute path that, with every symlink followed, lands inside the
+  working directory or the temp dir: `for f in *.log; do cat "$f" >> /path/to/project/all.log; done`.
+  Every other command on that line must then be one of `echo`, `printf`, `cat`, `true`, `false`,
+  `test`, `[`, `[[`, `read`, `:` or `seq` (by its literal name), because any other program could
+  create or replace a symlink before the write. Any other target is blocked: a relative path, a
+  loop variable (`"$f.out"`), `~`, a glob or brace pattern, or a command substitution. The target
+  is judged on its path alone only when the line has none of these: `cd`, `pushd` or `popd` in
+  any form; an assignment, `export` or other write of `HOME`, `CDPATH`, `OLDPWD` or `PWD`;
+  `eval`, `source` or `.`; a subshell, `$(...)` or backtick substitution, or a function
+  definition. With any of them the guard asks instead. A loop with a write redirect inside a
+  nested script (`bash -c '...'`) is blocked too.
 
 **Every block message says how to proceed.** It names the offending fragment and gives the
 rewrite for its rule, then asks the model not to work around the block and to ask you instead:
@@ -59,12 +74,12 @@ rewrite for its rule, then asks the model not to work around the block and to as
 |---|---|
 | `$(cmd)` used where its value can't be checked | run `cmd` first in its own call, then pass the literal value |
 | `$VAR` in command position | use the literal path of the program |
-| a loop the guard can't verify | write the loop out as explicit commands chained with `;` |
-| a redirect to a computed or relative path | redirect to an absolute literal path under the workspace or `$TMPDIR` |
+| a loop command the guard can't check (a computed program, a loop variable in a destructive argument) | write the loop out as explicit commands chained with `;` |
+| a redirect to a computed or relative path (sandbox off) | redirect to an absolute literal path under the workspace, `$TMPDIR/...` or a `mktemp` variable |
 | a deny rule | nothing to rewrite: the rule forbids it |
 | a destructive command (`mkfs`, `rm -rf /`, ...) | nothing to rewrite: nano-coder never runs it on its own |
 
-**Without the sandbox, write confinement is best effort.** The loop rule above checks the
+**Without the sandbox, write confinement is best effort.** The loop redirect rule above checks the
 redirect target, not what the other commands on the line resolve to. Two gaps remain when the
 sandbox is off:
 

@@ -26,7 +26,7 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
 import std.sumtype : SumType, match;
-import nano.shell : parse, Simple;
+import nano.shell : parse, Simple, Word;
 import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.guard;
@@ -548,12 +548,33 @@ struct Policy
         // A line with a directory-changing construct is not judged on the
         // write target's path alone: it goes to a prompt (issue #605).
         string constructAsk;
-        if (e.loopWrites.length)
+        auto temps = tempVars(command, e.guardSource);
+        // With the OS write sandbox on, it confines a loop's writes; without
+        // it, a temp-file target passes and a literal absolute one must
+        // resolve inside the workspace or the temp dir (issue #617).
+        if (!sandbox.active && e.loopWrites.length)
         {
-            auto why = directoryConstruct(command, e.guardSource);
-            if (why is null) confineLoopWrites(command, e, cwd, base);
-            else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
-                e.loopWrites[0], why, loopHint);
+            Expansion literal = e;
+            literal.loopWrites = null;
+            foreach (t; e.loopWrites)
+            {
+                if (isTempTarget(t, temps)) continue;
+                Word w;
+                w.text = t;
+                w.dynamic = t.canFind('$') || t.canFind('`');
+                if (!isLiteralAbsoluteTarget(w))
+                    throw new Blocked(format("cannot allow the loop's write redirect to `%s`: without the sandbox a "
+                        ~ "loop may only write to a literal absolute path, `$TMPDIR/...` or a `mktemp` file", t),
+                        redirectHint(t));
+                literal.loopWrites ~= t;
+            }
+            if (literal.loopWrites.length)
+            {
+                auto why = directoryConstruct(command, e.guardSource);
+                if (why is null) confineLoopWrites(command, literal, cwd, base);
+                else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
+                    literal.loopWrites[0], why, loopHint);
+            }
         }
         auto commands = e.commands;
         foreach (cmd; commands)
@@ -579,13 +600,6 @@ struct Policy
                     text));
         }
         string ask = constructAsk;
-        if (ask is null)
-            foreach (item; e.unverified)
-                if (runtime(item.command) || !allowRules.any!(r => r.matches(commandText(item.command))))
-                {
-                    ask = item.reason ~ ". " ~ loopHint;
-                    break;
-                }
         Guard guard;
         if (builtinRules)
         {
@@ -597,7 +611,8 @@ struct Policy
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
-            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0);
+            guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
+                sandbox.active, temps);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
@@ -606,7 +621,10 @@ struct Policy
             // hard device-write denial (issue #605).
             foreach (t; e.loopWrites) guard.deviceWrite(t);
         }
-        if (allowRules.length && commands.all!((cmd) {
+        // An allow rule matching a loop command's placeholder text can't
+        // cover every value the loop binds: such a line still faces the
+        // built-in guards.
+        if (allowRules.length && !e.unverified.any!(item => runtime(item.command)) && commands.all!((cmd) {
                 auto text = commandText(cmd);
                 // An assignment-only command has no program an allow rule
                 // must cover.
@@ -686,6 +704,41 @@ void confineLoopWrites(string command, const Expansion e, string cwd, string bas
             throw refuse(t, format("it resolves to %s, outside the working directory and the temp dir",
                 real_));
     }
+}
+
+/// The variables `command` assigns exactly once, from `$(mktemp ...)` or
+/// a backticked `mktemp`, and never binds otherwise (a loop variable, a
+/// `read`, a second assignment): a redirect to one lands in a fresh temp
+/// file (issue #617). Fails closed on any other mention that may write it.
+bool[string] tempVars(string command, const Simple[] commands)
+{
+    import std.regex : ctRegex, matchAll, regex;
+    bool[string] out_;
+    static re = ctRegex!(`(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=(?:"?\$\(\s*mktemp(?:\s+-[dtuq]+)*(?:\s+[A-Za-z0-9_./-]*X{3,}[A-Za-z0-9_.-]*)?\s*\)"?|\x60\s*mktemp(?:\s+-[dtuq]+)*\s*\x60)(?=$|[\s;&|)])`);
+    auto bound = loopBoundVars(commands);
+    foreach (m; matchAll(command, re))
+    {
+        auto name = m[1];
+        if (name in bound) continue;
+        // Exactly one assignment-looking mention, and no bare mention a
+        // builtin (`read`, `export`, `declare`, `unset`, ...) could write.
+        auto any_ = regex(`(?:^|[^A-Za-z0-9_$])` ~ name ~ `(?:\+?=|[\s;&|)]|$)`);
+        size_t n;
+        foreach (_; matchAll(command, any_)) ++n;
+        if (n == 1) out_[name] = true;
+    }
+    return out_;
+}
+
+unittest
+{
+    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
+    foreach (c; ["F=$(mktemp); cat > $F", "F=$(mktemp -d); x > $F/a", "F=`mktemp`; echo > $F",
+            "F=\"$(mktemp /tmp/x.XXXXXX)\"; echo > \"$F\""])
+        assert("F" in tempVars(c, p(c)), c);
+    foreach (c; ["F=$(mktemp); F=/etc/passwd; echo > $F", "F=$(mktemp); read F; echo > $F",
+            "for F in a; do :; done; F=$(mktemp); echo > $F", "F=$(mktemp)$X; echo > $F", "F=$(mktemp; id)"])
+        assert("F" !in tempVars(c, p(c)), c);
 }
 
 /// Why the line may not be judged on a write target's path alone, or null

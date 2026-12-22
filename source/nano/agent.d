@@ -6668,7 +6668,7 @@ unittest
 unittest
 {
     import nano.providers.mock;
-    enum loop = `{"command":"for f in $(git ls-files); do sed -i s/x/y/ \"$f\"; done"}`;
+    enum loop = `{"command":"for f in $(git ls-files); do echo y > \"$f\"; done"}`;
     string[] ran;
     auto reg = new ToolRegistry;
     reg.register(ToolDefinition("bash", "", parseJSON(`{}`)), (JSONValue a) { ran ~= a["command"].str; return "ok"; });
@@ -6685,7 +6685,7 @@ unittest
     }
     import std.algorithm : canFind;
     auto text = runCall(loop);
-    assert(text.canFind("Blocked by nano-coder permissions") && text.canFind("not a known read-only command"), text);
+    assert(text.canFind("Blocked by nano-coder permissions") && text.canFind("write redirect"), text);
     assert(!ran.length);
     text = runCall(loop, true);
     assert(text.canFind("plan mode") || text.canFind("read-only"), text);

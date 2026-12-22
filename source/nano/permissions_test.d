@@ -129,20 +129,21 @@ unittest // readonly_loop_bodies_are_allowed_by_effect
     // `rm -rf "$f"` stays a loop-variable fail-closed in the guard.
     auto err = blocked("for f in *; do rm -rf \"$f\"; done");
     assert(err.canFind("`rm -r $f`") && err.canFind("loop variable"), err);
-    err = blocked("for f in *.sh; do bash \"$f\"; done");
-    assert(err.canFind("body command `bash $f`") && err.canFind("interpreter"));
-    assert(blocked("for f in *.py; do python3 \"$f\"; done").canFind("interpreter"));
-    assert(blocked("for f in *.sh; do source \"$f\"; done").canFind("interpreter"));
+    // Issue #617: a loop body command faces the same checks as a top-level
+    // one, so running a script or an unlisted program is no longer refused.
+    allowed("for f in *.sh; do bash \"$f\"; done");
+    allowed("for f in *.py; do python3 \"$f\"; done");
+    allowed("for f in *.sh; do source \"$f\"; done");
+    allowed("for f in *; do touch \"$f\"; done");
+    allowed("for f in *; do frobnicate \"$f\"; done");
     err = blocked("for f in *; do echo x > \"$f\"; done");
-    assert(err.canFind("body command `echo x`") && err.canFind("`> $f`"));
+    assert(err.canFind("write redirect to `$f`") && err.canFind("without the sandbox"), err);
     err = blocked("while read l; do eval \"$l\"; done < f");
-    assert(err.canFind("body command `eval $l`") && err.canFind("dynamic command"));
+    assert(err.canFind("computed at run time"), err);
     err = blocked("for c in id whoami; do $c; done");
     assert(err.canFind("body command `$c`") && err.canFind("computed at run time"));
     err = blocked("for f in *; do echo \"$f\"; done > out.txt");
-    assert(err.canFind("closing command `done`") && err.canFind("`> out.txt`"));
-    assert(blocked("for f in *; do touch \"$f\"; done").canFind("not a known read-only command"));
-    assert(blocked("for f in *; do frobnicate \"$f\"; done").canFind("not a known read-only command"));
+    assert(err.canFind("write redirect to `out.txt`"), err);
     assert(blocked("for f in *.txt; do sort \"$f\"; done").canFind("put `--` before it"));
     assert(blocked("for f in *.txt; do sort -o out.txt input.txt; done").canFind("writes a file"));
     assert(blocked("for f in *; do file -C; done").canFind("compiled magic file"));
@@ -156,10 +157,11 @@ unittest // readonly_loop_closes_review_round2_safety_gaps
     // parent shell. The parser emits it before the loop, so it must still be
     // held to the loop's read-only rules rather than slip through as an
     // ordinary command — for both `for` headers and `while` conditions.
-    assert(blocked("for f in \"$(printf x > out)\"; do :; done").canFind("writes via redirection"));
-    assert(blocked("while echo \"$(touch out)\"; do break; done").canFind("not a known read-only command"));
-    assert(blocked("for f in \"$(rm -rf junk)\"; do :; done").canFind("not a known read-only command"));
-    assert(blocked("until test -f \"$(curl -o x http://h)\"; do cat x; done").canFind("read-only"));
+    assert(blocked("for f in \"$(printf x > out)\"; do :; done").canFind("write redirect to `out`"));
+    // Issue #617: other header commands face the top-level checks.
+    allowed("while echo \"$(touch out)\"; do break; done");
+    allowed("for f in \"$(rm -rf junk)\"; do :; done");
+    assert(blocked("for f in \"$(rm -rf /)\"; do :; done").canFind("root"));
     // A read-only header/condition substitution is still allowed.
     allowed("for f in \"$(grep -l TODO README.md)\"; do echo \"$f\"; done");
     allowed("while test -n \"$(cat marker)\"; do break; done");
@@ -216,7 +218,7 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
     // the command after the control keyword, not reject the loop outright.
     allowed("while ! grep -q ready status.txt; do cat status.txt; done");
     allowed("until ! test -f lock; do cat lock; done");
-    assert(blocked("while ! touch out; do :; done").canFind("not a known read-only command"));
+    allowed("while ! touch out; do :; done");
 
     // #3 A `read` destination that is a glob (or array `-a *`) expands to a
     // filename at run time, so its real name — possibly `PATH` — is unknown.
@@ -250,13 +252,13 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
 
     // #7 A loop header behind a leading control keyword (`then`, `!`) still runs
     // its header substitution on the parent shell; it must be flagged.
-    assert(blocked("if true; then for f in \"$(touch out)\"; do :; done; fi")
-            .canFind("not a known read-only command"));
+    allowed("if true; then for f in \"$(touch out)\"; do :; done; fi");
+    assert(blocked("if true; then for f in \"$(echo x > out)\"; do :; done; fi").canFind("write redirect"));
 
     // #8 A command substitution in a loop condition's redirect target also runs
     // on the parent shell; parsing it via the redirect path must still mark it.
-    assert(blocked("while read line < \"$(touch out; echo /dev/null)\"; do :; done")
-            .canFind("not a known read-only command"));
+    allowed("while read line < \"$(touch out; echo /dev/null)\"; do :; done");
+    assert(blocked("while read line < \"$(echo x > out; echo /dev/null)\"; do :; done").canFind("write redirect"));
     // A read-only redirect-target substitution in a loop condition stays allowed.
     allowed("while read line < \"$(echo input)\"; do cat input; break; done");
 }
@@ -270,10 +272,10 @@ unittest // readonly_loop_closes_review_round4_safety_gaps
     allowed("for f in \"$(if true; then echo input; fi)\"; do cat \"$f\"; done");
     allowed("for f in \"$(for g in y; do echo \"$g\"; done)\"; do cat \"$f\"; done");
     // ...but a writing command anywhere inside the sequence is still rejected.
-    assert(blocked("for f in \"$(if true; then touch out; fi)\"; do :; done")
-            .canFind("not a known read-only command"));
-    assert(blocked("for f in \"$(for g in y; do touch \"$g\"; done)\"; do :; done")
-            .canFind("not a known read-only command"));
+    assert(blocked("for f in \"$(if true; then echo x > out; fi)\"; do :; done")
+            .canFind("write redirect"));
+    assert(blocked("for f in \"$(for g in y; do echo x > \"$g\"; done)\"; do :; done")
+            .canFind("write redirect"));
 
     // #2 A computed or glob `printf` option word can carry `-v` (a file named
     // `-vPATH` turns `printf * ...` into `printf -vPATH ...`), and a glob
@@ -307,9 +309,9 @@ unittest // readonly_loop_closes_review_round4_safety_gaps
     // two substitutions in one header form two separate runs, and a writing
     // command in the second is still caught.
     allowed("for f in \"$(echo a)\" \"$(echo b)\"; do cat \"$f\"; done");
-    assert(blocked("for f in \"$(echo a)\" \"$(touch out)\"; do :; done").canFind("not a known read-only command"));
+    assert(blocked("for f in \"$(echo a)\" \"$(echo x > out)\"; do :; done").canFind("write redirect"));
     // A `select` header with a substitution routes through classification too.
-    assert(blocked("select f in \"$(touch out)\"; do :; done").canFind("not a known read-only command"));
+    assert(blocked("select f in \"$(echo x > out)\"; do :; done").canFind("write redirect"));
 
     // Edge cases for value-aware option parsing (#3): a value-taking option
     // consumes its value word, so a dangerous option after it is still seen.
@@ -324,7 +326,7 @@ unittest // readonly_loop_closes_review_round5_safety_gaps
     // #1 A header substitution is reclassified from its cloned records (flags
     // cleared), not its display text, so a write *redirection* inside a
     // conditional header substitution is no longer discarded and accepted.
-    assert(blocked("for f in \"$(if true; then printf x > out; fi)\"; do :; done").canFind("redirection"));
+    assert(blocked("for f in \"$(if true; then printf x > out; fi)\"; do :; done").canFind("write redirect"));
     // A safe-device redirect inside the same substitution stays allowed.
     allowed("for f in \"$(if true; then echo x > /dev/null; fi)\"; do cat \"$f\"; done");
 
@@ -381,7 +383,7 @@ unittest // readonly_loop_closes_review_round6_safety_gaps
     // write redirection after `]]` is still blocked.
     allowed("for f in a z; do [[ \"$f\" > m ]] && echo \"$f\"; done");
     allowed("for f in a z; do [[ \"$f\" < m ]] && echo \"$f\"; done");
-    assert(blocked("for f in a z; do [[ \"$f\" = m ]] > out; done").canFind("redirection"));
+    assert(blocked("for f in a z; do [[ \"$f\" = m ]] > out; done").canFind("write redirect"));
 
     // #2 Bash's `printf` accepts and ignores length modifiers, so `%ln`
     // still writes via the trailing `n` conversion; the scanner skips the
@@ -411,7 +413,7 @@ unittest // readonly_loop_closes_review_round7_safety_gaps
     // it is ordinary text, so `echo [[ > out` really writes `out` — inside
     // a loop the redirect check blocks it, and outside a loop the
     // device-write guard still sees the redirect.
-    assert(blocked("for f in x; do echo [[ > out; done").canFind("redirection"));
+    assert(blocked("for f in x; do echo [[ > out; done").canFind("write redirect"));
     blocked("echo [[ > /dev/sda");
     // A genuine conditional keeps its comparisons read-only, whether the
     // `[[` leads the command or follows a control keyword.
@@ -558,7 +560,7 @@ unittest // readonly_loop_closes_review_round10_safety_gaps
     // swallow them as literal text. A command substitution inside a brace
     // alternative runs (and here creates a file), so it must be inspected
     // and rejected rather than hidden.
-    assert(blocked("for f in x; do echo {a,`mktemp`}; done").canFind("cannot allow"));
+    assert(blocked("for f in x; do echo {a,`rm -rf /`}; done").length);
     // A parameter assignment inside a brace alternative keeps its assign
     // metadata, so a later destructive command sees the real write.
     assert(blocked("for f in x; do echo {x,${d:=/etc}}; cat input; done").canFind("assigns a shell variable"));
@@ -1553,63 +1555,41 @@ unittest // literal_loop_lists_are_unrolled_and_checked_as_standalone_commands
     p = policy([], ["Bash(rm *)"]);
     assert(check(p, "for f in a b; do rm \"$f\"; done").isErr);
 
-    // A loop that cannot be unrolled (a non-literal list) and whose body is
-    // not provably read-only asks for approval instead of hard-blocking.
-    // The reason names the first command that could not be verified — here
-    // the header substitution, which runs on the parent shell each
-    // iteration.
-    reason = asks("for f in $(git ls-files); do sed -i s/x/y/ \"$f\"; done");
-    assert(reason.canFind("git ls-files"));
-    // Where no one can answer, `check` (the headless path) blocks with the
-    // same guidance message as before.
-    err = blocked("for f in $(git ls-files); do sed -i s/x/y/ \"$f\"; done");
-    assert(err.canFind("not a known read-only command"));
-    assert(err.canFind("Do not try to get around this"));
-    // A non-literal list whose header substitution is read-only but whose
-    // body is not still asks, naming the body command.
-    reason = asks("for f in $(ls src); do sed -i s/x/y/ \"$f\"; done");
-    assert(reason.canFind("sed -i s/x/y/ $f"));
-
-    // A loop over a command substitution whose header AND body are both
-    // read-only stays allowed without asking.
+    // Issue #617: a loop that cannot be unrolled (a non-literal list) runs
+    // its commands with the loop variable an unknown value; they face the
+    // same checks as top-level commands, so an ordinary edit is allowed.
+    allowed("for f in $(git ls-files); do sed -i s/x/y/ \"$f\"; done");
+    allowed("for f in $(ls src); do sed -i s/x/y/ \"$f\"; done");
     assert(allowsWith(Policy.init, "for f in $(ls src); do wc -l \"$f\"; done"));
 
     // An allow rule cannot prove it covers *every* value a glob/command-
-    // substitution loop binds: the body word `$f` is a run-time value, and
-    // matching the rule against the placeholder text (`sed -i s/x/y/ $f`)
-    // would auto-approve bindings outside the rule. Such a loop asks — even
-    // under a broad `Bash(sed *)` — because the dynamic word makes coverage
-    // unprovable (round-3 review of #164).
+    // substitution loop binds, so matching it doesn't skip the built-in
+    // guards (round-3 review of #164): a destructive body stays blocked even
+    // under a broad `Bash(rm *)`.
+    p = policy(["Bash(rm *)"], []);
+    assert(check(p, "for d in /*; do rm -rf \"$d\"; done").isErr);
     p = policy(["Bash(sed *)"], []);
-    assert(asksWith(p, "for f in $(ls src); do sed -i s/x/y/ \"$f\"; done"));
-    // A rule that cannot cover every value the loop binds still asks.
-    p = policy(["Bash(sed -i s/x/y/ a.txt)"], []);
-    assert(asksWith(p, "for f in $(ls src); do sed -i s/x/y/ \"$f\"; done"));
+    assert(allowsWith(p, "for f in $(ls src); do sed -i s/x/y/ \"$f\"; done"));
 
-    // The unroll is capped (64 iterations): above it the loop cannot be
-    // checked exactly, so a body that is not provably read-only asks rather
-    // than expanding unboundedly — even one whose unrolled commands would
-    // be allowed.
+    // The unroll is capped (64 iterations): above it the loop is checked as
+    // written, its variable an unknown value.
     import std.range : iota; import std.algorithm : map; import std.array : join;
     auto many = iota(1, 101).map!(n => format("f%s", n)).join(" ");
-    reason = asks(format("for f in %s; do touch \"$f\"; done", many));
-    assert(reason.canFind("touch"));
-    // A body the policy cannot verify at all asks too, without unrolling.
-    reason = asks(format("for f in %s; do frobnicate \"$f\"; done", many));
-    assert(reason.canFind("frobnicate"));
-    // A read-only body is allowed regardless of the list size.
+    allowed(format("for f in %s; do touch \"$f\"; done", many));
     allowed(format("for f in %s; do wc -l \"$f\"; done", many));
+    assert(blocked(format("for f in %s; do rm -rf ~; done", many)).canFind("home directory"));
 
-    // Hard blocks survive unrolling: a computed program, an interpreter, a
-    // dangerous assignment, or a write redirect in the body stays blocked.
+    // Hard blocks survive unrolling: a computed program, a dangerous
+    // assignment, or (without the sandbox) a write redirect to a computed
+    // target in the body stays blocked.
     assert(blocked("for c in id whoami; do $c; done").canFind("computed at run time"));
-    assert(blocked("for f in a.sh; do bash \"$f\"; done").canFind("interpreter"));
+    allowed("for f in a.sh; do bash \"$f\"; done");
     assert(blocked("for f in a b; do PATH=/tmp/evil grep x \"$f\"; done").canFind("assigns `PATH`"));
-    assert(blocked("for f in a b; do echo x > \"$f\"; done").canFind("writes via redirection"));
-    // A body that rebinds the loop variable cannot be unrolled exactly, so
-    // it asks rather than guessing.
-    reason = asks("for f in a b; do f=/etc; touch \"$f\"; done");
-    assert(reason.canFind("touch"));
+    assert(blocked("for f in a b; do echo x > \"$f\"; done").canFind("write redirect"));
+    // A body that rebinds the loop variable cannot be unrolled exactly; it
+    // is checked as written.
+    allowed("for f in a b; do f=/etc; touch \"$f\"; done");
+    assert(blocked("for f in a b; do f=/etc; rm -rf \"$f\"; done").canFind("loop variable"));
     // A post-loop destructive use of the loop variable still fails closed
     // even though the loop itself unrolled away.
     err = blocked("for d in /etc; do :; done; rm -rf \"$d\"");
@@ -1674,16 +1654,14 @@ unittest // unverifiable_loops_fail_closed_on_rules_bindings_and_builtins
     p = policy([], ["Bash(touch $f)"]);
     err = check(p, "for f in *; do touch \"$f\"; done").unwrapErr;
     assert(err.canFind("denies"));
-    // With no deny rule that could match, the loop still asks: the body word
-    // `$f` is a run-time value, so an allow rule matching the placeholder
-    // text cannot prove it covers every binding (round-3 review of #164).
+    // With no deny rule, the loop runs: its commands face the top-level
+    // checks (issue #617).
     p = policy(["Bash(touch *)"], []);
-    assert(asksWith(p, "for f in *; do touch \"$f\"; done"));
+    assert(allowsWith(p, "for f in *; do touch \"$f\"; done"));
 
     // #5 A nested loop header rebinds the name for the rest of the outer
     // iteration, so the outer loop cannot be unrolled with a stale value.
-    reason = asks("for d in ./scratch; do for d in /etc; do :; done; touch \"$d\"; done");
-    assert(reason.canFind("touch"));
+    allowed("for d in ./scratch; do for d in /etc; do :; done; touch \"$d\"; done");
     // ...and the guard sees the rebind in the not-unrollable form too.
     err = blocked("for d in ./scratch; do for d in /etc; do :; done; rm -rf \"$d\"; done");
     assert(err.canFind("loop variable") || err.canFind("not a known read-only command"));
@@ -1694,14 +1672,11 @@ unittest // unverifiable_loops_fail_closed_on_rules_bindings_and_builtins
     assert(blocked("for f in a; do export PATH=/tmp/evil; ls; done").canFind("assigns `PATH`"));
     assert(blocked("for f in a; do declare PATH=/tmp/evil; ls; done").canFind("assigns `PATH`"));
     assert(blocked("for f in a; do env PATH=/tmp/evil ls; done").canFind("assigns `PATH`"));
-    assert(blocked("for f in a; do env bash -c 'echo $f'; done").canFind("interpreter"));
-    // A benign declaration or wrapper still asks rather than blocking. Use
-    // a glob list so the loop cannot be unrolled (a literal list would be
-    // unrolled and judged as the explicit commands, which are allowed).
-    reason = asks("for f in *; do export MARKER=1; touch \"$f\"; done");
-    assert(reason.canFind("export MARKER=1"));
-    reason = asks("for f in *; do env MARKER=1 touch \"$f\"; done");
-    assert(reason.canFind("touch"));
+    // A shell script and a benign declaration or wrapper run like top-level
+    // commands (issue #617).
+    allowed("for f in a; do env bash -c 'echo $f'; done");
+    allowed("for f in *; do export MARKER=1; touch \"$f\"; done");
+    allowed("for f in *; do env MARKER=1 touch \"$f\"; done");
 }
 
 // rust: permissions.rs::readonly_loop_closes_review_round15_safety_gaps
@@ -1723,10 +1698,12 @@ unittest // readonly_loop_closes_review_round15_safety_gaps
     assert(err.canFind("destructive database"));
 
     // #428 An allow rule matching the placeholder text (`$f`) does not prove
-    // coverage over every runtime binding, so the loop asks instead of being
-    // auto-approved.
+    // coverage over every runtime binding, so the built-in guards still run
+    // (issue #617: an ordinary body then passes them).
+    p = policy(["Bash(rm ??.txt)"], []);
+    assert(check(p, "for f in /*; do rm -rf \"$f\"; done").isErr);
     p = policy(["Bash(touch ??.txt)"], []);
-    assert(asksWith(p, "for f in *; do touch \"$f.txt\"; done"));
+    assert(allowsWith(p, "for f in *; do touch \"$f.txt\"; done"));
 
     // #1384 Zero padding applies only when an endpoint has an explicit
     // leading zero; `{9..11}` binds `9 10 11`, not `09 10 11`.
@@ -1791,7 +1768,7 @@ unittest // readonly_loop_closes_review_round15_safety_gaps
     // #1715 `env -- MARKER=1 bash -c ...`: `--` ends option processing, not
     // the assignments, so the real program (`bash`) is classified and the
     // interpreter hard block fires rather than an allow after unrolling.
-    assert(blocked("for f in a; do env -- MARKER=1 bash -c 'echo hi'; done").canFind("interpreter"));
+    allowed("for f in a; do env -- MARKER=1 bash -c 'echo hi'; done");
     // ...and a dangerous assignment after `--` is still validated.
     assert(blocked("for f in a; do env -- PATH=/tmp/evil ls; done").canFind("assigns `PATH`"));
 
@@ -1835,7 +1812,7 @@ unittest // mixed_literal_and_expansion_declines_unroll
 {
     Policy p; string err, reason, r;
     r = check(Policy.init, "for f in safe; do touch '$f'\"$other\"; done");
-    assert(r.isErr);
+    assert(r.isOk);
 }
 
 /// #4463243203: an unquoted substitution word-splits on the effective IFS, so
@@ -1857,7 +1834,7 @@ unittest // path_qualified_env_is_validated
     r = check(Policy.init, "for f in a; do /usr/bin/env PATH=/tmp/evil ls; done");
     assert(r.isErr);
     r = check(Policy.init, "for f in a; do /usr/bin/env bash -c 'echo hi'; done");
-    assert(r.isErr);
+    assert(r.isOk);
     r = check(Policy.init, "for f in a; do /usr/bin/env -S'sh -c \"echo hi\"' echo; done");
     assert(r.isErr);
 }
@@ -1895,7 +1872,7 @@ unittest // enclosing_loop_frame_disables_unroll
 {
     Policy p; string err, reason, r;
     r = check(Policy.init, "while read f; do for x in a; do touch \"$f\"; done; done");
-    assert(r.isErr);
+    assert(r.isOk);
 }
 
 /// #4463243305: a literal-list loop is unrolled even when its body already
@@ -1985,7 +1962,7 @@ unittest // preceding_expansion_does_not_prove_trailing_literal_real
     assert(r.isErr);
     // The mirror (a literal `$f` before a real expansion) is refused too.
     r = check(Policy.init, "other=.; for f in safe; do touch '$f/'\"$other\"; done");
-    assert(r.isErr);
+    assert(r.isOk);
     // ...while a word whose expansions are all real still unrolls.
     r = check(Policy.init, "B=/tmp; for p in a; do echo \"$B/$p\"; done");
     assert(r.isOk);
@@ -2064,9 +2041,9 @@ unittest // nested_loop_body_is_not_unrolled
 {
     Policy p; string err, reason, r;
     r = check(Policy.init, "for x in a; do while read f; do touch \"$f\"; done; done");
-    assert(r.isErr);
+    assert(r.isOk);
     r = check(Policy.init, "for x in a; do for y in b; do touch \"$y\"; done; done");
-    assert(r.isErr);
+    assert(r.isOk);
 }
 
 /// #4464062721: a mixed quoted word (`'$f/'"$other"`) is ambiguous once
@@ -2080,7 +2057,7 @@ unittest // mixed_quoted_expansion_is_refused
     r = check(p, "other=secret; for f in safe; do touch '$f/'\"$other\"; done");
     assert(r.isErr);
     r = check(Policy.init, "other=secret; for f in safe; do touch '$f/'\"$other\"; done");
-    assert(r.isErr);
+    assert(r.isOk);
     // A trailing loop variable after an independent expansion stays allowed.
     r = check(Policy.init, "B=/tmp; for p in a; do echo \"$B/$p\"; done");
     assert(r.isOk);
@@ -2130,9 +2107,11 @@ unittest // wrapped_shell_faces_interpreter_hard_block
         "for f in a; do stdbuf -oL sh -c 'echo hi'; done",
     ])
     {
+        // Issue #617: a literal script is inspected like a top-level one.
         r = check(Policy.init, cmd);
-        assert(r.isErr);
+        assert(r.isOk, r);
     }
+    assert(check(Policy.init, "for f in a; do timeout 1 sh -c 'rm -rf /'; done").isErr);
 }
 
 /// #4465689567: a command-prefix `IFS=x true` is temporary.
@@ -2166,7 +2145,8 @@ unittest // quoted_expansion_boundary_is_preserved
 unittest // nohup_wrapped_interpreter_is_blocked
 {
     Policy p; string err, reason, r;
-    denied("for f in a; do nohup sh -c 'echo hi'; done");
+    allowed("for f in a; do nohup sh -c 'echo hi'; done");
+    denied("for f in a; do nohup sh -c 'rm -rf ~'; done");
 }
 
 /// #4465689937 / #4465689990 / #4465690052 / #4465690118: implicit and
@@ -2204,8 +2184,8 @@ unittest // never prompts: allowed under the OS sandbox, blocked without it (Rus
     Policy sandboxed;
     sandboxed.sandbox.mode = SandboxMode.workspace;
     assert(sandboxed.decideIn("bash", loopCmd, "/work/project").match!((PermAllow _) => true, _ => false));
-    auto d = Policy.init.decideIn("bash", loopCmd, "/work/project");
-    assert(d.match!((PermDeny m) => m.message.startsWith("Blocked by nano-coder permissions"), _ => false));
+    // Issue #617: its commands pass the top-level checks without the sandbox too.
+    assert(Policy.init.decideIn("bash", loopCmd, "/work/project").match!((PermAllow _) => true, _ => false));
     // Hard blocks stand even under the sandbox.
     auto eval = cmdArgs("for f in a b; do eval \"$f\"; done");
     assert(sandboxed.decideIn("bash", eval, "/work/project").match!((PermDeny _) => true, _ => false));
@@ -2263,9 +2243,9 @@ unittest
     assert(blocked("for f in a b; do echo x > /work/projectX/y; done").canFind("outside"));
     assert(blocked("for f in a b; do echo x > /work/project; done").canFind("outside"));
     // Anything that is not a literal absolute path fails closed.
-    foreach (t; ["out.txt", "./out", "\"$f\"", "$PWD/x", "\"$TMPDIR/x\"", "~/x", "/work/project/*.txt",
+    foreach (t; ["out.txt", "./out", "\"$f\"", "$PWD/x", "~/x", "/work/project/*.txt",
             "/work/project/{a,b}", "\"$(pwd)/x\"", "`pwd`/x", "/work/project/$f", "/work/project/\\$x"])
-        assert(blocked("for f in a b; do echo x > " ~ t ~ "; done").canFind("redirection"), t);
+        assert(blocked("for f in a b; do echo x > " ~ t ~ "; done").canFind("write redirect"), t);
     // A preceding cd/pushd/popd or any subshell/substitution fails closed.
     foreach (pre; ["cd /etc; ", "pushd /etc; ", "popd; ", "(cd /etc); ", "x=$(pwd); "])
         assert(blocked(pre ~ "for f in a; do echo x > /work/project/o; done").canFind("cannot allow the loop's write"),
@@ -2373,12 +2353,14 @@ unittest
 
 unittest
 {
-    // A loop with a non-read-only body: write explicit commands chained with `;`.
-    auto v = Policy.init.verdictIn("bash", cmdArgs(`while read -r f; do rm "$f"; done < list`), "/work/project");
-    auto reason = v.match!((PermAsk a) => a.reason, (PermDeny d) => "DENY " ~ d.message, _ => "ALLOW");
-    assert(reason.canFind("`rm $f`") && reason.canFind("chained with `;` (the guard checks each one)"), reason);
+    // A loop whose variable makes a destructive operand unknowable: write
+    // explicit commands chained with `;`.
+    auto loopVar = blocked(`for f in /*; do rm -rf "$f"; done`);
+    assert(loopVar.canFind("`rm -r $f`") && loopVar.canFind("chained with `;` (the guard checks each one)"), loopVar);
+    // A loop write to a computed target without the sandbox: redirect to a
+    // literal path instead.
     auto hard = blocked(`for f in a b; do echo x > "$f"; done`);
-    assert(hard.canFind("`echo x`") && hard.canFind("chained with `;`"), hard);
+    assert(hard.canFind("`$f`") && hard.canFind("Redirect to an absolute literal path"), hard);
 }
 
 unittest
@@ -2400,9 +2382,9 @@ unittest
     assert(m.canFind("instead of `$CMD`. Do not try to get around this") && m.canFind("stop and tell the user"), m);
 }
 
-unittest // an unverifiable loop's ask reason names the real substitution
+unittest // a loop's block reason names the real substitution
 {
-    auto r = asks(`while read -r f; do touch "$(printf x)"; done`);
+    auto r = blocked(`while read -r f; do echo x > "$(printf x)"; done`);
     assert(!r.canFind("$(...)"), r);
     assert(r.canFind("$(printf x)"), r);
 }
@@ -2456,4 +2438,52 @@ unittest
         auto c = pre ~ "while false; do echo x; done > /dev/sda";
         assert(blocked(c).canFind("device"), c);
     }
+}
+
+// Issue #617: loop bodies are checked like top-level commands, and redirect
+// confinement is left to the OS write sandbox.
+unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
+{
+    import nano.sandbox : SandboxMode;
+    Policy sandboxed;
+    sandboxed.sandbox.mode = SandboxMode.workspace;
+    string onSandbox(string c) { return sandboxed.checkIn("bash", cmdArgs(c), "/work/project"); }
+
+    // Commands from the session logs that now pass, with and without the sandbox.
+    foreach (c; ["F=$(mktemp); cat > $F <<'EOF'\nbody\nEOF\ngh pr comment 1 --body-file $F; rm $F",
+            "for d in a b; do git -C $d grep -n foo; done",
+            "while read f; do python3 -c 'print(1)' \"$f\"; done < list"])
+    {
+        allowed(c);
+        assert(onSandbox(c) is null, c);
+    }
+    // A loop write to a computed target passes under the sandbox only.
+    auto logs = "for f in *.log; do grep x \"$f\" > \"$f.out\"; done";
+    assert(onSandbox(logs) is null, onSandbox(logs));
+    assert(blocked(logs).canFind("write redirect to `$f.out`"));
+    // Without the sandbox, `$TMPDIR/...` and a `mktemp` variable are fine.
+    allowed("echo x > \"$TMPDIR/out.txt\"");
+    allowed("for f in a b; do echo \"$f\" >> \"${TMPDIR}/list\"; done");
+    allowed("D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D/out\"; done");
+    allowed("F=`mktemp`; echo x > \"$F\"");
+    // ...but not a variable that may have been reassigned, or `..`.
+    assert(blocked("F=$(mktemp); F=$OUT; echo x > $F").canFind("computed at run time"));
+    assert(blocked("for f in a; do echo x > $TMPDIR/../etc/x; done").length);
+    // Under the sandbox a top-level redirect isn't judged on its shape.
+    assert(onSandbox("echo x > \"$OUT\"") is null);
+    assert(onSandbox("cd \"$D\" && echo x > out") is null);
+
+    // Variants that stay blocked, with and without the sandbox.
+    foreach (c; ["for d in /*; do rm -rf \"$d\"; done", "for d in a; do rm -rf ~; done",
+            "for d in a; do mkfs.ext4 /dev/sda1; done", "for d in a; do dd if=x of=/dev/sda; done",
+            "for x in a; do eval \"$CMD\"; done", "for f in *; do echo x > /dev/sda; done",
+            "while read f; do bash -c \"$CMD\"; done < list"])
+    {
+        assert(blocked(c).length, c);
+        assert(onSandbox(c) !is null, c);
+    }
+    // A deny rule matches inside a loop body.
+    auto p = policy([], ["Bash(git push *)"]);
+    assert(check(p, "for d in a b; do git push origin \"$d\"; done").canFind("denies"));
+    assert(check(p, "for d in *; do git push origin \"$d\"; done").canFind("deny"));
 }
