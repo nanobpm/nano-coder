@@ -1381,8 +1381,18 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     case "nice": programIndex = skipOptions(cmd.words, i + 1, "n", []); break;
     case "sudo", "doas": programIndex = skipOptions(cmd.words, i + 1, "ugCDhprtUTR", sudoLongWithValue); break;
     case "stdbuf": programIndex = skipOptions(cmd.words, i + 1, "ioe", []); break;
-    case "setsid", "caffeinate", "nohup", "unbuffer", "busybox":
+    case "setsid", "nohup", "unbuffer", "busybox", "time":
         programIndex = skipOptions(cmd.words, i + 1, "", []);
+        break;
+    // The same wrappers `expand()` strips, with the same options, so every
+    // layer's assignments face the checks before the next one is unwrapped.
+    case "caffeinate": programIndex = skipOptions(cmd.words, i + 1, "tw", []); break;
+    case "xargs": programIndex = skipOptions(cmd.words, i + 1, "InPLdEsa", xargsLongWithValue); break;
+    case "exec":
+        if (qualified) break;
+        programIndex = skipOptions(cmd.words, i + 1, "a", []);
+        // A bare `exec` only applies its redirects, checked above.
+        if (programIndex >= cmd.words.length) return null;
         break;
     case "coproc": throw loopBlocked(fail("starts a coprocess that cannot be inspected"));
     case "ionice": programIndex = skipOptions(cmd.words, i + 1, "cnpt", []); break;
@@ -1430,6 +1440,12 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         break;
     case "read": checkLoopReadDestinations(args, kind, phase, rendered); break;
     case "printf": checkLoopPrintfDestination(args, kind, phase, rendered); break;
+    case "getopts":
+        // `getopts OPTSTRING NAME [ARGS]` assigns NAME, literal or not.
+        if (args.length < 2) throw loopBlocked(fail("runs `getopts` without a destination to inspect"));
+        rejectDangerousLoopDestination(args[1], kind, phase, rendered, "getopts");
+        break;
+    case "mapfile", "readarray": checkLoopMapfileDestination(args, kind, phase, rendered, program); break;
     default:
     }
     return null;
@@ -1499,6 +1515,31 @@ void checkLoopReadDestinations(const Word[] args, string kind, string phase, str
     }
     foreach (name; args[(i < args.length ? i : args.length) .. $])
         rejectDangerousLoopDestination(name, kind, phase, rendered, "read");
+}
+
+/// Check the array `mapfile`/`readarray` assigns (`MAPFILE` by default):
+/// options that take a value are skipped, an unmodelled one is refused.
+void checkLoopMapfileDestination(const Word[] args, string kind, string phase, string rendered, string builtin) pure
+{
+    auto uninspectable = format("cannot allow `%s` loop: %s command `%s` uses a `%s` option that cannot be "
+        ~ "inspected", kind, phase, rendered, builtin);
+    size_t i = 0;
+    while (i < args.length)
+    {
+        auto text = args[i].text;
+        if (text == "--") { ++i; break; }
+        if (!(text.startsWith("-") && text.length > 1)) break;
+        if (args[i].dynamic || args[i].glob) throw loopBlocked(uninspectable);
+        size_t k = 1;
+        while (k < text.length && text[k] == 't') ++k;
+        if (k == text.length) { ++i; continue; }
+        // `-C` runs a callback the loop can't show: unmodelled.
+        if (!"dnOsuc".canFind(text[k])) throw loopBlocked(uninspectable);
+        // The value is attached or the next word.
+        i += k + 1 < text.length ? 1 : 2;
+    }
+    if (i > args.length) throw loopBlocked(uninspectable);
+    if (i < args.length) rejectDangerousLoopDestination(args[i], kind, phase, rendered, builtin);
 }
 
 void checkLoopPrintfDestination(const Word[] args, string kind, string phase, string rendered) pure

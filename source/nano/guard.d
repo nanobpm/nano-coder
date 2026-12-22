@@ -409,6 +409,10 @@ struct Guard
                 throw loopBlocked(format("cannot allow a loop: `%s %s` depends on a loop variable whose value nano-coder "
                     ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
+            if (word.dynamic && envUntrusted && referencesInherited(word.text))
+                throw new Blocked(format("`%s %s` depends on a variable the line may rebind with a builtin "
+                    ~ "(`read`, `printf -v`, ...), so nano-coder can't determine the path", action, word.text),
+                    "Assign the variable a literal value on this line, or use a literal path");
             throw new Blocked(format("`%s %s` runs after a `cd` to a directory nano-coder can't determine", action,
                 word.text), "Use an absolute path instead of one relative to the `cd`");
         case Res.some:
@@ -512,6 +516,9 @@ struct Guard
     private Res resolve(const Word word, out Resolved r)
     {
         if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
+        // An inherited value a builtin may have rebound is unknown, not
+        // empty: the path fails closed (issue #617).
+        if (word.dynamic && envUntrusted && referencesInherited(word.text)) return Res.err;
         bool known = true;
         string text = word.dynamic ? substitute(word.text, known) : word.text;
         text = expandHome(text);
@@ -541,6 +548,17 @@ struct Guard
         }
         r = Resolved(path, false);
         return Res.some;
+    }
+
+    /// Whether `text` references a variable whose value would come from the
+    /// inherited environment (not assigned on the line, not PWD or HOME).
+    bool referencesInherited(string text)
+    {
+        import std.regex : matchAll;
+        static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
+        foreach (m; matchAll(text, re))
+            if (m[1] !in assigned && m[1] != "PWD" && m[1] != "HOME") return true;
+        return false;
     }
 
     /// Substitute variables; `known` is false when a value is not known
@@ -713,4 +731,23 @@ unittest
     assert(g.catastrophicRoot("/w/.git/nano-tmp/ws/build") is null);
     g.cwd = "/repo/.git/objects/ab";
     assert(g.catastrophicRoot("/repo/.git/objects/ab/cd") == "a git repository's .git directory");
+}
+
+// issue #617: with the environment untrusted (the line runs `printf`,
+// `read`, ...), an inherited variable in a destructive path is unknown,
+// not empty: the path fails closed instead of being skipped.
+unittest
+{
+    import std.exception : assertThrown, assertNotThrown;
+    Word w(string t) { Word r; r.text = t; r.dynamic = true; return r; }
+    Guard g;
+    g.cwd = "/w";
+    g.base = "/w";
+    g.envUntrusted = true;
+    assertThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));
+    assertThrown!Blocked(g.protect(w("${NANO_GUARD_TEST_TARGET}/x"), true, "rm -r"));
+    g.assigned["T"] = Known(true, "/w/build");
+    assertNotThrown!Blocked(g.protect(w("$T"), true, "rm -r"));
+    g.envUntrusted = false;
+    assertNotThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));
 }

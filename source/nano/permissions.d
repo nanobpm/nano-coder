@@ -772,7 +772,15 @@ private immutable assigningBuiltins = ["read", "mapfile", "readarray", "getopts"
 bool rebindsVariables(const Simple[] commands)
 {
     static immutable more = ["eval", "source", ".", "getopts", "wait"];
-    return commands.any!(c => c.words.any!(w => assigningBuiltins.canFind(w.text) || more.canFind(w.text)));
+    // Only a word in an executable position (after any wrappers) runs a
+    // builtin: `find . -type f` passes `.` as data.
+    static bool rebinds(const Simple c)
+    {
+        auto words = c.words;
+        return programStarts(words).any!(i => i < words.length
+            && (assigningBuiltins.canFind(words[i].text) || more.canFind(words[i].text)));
+    }
+    return commands.any!(c => rebinds(c));
 }
 
 unittest
@@ -781,6 +789,10 @@ unittest
     foreach (c; ["read TMPDIR", "printf -v X y", "\"read\" X", "export X", "eval x"])
         assert(rebindsVariables(p(c)), c);
     assert(!rebindsVariables(p("echo x > \"$TMPDIR/a\"")));
+    foreach (c; ["find . -type f > \"$TMPDIR/files\"", "echo read export", "grep -e eval x"])
+        assert(!rebindsVariables(p(c)), c);
+    foreach (c; ["command read X", "env A=1 printf -v X y", "nice -n 5 export X"])
+        assert(rebindsVariables(p(c)), c);
 }
 
 /// Refuse a loop command with run-time words (issue #617) whose program,
@@ -809,18 +821,22 @@ void refuseRuntimeName(const Simple cmd)
                 rendered));
         if (!assigningBuiltins.canFind(w.text)) continue;
         auto args = words[start + 1 .. $];
-        bool computed;
-        if (w.text == "printf")
+        // Builtins whose destinations sit among options and data reuse the
+        // loop checkers that tell them apart (a computed or dangerous name
+        // is refused, an option value or a printed operand is not).
+        switch (w.text)
         {
-            // Only `-v NAME` assigns; a computed first argument may be `-v`.
-            computed = args.length && runtimeWord(args[0]);
-            foreach (j, a; args)
-                if (a.text.startsWith("-v") && (runtimeWord(a) || (a.text == "-v" && j + 1 < args.length
-                        && runtimeWord(args[j + 1]))))
-                    computed = true;
+        case "read": checkLoopReadDestinations(args, "loop", "body", rendered); continue;
+        case "printf": checkLoopPrintfDestination(args, "loop", "body", rendered); continue;
+        case "mapfile", "readarray": checkLoopMapfileDestination(args, "loop", "body", rendered, w.text); continue;
+        case "getopts":
+            if (args.length < 2) throw loopBlocked(format("cannot allow loop command `%s`: `getopts` names no "
+                ~ "destination", rendered));
+            rejectDangerousLoopDestination(args[1], "loop", "body", rendered, "getopts");
+            continue;
+        default:
         }
-        else
-            computed = args.any!(a => runtimeWord(a) && !staticAssignment(a));
+        bool computed = args.any!(a => runtimeWord(a) && !staticAssignment(a));
         if (computed)
             throw loopBlocked(format("cannot allow loop command `%s`: `%s` may assign a variable named at run time",
                 rendered, w.text));
@@ -832,10 +848,12 @@ unittest
     import std.exception : assertThrown, assertNotThrown;
     static Simple c(string s) { return parse(s).orThrow!(m => new Exception(m))[0]; }
     foreach (bad; ["read -r \"$n\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "export \"$n=1\"", "unset \"$n\"",
-            "env \"$c\" x", "command \"$c\"", "nice -n 5 \"$c\"", "sudo \"$c\"", "let \"$e\"", "mapfile -t *"])
+            "env \"$c\" x", "command \"$c\"", "nice -n 5 \"$c\"", "sudo \"$c\"", "let \"$e\"", "mapfile -t *", "getopts ab \"$n\"",
+            "read -p x PATH \"$f\"", "printf -v PATH \"$f\""])
         assertThrown!Blocked(refuseRuntimeName(c(bad)), bad);
     foreach (ok; ["cat \"$f\"", "printf '%s' \"$f\"", "env FOO=\"$f\" make", "export X=\"$f\"", "read -r line",
-            "grep -e x \"$f\""])
+            "grep -e x \"$f\"", "printf '%s\\n' -v \"$f\"", "read -p \"$p\" answer", "getopts ab opt \"$@\"",
+            "mapfile -n \"$n\" arr"])
         assertNotThrown!Blocked(refuseRuntimeName(c(ok)), ok);
 }
 

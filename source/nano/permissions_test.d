@@ -2579,4 +2579,20 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     }
     allowed("for f in *; do printf '%s\\n' \"$f\"; done");
     allowed("for f in *; do env X=\"$f\" true; done");
+
+    // Round-8 review: every wrapper layer's assignments are checked before
+    // it is unwrapped, and builtin destinations are checked even when every
+    // word is literal.
+    foreach (c; ["for f in a; do exec env PATH=/tmp/evil ls; done", "for f in a; do xargs env PATH=/tmp/evil ls; done",
+            "for f in a; do time env PATH=/tmp/evil ls; done", "for f in a; do getopts p PATH -p; ls; done",
+            "for f in a; do mapfile PATH < /dev/null; ls; done", "for f in a; do readarray -t PATH < /dev/null; done",
+            "for f in a; do mapfile -C cb arr < /dev/null; done"])
+    {
+        assert(blocked(c).length, c);
+        assert(onSandbox(c) !is null, c);
+    }
+    // Data operands are not destinations or programs.
+    foreach (c; ["for f in *.txt; do printf '%s\\n' -v \"$f\"; done", "for p in *; do read -p \"$p\" answer; done",
+            "for f in a; do getopts ab opt \"$f\"; done"])
+        assert(onSandbox(c) is null, c ~ ": " ~ onSandbox(c));
 }
