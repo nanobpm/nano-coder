@@ -3142,9 +3142,11 @@ class Agent
         // The replacement drops recalled notes' full text from context, so
         // every memory may be recalled again (except those the retained
         // system message's index renders in full: `indexShown` is kept).
+        // `shown` survives, so a hint returns only after its window
+        // (issue #613) rather than right after every compaction.
         if (!recallState.empty)
         {
-            recallState = mem.Recall.init;
+            recallState.compacted(imported!"nano.clock".wallNow);
             recallChanged();
         }
         report = CompactReport(len, messages.length, tokensBefore, estimateContextTokens(), checkedSub(split, bodyStart),
@@ -5308,9 +5310,13 @@ class Agent
     /// The working directory's repository (`owner/repo`) entity recall adds
     /// to every call; resolved once by the app (empty: no repo resolution).
     string recallRepo;
+    /// A headless session (`prompt`, `acp`, `subagent`): user memories about
+    /// a `host:` are pushed only when a call names that host (issue #613).
+    bool recallHeadless;
     /// Memory recall from tool calls (Rust #167): which memories' full text
-    /// is already in this context. Persisted in `recall` records; reset by
-    /// compaction and a new session.
+    /// is already in this context and when each was shown. Persisted in
+    /// `recall` records; a compaction clears what is seen but keeps the
+    /// window (issue #613); a new session starts empty.
     mem.Recall recallState;
     /// Recall notes attached so far for the current input.
     size_t recallTurnNotes;
@@ -5408,6 +5414,7 @@ class Agent
             foreach (id; mem.mutedUsedBy(tool, args, ok, result, recalled)) used(id);
             return null;
         }
+        recallState.tick();
         auto budget = saturatingSub(mem.recallNotesPerTurn, recallTurnNotes);
         // A memory fired often and never used is muted: skipped like one the
         // index already shows in full (a rule still fires).
@@ -5415,8 +5422,8 @@ class Agent
         foreach (k, v; indexShown) skip[k] = v;
         foreach (k, c; recallCounts) if (mem.isMuted(c)) skip[k] = true;
         auto notes = memoryRecallMode == mem.RecallMode.entity
-            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, skip, budget)
-            : mem.recall(memory, tool, args, recallState, skip, budget);
+            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, skip, budget, recallHeadless)
+            : mem.recall(memory, tool, args, recallState, skip, budget, recallHeadless);
         string[] texts;
         auto haystack = mem.argumentText(args);
         foreach (n; notes)
@@ -7553,7 +7560,7 @@ unittest // a hint fires once per context, a rule every time; compaction resets 
     auto store = recallStore("once");
     auto path = "/nonexistent/omarchy.local/worker.log";
     auto mock = new MockClient([probeCall("r1", path), LLMResponse("one"), probeCall("r2", path), LLMResponse("two"),
-        LLMResponse("SUMMARY: read logs"), probeCall("r3", path), LLMResponse("three")]);
+        LLMResponse("SUMMARY: read logs"), probeCall("r3", path), LLMResponse("three"), probeCall("r4", path), LLMResponse("four")]);
     auto agent = new Agent(mock, probeTools(), Policy.init, "sys");
     agent.memory = some(store);
     auto sdir = buildPath(tempDir, "nano-d-recall-once-sessions");
@@ -7579,11 +7586,20 @@ unittest // a hint fires once per context, a rule every time; compaction resets 
 
     CompactReport rep;
     assert(agent.compact(rep));
-    assert(agent.recallState.empty, "compaction resets recall");
-    assert(mem.Recall.fromJSON(restore(agent.log.unwrap("set above").path).recall).empty, "the reset is persisted");
+    assert(!agent.recallState.seen.length && hint.id in agent.recallState.shown, "compaction keeps the window (issue #613)");
+    auto persisted = mem.Recall.fromJSON(restore(agent.log.unwrap("set above").path).recall);
+    assert(!persisted.seen.length && hint.id in persisted.shown, "the cleared state and its window are persisted");
+    // Within the window (calls and time), the hint stays quiet after a compaction.
     agent.run("after compaction", new NullEvents);
     auto third = toolTexts(agent)[$ - 1];
-    assert(third.canFind(hint.id), "a hint reappears after compaction: " ~ third);
+    assert(!third.canFind(hint.id), "a hint stays quiet within its window: " ~ third);
+    assert(third.canFind(rule.id), "a rule still fires: " ~ third);
+
+    // Once the window's calls have passed, the hint may come back.
+    agent.recallState.calls += mem.recallWindowCalls;
+    agent.run("much later", new NullEvents);
+    auto fourth = toolTexts(agent)[$ - 1];
+    assert(fourth.canFind(hint.id), "a hint returns after its window: " ~ fourth);
 
     auto stats = mem.recallStats(store);
     assert(stats[hint.id][0] == 2, "fired twice");

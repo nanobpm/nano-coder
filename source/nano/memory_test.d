@@ -604,11 +604,11 @@ unittest // note_seen_in_only_counts_record_prefixes_and_full_hits
 unittest // recall_note_renders_full_text_and_evidence
 {
     auto s = store(tmp("recall-full"));
-    auto text = "`zzanchor` " ~ "word ".replicate(100) ~ " TAILMARK";
+    auto text = "`zz-anchor` " ~ "word ".replicate(100) ~ " TAILMARK";
     s.save(Scope.user, text, "x ".replicate(150) ~ " EVTAIL", null);
     Recall state;
     bool[string] none;
-    auto notes = s.recall("bash", parseJSON(`{"command":"zzanchor"}`), state, none, 2);
+    auto notes = s.recall("bash", parseJSON(`{"command":"zz-anchor"}`), state, none, 2);
     assert(notes.length == 1);
     assert(notes[0].text.canFind("TAILMARK") && notes[0].text.canFind("EVTAIL"), notes[0].text);
 }
@@ -1723,4 +1723,103 @@ unittest
     assert(s.search("env dir", null).canFind("env dir holds this fact"));
     assert(envDir.exists && !cfgDir.exists && !buildPath(root, "def").exists);
     rmdirRecurse(root);
+}
+
+unittest // issue #613: generic fragments of a note are not triggers
+{
+    auto s = store(tmp("specific-triggers"));
+    // The real cases: a voice-trial note mentioning `status`, an OpenSSL
+    // note mentioning /dev/null, and a word like `default`.
+    auto voice = s.save(Scope.user, "Voice output trial: `nano-speak here on|off|clear` sets the session; there is also "
+        ~ "`session <id>`, `default`, `status`, and a global `off|on` mute.", "~/.local/bin/nano-speak status", null);
+    auto ssl = s.save(Scope.user, "OpenSSL 3 is the default via ~/.zprofile; restart with `env -i HOME=$HOME /bin/zsh -lic "
+        ~ "'c8 nano supervisor start' </dev/null`; probe with `openssl version 2>/dev/null`", "~/.zprofile", null);
+    foreach (a; anchorsOf(voice) ~ anchorsOf(ssl))
+        assert(a != "status" && a != "default" && a != "/dev/null" && a != "session <id>", a);
+    bool[string] none;
+    foreach (cmd; ["git status", "gh issue view 611 -R nanobpm/nano-coder; git status", "ls 2>/dev/null",
+        "git log --oneline -3", "test -n \"$AGENT_WORKSPACE\" && echo default"])
+    {
+        Recall state;
+        auto notes = s.recall("bash", JSONValue(["command": cmd]), state, none, 5);
+        assert(!notes.length, cmd ~ " recalled " ~ (notes.length ? notes[0].id : ""));
+    }
+    Recall state;
+    auto hit = s.recall("bash", JSONValue(["command": "cat ~/.zprofile"]), state, none, 5);
+    assert(hit.length == 1 && hit[0].id == ssl.id, "a distinctive path still recalls");
+    state = Recall.init;
+    hit = s.recall("bash", JSONValue(["command": "~/.local/bin/nano-speak here on"]), state, none, 5);
+    assert(hit.length == 1 && hit[0].id == voice.id);
+}
+
+unittest // issue #613: headless sessions don't push user notes about a host the call doesn't name
+{
+    auto s = store(tmp("host-scoped"));
+    SaveOptions o;
+    o.entities = ["host:devbox"];
+    auto mine = s.saveFact(Scope.user, "the supervisor on devbox reads ~/.zprofile at start", null, null, null, null, false, o).entry;
+    auto proj = s.saveFact(Scope.project, "the build reads ~/.zprofile too", null, null, null, null, false, o).entry;
+    bool[string] none;
+    auto plain = JSONValue(["command": "cat ~/.zprofile"]);
+    auto named = JSONValue(["command": "ssh devbox cat ~/.zprofile"]);
+    foreach (entity; [false, true])
+    {
+        string[] ids(JSONValue args, bool headless)
+        {
+            Recall st;
+            auto n = entity ? s.recallEntities("bash", args, null, st, none, 5, headless)
+                : s.recall("bash", args, st, none, 5, headless);
+            string[] r;
+            foreach (x; n) r ~= x.id;
+            return r;
+        }
+        assert(ids(plain, false).canFind(mine.id), "interactive sessions are unaffected");
+        assert(!ids(plain, true).canFind(mine.id) && ids(plain, true).canFind(proj.id), "headless: host note quiet, project note kept");
+        assert(ids(named, true).canFind(mine.id), "headless: a call naming the host recalls it");
+    }
+    // An alias names the host too.
+    s.addAlias(Scope.user, "host:devbox", "devbox.example.com");
+    Recall st;
+    auto n = s.recall("bash", JSONValue(["command": "scp devbox.example.com:~/.zprofile ."]), st, none, 5, true);
+    assert(n.any!(x => x.id == mine.id), "an alias names the host");
+}
+
+unittest // issue #613: a compaction keeps the recall window; it reopens after 200 calls or 4 hours
+{
+    import nano.clock : FakeClock;
+    import std.datetime.systime : SysTime;
+    import std.datetime.date : DateTime;
+    import std.datetime.timezone : UTC;
+    import core.time : hours;
+    auto clock = FakeClock.install(SysTime(DateTime(2026, 12, 1, 9, 0, 0), UTC()));
+    auto s = store(tmp("window"));
+    auto e = s.save(Scope.user, "logs live in ~/.local/share/demo-app/logs", null, null);
+    bool[string] none;
+    auto args = JSONValue(["command": "ls ~/.local/share/demo-app/logs"]);
+    Recall st;
+    st.tick();
+    assert(s.recall("bash", args, st, none, 5).length == 1);
+    st.tick();
+    assert(!s.recall("bash", args, st, none, 5).length, "seen in this context");
+    st.compacted(wallNow);
+    assert(!st.seen.length && e.id in st.shown);
+    st.tick();
+    assert(!s.recall("bash", args, st, none, 5).length, "quiet within the window after a compaction");
+    // Persisted and restored (a resume) with the window intact.
+    auto back = Recall.fromJSON(st.toJSON);
+    assert(back == st && back.calls == st.calls && back.quiet(e.id, wallNow));
+    // By time.
+    clock.advance(4.hours);
+    assert(!st.quiet(e.id, wallNow), "4 hours reopen it");
+    assert(s.recall("bash", args, st, none, 5).length == 1);
+    // By calls.
+    st.compacted(wallNow);
+    assert(st.quiet(e.id, wallNow));
+    st.calls += recallWindowCalls;
+    assert(!st.quiet(e.id, wallNow), "200 calls reopen it");
+    // Past the window, compaction forgets the entry: the map stays bounded.
+    st.compacted(wallNow);
+    assert(e.id !in st.shown);
+    // A new session starts empty.
+    assert(Recall.init.empty && !Recall.init.quiet(e.id, wallNow));
 }
