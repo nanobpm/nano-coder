@@ -2387,7 +2387,7 @@ unittest
     // A redirect to a computed or relative path: an absolute literal path.
     auto computed = blocked(`echo x > "$OUT"`);
     assert(computed.canFind("`$OUT`") && computed.canFind("Redirect to an absolute literal path under the workspace "
-        ~ "or `$TMPDIR`"), computed);
+        ~ "or the temp dir") && computed.canFind("turn the OS write sandbox on"), computed);
     auto sub = blocked("echo x > `mktemp`");
     assert(sub.canFind("`$(mktemp)`") && sub.canFind("Redirect to an absolute literal path"), sub);
     auto relative = blocked(`cd "$D" && echo x > out`);
@@ -2468,9 +2468,17 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     sandboxed.sandbox.mode = SandboxMode.workspace;
     string onSandbox(string c) { return sandboxed.checkIn("bash", cmdArgs(c), "/work/project"); }
 
-    // Commands from the session logs that now pass, with and without the sandbox.
+    // A redirect to a variable passes only under the sandbox: without it,
+    // `mktemp` and `$TMPDIR` targets are refused as before the PR.
     foreach (c; ["F=$(mktemp); cat > $F <<'EOF'\nbody\nEOF\ngh pr comment 1 --body-file $F; rm $F",
-            "for d in a b; do git -C $d grep -n foo; done",
+            "for f in a b; do echo \"$f\" >> \"${TMPDIR}/list\"; done",
+            "D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D\"; done", "F=`mktemp`; echo x > \"$F\""])
+    {
+        assert(blocked(c).canFind("turn the OS write sandbox on"), c ~ ": " ~ blocked(c));
+        assert(onSandbox(c) is null, c);
+    }
+    // Commands from the session logs that now pass, with and without the sandbox.
+    foreach (c; ["for d in a b; do git -C $d grep -n foo; done",
             "while read f; do python3 -c 'print(1)' \"$f\"; done < list"])
     {
         allowed(c);
@@ -2480,17 +2488,11 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     auto logs = "for f in *.log; do grep x \"$f\" > \"$f.out\"; done";
     assert(onSandbox(logs) is null, onSandbox(logs));
     assert(blocked(logs).canFind("write redirect to `$f.out`"));
-    // Without the sandbox, `$TMPDIR/...` and a `mktemp` variable are fine.
-    allowed("echo x > \"$TMPDIR/out.txt\"");
-    allowed("for f in a b; do echo \"$f\" >> \"${TMPDIR}/list\"; done");
-    allowed("D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D\"; done");
-    // A failed `mktemp` leaves `$D` empty: a suffixed target isn't trusted.
+    // Bypasses found against the earlier temp-file trust stay blocked.
     assert(blocked("D=$(mktemp -d /dev/null/n.XXXXXX); echo x > \"$D/dev/sda\"").length);
     assert(blocked("D=$(mktemp -d); for f in a b; do echo \"$f\" >> \"$D/out\"; done").length);
     assert(blocked("Dsda=$(mktemp); D=/dev/; echo x > \"$D\"sda").length);
     assert(blocked("F=$(mktemp); \"read\" -r \"$(printf '\\106')\" <<< /dev/sda; echo x > \"$F\"").length);
-    allowed("F=`mktemp`; echo x > \"$F\"");
-    // ...but not a variable that may have been reassigned, or `..`.
     assert(blocked("F=$(mktemp); F=$OUT; echo x > $F").canFind("computed at run time"));
     assert(blocked("for f in a; do echo x > $TMPDIR/../etc/x; done").length);
     // Under the sandbox a top-level redirect isn't judged on its shape.
@@ -2565,4 +2567,16 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
             "F=$(mktemp); read -r \"$(printf '\\106')\" <<< /dev/sda; echo x > \"$F\"",
             "F=$(mktemp); n=F; printf -v \"$n\" /dev/sda; echo x > \"$F\""])
         assert(blocked(c).length, c);
+
+    // A loop command with run-time words may not run a program or assign a
+    // variable whose name is computed at run time, whatever the wrapper.
+    foreach (c; ["for f in *; do read -r \"$f\" < /dev/null; done", "for f in *; do printf -v \"$f\" x; done",
+            "for f in *; do env \"$f\" x; done", "for f in *; do nice -n 5 \"$f\"; done",
+            "for f in *; do unset \"$f\"; done", "for f in *; do declare \"$f=1\"; done"])
+    {
+        assert(blocked(c).length, c);
+        assert(onSandbox(c) !is null, c);
+    }
+    allowed("for f in *; do printf '%s\\n' \"$f\"; done");
+    allowed("for f in *; do env X=\"$f\" true; done");
 }

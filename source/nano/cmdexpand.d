@@ -86,8 +86,8 @@ string programHint(string word) pure
 /// The rewrite for a redirect whose target is computed or relative.
 string redirectHint(string target) pure
 {
-    return format("Redirect to an absolute literal path under the workspace or `$TMPDIR`, `$TMPDIR/...` or a "
-        ~ "variable set from `mktemp` at the start of the line instead of `%s`", target);
+    return format("Redirect to an absolute literal path under the workspace or the temp dir instead of `%s`, "
+        ~ "or turn the OS write sandbox on", target);
 }
 
 /// The commands inside the top-level `$(...)` and backtick substitutions
@@ -514,9 +514,6 @@ Simple[] expandAll(const Simple[] parsed)
 struct Unverified
 {
     Simple command;
-    /// Unused since issue #617 (loop bodies have no read-only allowlist):
-    /// always null.
-    string reason;
 }
 
 /// The expansion of a parsed command line: the commands to check, plus the
@@ -574,9 +571,12 @@ struct ExpandCtx
     /// its commands are recorded as unverified too (issue #617).
     size_t loopDepth;
 
-    void note(string verdict, const Simple command) pure
+    /// Whether an enclosing `expand` call already records its output.
+    bool recording;
+
+    void note(const Simple command) pure
     {
-        unverified ~= Unverified(withWords(command, command.words), verdict);
+        unverified ~= Unverified(withWords(command, command.words));
     }
 }
 
@@ -662,7 +662,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             else
                 foreach (cmd; run)
                 {
-                    ctx.note(checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution", ctx.writes), cmd);
+                    checkReadonlyLoopCommand(cmd, "loop", "header or condition substitution", ctx.writes);
                     expand(cmd, depth, out_, ctx);
                 }
             continue;
@@ -677,7 +677,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             if (readonly || ctx.loopDepth)
             {
                 auto effective = withWords(simple, simple.words[offset .. $]);
-                ctx.note(checkReadonlyLoopCommand(effective, "loop", "header or condition substitution", ctx.writes), effective);
+                checkReadonlyLoopCommand(effective, "loop", "header or condition substitution", ctx.writes);
             }
             expand(simple, depth, out_, ctx);
             continue;
@@ -711,9 +711,8 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 {
                     // The loop still ran: keep its variable loop-bound.
                     if (offset + 1 < region[0].words.length) ctx.bound ~= region[0].words[offset + 1].text;
-                    // Re-raise hard blocks a substitution introduced; a merely
-                    // unverifiable verdict is not re-recorded (the commands are
-                    // the explicit equivalents the caller judges).
+                    // Re-raise hard blocks a substitution introduced; `expand`
+                    // records each unrolled command as a loop command.
                     foreach (cmd; unrolled)
                     {
                         checkReadonlyLoopCommand(cmd, "for", "body", ctx.writes);
@@ -721,13 +720,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                         // substituted: keep it under the loop's context.
                         ++ctx.loopDepth;
                         scope (exit) --ctx.loopDepth;
-                        auto before = out_.length;
                         expand(cmd, depth, out_, ctx);
-                        // A command still carrying run-time words (`touch
-                        // "$TARGET"`) keeps the conservative deny checks and
-                        // blocks allow rules from skipping the built-in guards.
-                        foreach (c; out_[before .. $])
-                            if (c.words.any!(w => w.dynamic || w.glob)) ctx.note(null, c);
                     }
                 }
                 else
@@ -752,7 +745,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 auto condWords = simple.words[offset + 1 .. $];
                 auto condOffset = loopCommandOffset(condWords);
                 auto condition = withWords(simple, condWords[condOffset .. $]);
-                ctx.note(checkReadonlyLoopCommand(condition, kind, "condition", ctx.writes), condition);
+                checkReadonlyLoopCommand(condition, kind, "condition", ctx.writes);
                 ++ctx.loopDepth;
                 scope (exit) --ctx.loopDepth;
                 expand(condition, depth, out_, ctx);
@@ -771,7 +764,7 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
         }
         auto phase = frame.inBody ? "body" : "condition";
         auto effective = withWords(simple, simple.words[offset .. $]);
-        ctx.note(checkReadonlyLoopCommand(effective, frame.kind, phase, ctx.writes), effective);
+        checkReadonlyLoopCommand(effective, frame.kind, phase, ctx.writes);
         {
             ++ctx.loopDepth;
             scope (exit) --ctx.loopDepth;
@@ -1821,6 +1814,24 @@ size_t skipOptions(const Word[] words, size_t i, string withValue, const string[
 /// the commands that actually run.
 void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
+    // The one place loop commands are recorded (issue #617): everything a
+    // command expands to inside a loop, unrolled or not, header
+    // substitutions, wrappers and nested scripts included.
+    if (!ctx.loopDepth || ctx.recording)
+    {
+        expandCommand(simple, depth, out_, ctx);
+        return;
+    }
+    ctx.recording = true;
+    scope (exit) ctx.recording = false;
+    auto before = out_.length;
+    expandCommand(simple, depth, out_, ctx);
+    foreach (c; out_[before .. $]) ctx.note(c);
+}
+
+/// `expand` without the loop recording.
+private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
+{
     auto words = simple.words;
     inspectHeredocs(simple, depth, out_, ctx);
     size_t i = 0;
@@ -1931,7 +1942,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx 
             if (containerCommandStart(words, i + 1, start))
             {
                 auto inner = bare(words[start .. $]);
-                if (ctx.loopDepth) ctx.note(checkReadonlyLoopCommand(inner, "loop", "body", ctx.writes), inner);
+                if (ctx.loopDepth) checkReadonlyLoopCommand(inner, "loop", "body", ctx.writes);
                 expand(inner, depth + 1, out_, ctx);
             }
             return;
@@ -1947,7 +1958,7 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx 
                     while (end < words.length && words[end].text != ";" && words[end].text != "+") ++end;
                     auto inner = bare(words[start .. end]);
                     // Inside a loop the inner command runs per iteration.
-                    if (ctx.loopDepth) ctx.note(checkReadonlyLoopCommand(inner, "loop", "body", ctx.writes), inner);
+                    if (ctx.loopDepth) checkReadonlyLoopCommand(inner, "loop", "body", ctx.writes);
                     expand(inner, depth + 1, out_, ctx);
                     j = end;
                 }

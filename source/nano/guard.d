@@ -54,100 +54,6 @@ void deviceWriteAt(string target, string cwd)
     if (dev) throw new Blocked(format("it writes directly to the device %s", target), destructiveHint);
 }
 
-/// Whether a redirect target surely lands in the temp dir: `$TMPDIR/...`,
-/// `${TMPDIR}/...`, or a variable of `tempVars` (assigned from `mktemp`)
-/// alone or followed by `/...`. A `..` component, a substitution or a
-/// second expansion fails closed, and so does `$TMPDIR` when `tempVars`
-/// maps `TMPDIR` to false (the line rebinds it, or it is not inherited
-/// nonempty), issue #617. A `$` the shell keeps literally (`'$TMPDIR/x'`)
-/// is no expansion: such a word fails closed.
-bool isTempTarget(const Word word, const bool[string] tempVars)
-{
-    import std.regex : ctRegex, matchFirst;
-    if (word.literalDollars.length) return false;
-    auto target = word.text;
-    static re = ctRegex!(`^"?\$(\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?(/[^$\x60]*)?$`);
-    auto m = matchFirst(target, re);
-    if (m.empty) return false;
-    auto rest = m[4];
-    if (rest.canFind("..") || (rest.canFind('"') && !rest.endsWith("\""))) return false;
-    auto name = m[2].length ? m[2] : m[3];
-    // `"$D"sda` flattens to `$Dsda`: trust the lexer's span over the text.
-    if (m[3].length)
-    {
-        auto at = target.indexOf('$');
-        if (word.expansionSpans.any!(sp => sp[0] == at && sp[1] != at + 1 + name.length)) return false;
-    }
-    if (name == "TMPDIR") return rest.length > 1 && tempVars.get("TMPDIR", true);
-    // A failed `mktemp` leaves the variable empty, so `$D/dev/sda` would be
-    // `/dev/sda`: only the bare variable is trusted.
-    return rest.length == 0 && (name in tempVars) !is null;
-}
-
-unittest
-{
-    static bool isTempTarget(string text, const bool[string] tv)
-    {
-        Word w;
-        w.text = text;
-        return .isTempTarget(w, tv);
-    }
-    bool[string] t = ["F": true];
-    assert(isTempTarget("$F", t) && isTempTarget("${F}", t) && isTempTarget("\"$F\"", t) && !isTempTarget("$F/x", t));
-    assert(isTempTarget("$TMPDIR/x.log", t) && isTempTarget("${TMPDIR}/a/b", t));
-    Word split;
-    split.text = "$Dsda";
-    size_t[2] sp = [0, 2];
-    split.expansionSpans ~= sp;
-    assert(!.isTempTarget(split, ["Dsda": true]));
-    bool[string] rebound = ["TMPDIR": false];
-    assert(!isTempTarget("$TMPDIR/x", rebound));
-    foreach (bad; ["$TMPDIR", "$G", "$F$G", "$TMPDIR/../etc/x", "$TMPDIR/$(id)", "/tmp/$F", "$TMPDIR/`id`"])
-        assert(!isTempTarget(bad, t), bad);
-}
-
-/// `w` without its first `n` bytes, its literal-`$` offsets shifted to
-/// match (`dd of=...` names its target inside the word).
-Word dropPrefix(const Word w, size_t n) pure
-{
-    Word r;
-    r.text = w.text[n .. $];
-    r.dynamic = w.dynamic;
-    r.glob = w.glob;
-    r.quoted = w.quoted;
-    r.splits = w.splits;
-    r.assigns = w.assigns;
-    foreach (i; w.literalDollars)
-        if (i >= n) r.literalDollars ~= i - n;
-    foreach (i; w.expansionDollars)
-        if (i >= n) r.expansionDollars ~= i - n;
-    foreach (sp; w.expansionSpans)
-        if (sp[0] >= n)
-        {
-            size_t[2] shifted = [sp[0] - n, sp[1] - n];
-            r.expansionSpans ~= shifted;
-        }
-    return r;
-}
-
-unittest
-{
-    Word w;
-    w.text = "of=$X";
-    w.literalDollars = [3];
-    auto d = dropPrefix(w, 3);
-    assert(d.text == "$X" && d.literalDollars == [0]);
-    // Review of #617: the quote-boundary spans survive, so `of="$D"sda`
-    // is not the temp variable `$Dsda`.
-    Word q;
-    q.text = "of=$Dsda";
-    size_t[2] sp = [3, 5];
-    q.expansionSpans ~= sp;
-    auto dq = dropPrefix(q, 3);
-    assert(dq.expansionSpans.length == 1 && dq.expansionSpans[0][0] == 0 && dq.expansionSpans[0][1] == 2);
-    assert(!.isTempTarget(dq, ["Dsda": true]));
-}
-
 /// Split arguments into flags and operands (everything after `--` is an operand).
 void splitFlags(const Word[] args, out string[] flags, out const(Word)[] operands) pure nothrow
 {
@@ -212,9 +118,10 @@ struct Guard
     /// Whether the OS write sandbox is on: it confines every write, so a
     /// redirect is not refused for the shape of its target (issue #617).
     bool sandboxed;
-    /// Variables assigned once from `mktemp` on this line: a redirect to
-    /// one lands in a fresh temp file (issue #617).
-    bool[string] tempVars;
+    /// Whether the line runs a builtin that may bind a variable without an
+    /// assignment the dataflow sees (`read TMPDIR`): the inherited
+    /// environment is then no evidence of a value (issue #617).
+    bool envUntrusted;
 
     void check(string raw, const Simple[] commands)
     {
@@ -223,7 +130,7 @@ struct Guard
         foreach (cmd; commands)
         {
             foreach (r; cmd.redirects)
-                if (writesFile(r)) deviceWrite(r.target);
+                if (writesFile(r)) deviceWrite(r.target.text);
             if (!cmd.words.length) continue;
             auto first = cmd.words[0];
             if (first.dynamic && !first.glob)
@@ -351,11 +258,11 @@ struct Guard
             break;
         case "dd":
             foreach (a; args)
-                if (a.text.startsWith("of=")) deviceWrite(dropPrefix(a, 3));
+                if (a.text.startsWith("of=")) deviceWrite(a.text[3 .. $]);
             break;
         case "shred", "blkdiscard":
             splitFlags(args, flags, targets);
-            foreach (t; targets) deviceWrite(t);
+            foreach (t; targets) deviceWrite(t.text);
             break;
         case "mke2fs", "mkswap", "wipefs", "fdisk", "sfdisk", "gdisk", "sgdisk", "cfdisk", "parted":
             throw new Blocked(format("`%s` rewrites disk partitions or filesystems", program), destructiveHint);
@@ -464,49 +371,30 @@ struct Guard
             foreach (st; kept) protect(st, true, "find -delete");
     }
 
-    void deviceWrite(const Word word)
+    /// Refuse a write to a device. Without the sandbox a target nano-coder
+    /// can't resolve (a variable it can't determine, a substitution) is
+    /// refused too; with it, the sandbox confines the write (issue #617).
+    void deviceWrite(string target)
     {
-        auto target = word.text;
-        if (sandboxed)
+        bool known = !target.canFind('`');
+        auto t = known && target.canFind('$') ? substitute(target, known) : target;
+        if (!known)
         {
-            // The sandbox confines the write; only a target known to be a
-            // device is still refused.
-            if (target.canFind('`')) return;
-            bool k = true;
-            auto v = target.canFind('$') ? substitute(target, k) : target;
-            if (!k) return;
-            if (expandTilde(v).isAbsolute) deviceWriteAt(v, cwd);
-            else if (base !is null) deviceWriteAt(v, base);
-            return;
+            if (sandboxed) return;
+            throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
         }
-        // A destination nano-coder can resolve is checked first, whatever its
-        // shape: `TMPDIR=/dev; echo > "$TMPDIR/sda"` is a device write.
-        if (!target.canFind('`'))
+        string b;
+        if (expandTilde(t).isAbsolute) b = cwd;
+        else
         {
-            bool known = true;
-            auto t = target.canFind('$') ? substitute(target, known) : target;
-            // `read TMPDIR` and the like rebind it without an assignment the
-            // substitution would see: its environment value is no evidence.
-            if (known && target.canFind("TMPDIR") && "TMPDIR" !in assigned && !tempVars.get("TMPDIR", true))
-                known = false;
-            if (known)
+            if (base is null)
             {
-                string b;
-                if (expandTilde(t).isAbsolute) b = cwd;
-                else
-                {
-                    if (base is null)
-                        throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
-                    b = base;
-                }
-                deviceWriteAt(t, b);
-                return;
+                if (sandboxed) return;
+                throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
             }
+            b = base;
         }
-        // An unresolvable one passes only as a fresh temp file, never when
-        // the line itself rebinds `TMPDIR`.
-        if (("TMPDIR" !in assigned && "TMPDIR" !in loopBound) && isTempTarget(word, tempVars)) return;
-        throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
+        deviceWriteAt(t, b);
     }
 
     /// Refuse to delete, move or recursively re-permission a catastrophic path.
@@ -681,7 +569,7 @@ struct Guard
             else if (name == "HOME") { if (home !is null) { value = home; have = true; } }
             else
             {
-                value = envGet(name);
+                value = envUntrusted ? null : envGet(name);
                 have = value !is null;
             }
             if (have && !value.length) have = false;

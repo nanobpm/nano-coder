@@ -48,25 +48,21 @@ run-time value: such a line still faces the built-in guards; this holds for a lo
 match: `Bash(git push *)` blocks `for d in *; do git push "$d"; done` but not
 `for f in *.log; do cat "$f"; done`, since no value turns `cat` into `git push`. File-writing
 options (`sort -o`, `file -C`) are judged as they are at top level. A program computed at run time
-(`$c` in command position, `eval "$CMD"`, `bash -c "$CMD"`) or an assignment to `PATH`,
-`LD_PRELOAD` and similar is still blocked.
+(`$c` in command position or after any wrapper such as `env "$c"`, `eval "$CMD"`,
+`bash -c "$CMD"`), a builtin that assigns a variable named at run time (`read "$v"`,
+`printf -v "$v"`, `export "$v=1"`, `unset "$v"`), or an assignment to `PATH`, `LD_PRELOAD` and
+similar is still blocked. Every command found in a loop counts, unrolled or not, in its header
+substitutions and in nested scripts it runs.
 
 **Redirects.** With the OS write sandbox on, a redirect (in a loop or not) is never refused for
 the shape of its target: the sandbox confines it. Only a redirect to a device (`/dev/sda`, ...)
 stays blocked. Without the sandbox:
 
-- A redirect to `$TMPDIR/...` or `${TMPDIR}/...` is allowed, unless `TMPDIR` is unset or empty in
-  nano-coder's environment, the line itself sets or reads `TMPDIR`, or the `$` is quoted
-  (`'$TMPDIR/x'` is a literal relative path); a target nano-coder can resolve is still checked for
-  a device first.
-- A redirect to a variable set by a leading statement `NAME=$(mktemp)` (or `$(mktemp -d)`, ended by
-  `;` or a newline: `F=$(mktemp); cat > $F <<'EOF' ... EOF`) is allowed, as long as the rest of the
-  line only reads it as `$NAME` or `${NAME}` (no second assignment, `read`, `export`, loop variable
-  or other mention). Only the bare `$NAME` is trusted: a failed `mktemp` leaves it empty, so a
-  suffixed `$NAME/...` could land anywhere. Names Bash rebinds itself (`REPLY`, `_`, `MAPFILE`, `OPTARG`, ...) never
-  count, and a builtin that assigns a computed name (`read "$name"`, `printf -v "$n"`) drops every
-  such variable.
-- A top-level redirect to a variable or `$(...)` whose value nano-coder can't determine is blocked.
+- A redirect or `dd of=` target holding a variable or `$(...)` whose value nano-coder can't
+  determine (`F=$(mktemp); cat > "$F"` included) is blocked: use a literal path, or turn the
+  sandbox on. A variable inherited from nano-coder's environment (`$TMPDIR`) counts as known,
+  unless the line runs a builtin that can bind a variable without a plain assignment (`read`,
+  `printf -v`, `export`, `eval`, ...).
 - A write redirect inside a loop, or on the whole loop (`done > out`), is otherwise allowed only
   when its target is a literal absolute path that, with every symlink followed, lands inside the
   working directory or the temp dir: `for f in *.log; do cat "$f" >> /path/to/project/all.log; done`.
@@ -88,7 +84,7 @@ rewrite for its rule, then asks the model not to work around the block and to as
 | `$(cmd)` used where its value can't be checked | run `cmd` first in its own call, then pass the literal value |
 | `$VAR` in command position | use the literal path of the program |
 | a loop command the guard can't check (a computed program, a loop variable in a destructive argument) | write the loop out as explicit commands chained with `;` |
-| a redirect to a computed or relative path (sandbox off) | redirect to an absolute literal path under the workspace, `$TMPDIR/...` or a `mktemp` variable |
+| a redirect to a computed or relative path (sandbox off) | redirect to an absolute literal path under the workspace or the temp dir, or turn the sandbox on |
 | a deny rule | nothing to rewrite: the rule forbids it |
 | a destructive command (`mkfs`, `rm -rf /`, ...) | nothing to rewrite: nano-coder never runs it on its own |
 

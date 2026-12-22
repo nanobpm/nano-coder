@@ -250,7 +250,7 @@ unittest
     // groups across the commands it quotes.
     enum pre = "Blocked by nano-coder permissions: ";
     auto loopW = refusalReason(pre ~ "cannot allow the loop's write redirect to `$f.out`: without the sandbox a loop "
-        ~ "may only write to a literal absolute path, `$TMPDIR/...` or a `mktemp` file. Hint");
+        ~ "may only write to a literal absolute path. Hint");
     auto redir = refusalReason(pre ~ "it redirects to `$OUT`, a target computed at run time. Hint");
     auto loopC = refusalReason(pre ~ "cannot allow `for` loop: body command `$c` is computed at run time. Hint");
     assert(loopW != redir && loopW != loopC && redir != loopC);

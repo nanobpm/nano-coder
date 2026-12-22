@@ -565,35 +565,19 @@ struct Policy
         // A line with a directory-changing construct is not judged on the
         // write target's path alone: it goes to a prompt (issue #605).
         string constructAsk;
-        auto temps = tempVars(command, e.guardSource);
-        // Bash expands an unset or empty `$TMPDIR/dev/sda` to `/dev/sda`.
-        {
-            import std.process : environment;
-            distrustTmpdirUnless(temps, environment.get("TMPDIR", ""));
-        }
         // With the OS write sandbox on, it confines a loop's writes; without
-        // it, a temp-file target passes and a literal absolute one must
-        // resolve inside the workspace or the temp dir (issue #617).
+        // it, only a literal absolute target that resolves inside the
+        // workspace or the temp dir passes (issue #617).
         if (!sandbox.active && e.loopWrites.length)
         {
-            Expansion literal = e;
-            literal.loopWrites = null;
             foreach (t; e.loopWrites)
-            {
-                if (isTempTarget(t, temps)) continue;
                 if (!isLiteralAbsoluteTarget(t))
                     throw new Blocked(format("cannot allow the loop's write redirect to `%s`: without the sandbox a "
-                        ~ "loop may only write to a literal absolute path, `$TMPDIR/...` or a `mktemp` file", t.text),
-                        redirectHint(t.text));
-                literal.loopWrites ~= t;
-            }
-            if (literal.loopWrites.length)
-            {
-                auto why = directoryConstruct(command, e.guardSource ~ e.commands);
-                if (why is null) confineLoopWrites(command, literal, cwd, base);
-                else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
-                    literal.loopWrites[0].text, why, loopHint);
-            }
+                        ~ "loop may only write to a literal absolute path", t.text), redirectHint(t.text));
+            auto why = directoryConstruct(command, e.guardSource ~ e.commands);
+            if (why is null) confineLoopWrites(command, e, cwd, base);
+            else constructAsk = format("cannot allow the loop's write redirect to `%s` on its path alone: %s. %s",
+                e.loopWrites[0].text, why, loopHint);
         }
         auto commands = e.commands;
         foreach (cmd; commands)
@@ -615,6 +599,7 @@ struct Policy
                 if (r.matches(text))
                     throw loopBlocked(format("rule `%s` may deny `%s` depending on the loop's values", r.source, text));
             if (!runtime(item.command)) continue;
+            refuseRuntimeName(item.command);
             // Only the words before the first run-time one are known: a rule
             // whose literal lead disagrees with them can't match any value.
             auto words = item.command.words;
@@ -642,14 +627,14 @@ struct Policy
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
-                sandbox.active, temps);
+                sandbox.active, rebindsVariables(e.guardSource ~ e.commands));
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (writesFile(r)) guard.deviceWrite(r.target);
+                    if (writesFile(r)) guard.deviceWrite(r.target.text);
             // A loop's closing redirect is not in `commands`: check it too,
             // or a construct that sends the line to a prompt would skip the
             // hard device-write denial (issue #605).
-            foreach (t; e.loopWrites) guard.deviceWrite(t);
+            foreach (t; e.loopWrites) guard.deviceWrite(t.text);
         }
         // An allow rule matching a loop command's placeholder text can't
         // cover every value the loop binds: such a line still faces the
@@ -777,173 +762,81 @@ unittest
     assert(programStarts([]) == [0]);
 }
 
-/// Mark `TMPDIR` untrusted in `temps` unless the inherited value `env` is
-/// nonempty: Bash expands an unset or empty `$TMPDIR/dev/sda` to
-/// `/dev/sda` (issue #617).
-void distrustTmpdirUnless(ref bool[string] temps, string env) pure
-{
-    if (!env.length) temps["TMPDIR"] = false;
-}
-
-unittest
-{
-    bool[string] t;
-    distrustTmpdirUnless(t, "");
-    assert(!t.get("TMPDIR", true));
-    bool[string] u;
-    distrustTmpdirUnless(u, "/tmp");
-    assert(u.get("TMPDIR", true));
-}
-
-/// Shell variables Bash rebinds by itself (`read` without a name sets
-/// `REPLY`, every command sets `_`): never trusted as temp files.
-private immutable autoBound = ["REPLY", "_", "MAPFILE", "OPTARG", "OPTIND", "COPROC", "PIPESTATUS", "RANDOM",
-    "SECONDS", "LINENO", "HISTCMD", "SRANDOM", "EPOCHSECONDS", "EPOCHREALTIME", "BASHPID", "IFS", "PWD", "OLDPWD"];
-
-/// Builtins that can assign a variable whose name they compute at run time.
+/// Builtins that assign a variable they may name from an argument.
 private immutable assigningBuiltins = ["read", "mapfile", "readarray", "getopts", "printf", "declare", "typeset",
-    "local", "export", "readonly", "eval", "let", "unset", "source", ".", "wait"];
+    "local", "export", "readonly", "let", "unset"];
 
-/// Whether `commands` may bind a variable named only at run time: an
-/// assigning builtin with a computed argument (`read -r "$(...)"`). For
-/// `printf` only an option or a computed first argument counts (`-v`).
-bool bindsComputedName(const Simple[] commands)
+/// Whether any of `commands` runs a builtin that may bind a variable other
+/// than by a leading `NAME=value` (`read TMPDIR`, `printf -v`, `eval`):
+/// the guard then distrusts inherited environment values (issue #617).
+bool rebindsVariables(const Simple[] commands)
 {
-    foreach (cmd; commands)
-        foreach (i, w; cmd.words)
+    static immutable more = ["eval", "source", ".", "getopts", "wait"];
+    return commands.any!(c => c.words.any!(w => assigningBuiltins.canFind(w.text) || more.canFind(w.text)));
+}
+
+unittest
+{
+    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
+    foreach (c; ["read TMPDIR", "printf -v X y", "\"read\" X", "export X", "eval x"])
+        assert(rebindsVariables(p(c)), c);
+    assert(!rebindsVariables(p("echo x > \"$TMPDIR/a\"")));
+}
+
+/// Refuse a loop command with run-time words (issue #617) whose program,
+/// or a program a wrapper runs, is computed at run time, or whose assigning
+/// builtin may name its variable at run time (`read "$n"`, `printf -v "$n"`,
+/// `export "$n=x"`): the loop could then rebind `PATH` or any other name.
+/// Generic over wrappers: every position `programStarts` allows is checked.
+void refuseRuntimeName(const Simple cmd)
+{
+    static bool runtimeWord(const Word w) { return w.dynamic || w.glob; }
+    // `NAME=value` with a literal name only sets that name.
+    static bool staticAssignment(const Word w)
+    {
+        auto eq = w.text.indexOf('=');
+        return eq > 0 && isAssignment(w.text) && !w.text[0 .. eq].canFind('$');
+    }
+    auto words = cmd.words;
+    auto rendered = commandText(cmd);
+    foreach (start; programStarts(words))
+    {
+        if (start >= words.length) continue;
+        auto w = words[start];
+        // `[` and `[[` lex as globs but name the test builtins.
+        if ((w.dynamic || (w.glob && w.text != "[" && w.text != "[[")) && !staticAssignment(w))
+            throw loopBlocked(format("cannot allow loop command `%s`: the program it runs is computed at run time",
+                rendered));
+        if (!assigningBuiltins.canFind(w.text)) continue;
+        auto args = words[start + 1 .. $];
+        bool computed;
+        if (w.text == "printf")
         {
-            if (w.dynamic || !assigningBuiltins.canFind(w.text)) continue;
-            auto args = cmd.words[i + 1 .. $];
-            if (w.text == "printf"
-                    ? args.length && (args[0].dynamic || args[0].glob
-                        || args.any!(a => a.text.startsWith("-") && a.text.length > 1))
-                    : args.any!(a => a.dynamic || a.glob))
-                return true;
+            // Only `-v NAME` assigns; a computed first argument may be `-v`.
+            computed = args.length && runtimeWord(args[0]);
+            foreach (j, a; args)
+                if (a.text.startsWith("-v") && (runtimeWord(a) || (a.text == "-v" && j + 1 < args.length
+                        && runtimeWord(args[j + 1]))))
+                    computed = true;
         }
-    return false;
+        else
+            computed = args.any!(a => runtimeWord(a) && !staticAssignment(a));
+        if (computed)
+            throw loopBlocked(format("cannot allow loop command `%s`: `%s` may assign a variable named at run time",
+                rendered, w.text));
+    }
 }
 
 unittest
 {
-    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
-    foreach (c; ["read -r \"$(printf F)\"", "\"read\" -r \"$(printf F)\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "declare \"$n=1\"",
-            "while read \"$n\"; do :; done", "read -r *", "printf * x", "export *"])
-        assert(bindsComputedName(p(c)), c);
-    foreach (c; ["read -r line", "printf '%s' \"$x\"", "cat \"$F\""])
-        assert(!bindsComputedName(p(c)), c);
-}
-
-/// The variables a redirect may write to as fresh temp files (issue #617):
-/// those set by the leading statements of `command`, each exactly
-/// `NAME=$(mktemp ...)` (or a backticked `mktemp`) ended by `;` or a newline,
-/// and never mentioned again except as a plain `$NAME` / `${NAME}` reference.
-/// Leading and unconditional, such an assignment runs before every later
-/// redirect in the parent shell; any other mention (a second assignment, a
-/// loop variable, `read`, `export`, `printf -v`, quoted or not) fails closed.
-/// Maps `TMPDIR` to false when the line may rebind it.
-bool[string] tempVars(string command, const Simple[] commands)
-{
-    import std.regex : ctRegex, matchFirst;
-    bool[string] out_;
-    if (mentionsVar(commands, "TMPDIR", size_t.max)) out_["TMPDIR"] = false;
-    // A name computed at run time could be any of them, `TMPDIR` included.
-    if (bindsComputedName(commands))
-    {
-        out_["TMPDIR"] = false;
-        return out_;
-    }
-    enum opts = `(?:\s+-[dtq]+)*(?:\s+[A-Za-z0-9_./-]*X{3,}[A-Za-z0-9_.-]*)?\s*`;
-    static re = ctRegex!(`^[ \t]*([A-Za-z_][A-Za-z0-9_]*)=(?:"\$\(\s*mktemp` ~ opts ~ `\)"|\$\(\s*mktemp` ~ opts
-        ~ `\)|\x60\s*mktemp` ~ opts ~ `\x60)[ \t]*(?:;|\n)`);
-    auto rest = command;
-    size_t k = 0;
-    for (auto m = matchFirst(rest, re); !m.empty; m = matchFirst(rest, re))
-    {
-        auto name = m[1];
-        rest = rest[m.hit.length .. $];
-        // The parse must agree: `mktemp ...` lifted out of the substitution,
-        // then the assignment alone.
-        if (commands.length < k + 2) break;
-        auto sub = commands[k], assign = commands[k + 1];
-        if (!sub.words.length || sub.words[0].text != "mktemp" || sub.words.any!(w => w.dynamic || w.glob)
-                || sub.redirects.length || sub.heredocs.length || assign.words.length != 1
-                || assign.words[0].text != name ~ "=$(...)" || assign.redirects.length || assign.heredocs.length)
-            break;
-        if (name != "TMPDIR" && !autoBound.canFind(name) && !mentionsVar(commands, name, k + 1)
-                && !mayReplacePath(commands, name))
-            out_[name] = true;
-        k += 2;
-    }
-    return out_;
-}
-
-/// Programs that only read a path argument: passing `$name` to any other
-/// command may replace the temp file (`rm "$F"; ln -s /dev/sda "$F"`).
-private immutable pathReaders = ["cat", "head", "tail", "wc", "grep", "egrep", "fgrep", "sort", "uniq", "diff",
-    "cmp", "test", "[", "echo", "printf", "ls", "stat", "file", "jq", "md5sum", "sha256sum", "shasum", "true", ":"];
-
-/// Whether a command whose program is not a known path reader takes a
-/// reference to `name` as an argument before (or with) the last redirect
-/// to it, so the temp file it names may be removed or replaced first
-/// (issue #617). Fails closed on any other program; cleanup after the last
-/// redirect (`rm "$F"`) cannot redirect a write.
-bool mayReplacePath(const Simple[] commands, string name)
-{
-    import std.regex : regex, matchFirst;
-    auto refs = regex(`\$` ~ name ~ `(?![A-Za-z0-9_])|\$\{` ~ name ~ `\}`);
-    size_t last = 0;
-    bool any_ = false;
-    foreach (j, cmd; commands)
-        if (cmd.redirects.any!(r => !matchFirst(r.target.text, refs).empty)) { last = j; any_ = true; }
-    if (!any_) return false;
-    foreach (cmd; commands[0 .. last + 1])
-    {
-        size_t i = 0;
-        while (i < cmd.words.length && isAssignment(cmd.words[i].text)) ++i;
-        if (i >= cmd.words.length) continue;
-        if (!cmd.words[i + 1 .. $].any!(w => !matchFirst(w.text, refs).empty)) continue;
-        if (cmd.words[i].dynamic || !pathReaders.canFind(cmd.words[i].text)) return true;
-    }
-    return false;
-}
-
-/// Whether any command but `commands[skip]` mentions variable `name` other
-/// than as a plain `$name` / `${name}` reference: in a word, a redirect
-/// target or a here-document body. Errs towards a mention, to fail closed.
-bool mentionsVar(const Simple[] commands, string name, size_t skip)
-{
-    import std.regex : regex, replaceAll, matchFirst;
-    auto refs = regex(`\$` ~ name ~ `(?![A-Za-z0-9_])|\$\{` ~ name ~ `\}`);
-    // Bare, or attached to an option (`printf -vNAME`, `read -raNAME`).
-    auto bare = regex(`(?:^|[^A-Za-z0-9_])(?:-[A-Za-z]*)?` ~ name ~ `(?![A-Za-z0-9_])`);
-    bool hit(string text) { return !matchFirst(replaceAll(text, refs, ""), bare).empty; }
-    foreach (i, cmd; commands)
-    {
-        if (i == skip) continue;
-        if (cmd.words.any!(w => hit(w.text)) || cmd.redirects.any!(r => hit(r.target.text))
-                || cmd.heredocs.any!(h => hit(h.body)))
-            return true;
-    }
-    return false;
-}
-
-unittest
-{
-    static Simple[] p(string s) { return parse(s).orThrow!(m => new Exception(m)); }
-    foreach (c; ["F=$(mktemp); cat > $F", "F=$(mktemp -d); x > $F/a", "F=`mktemp`; echo > $F",
-            "F=\"$(mktemp /tmp/x.XXXXXX)\"; echo > \"$F\"", "F=$(mktemp)\necho > ${F}",
-            "G=$(mktemp); F=$(mktemp); echo > $F; echo > $G", "F=$(mktemp); cat > $F <<'EOF'\nbody\nEOF\ncat $F"])
-        assert("F" in tempVars(c, p(c)), c);
-    foreach (c; ["F=$(mktemp); F=/etc/passwd; echo > $F", "F=$(mktemp); read F; echo > $F",
-            "F=$(mktemp); read -r \"F\" <<< /dev/sda; echo x > \"$F\"", "F=$(mktemp); printf -vF x; echo > $F",
-            "for F in a; do :; done; F=$(mktemp); echo > $F", "F=$(mktemp)$X; echo > $F", "F=$(mktemp; id)",
-            "cat > \"$F\"; F=$(mktemp)", "echo \"F=$(mktemp)\"; echo > $F", "true || F=$(mktemp); echo > $F",
-            "F=$(mktemp) & echo > $F", "( F=$(mktemp) ); echo > $F", "F=$(mktemp) cat > $F",
-            "F=$(mktemp); echo ${F=x} > $F", "F=$(mktemp); export F; echo > $F",
-            "F=$(mktemp); rm \"$F\"; ln -s /dev/sda \"$F\"; echo x > \"$F\"", "F=$(mktemp); mv x $F; echo > $F"])
-        assert("F" !in tempVars(c, p(c)), c);
-    foreach (c; ["TMPDIR=/dev; echo > $TMPDIR/sda", "read TMPDIR; echo > $TMPDIR/sda"])
-        assert(!tempVars(c, p(c)).get("TMPDIR", true), c);
+    import std.exception : assertThrown, assertNotThrown;
+    static Simple c(string s) { return parse(s).orThrow!(m => new Exception(m))[0]; }
+    foreach (bad; ["read -r \"$n\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "export \"$n=1\"", "unset \"$n\"",
+            "env \"$c\" x", "command \"$c\"", "nice -n 5 \"$c\"", "sudo \"$c\"", "let \"$e\"", "mapfile -t *"])
+        assertThrown!Blocked(refuseRuntimeName(c(bad)), bad);
+    foreach (ok; ["cat \"$f\"", "printf '%s' \"$f\"", "env FOO=\"$f\" make", "export X=\"$f\"", "read -r line",
+            "grep -e x \"$f\""])
+        assertNotThrown!Blocked(refuseRuntimeName(c(ok)), ok);
 }
 
 /// Why the line may not be judged on a write target's path alone, or null
