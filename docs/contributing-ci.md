@@ -47,3 +47,18 @@ pull request.
 
 The rules live in `scripts/ci-plan.sh`; `scripts/test-ci-plan.sh` (part of
 `ci.sh lint`) tests them.
+
+## Benchmark: bash memory sampling overhead
+
+The foreground bash command-tree RSS sampler (`bash_memory_sample_ms`) has an
+opt-in benchmark in `source/nano/tools/bash.d`. It runs short and 2 s commands
+with 1 to 200 processes, with sampling at 500 ms and off, and writes a Markdown
+table of median wall time, the command tree's CPU and the sampler's scan time:
+
+```sh
+DFLAGS="-O3 -unittest -boundscheck=on" NANO_TEST_BUDGET_SCALE=20 \
+  NANO_TEST_ONLY=nano.tools.bash NANO_BENCH_BASH_SAMPLE=$PWD/bench.md dub test -b release
+```
+
+`DFLAGS` gives an optimized test build (`-b release` alone drops the unit
+tests) and the budget scale lets the module run past its 1 s limit (about 40 s).

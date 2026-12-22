@@ -383,8 +383,17 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     immutable sampling = sampleMs > 0;
     int sidArg = sid;
     long msArg = sampleMs;
-    if (sampling)
+    // The sampler's first scan is due `firstSampleAfter` in, so it starts
+    // only then: a command that ends sooner (most do) pays no thread spawn
+    // and join, which cost a few ms per command (issue #604).
+    immutable firstSampleAfter = (sampleMs < 50 ? sampleMs : 50).msecs;
+    bool samplerStarted;
+    void startSampler()
+    {
+        if (!sampling || samplerStarted || monoNow - started < firstSampleAfter) return;
+        samplerStarted = true;
         sampler = spawn(&sampleTree, sidArg, msArg, started, rssScanner, samples, stopSampler, droppedSamples);
+    }
     void drain()
     {
         RssSample s;
@@ -397,13 +406,13 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     // sid can't be reused) until the join returns.
     void stopSampling()
     {
-        if (!sampling) return;
+        if (!samplerStarted) return;
         atomicStore(*stopSampler, true);
         sweepSession(sid);
         sampler.join();
         drain();
     }
-    scope (exit) if (sampling && sampler.running) { atomicStore(*stopSampler, true); sampler.join(); }
+    scope (exit) if (samplerStarted && sampler.running) { atomicStore(*stopSampler, true); sampler.join(); }
     // This owns the only reap. Never wait on the Phobos Pid again after a
     // successful wait4. On failure leave ordinary wait/error handling intact.
     void finish(long endUs)
@@ -412,11 +421,11 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         stopSampling();
         // The stop already swept the session (a sampling run): one host
         // enumeration per command, not two.
-        sweepThenReap(sampling);
+        sweepThenReap(samplerStarted);
         auto child = reapWithUsage(sid, true);
         r.exitCode = child.measured ? child.exitCode : wait(pid);
         r.usage = BashUsage(child, (monoNow - started).total!"usecs");
-        if (sampling) r.usage.memory = memory.finish(endUs);
+        if (samplerStarted) r.usage.memory = memory.finish(endUs);
     }
     auto deadline = started + timeout;
     // The next heartbeat is due one interval in; it stops the moment the loop
@@ -444,6 +453,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
             r.timedOut = !cancelled;
             break;
         }
+        startSampler();
         drain();
         auto now = monoNow;
         if (heartbeatSink !is null && now >= nextBeat)
@@ -1674,4 +1684,70 @@ unittest // review round 8 (#491): a truncated copy of a long value is merged wi
     import std.utf : validate;
     validate(got);
     assert(got.canFind("\u00EA y") && !got.canFind("x7Kp"), got);
+}
+
+// Issue #604: the overhead benchmark of the foreground command RSS sampler.
+// Off unless NANO_BENCH_BASH_SAMPLE names a file, where it writes a Markdown
+// table: each workload runs with sampling at the default interval (500 ms)
+// and off, and the table compares wall time, the command tree's CPU and the
+// sampler's own scan time. Run it with
+// `NANO_BENCH_BASH_SAMPLE=/path/out.md dub test -b release` (about 40 s).
+unittest
+{
+    import std.algorithm : sort, sum;
+    import std.process : environment;
+    import core.atomic : atomicOp, atomicLoad, atomicStore;
+    import nano.option : some, none;
+    immutable outFile = environment.get("NANO_BENCH_BASH_SAMPLE", "");
+    if (!outFile.length) return;
+    static shared long scanUs, scans;
+    // Times every host scan the sampler makes: that is all the work sampling
+    // adds (the scan is syscall-bound, so its wall time is its CPU time).
+    static long timedScan(int sid, ref bool[int] seen, out bool complete)
+    {
+        auto t0 = monoNow;
+        auto r = imported!"nano.safeio".sessionResidentBytes(sid, seen, complete);
+        atomicOp!"+="(scanUs, (monoNow - t0).total!"usecs");
+        atomicOp!"+="(scans, 1);
+        return r;
+    }
+    auto savedMs = memorySampleMs;
+    auto savedScan = rssScanner;
+    scope (exit) { memorySampleMs = savedMs; rssScanner = savedScan; }
+    rssScanner = &timedScan;
+    static struct Load { string name, cmd; int reps; }
+    immutable Load[] loads = [
+        Load("short, 1 process", "true", 30),
+        Load("short, 50 processes", "for i in $(seq 50); do true & done; wait", 15),
+        Load("2 s, 1 process", "sleep 2", 3),
+        Load("2 s, 50 processes", "for i in $(seq 50); do sleep 2 & done; wait", 3),
+        Load("2 s, 200 processes", "for i in $(seq 200); do sleep 2 & done; wait", 3),
+    ];
+    static double median(double[] xs) { xs.sort(); return xs[$ / 2]; }
+    string table = "| workload | sampling | runs | median wall ms | median tree CPU ms | scans/run | scan ms/run | µs/scan |\n"
+        ~ "|---|---|---|---|---|---|---|---|\n";
+    foreach (load; loads)
+        foreach (on; [true, false])
+        {
+            if (on) memorySampleMs = some(500L);
+            else memorySampleMs = none;
+            atomicStore(scanUs, 0L);
+            atomicStore(scans, 0L);
+            double[] wall, cpu;
+            foreach (i; 0 .. load.reps)
+            {
+                auto stem = tempStem();
+                scope (exit) foreach (f; [stem ~ ".o", stem ~ ".e"]) if (f.exists) remove(f);
+                auto r = runToFiles(load.cmd, 30.seconds, stem ~ ".o", stem ~ ".e");
+                assert(r.exitCode == 0);
+                wall ~= r.usage.wallUs / 1000.0;
+                cpu ~= (r.usage.child.userUs + r.usage.child.systemUs) / 1000.0;
+            }
+            immutable n = atomicLoad(scans), us = atomicLoad(scanUs);
+            table ~= format("| %s | %s | %s | %.1f | %.1f | %.1f | %.2f | %s |\n", load.name,
+                on ? "500 ms" : "off", load.reps, median(wall), median(cpu),
+                double(n) / load.reps, us / 1000.0 / load.reps, n ? format("%.0f", double(us) / n) : "–");
+        }
+    import std.file : write;
+    write(outFile, table);
 }
