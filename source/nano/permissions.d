@@ -627,7 +627,7 @@ struct Policy
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
-                sandbox.active, rebindsVariables(e.guardSource ~ e.commands));
+                sandbox.active, rebindsVariables(e.guardSource ~ e.commands), e.loopRebinds);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);
@@ -828,7 +828,6 @@ void refuseRuntimeName(const Simple cmd)
         {
         case "read": checkLoopReadDestinations(args, "loop", "body", rendered); continue;
         case "printf": checkLoopPrintfDestination(args, "loop", "body", rendered); continue;
-        case "mapfile", "readarray": checkLoopMapfileDestination(args, "loop", "body", rendered, w.text); continue;
         case "getopts":
             if (args.length < 2) throw loopBlocked(format("cannot allow loop command `%s`: `getopts` names no "
                 ~ "destination", rendered));
@@ -849,11 +848,11 @@ unittest
     static Simple c(string s) { return parse(s).orThrow!(m => new Exception(m))[0]; }
     foreach (bad; ["read -r \"$n\"", "printf -v \"$n\" x", "printf \"$fmt\" x", "export \"$n=1\"", "unset \"$n\"",
             "env \"$c\" x", "command \"$c\"", "nice -n 5 \"$c\"", "sudo \"$c\"", "let \"$e\"", "mapfile -t *", "getopts ab \"$n\"",
-            "read -p x PATH \"$f\"", "printf -v PATH \"$f\""])
+            "read -p x PATH \"$f\"", "printf -v PATH \"$f\"",
+            "mapfile -n \"$n\" arr"])
         assertThrown!Blocked(refuseRuntimeName(c(bad)), bad);
     foreach (ok; ["cat \"$f\"", "printf '%s' \"$f\"", "env FOO=\"$f\" make", "export X=\"$f\"", "read -r line",
-            "grep -e x \"$f\"", "printf '%s\\n' -v \"$f\"", "read -p \"$p\" answer", "getopts ab opt \"$@\"",
-            "mapfile -n \"$n\" arr"])
+            "grep -e x \"$f\"", "printf '%s\\n' -v \"$f\"", "read -p \"$p\" answer", "getopts ab opt \"$@\""])
         assertNotThrown!Blocked(refuseRuntimeName(c(ok)), ok);
 }
 

@@ -536,6 +536,11 @@ struct Expansion
     /// workspace or the temp dir (`Policy.checkCommand`, issue #420). Kept
     /// as parsed words so quoting (a literal `'$TMPDIR'`) is not lost.
     Word[] loopWrites;
+    /// Whether a loop on the line runs a builtin that may bind a variable
+    /// (`read`, `mapfile`, `declare`, ...) or a nested script. The guard then
+    /// treats every variable on the line as unknown instead of tracking which
+    /// names the loop wrote (issue #617).
+    bool loopRebinds;
 }
 
 /// Write redirects a loop may make, collected for the caller to confine.
@@ -573,6 +578,8 @@ struct ExpandCtx
 
     /// Whether an enclosing `expand` call already records its output.
     bool recording;
+    /// Whether a nested script ran inside a loop (see `Expansion.loopRebinds`).
+    bool nestedInLoop;
 
     void note(const Simple command) pure
     {
@@ -590,13 +597,28 @@ Expansion expandAllChecked(const Simple[] parsed)
     e.unverified = ctx.unverified;
     e.loopWrites = ctx.writes.targets;
     e.bound = ctx.bound;
+    e.loopRebinds = ctx.nestedInLoop || ctx.unverified.any!(u => bindsVariable(u.command));
     foreach (s; parsed) e.guardSource ~= withWords(s, s.words);
     return e;
+}
+
+/// Builtins that can bind a variable or change its attributes.
+immutable string[] bindingBuiltins = ["read", "mapfile", "readarray", "declare", "typeset", "local", "readonly",
+    "export", "let", "printf", "getopts", "unset", "eval", "source", ".", "wait"];
+
+/// Whether `cmd` (wrappers already stripped) runs a builtin that may bind a
+/// variable other than by a leading `NAME=value`.
+bool bindsVariable(const Simple cmd)
+{
+    size_t i = 0;
+    while (i < cmd.words.length && isAssignment(cmd.words[i].text)) ++i;
+    return i < cmd.words.length && (cmd.words[i].dynamic || bindingBuiltins.canFind(basename(cmd.words[i].text)));
 }
 
 void parseInner(string script, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
+    if (ctx.loopDepth) ctx.nestedInLoop = true;
     Simple[] parsed;
     parsed = parseNested(script, depth).orThrow!(e => new Blocked(e, simplifyHint));
     // The nested script's loops share the caller's context: their commands
@@ -1339,17 +1361,12 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         // variable (`export "$name=..."` with `name=PATH`).
         foreach (w; cmd.words[i + 1 .. $])
         {
-            // `-n` makes a nameref: writes through it reach another variable
-            // (`declare -n ref=PATH; ref=...`), which is not modelled.
-            if ((w.dynamic && w.text.startsWith("-")) || (w.text.length > 1 && (w.text[0] == '-' || w.text[0] == '+')
-                    && !w.text.startsWith("--") && w.text[1 .. $].canFind('n')
-                    && basename(first.text) != "export"))
-                throw loopBlocked(fail("declares a name reference, whose writes reach another variable"));
-            // `-i` evaluates every initializer arithmetically, and arithmetic
-            // can assign any variable (`declare -i n='PATH=0'`): unmodelled.
-            if (w.text.length > 1 && (w.text[0] == '-' || w.text[0] == '+') && !w.text.startsWith("--")
-                    && w.text[1 .. $].canFind('i'))
-                throw loopBlocked(fail("declares an integer variable, whose initializer is evaluated arithmetically"));
+            // Any option flag (`-n` nameref, `-i` integer, `-a`, ...) changes
+            // how later writes bind: refused as a class (issue #617).
+            if ((w.dynamic && (w.text.startsWith("-") || w.text.startsWith("+")))
+                    || (w.text.length > 1 && (w.text[0] == '-' || w.text[0] == '+')))
+                throw loopBlocked(fail(format("runs `%s` with option `%s`, which changes how variables bind",
+                    basename(first.text), w.text)));
             // A glob may expand to any name too (a file named `PATH=.`).
             if ((w.dynamic || w.glob) && !w.text.startsWith("-") && (w.text.indexOf('=') < 0
                     || !isAssignment(w.text) || w.text[0 .. w.text.indexOf('=')].canFind('$')))
@@ -1450,20 +1467,40 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
         checkLoopDynamicOptionPosition(args, cmd, kind, phase, program);
         break;
     case "read": checkLoopReadDestinations(args, kind, phase, rendered); break;
-    case "printf": checkLoopPrintfDestination(args, kind, phase, rendered); break;
-    case "getopts":
-        // `getopts OPTSTRING NAME [ARGS]` assigns NAME, literal or not.
-        if (args.length < 2) throw loopBlocked(fail("runs `getopts` without a destination to inspect"));
-        // A splitting option string could shift a different word into NAME.
-        if (args[0].splits || args[0].glob)
-            throw loopBlocked(fail("passes `getopts` an option string that may split into several arguments"));
-        rejectDangerousLoopDestination(args[1], kind, phase, rendered, "getopts");
+    case "printf":
+        checkLoopPrintfDestination(args, kind, phase, rendered);
+        // `printf -v` binds a variable: refused in loops (issue #617). A
+        // computed first word could be `-v` too.
+        foreach (w; args)
+        {
+            if (w.text == "--" || !(w.text.startsWith("-") || w.dynamic || w.glob)) break;
+            if (w.dynamic || w.glob || w.text.startsWith("-v"))
+                throw loopBlocked(fail("runs `printf -v` or a computed option, which may assign a shell variable"));
+        }
         break;
+    case "getopts", "unset":
+        throw loopBlocked(fail(format("runs `%s`, which binds or removes shell variables", program)));
     case "let":
         // `let` evaluates its operands recursively: `let expr` with
         // `expr=PATH=0` assigns `PATH`, so no operand can be proven inert.
         throw loopBlocked(fail("runs `let`, whose arithmetic may assign any shell variable"));
-    case "mapfile", "readarray": checkLoopMapfileDestination(args, kind, phase, rendered, program); break;
+    case "eval":
+        // `source FILE` reads a file the sandbox and guards already see; its
+        // bindings make every variable unknown (`Expansion.loopRebinds`).
+        if (args.any!(w => w.dynamic || w.glob))
+            throw loopBlocked(fail(format("runs `%s` with text computed at run time", program)));
+        break;
+    case "mapfile", "readarray":
+        // Literal words only; `-C` runs a callback the loop can't show.
+        foreach (w; args)
+        {
+            if (w.dynamic || w.glob || w.quoted)
+                throw loopBlocked(fail(format("passes `%s` a computed argument", program)));
+            if (w.text.startsWith("-") && w.text.canFind('C'))
+                throw loopBlocked(fail(format("uses a `%s` callback that cannot be inspected", program)));
+            if (!w.text.startsWith("-")) rejectDangerousLoopDestination(w, kind, phase, rendered, program);
+        }
+        break;
     default:
     }
     return null;
@@ -1533,54 +1570,6 @@ void checkLoopReadDestinations(const Word[] args, string kind, string phase, str
     }
     foreach (name; args[(i < args.length ? i : args.length) .. $])
         rejectDangerousLoopDestination(name, kind, phase, rendered, "read");
-}
-
-/// The index of the array `mapfile`/`readarray` assigns in `args` (its
-/// operands), or `args.length` when it takes the default `MAPFILE`. Option
-/// clusters such as `-tn 1` are parsed the way bash does, so the loop binding
-/// collector and the destination check agree on which word is the array.
-size_t mapfileDestinationIndex(const Word[] args) pure
-{
-    size_t i = 0;
-    while (i < args.length)
-    {
-        auto text = args[i].text;
-        if (text == "--") return i + 1;
-        if (!(text.startsWith("-") && text.length > 1)) return i;
-        size_t k = 1;
-        while (k < text.length && text[k] == 't') ++k;
-        if (k < text.length && "dnOsucC".canFind(text[k]) && k + 1 >= text.length) i += 2;
-        else ++i;
-    }
-    return args.length;
-}
-
-/// Check the array `mapfile`/`readarray` assigns (`MAPFILE` by default):
-/// options that take a value are skipped, an unmodelled one is refused.
-void checkLoopMapfileDestination(const Word[] args, string kind, string phase, string rendered, string builtin) pure
-{
-    auto uninspectable = format("cannot allow `%s` loop: %s command `%s` uses a `%s` option that cannot be "
-        ~ "inspected", kind, phase, rendered, builtin);
-    size_t i = 0;
-    while (i < args.length)
-    {
-        auto text = args[i].text;
-        if (text == "--") { ++i; break; }
-        if (!(text.startsWith("-") && text.length > 1)) break;
-        if (args[i].dynamic || args[i].glob) throw loopBlocked(uninspectable);
-        size_t k = 1;
-        while (k < text.length && text[k] == 't') ++k;
-        if (k == text.length) { ++i; continue; }
-        // `-C` runs a callback the loop can't show: unmodelled.
-        if (!"dnOsuc".canFind(text[k])) throw loopBlocked(uninspectable);
-        // The value is attached or the next word; a splitting value could
-        // inject options (`-C`) or shift the destination.
-        if (k + 1 >= text.length && (i + 1 >= args.length || args[i + 1].splits || args[i + 1].glob))
-            throw loopBlocked(uninspectable);
-        i += k + 1 < text.length ? 1 : 2;
-    }
-    if (i > args.length) throw loopBlocked(uninspectable);
-    if (i < args.length) rejectDangerousLoopDestination(args[i], kind, phase, rendered, builtin);
 }
 
 void checkLoopPrintfDestination(const Word[] args, string kind, string phase, string rendered) pure
@@ -2424,13 +2413,13 @@ void collectLoopBodyWrites(const Word[] words, ref bool[string] out_)
     case "read": collectReadDestinations(args, out_); break;
     case "printf": collectPrintfDestination(args, out_); break;
     case "mapfile", "readarray":
-        auto j = mapfileDestinationIndex(args);
-        if (j < args.length)
+        // Every operand may be the array (a superset; issue #617).
+        out_["MAPFILE"] = true;
+        foreach (a; args)
         {
-            if (args[j].dynamic) insertReferenced(args[j], out_);
-            else insertVarName(args[j].text, out_);
+            if (a.dynamic) insertReferenced(a, out_);
+            else if (!a.text.startsWith("-")) insertVarName(a.text, out_);
         }
-        else out_["MAPFILE"] = true;
         break;
     case "unset":
         foreach (a; args)

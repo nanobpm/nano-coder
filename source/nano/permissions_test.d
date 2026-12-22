@@ -195,7 +195,8 @@ unittest // readonly_loop_closes_review_round2_safety_gaps
     assert(blocked("for f in x; do read -r \"$dest\"; cat input; done").canFind("computed at run time"));
     // Benign variable writes stay allowed.
     allowed("for f in x; do read -r name; echo \"$name\"; done");
-    allowed("for f in x; do printf -v count '%d' 5; echo \"$count\"; done");
+    // Any `printf -v` in a loop is refused as a class (issue #617).
+    assert(blocked("for f in x; do printf -v count '%d' 5; echo \"$count\"; done").canFind("printf -v"));
 
     // #6 An unquoted glob can expand to a filename beginning with `-`, so it
     // is as unsafe as a computed word in option position: require `--`.
@@ -250,7 +251,7 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
     assert(blocked("d=./scratch; for f in x; do d=/etc; done; rm -rf \"$d\"").canFind("loop variable"));
     assert(blocked("d=./scratch; for f in x; do read d; done; rm -rf \"$d\"").canFind("loop variable"));
     assert(blocked("d=./scratch; while read d; do :; done < input; rm -rf \"$d\"").canFind("loop variable"));
-    assert(blocked("d=./scratch; for f in x; do printf -v d '%s' /etc; done; rm -rf \"$d\"").canFind("loop variable"));
+    assert(blocked("d=./scratch; for f in x; do printf -v d '%s' /etc; done; rm -rf \"$d\"").canFind("printf -v"));
 
     // #7 A loop header behind a leading control keyword (`then`, `!`) still runs
     // its header substitution on the parent shell; it must be flagged.
@@ -298,7 +299,7 @@ unittest // readonly_loop_closes_review_round4_safety_gaps
     // read-only classifier does, so a wrapped `printf -v`/`read` rebind is
     // not checked against a stale pre-loop literal.
     assert(blocked("d=./scratch; for f in x; do builtin printf -v d '%s' /etc; done; rm -rf \"$d\"")
-            .canFind("loop variable"));
+            .canFind("printf -v"));
     assert(blocked("d=./scratch; for f in x; do command read d; done; rm -rf \"$d\"").canFind("loop variable"));
 
     // #5 `read` with no destination writes the implicit `REPLY`, and `select`
@@ -372,9 +373,9 @@ unittest // readonly_loop_closes_review_round5_safety_gaps
     // collector records every destination (separate and attached), and a
     // later destructive use of the final one is blocked.
     assert(blocked("d=./scratch; for f in x; do printf -v ignored -v d '%s' /etc; done; rm -rf \"$d\"")
-            .canFind("loop variable"));
+            .canFind("printf -v"));
     assert(blocked("d=./scratch; for f in x; do printf -vignored -vd '%s' /etc; done; rm -rf \"$d\"")
-            .canFind("loop variable"));
+            .canFind("printf -v"));
 }
 
 // rust: permissions.rs::readonly_loop_closes_review_round6_safety_gaps
@@ -2616,7 +2617,29 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
         assert(onSandbox(c) !is null, c);
     }
     // Data operands are not destinations or programs.
-    foreach (c; ["for f in *.txt; do printf '%s\\n' -v \"$f\"; done", "for p in *; do read -p \"$p\" answer; done",
-            "for f in a; do getopts ab opt \"$f\"; done"])
+    foreach (c; ["for f in *.txt; do printf '%s\\n' -v \"$f\"; done", "for p in *; do read -p \"$p\" answer; done"])
         assert(onSandbox(c) is null, c ~ ": " ~ onSandbox(c));
+    // `getopts` binds variables: refused in loops as a class (issue #617).
+    assert(onSandbox("for f in a; do getopts ab opt \"$f\"; done") !is null);
+}
+
+// issue #617 (operator ruling): loops fail closed on the class of binding
+// builtins, and a loop that runs one (or a nested script) makes every
+// variable on the line unknown to the destructive guard.
+unittest
+{
+    foreach (c; ["for f in a; do declare -x X=1; done", "for f in a; do export -n X; done",
+            "for f in a; do local -r X=1; done", "for f in a; do let x=1; done", "for f in a; do unset x; done",
+            "for f in a; do printf -v x y; done", "for f in a; do getopts a x; done", "for f in a; do eval \"$f\"; done",
+            "for f in a; do mapfile \"$f\"; done", "for f in a; do mapfile -C cb x; done"])
+        assert(blocked(c).length, c);
+    allowed("for f in a; do mapfile -t lines < /dev/null; done");
+    allowed("for f in a; do read -r line; done < /dev/null");
+    foreach (c; ["d=./scratch; for f in a; do read x; done < /dev/null; rm -rf \"$d\"",
+            "d=./scratch; for f in a; do mapfile x < /dev/null; done; rm -rf \"$d\"",
+            "d=./scratch; for f in a; do bash -c true; done; rm -rf \"$d\"",
+            "d=./scratch; while read x; do :; done < /dev/null; rm -rf \"$d\""])
+        assert(blocked(c).length, c);
+    // Without a binding builtin the tracked value is still trusted.
+    allowed("d=./scratch; for f in a; do echo \"$f\"; done; rm -rf \"$d\"");
 }

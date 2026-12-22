@@ -122,6 +122,9 @@ struct Guard
     /// assignment the dataflow sees (`read TMPDIR`): the inherited
     /// environment is then no evidence of a value (issue #617).
     bool envUntrusted;
+    /// Whether a loop on the line runs a binding builtin or a nested script:
+    /// every variable is then unknown to the guard (issue #617).
+    bool varsUnknown;
 
     void check(string raw, const Simple[] commands)
     {
@@ -376,7 +379,7 @@ struct Guard
     /// refused too; with it, the sandbox confines the write (issue #617).
     void deviceWrite(string target)
     {
-        bool known = !target.canFind('`');
+        bool known = !target.canFind('`') && !(varsUnknown && target.canFind('$'));
         auto t = known && target.canFind('$') ? substitute(target, known) : target;
         if (!known)
         {
@@ -409,6 +412,10 @@ struct Guard
                 throw loopBlocked(format("cannot allow a loop: `%s %s` depends on a loop variable whose value nano-coder "
                     ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
+            if (word.dynamic && varsUnknown && word.text.canFind('$'))
+                throw new Blocked(format("`%s %s` depends on a variable, and a loop on this line may rebind "
+                    ~ "variables with a builtin or nested script, so nano-coder can't determine the path", action,
+                    word.text), "Use a literal path, or move the loop to its own command");
             if (word.dynamic && envUntrusted && referencesInherited(word.text))
                 throw new Blocked(format("`%s %s` depends on a variable the line may rebind with a builtin "
                     ~ "(`read`, `printf -v`, ...), so nano-coder can't determine the path", action, word.text),
@@ -516,6 +523,7 @@ struct Guard
     private Res resolve(const Word word, out Resolved r)
     {
         if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
+        if (word.dynamic && varsUnknown && word.text.canFind('$')) return Res.err;
         // An inherited value a builtin may have rebound is unknown, not
         // empty: the path fails closed (issue #617).
         if (word.dynamic && envUntrusted && referencesInherited(word.text)) return Res.err;

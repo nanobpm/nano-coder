@@ -51,7 +51,13 @@ options (`sort -o`, `file -C`) are judged as they are at top level. A program co
 (`$c` in command position or after any wrapper such as `env "$c"`, `eval "$CMD"`,
 `bash -c "$CMD"`), a builtin that assigns a variable named at run time (`read "$v"`,
 `printf -v "$v"`, `export "$v=1"`, `unset "$v"`), or an assignment to `PATH`, `LD_PRELOAD` and
-similar is still blocked. Every command found in a loop counts, unrolled or not, in its header
+similar is still blocked. Inside a loop, variables may be bound only by plain `NAME=value`
+assignments, the loop variable, and `read`, `mapfile` or `readarray` with literal destination
+names: `declare`, `typeset`, `local`, `readonly` or `export` with any option, `let`, `printf -v`,
+`getopts`, `unset` and `eval` of run-time text are blocked. When a loop runs any builtin that can
+bind a variable (or a nested script), every variable on that line counts as unknown to the
+destructive-command guard, so `d=./build; while read x; do :; done < f; rm -rf "$d"` is blocked.
+Every command found in a loop counts, unrolled or not, in its header
 substitutions and in nested scripts it runs.
 
 **Redirects.** With the OS write sandbox on, a redirect (in a loop or not) is never refused for
