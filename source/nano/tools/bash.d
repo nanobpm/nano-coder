@@ -391,8 +391,10 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     void startSampler()
     {
         if (!sampling || samplerStarted || monoNow - started < firstSampleAfter) return;
-        samplerStarted = true;
+        // Flag it only once spawn returns: if spawn throws, the exit guard
+        // must not touch the default (thread-less) handle.
         sampler = spawn(&sampleTree, sidArg, msArg, started, rssScanner, samples, stopSampler, droppedSamples);
+        samplerStarted = true;
     }
     void drain()
     {
@@ -1690,7 +1692,7 @@ unittest // review round 8 (#491): a truncated copy of a long value is merged wi
 // Off unless NANO_BENCH_BASH_SAMPLE names a file, where it writes a Markdown
 // table: each workload runs with sampling at the default interval (500 ms)
 // and off, and the table compares wall time, the command tree's CPU and the
-// sampler's own scan time. Run it with
+// sampler's scan elapsed time (not its CPU time). Run it with
 // `NANO_BENCH_BASH_SAMPLE=/path/out.md dub test -b release` (about 40 s).
 unittest
 {
@@ -1702,7 +1704,8 @@ unittest
     if (!outFile.length) return;
     static shared long scanUs, scans;
     // Times every host scan the sampler makes: that is all the work sampling
-    // adds (the scan is syscall-bound, so its wall time is its CPU time).
+    // adds. This is scan elapsed time, not sampler CPU time: it includes
+    // descheduling and excludes thread startup, wakeups and integration.
     static long timedScan(int sid, ref bool[int] seen, out bool complete)
     {
         auto t0 = monoNow;
@@ -1724,7 +1727,7 @@ unittest
         Load("2 s, 200 processes", "for i in $(seq 200); do sleep 2 & done; wait", 3),
     ];
     static double median(double[] xs) { xs.sort(); return xs[$ / 2]; }
-    string table = "| workload | sampling | runs | median wall ms | median tree CPU ms | scans/run | scan ms/run | µs/scan |\n"
+    string table = "| workload | sampling | runs | median wall ms | median tree CPU ms | scans/run | scan elapsed ms/run | elapsed µs/scan |\n"
         ~ "|---|---|---|---|---|---|---|---|\n";
     foreach (load; loads)
         foreach (on; [true, false])

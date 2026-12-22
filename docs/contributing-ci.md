@@ -53,7 +53,8 @@ The rules live in `scripts/ci-plan.sh`; `scripts/test-ci-plan.sh` (part of
 The foreground bash command-tree RSS sampler (`bash_memory_sample_ms`) has an
 opt-in benchmark in `source/nano/tools/bash.d`. It runs short and 2 s commands
 with 1 to 200 processes, with sampling at 500 ms and off, and writes a Markdown
-table of median wall time, the command tree's CPU and the sampler's scan time:
+table of median wall time, the command tree's CPU and the sampler's scan elapsed time (wall time spent in scans, not
+sampler CPU time):
 
 ```sh
 DFLAGS="-O3 -unittest -boundscheck=on" NANO_TEST_BUDGET_SCALE=20 \
