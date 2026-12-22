@@ -2537,6 +2537,18 @@ unittest // loop_bodies_like_top_level_and_redirects_left_to_the_sandbox
     // A write inside a nested script still counts as loop-bound when the
     // nested script runs inside an outer loop.
     assert(check(rmOk, "d=./scratch; for x in a; do eval 'read d <<< /etc'; rm -rf \"$d\"; done") !is null);
+    // Integer declarations evaluate their initializers arithmetically.
+    foreach (c; ["for f in a; do declare -i n='PATH=0'; ls; done", "for f in a; do typeset -ri n='PATH=0'; ls; done",
+            "for f in a; do local -i n='PATH=0'; ls; done", "for f in a; do declare +i n=1; ls; done"])
+        assert(check(p, c) !is null, c);
+    // Combined mapfile option clusters still find the destination array.
+    foreach (c; ["d=./scratch; for f in a; do mapfile -tn 1 d <<< /etc; done; rm -rf \"$d\"",
+            "d=./scratch; for f in a; do readarray -tn 1 d <<< /etc; done; rm -rf \"$d\""])
+        assert(check(rmOk, c) !is null, c);
+    // A while/until condition's nested script rebinds its writes.
+    foreach (c; ["d=./scratch; while eval 'read d <<< /etc'; do break; done; rm -rf \"$d\"",
+            "d=./scratch; until eval 'read d <<< /etc'; do break; done; rm -rf \"$d\""])
+        assert(check(rmOk, c) !is null, c);
     // A nested loop's write redirects reach the sandbox-aware policy.
     auto nested = "bash -c 'for f in *.log; do grep x \"$f\" > \"$f.out\"; done'";
     assert(onSandbox(nested) is null, onSandbox(nested));

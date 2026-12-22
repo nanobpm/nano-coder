@@ -1345,6 +1345,11 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
                     && !w.text.startsWith("--") && w.text[1 .. $].canFind('n')
                     && basename(first.text) != "export"))
                 throw loopBlocked(fail("declares a name reference, whose writes reach another variable"));
+            // `-i` evaluates every initializer arithmetically, and arithmetic
+            // can assign any variable (`declare -i n='PATH=0'`): unmodelled.
+            if (w.text.length > 1 && (w.text[0] == '-' || w.text[0] == '+') && !w.text.startsWith("--")
+                    && w.text[1 .. $].canFind('i'))
+                throw loopBlocked(fail("declares an integer variable, whose initializer is evaluated arithmetically"));
             // A glob may expand to any name too (a file named `PATH=.`).
             if ((w.dynamic || w.glob) && !w.text.startsWith("-") && (w.text.indexOf('=') < 0
                     || !isAssignment(w.text) || w.text[0 .. w.text.indexOf('=')].canFind('$')))
@@ -1528,6 +1533,26 @@ void checkLoopReadDestinations(const Word[] args, string kind, string phase, str
     }
     foreach (name; args[(i < args.length ? i : args.length) .. $])
         rejectDangerousLoopDestination(name, kind, phase, rendered, "read");
+}
+
+/// The index of the array `mapfile`/`readarray` assigns in `args` (its
+/// operands), or `args.length` when it takes the default `MAPFILE`. Option
+/// clusters such as `-tn 1` are parsed the way bash does, so the loop binding
+/// collector and the destination check agree on which word is the array.
+size_t mapfileDestinationIndex(const Word[] args) pure
+{
+    size_t i = 0;
+    while (i < args.length)
+    {
+        auto text = args[i].text;
+        if (text == "--") return i + 1;
+        if (!(text.startsWith("-") && text.length > 1)) return i;
+        size_t k = 1;
+        while (k < text.length && text[k] == 't') ++k;
+        if (k < text.length && "dnOsucC".canFind(text[k]) && k + 1 >= text.length) i += 2;
+        else ++i;
+    }
+    return args.length;
 }
 
 /// Check the array `mapfile`/`readarray` assigns (`MAPFILE` by default):
@@ -2106,7 +2131,12 @@ struct Known
 
 /// Script texts nested inside `simple` that the shell runs (deliberately
 /// permissive; used only to collect assignments).
-string[] nestedScripts(const Simple simple) pure
+///
+/// `childProcesses` also includes scripts run in another process (`watch`,
+/// `ssh HOST`, `env -S`): their writes matter for loop bindings, but an
+/// assignment there never reaches this shell, so the assignment dataflow
+/// passes `false` and never trusts their values.
+string[] nestedScripts(const Simple simple, bool childProcesses = true) pure
 {
     auto words = simple.words;
     string[] scripts;
@@ -2124,6 +2154,7 @@ string[] nestedScripts(const Simple simple) pure
         // Every wrapper whose operands `expandCommand` runs as a script
         // (`watch`, `ssh HOST`, `env -S`) contributes its loop bindings too,
         // so the guard sees a nested `for d in ...` as loop-bound.
+        if (!childProcesses && (b == "watch" || b == "ssh" || b == "env")) break;
         if (b == "watch" || b == "ssh")
         {
             auto j = b == "watch" ? skipOptions(words, i + 1, "nq", [])
@@ -2212,7 +2243,7 @@ void collectAssignments(const Simple[] commands, size_t depth, ref Known[string]
     {
         collectCommandAssignments(cmd, out_);
         if (depth >= maxExpandDepth) continue;
-        foreach (script; nestedScripts(cmd))
+        foreach (script; nestedScripts(cmd, false))
         {
             // An unparsable nested script contributes no assignments.
             foreach (inner; parseNested(script, depth).toOption)
@@ -2284,6 +2315,12 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosin
                 collectLoopBodyWrites(cond[(co < cond.length ? co : cond.length) .. $], out_);
             }
             ++loopDepth;
+            // A condition's nested script (`while eval 'read d'`) runs every
+            // iteration: its writes are loop-bound too.
+            if (depth < maxExpandDepth)
+                foreach (script; nestedScripts(cmd))
+                    foreach (inner; parseNested(script, depth).toOption)
+                        collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
             continue;
         }
         if (closesLoop) { --loopDepth; continue; }
@@ -2387,15 +2424,7 @@ void collectLoopBodyWrites(const Word[] words, ref bool[string] out_)
     case "read": collectReadDestinations(args, out_); break;
     case "printf": collectPrintfDestination(args, out_); break;
     case "mapfile", "readarray":
-        static immutable valueOpts = ["-n", "-O", "-s", "-u", "-d", "-C", "-c", "--array-origin", "--line-count", "--skip"];
-        size_t j = 0;
-        while (j < args.length)
-        {
-            auto t = args[j].text;
-            if (t == "--") { ++j; break; }
-            if (t.startsWith("-") && t.length > 1) { j += valueOpts.canFind(t) ? 2 : 1; continue; }
-            break;
-        }
+        auto j = mapfileDestinationIndex(args);
         if (j < args.length)
         {
             if (args[j].dynamic) insertReferenced(args[j], out_);
@@ -2556,4 +2585,19 @@ bool referencesVars(string text, const bool[string] names)
     foreach (m; matchAll(text, re))
         if (m[1] in names) return true;
     return false;
+}
+
+/// An assignment in a script another process runs (`ssh HOST`, `watch`,
+/// `env -S`) never sets this shell's variable, so the dataflow must not
+/// trust it; `eval` runs in this shell and does.
+unittest
+{
+    import nano.option : unwrap;
+    foreach (c; ["ssh host 'HOME=./scratch'", "watch 'HOME=./scratch'", "env -S 'HOME=./scratch'"])
+    {
+        auto a = assignments(parseNested(c, 0).toOption.unwrap("test line parses"));
+        assert("HOME" !in a, c);
+    }
+    auto e = assignments(parseNested("eval 'HOME=./scratch'", 0).toOption.unwrap("test line parses"));
+    assert(e["HOME"].known && e["HOME"].value == "./scratch");
 }
