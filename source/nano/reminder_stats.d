@@ -36,7 +36,7 @@ string marker(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopWarning: return "You have now made this same";
         case ReminderKind.loopHardStop: return "it has repeated too many times";
         case ReminderKind.verifyBeforeComplete: return "You changed files after your last check";
-        case ReminderKind.backgroundHint: return "use the process tool so it is stopped when the session ends";
+        case ReminderKind.backgroundHint: return "it was stopped when the call returned: start it with the process tool to keep it running";
         case ReminderKind.setuidBlocked: return "macOS sandbox can't run setuid programs";
     }
 }

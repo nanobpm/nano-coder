@@ -217,7 +217,7 @@ directory is inside an `agent-runs/` workspace (an nwf run), and `unknown` other
 | Section | Counters |
 |---|---|
 | `timer_set` | `set`, `fired`, `done` (`timer_done` calls), `cancelled`, `never_handled` (timers set that never fired, were never marked done and never cancelled; each timer counts once); value `timer_set.delay_s` |
-| `process` | calls by `action` (`start`, `stop`, …); `orphans` (bash commands with `nohup` or a trailing `&` in sessions with no `process` call), `sessions_with_orphans`, `background_bash_with_process` |
+| `process` | calls by `action` (`start`, `stop`, …); `unowned_background_starts` (bash commands with `nohup` or a trailing `&`, outside heredoc bodies, in sessions with no `process` call; schema 3, called `orphans` before and also counting any `&`), `sessions_with_unowned_background_starts`, `background_bash_with_process` |
 | `secrets` | `secrets_used` (names passed in a `secrets` argument), `masked` (every masker hit: each is a leak), `declared_secret_masked` (the exact value of a secret nano-coder knows by name, `known_value/…`); `secrets_by_kind` by `detector/kind`. Every copy counts: a result that masks one value 1,000 times records one tag with its count (`redaction_counts` in the log), so totals don't undercount noisy output |
 | `memory` | `saves`, `searches`, `search_hits`, `recalls` (recall notes), `recalls_acted_on` (the next 2 replies or calls use the recalled memory's id or one of its distinctive strings — a backticked span, a path or a URL from the note — that the recalling call did not already contain; schema 2. Before, only the id counted) |
 | `history` | `searches_`/`reads_` `before_compaction`/`after_compaction`, `reads_acted_on` (a non-history call within 2 calls of a read) |
@@ -239,7 +239,7 @@ for a baseline, then compare with `--since`.
 
 ### JSON and merging a fleet
 
-`--json` prints one object (schema version `2` in `schema`, since `recalls_acted_on` changed meaning; fields are added without a bump,
+`--json` prints one object (schema version `3` in `schema`, since the `process` counters were renamed and recounted with the live detector; `2` changed `recalls_acted_on`; fields are added without a bump,
 changed or removed ones bump it):
 
 ```text

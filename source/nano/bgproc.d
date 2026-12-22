@@ -413,13 +413,68 @@ unittest
     assert(classifyCommandWord("-x", 0, e, st) == CommandWord.other); // no wrapper: not an option
 }
 
+/// A heredoc whose body starts after the current line: its terminator, and
+/// whether leading tabs are stripped (`<<-`).
+private struct Heredoc
+{
+    string tag;
+    bool stripTabs;
+}
+
+/// Parses the heredoc operator at `command[i]` (`<<TAG`, `<<-TAG`,
+/// `<<'TAG'`, `<<"TAG"`, `<<\TAG`), where `command[i .. i + 2]` is `<<` and
+/// not `<<<`. Returns the index after its delimiter word and sets `doc`;
+/// returns `i + 2` with an empty tag when no delimiter follows.
+private size_t parseHeredoc(string command, size_t i, out Heredoc doc) pure nothrow
+{
+    size_t j = i + 2;
+    if (j < command.length && command[j] == '-') { doc.stripTabs = true; ++j; }
+    while (j < command.length && (command[j] == ' ' || command[j] == '\t')) ++j;
+    string tag;
+    while (j < command.length)
+    {
+        immutable c = command[j];
+        if (c == '\'' || c == '"')
+        {
+            auto k = j + 1;
+            while (k < command.length && command[k] != c) ++k;
+            tag ~= command[j + 1 .. k];
+            j = k < command.length ? k + 1 : k;
+        }
+        else if (c == '\\') { if (j + 1 < command.length) tag ~= command[j + 1]; j += 2; }
+        else if (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|'
+            || c == '<' || c == '>' || c == '(' || c == ')') break;
+        else { tag ~= c; ++j; }
+    }
+    doc.tag = tag;
+    return j < command.length ? j : command.length;
+}
+
+/// The index after the bodies of `docs`, whose first starts at `i` (just
+/// after a newline): each body runs to its terminator line.
+private size_t skipHeredocBodies(string command, size_t i, const Heredoc[] docs) pure nothrow @nogc
+{
+    foreach (d; docs)
+        while (i < command.length)
+        {
+            size_t e = i;
+            while (e < command.length && command[e] != '\n') ++e;
+            auto line = command[i .. e];
+            if (d.stripTabs) while (line.length && line[0] == '\t') line = line[1 .. $];
+            if (line.length && line[$ - 1] == '\r') line = line[0 .. $ - 1];
+            i = e < command.length ? e + 1 : e;
+            if (line == d.tag) break;
+        }
+    return i;
+}
+
 /// Whether a bash command backgrounds something the session won't own: a
-/// lone trailing `&` or a `nohup`. Text inside quotes is ignored; `&&` and
-/// redirections (`2>&1`, `&>`) are not backgrounding.
+/// lone trailing `&` or a `nohup`. Text inside quotes and heredoc bodies is
+/// ignored; `&&` and redirections (`2>&1`, `&>`) are not backgrounding.
 bool backgrounds(string command) pure nothrow
 {
-    import std.string : strip;
     char quote = 0;
+    Heredoc[] pending; // heredocs whose bodies start after this line
     bool trailingAmp;
     bool lastWasAmp;
     bool cmdStart = true; // the next word is in command position
@@ -452,6 +507,24 @@ bool backgrounds(string command) pure nothrow
                 case CommandWord.prefix: i = end; trailingAmp = false; continue;
                 case CommandWord.other: break;
             }
+        }
+        if (c == '<' && i + 1 < command.length && command[i + 1] == '<')
+        {
+            if (i + 2 < command.length && command[i + 2] == '<') { i += 3; cmdStart = false; continue; } // here-string
+            Heredoc doc;
+            i = parseHeredoc(command, i, doc);
+            if (doc.tag.length) pending ~= doc;
+            trailingAmp = false;
+            cmdStart = false;
+            continue;
+        }
+        if (c == '\n' && pending.length)
+        {
+            i = skipHeredocBodies(command, i + 1, pending);
+            pending = null;
+            cmdStart = true;
+            st = CommandState.init;
+            continue;
         }
         if (c == '&')
         {
@@ -503,11 +576,20 @@ unittest
     assert(!backgrounds("command FOO=1 nohup true") && !backgrounds("exec FOO=1 nohup true") && backgrounds("env FOO=1 nohup true"));
     assert(!backgrounds("ls # run it with &"));
     assert(!backgrounds("sleep 1 & wait"));
+    // heredoc bodies are data, not commands (issue #615)
+    assert(!backgrounds("cat > a.rs <<'EOF'\nfn f(&self) -> u8 { a & b }\nnohup x &\ndon't\nEOF\necho ok"));
+    assert(!backgrounds("cat <<EOF > a.py\nx = a & b\nEOF"));
+    assert(!backgrounds("cat <<-EOF\n\tsleep 9 &\n\tEOF\nls"));
+    assert(!backgrounds("git commit -F - <<\"MSG\"\nrun it in the background &\nMSG"));
+    assert(backgrounds("cat <<EOF > f\na & b\nEOF\n./server &"));
+    assert(backgrounds("cat <<A <<B\n1 &\nA\n2 &\nB\nnohup ./s"));
+    assert(!backgrounds("cat <<<'a &' | wc"));
+    assert(!backgrounds("echo '<<EOF'\nls"));
 }
 
 /// The one-line hint added to a bash result that backgrounds something.
-enum backgroundHint = "This command backgrounds a process (`&` or `nohup`) that nothing owns: "
-    ~ "use the process tool so it is stopped when the session ends.";
+enum backgroundHint = "Anything this command left running in the background was stopped when the call returned. "
+    ~ "To keep a server or watcher running, start it with the process tool.";
 
 extern (C) private int setsid() nothrow @nogc;
 
