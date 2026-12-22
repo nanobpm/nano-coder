@@ -36,9 +36,28 @@ string marker(ReminderKind k) pure nothrow @nogc
         case ReminderKind.loopWarning: return "You have now made this same";
         case ReminderKind.loopHardStop: return "it has repeated too many times";
         case ReminderKind.verifyBeforeComplete: return "You changed files after your last check";
-        case ReminderKind.backgroundHint: return "it was stopped when the call returned: start it with the process tool to keep it running";
+        case ReminderKind.backgroundHint: return "was stopped when the call returned";
         case ReminderKind.setuidBlocked: return "macOS sandbox can't run setuid programs";
     }
+}
+
+/// The wording an older release used for kind `k` (null: unchanged), so
+/// untagged logs written before a rewording still count.
+private string legacyMarker(ReminderKind k) pure nothrow @nogc
+{
+    return k == ReminderKind.backgroundHint ? "that nothing owns: use the process tool" : null;
+}
+
+/// The first marker of kind `k` (current or legacy wording) in `s`: its
+/// index (-1 if none).
+private ptrdiff_t findMarker(string s, ReminderKind k) pure
+{
+    import std.string : indexOf;
+    auto a = s.indexOf(marker(k));
+    auto old = legacyMarker(k);
+    if (!old.length) return a;
+    auto b = s.indexOf(old);
+    return a < 0 ? b : b < 0 ? a : (a < b ? a : b);
 }
 
 /// What a reminder of kind `k` asks for, as a test on the next call's tool
@@ -436,7 +455,8 @@ private size_t occurrences(const ref Message m, ReminderKind k) pure
     // Untagged (older logs): the verify bounce is the whole error text, so
     // it only counts on a report_outcome result.
     if (k == ReminderKind.verifyBeforeComplete && m.toolName != "report_outcome") return 0;
-    return m.content.count(marker(k));
+    auto old = legacyMarker(k);
+    return m.content.count(marker(k)) + (old.length ? m.content.count(old) : 0);
 }
 
 /// Bytes of the last `n` reminders of kind `k` in `content`: each one's
@@ -451,7 +471,7 @@ private size_t reminderBytes(string content, ReminderKind k, size_t n) pure
     size_t from;
     while (from < content.length)
     {
-        auto rel = content[from .. $].indexOf(marker(k));
+        auto rel = findMarker(content[from .. $], k);
         if (rel < 0) break;
         immutable at = from + rel;
         size_t start, end;
@@ -1044,4 +1064,15 @@ unittest // review of #512: a lost record ends windows; harness injections do no
         callRec("4", "plan_update"), resultRec("4", "plan_update", "ok", [])]);
     auto p = st.kinds[ReminderKind.planNudge];
     assert(p.count == 2 && p.followable == 1 && p.followed == 1, format("%s", p));
+}
+
+unittest // the background marker matches the live hint and the older wording
+{
+    import nano.bgproc : backgroundHint;
+    assert(findMarker("out\n\n" ~ backgroundHint, ReminderKind.backgroundHint) >= 5);
+    enum old = "This command backgrounds a process (`&` or `nohup`) that nothing owns: "
+        ~ "use the process tool so it is stopped when the session ends.";
+    assert(findMarker(old, ReminderKind.backgroundHint) >= 0);
+    assert(reminderBytes("out\n\n" ~ backgroundHint, ReminderKind.backgroundHint, 1) == backgroundHint.length);
+    assert(reminderBytes(old, ReminderKind.backgroundHint, 1) == old.length);
 }

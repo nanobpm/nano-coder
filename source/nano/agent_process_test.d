@@ -72,8 +72,8 @@ unittest // a bash command that backgrounds something gets the hint, tagged as a
     agent.enableProcessTool(imported!"nano.sandbox".SandboxConfig.init, false);
     agent.run("serve", new NullEvents);
     auto first = agent.messages[3], second = agent.messages[5];
-    assert(first.content.canFind("use the process tool") && first.reminders.canFind("background_hint"), first.content);
-    assert(!second.content.canFind("use the process tool") && !second.reminders.canFind("background_hint"));
+    assert(first.content.canFind(imported!"nano.bgproc".backgroundHint) && first.reminders.canFind("background_hint"), first.content);
+    assert(!second.content.canFind(imported!"nano.bgproc".backgroundHint) && !second.reminders.canFind("background_hint"));
 }
 
 unittest // a resume reports a process still alive from the previous run, to the user and the model

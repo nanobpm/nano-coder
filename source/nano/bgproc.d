@@ -419,6 +419,7 @@ private struct Heredoc
 {
     string tag;
     bool stripTabs;
+    bool present; /// a delimiter word followed (it may be empty: `<<''`)
 }
 
 /// Parses the heredoc operator at `command[i]` (`<<TAG`, `<<-TAG`,
@@ -436,15 +437,16 @@ private size_t parseHeredoc(string command, size_t i, out Heredoc doc) pure noth
         immutable c = command[j];
         if (c == '\'' || c == '"')
         {
+            doc.present = true;
             auto k = j + 1;
             while (k < command.length && command[k] != c) ++k;
             tag ~= command[j + 1 .. k];
             j = k < command.length ? k + 1 : k;
         }
-        else if (c == '\\') { if (j + 1 < command.length) tag ~= command[j + 1]; j += 2; }
+        else if (c == '\\') { doc.present = true; if (j + 1 < command.length) tag ~= command[j + 1]; j += 2; }
         else if (c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&' || c == '|'
             || c == '<' || c == '>' || c == '(' || c == ')') break;
-        else { tag ~= c; ++j; }
+        else { doc.present = true; tag ~= c; ++j; }
     }
     doc.tag = tag;
     return j < command.length ? j : command.length;
@@ -498,6 +500,20 @@ bool backgrounds(string command) pure nothrow
             while (i < command.length && command[i] != '\n') i++;
             continue;
         }
+        if (c == '(' && i + 1 < command.length && command[i + 1] == '(')
+        {
+            // Arithmetic `((…))` / `$((…))`: `<<` inside is a shift, not a heredoc.
+            size_t depth;
+            while (i < command.length)
+            {
+                if (command[i] == '(') ++depth;
+                else if (command[i] == ')' && --depth == 0) { ++i; break; }
+                ++i;
+            }
+            trailingAmp = false;
+            cmdStart = false;
+            continue;
+        }
         if (cmdStart && c != ' ' && c != '\t' && c != '\n' && c != '\r')
         {
             size_t end;
@@ -513,7 +529,7 @@ bool backgrounds(string command) pure nothrow
             if (i + 2 < command.length && command[i + 2] == '<') { i += 3; cmdStart = false; continue; } // here-string
             Heredoc doc;
             i = parseHeredoc(command, i, doc);
-            if (doc.tag.length) pending ~= doc;
+            if (doc.present) pending ~= doc;
             trailingAmp = false;
             cmdStart = false;
             continue;
@@ -585,6 +601,9 @@ unittest
     assert(backgrounds("cat <<A <<B\n1 &\nA\n2 &\nB\nnohup ./s"));
     assert(!backgrounds("cat <<<'a &' | wc"));
     assert(!backgrounds("echo '<<EOF'\nls"));
+    // arithmetic shifts are not heredocs; an empty quoted delimiter is one
+    assert(backgrounds("echo $((1 << 2))\n./server &") && backgrounds("(( x = 1 << 2 ))\n./server &"));
+    assert(!backgrounds("cat <<''\nnohup example &\n\necho ok") && backgrounds("cat <<''\nx\n\n./s &"));
 }
 
 /// The one-line hint added to a bash result that backgrounds something.
