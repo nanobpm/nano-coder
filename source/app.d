@@ -54,7 +54,7 @@ import nano.commands : helpText, isCommand, unescapePrompt;
 import core.thread : Thread;
 import nano.claude_hooks : HookManager, listingField, label, isProject;
 import nano.skills : Skills, SkillsConfig, skillsDefinition = definition;
-import nano.memory : MemoryStore = Store, MemoryMode, memorySessionTools = sessionTools, memoryDefaultDir = defaultDir, projectKey, repoNameOf, Scope, parseRecallMode;
+import nano.memory : MemoryStore = Store, MemoryMode, memorySessionTools = sessionTools, memoryResolveDir = resolveDir, projectKey, repoNameOf, Scope, parseRecallMode;
 import nano.control : TurnControl, FdLineReader;
 import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, confirmQuestion;
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
@@ -4839,7 +4839,7 @@ int runMain(string[] args)
     bool memoryWritable = cfg.memory == MemoryMode.on && !o.acp && !o.prompt.length && isTerminal(0) && isTerminal(1);
     if (cfg.memory != MemoryMode.off)
     {
-        auto dir = cfg.memoryDir.length ? cfg.memoryDir : memoryDefaultDir();
+        auto dir = memoryResolveDir(cfg.memoryDir);
         if (dir.length) memory = some(new MemoryStore(dir, projectKey(cwd), cfg.memoryExpiryDays < 0 ? 0 : cfg.memoryExpiryDays));
     }
     if (o.memoryMigrate)

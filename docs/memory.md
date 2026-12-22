@@ -23,7 +23,10 @@ Two scopes:
 
 Storage mirrors the session log's format but not its write pattern: each scope is a JSONL
 file, one entry per line, under `<memory_dir>/user.jsonl` and `<memory_dir>/projects/<key>.jsonl`
-(default `<data>/memory`, next to `sessions/`). Every save, matching search, expiry prune, and
+(default `<data>/memory`, next to `sessions/`). The environment variable
+`NANO_CODER_MEMORY_DIR` overrides `memory_dir`, so a launcher can give nano-coder its own
+store without rewriting the config; an empty value counts as unset and `~/` is expanded.
+Precedence: `NANO_CODER_MEMORY_DIR`, then `memory_dir`, then the default. Every save, matching search, expiry prune, and
 forget **atomically rewrites** the complete scope (write a sibling temp file, then rename) rather
 than appending, so do not infer session-log-style append behaviour or append-write performance.
 Each entry has an id, the text, created and last-used dates, the source session, and optional

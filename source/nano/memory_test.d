@@ -1712,3 +1712,15 @@ unittest // refreshRecallTally prunes a forgotten id with no new log line, and c
     refreshRecallTally(s, t);
     assert(!t.counts.length, "an empty but readable store clears every count");
 }
+
+unittest
+{
+    // NANO_CODER_MEMORY_DIR wins over memory_dir: save and recall stay in it.
+    auto root = tmp("envdir");
+    auto envDir = buildPath(root, "env"), cfgDir = buildPath(root, "cfg");
+    auto s = new Store(chooseDir(envDir, cfgDir, buildPath(root, "def")), "github.com/nanobpm/nano-coder", defaultExpiryDays);
+    s.save(Scope.user, "env dir holds this fact", null, "sess-1");
+    assert(s.search("env dir", null).canFind("env dir holds this fact"));
+    assert(envDir.exists && !cfgDir.exists && !buildPath(root, "def").exists);
+    rmdirRecurse(root);
+}
