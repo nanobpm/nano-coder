@@ -582,6 +582,10 @@ struct ExpandCtx
     bool recording;
     /// Whether a nested script ran inside a loop (see `Expansion.loopRebinds`).
     bool nestedInLoop;
+    /// Whether a wrapper in executable position (`watch`, `ssh HOST`,
+    /// `env -S`) ran a script in a child process, whose assignments the
+    /// dataflow skips (see `Expansion.loopRebinds`).
+    bool childScript;
 
     void note(const Simple command) pure
     {
@@ -600,23 +604,9 @@ Expansion expandAllChecked(const Simple[] parsed)
     e.loopWrites = ctx.writes.targets;
     e.bound = ctx.bound;
     e.loopRebinds = ctx.nestedInLoop || ctx.unverified.any!(u => bindsVariable(u.command))
-        || parsed.any!(s => runsChildScript(s, 0));
+        || ctx.childScript;
     foreach (s; parsed) e.guardSource ~= withWords(s, s.words);
     return e;
-}
-
-/// Whether `s`, or a script nested in it, runs a script in a child process
-/// (`env sh -c`, `watch`, `ssh HOST`) whose assignments the dataflow skips.
-bool runsChildScript(const Simple s, size_t depth)
-{
-    auto all = nestedScripts(s, true);
-    auto same = nestedScripts(s, false);
-    if (all.length > same.length) return true;
-    if (depth >= maxExpandDepth) return false;
-    foreach (script; same)
-        foreach (inner; parseNested(script, depth).toOption)
-            if (inner.any!(c => runsChildScript(c, depth + 1))) return true;
-    return false;
 }
 
 /// Builtins that can bind a variable or change its attributes.
@@ -1928,6 +1918,9 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
     size_t i = 0;
     void push(size_t from) { out_ ~= withWords(simple, words[(from < words.length ? from : words.length) .. $]); }
     const(Word)[] rest(size_t from) { return from < words.length ? words[from .. $] : []; }
+    // Behind `env` a shell runs as a child process: the assignment dataflow
+    // skips its script, so it counts as a child script too.
+    bool underEnv;
     while (true)
     {
         if (i >= words.length)
@@ -1983,6 +1976,7 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
                 case "--": ++j; break envLoop;
                 case "-u", "-C", "--unset", "--chdir": j += 2; break;
                 case "-S", "--split-string":
+                    ctx.childScript = true;
                     parseInner(scriptText(rest(j + 1)), depth, out_, ctx);
                     return;
                 default:
@@ -1990,11 +1984,13 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
                     // script in this same word.
                     if (t.startsWith("-S") && t.length > 2)
                     {
+                        ctx.childScript = true;
                         parseInner(t[2 .. $], depth, out_, ctx);
                         return;
                     }
                     if (t.startsWith("--split-string="))
                     {
+                        ctx.childScript = true;
                         parseInner(t["--split-string=".length .. $], depth, out_, ctx);
                         return;
                     }
@@ -2003,10 +1999,12 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
                 }
             }
             i = j;
+            underEnv = true;
             break;
         case "watch":
             auto j = skipOptions(words, i + 1, "nq", []);
             if (!rest(j).length) return;
+            ctx.childScript = true;
             parseInner(scriptText(rest(j)), depth, out_, ctx);
             return;
         case "eval":
@@ -2016,9 +2014,11 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
             auto j = skipOptions(words, i + 1, "bcDEeFIiJLlmOoPpQRSWw", []) + 1; // host
             push(i);
             if (!rest(j).length) return;
+            ctx.childScript = true;
             parseInner(scriptText(rest(j)), depth, out_, ctx);
             return;
         case "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish":
+            if (underEnv) ctx.childScript = true;
             expandShell(simple, i, depth, out_, ctx);
             return;
         case "docker", "podman":

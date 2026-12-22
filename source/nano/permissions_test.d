@@ -257,6 +257,16 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
     // A script in a child process keeps its own variables: unknown, not empty.
     assert(blocked("env sh -c 'NC_TARGET_617=/etc; rm -rf \"$NC_TARGET_617\"'").canFind("rebind"));
     assert(blocked("d=./s; env sh -c 'd=/etc; rm -rf \"$d\"'").canFind("rebind"));
+    // A child-process wrapper named only as data runs nothing: the tracked
+    // value stays trusted.
+    foreach (c; ["d=./scratch; echo watch true; rm -rf \"$d\"", "d=./scratch; echo ssh host true; rm -rf \"$d\"",
+            "d=./scratch; echo env -S true; rm -rf \"$d\"", "d=./scratch; echo env sh -c true; rm -rf \"$d\"",
+            "d=./scratch; env echo sh -c true; rm -rf \"$d\""])
+        allowed(c);
+    // In executable position, behind wrappers, they still distrust variables.
+    foreach (c; ["d=./scratch; watch true; rm -rf \"$d\"", "d=./scratch; nohup ssh host true; rm -rf \"$d\"",
+            "d=./scratch; env -S true; rm -rf \"$d\"", "d=./scratch; sudo env sh -c true; rm -rf \"$d\""])
+        assert(blocked(c).length, c);
     // After a rebinding loop, `cd` and computed programs use no stale value.
     assert(blocked("d=./scratch; for f in a; do source rebind.sh; done; cd \"$d\"; rm -rf cron.d").length);
 
