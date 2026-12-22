@@ -539,7 +539,9 @@ struct Expansion
     /// Whether a loop on the line runs a builtin that may bind a variable
     /// (`read`, `mapfile`, `declare`, ...) or a nested script. The guard then
     /// treats every variable on the line as unknown instead of tracking which
-    /// names the loop wrote (issue #617).
+    /// names the loop wrote (issue #617). Also set when the line runs a
+    /// script in a child process (`env sh -c`, `watch`, `ssh`): its own
+    /// assignments are kept out of the dataflow, so its variables are unknown.
     bool loopRebinds;
 }
 
@@ -597,9 +599,24 @@ Expansion expandAllChecked(const Simple[] parsed)
     e.unverified = ctx.unverified;
     e.loopWrites = ctx.writes.targets;
     e.bound = ctx.bound;
-    e.loopRebinds = ctx.nestedInLoop || ctx.unverified.any!(u => bindsVariable(u.command));
+    e.loopRebinds = ctx.nestedInLoop || ctx.unverified.any!(u => bindsVariable(u.command))
+        || parsed.any!(s => runsChildScript(s, 0));
     foreach (s; parsed) e.guardSource ~= withWords(s, s.words);
     return e;
+}
+
+/// Whether `s`, or a script nested in it, runs a script in a child process
+/// (`env sh -c`, `watch`, `ssh HOST`) whose assignments the dataflow skips.
+bool runsChildScript(const Simple s, size_t depth)
+{
+    auto all = nestedScripts(s, true);
+    auto same = nestedScripts(s, false);
+    if (all.length > same.length) return true;
+    if (depth >= maxExpandDepth) return false;
+    foreach (script; same)
+        foreach (inner; parseNested(script, depth).toOption)
+            if (inner.any!(c => runsChildScript(c, depth + 1))) return true;
+    return false;
 }
 
 /// Builtins that can bind a variable or change its attributes.
@@ -749,6 +766,9 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 {
                     out_ ~= scratchOut;
                     ctx.unverified ~= scratch.unverified;
+                    // A nested script the classification saw inside the loop
+                    // may rebind variables, as on the unrolled path.
+                    if (scratch.nestedInLoop) ctx.nestedInLoop = true;
                 }
                 index = end + 1;
                 continue;

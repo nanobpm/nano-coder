@@ -413,8 +413,8 @@ struct Guard
                     ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
             if (word.dynamic && varsUnknown && word.text.canFind('$'))
-                throw new Blocked(format("`%s %s` depends on a variable, and a loop on this line may rebind "
-                    ~ "variables with a builtin or nested script, so nano-coder can't determine the path", action,
+                throw new Blocked(format("`%s %s` depends on a variable, and a loop or child-process script on "
+                    ~ "this line may rebind variables, so nano-coder can't determine the path", action,
                     word.text), "Use a literal path, or move the loop to its own command");
             if (word.dynamic && envUntrusted && referencesInherited(word.text))
                 throw new Blocked(format("`%s %s` depends on a variable the line may rebind with a builtin "
@@ -583,6 +583,13 @@ struct Guard
             {
                 k = false;
                 return "";
+            }
+            // A loop or child script may have rebound any name: no value is
+            // trusted, for paths, directories and programs alike (issue #617).
+            if (varsUnknown)
+            {
+                k = false;
+                return "__" ~ name ~ "__";
             }
             string value;
             bool have = false;

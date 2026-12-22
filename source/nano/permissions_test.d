@@ -252,6 +252,13 @@ unittest // readonly_loop_closes_review_round3_safety_gaps
     assert(blocked("d=./scratch; for f in x; do read d; done; rm -rf \"$d\"").canFind("loop variable"));
     assert(blocked("d=./scratch; while read d; do :; done < input; rm -rf \"$d\"").canFind("loop variable"));
     assert(blocked("d=./scratch; for f in x; do printf -v d '%s' /etc; done; rm -rf \"$d\"").canFind("printf -v"));
+    // A glob-list loop is not unrolled: its nested script still rebinds.
+    assert(blocked("d=./scratch; for f in *; do eval 'trap d=/etc DEBUG'; done; rm -rf \"$d\"").canFind("rebind"));
+    // A script in a child process keeps its own variables: unknown, not empty.
+    assert(blocked("env sh -c 'NC_TARGET_617=/etc; rm -rf \"$NC_TARGET_617\"'").canFind("rebind"));
+    assert(blocked("d=./s; env sh -c 'd=/etc; rm -rf \"$d\"'").canFind("rebind"));
+    // After a rebinding loop, `cd` and computed programs use no stale value.
+    assert(blocked("d=./scratch; for f in a; do source rebind.sh; done; cd \"$d\"; rm -rf cron.d").length);
 
     // #7 A loop header behind a leading control keyword (`then`, `!`) still runs
     // its header substitution on the parent shell; it must be flagged.
