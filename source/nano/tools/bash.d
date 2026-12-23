@@ -1206,20 +1206,53 @@ unittest
     }
     auto t = runTo("sleep 5", 50.msecs);
     assert(t.timedOut && t.exitCode != 0);
-    // A slow scan (one blocks 120 ms from 10 ms in) can't change the
-    // outcome: a command exiting during it keeps its exit status, and one
-    // overrunning its timeout during it is still a timeout.
+    // A slow scan can't change the outcome: a command exiting during it
+    // keeps its exit status, and one overrunning its timeout during it is
+    // still a timeout. Ordered by flag files, not wall-clock margins: the
+    // scan announces itself, the command waits for that and then exits, and
+    // the scan blocks until the command has finished and the deadline has
+    // passed. A loop held up by the scan would then see the deadline first.
+    import core.atomic : atomicLoad, atomicStore;
+    static shared long scanUntilTicks;
+    static string gateStem()
+    {
+        import std.conv : to;
+        return buildPath(tempDir, "nano636-gate-" ~ thisProcessID.to!string);
+    }
+    scope (exit) foreach (f; [gateStem ~ ".scan", gateStem ~ ".done"]) if (f.exists) remove(f);
     static long slowScan(int, ref bool[int], out bool complete)
     {
+        import std.file : write;
         complete = true;
-        sleepFor(120.msecs);
+        immutable stem = gateStem;
+        if (atomicLoad(scanUntilTicks) == 0)
+        {
+            sleepFor(120.msecs);
+            return 4096;
+        }
+        if (!(stem ~ ".scan").exists) write(stem ~ ".scan", "");
+        // Bounded so a broken run fails its asserts instead of hanging.
+        foreach (_; 0 .. 500)
+        {
+            if ((stem ~ ".done").exists) break;
+            sleepFor(10.msecs);
+        }
+        sleepFor(20.msecs); // the command exits right after writing .done
+        while (monoNow.ticks < atomicLoad(scanUntilTicks)) sleepFor(5.msecs);
         return 4096;
     }
     auto savedScan = rssScanner;
     rssScanner = &slowScan;
-    auto onTime = runTo("sleep 0.03; exit 3", 80.msecs);
+    immutable limit = 300.msecs;
+    atomicStore(scanUntilTicks, (monoNow + limit + 50.msecs).ticks);
+    auto onTime = runTo("i=0; while [ ! -e '" ~ gateStem ~ ".scan' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; "
+        ~ ": > '" ~ gateStem ~ ".done'; exit 3", limit);
     assert(onTime.exitCode == 3 && !onTime.timedOut && !onTime.cancelled);
-    auto over = runTo("sleep 0.1", 50.msecs);
+    assert((gateStem ~ ".done").exists);
+    foreach (f; [gateStem ~ ".scan", gateStem ~ ".done"]) if (f.exists) remove(f);
+    // `sleep 5` can't finish within the run, whatever the machine's speed.
+    atomicStore(scanUntilTicks, 0L);
+    auto over = runTo("sleep 5", 50.msecs);
     assert(over.timedOut && !over.cancelled && over.exitCode != 0);
     rssScanner = savedScan;
     memorySampleMs = none;
