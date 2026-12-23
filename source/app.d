@@ -4597,12 +4597,17 @@ int runMain(string[] args)
     if (cfg.sandbox.wantsProxy)
     {
         import nano.egress : parsePatterns;
-        import nano.egress_proxy : startProxy;
+        import nano.egress_proxy : startProxy, newProxyToken;
         import nano.result : unwrap;
         import std.socket : SocketException;
         // fromJSON already refused a bad entry.
         auto patterns = parsePatterns(cfg.sandbox.allowHosts).unwrap("allow_hosts was validated at config load");
-        try cfg.sandbox.proxyPort = startProxy(patterns);
+        try
+        {
+            auto token = newProxyToken();
+            cfg.sandbox.proxyPort = startProxy(patterns, token);
+            cfg.sandbox.proxyToken = token;
+        }
         catch (SocketException e)
             stdErr.writefln("nano-coder: note: the egress proxy could not start (%s); sandboxed commands have no "
                 ~ "network", e.msg);

@@ -434,10 +434,12 @@ string suggestedEntry(string host, ushort port)
 /// npm's proxy settings, and git's `http.proxy` plus `url.<https>.insteadOf`
 /// for GitHub SSH remotes (SSH can't go through an HTTP proxy). Git settings
 /// are appended after any `GIT_CONFIG_COUNT` entries already in `current`.
-string[string] proxyEnv(ushort port, const string[string] current)
+/// A non-empty `token` goes into the URL's credentials (user `nano`), which
+/// clients send as `Proxy-Authorization` (`nano.egress_proxy.proxyAuthorized`).
+string[string] proxyEnv(ushort port, const string[string] current, string token = null)
 {
     import std.conv : to;
-    auto url = format("http://127.0.0.1:%s", port);
+    auto url = token.length ? format("http://nano:%s@127.0.0.1:%s", token, port) : format("http://127.0.0.1:%s", port);
     string[string] env;
     foreach (k; ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
             "npm_config_proxy", "npm_config_https_proxy"])

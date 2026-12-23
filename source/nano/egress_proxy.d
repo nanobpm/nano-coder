@@ -100,11 +100,70 @@ string denialNote(const string[] targets) pure
         ~ "The user can allow a host by adding it to allow_hosts in the config.]", targets.join(", "));
 }
 
-/// Start the proxy on `127.0.0.1` with an ephemeral port, allowing
-/// `patterns`; returns the port. Throws when it can't listen. The proxy
-/// thread is a daemon and serves for the rest of the process.
-ushort startProxy(immutable(Pattern)[] patterns)
+/// A fresh random secret for `startProxy` (32 hex digits from the OS
+/// random source). Throws when the source can't be read, so the caller
+/// fails closed rather than run an unauthenticated proxy.
+string newProxyToken()
 {
+    import std.stdio : File;
+    import std.exception : ErrnoException;
+    import std.digest : toHexString, LetterCase;
+    ubyte[16] buf;
+    ubyte[] bytes;
+    try bytes = File("/dev/urandom", "rb").rawRead(buf[]).dup;
+    catch (ErrnoException e) throw new SocketException("egress proxy: no random source: " ~ e.msg);
+    if (bytes.length != buf.length) throw new SocketException("egress proxy: short read from the random source");
+    return toHexString!(LetterCase.lower)(bytes).idup;
+}
+
+/// Whether the request `head` carries `Proxy-Authorization: Basic` with the
+/// credentials `nano:<token>` (header name case-insensitive). The listener is
+/// on the shared loopback, so without this any local process, including a
+/// command in another session's sandbox, could use this session's allowlist.
+bool proxyAuthorized(const(char)[] head, const(char)[] token) pure
+{
+    import std.algorithm : splitter;
+    import std.base64 : Base64;
+    import std.string : indexOf, strip;
+    import std.uni : sicmp;
+    import std.string : representation;
+    if (!token.length) return false;
+    const want = "Basic " ~ Base64.encode(("nano:" ~ token).representation);
+    foreach (line; head.splitter("\r\n"))
+    {
+        auto colon = line.indexOf(':');
+        if (colon <= 0 || sicmp(line[0 .. colon], "Proxy-Authorization") != 0) continue;
+        auto value = line[colon + 1 .. $].strip;
+        auto sp = value.indexOf(' ');
+        if (sp > 0 && sicmp(value[0 .. sp], "Basic") == 0 && value[sp + 1 .. $].strip == want["Basic ".length .. $])
+            return true;
+    }
+    return false;
+}
+
+unittest // issue #334: only the session's credentials open the proxy
+{
+    import std.base64 : Base64;
+    import std.string : representation;
+    auto good = "Basic " ~ Base64.encode("nano:s3cret".representation);
+    assert(proxyAuthorized("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: " ~ good ~ "\r\n\r\n", "s3cret"));
+    assert(proxyAuthorized("CONNECT a:443 HTTP/1.1\r\nproxy-authorization:  basic " ~ good[6 .. $] ~ "\r\n\r\n", "s3cret"));
+    assert(!proxyAuthorized("CONNECT a:443 HTTP/1.1\r\n\r\n", "s3cret"), "no credentials");
+    assert(!proxyAuthorized("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: " ~ good ~ "\r\n\r\n", "other"), "wrong token");
+    assert(!proxyAuthorized("CONNECT a:443 HTTP/1.1\r\nX-Proxy-Authorization: " ~ good ~ "\r\n\r\n", "s3cret"));
+    assert(!proxyAuthorized("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer s3cret\r\n\r\n", "s3cret"));
+    assert(!proxyAuthorized("CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: " ~ good ~ "\r\n\r\n", ""), "empty token never matches");
+    auto t = newProxyToken();
+    assert(t.length == 32 && t != newProxyToken());
+}
+
+/// Start the proxy on `127.0.0.1` with an ephemeral port, allowing
+/// `patterns` for clients that present `token` (`proxyAuthorized`; others
+/// get 407); returns the port. Throws when it can't listen. The proxy
+/// thread is a daemon and serves for the rest of the process.
+ushort startProxy(immutable(Pattern)[] patterns, string token)
+{
+    if (!token.length) throw new SocketException("egress proxy: refusing to start without a client token");
     import nano.safeio : dupSocket;
     auto listener = new Socket(AddressFamily.INET, SocketType.STREAM);
     scope (exit) listener.close();
@@ -118,7 +177,7 @@ ushort startProxy(immutable(Pattern)[] patterns)
     // report a SocketException so startup continues with networking blocked.
     import core.thread : ThreadException;
     import nano.safeio : closeFd;
-    try spawnDaemon(&acceptLoop, fd, patterns);
+    try spawnDaemon(&acceptLoop, fd, patterns, token);
     catch (ThreadException e)
     {
         closeFd(fd);
@@ -127,7 +186,7 @@ ushort startProxy(immutable(Pattern)[] patterns)
     return port;
 }
 
-private void acceptLoop(socket_t fd, immutable(Pattern)[] patterns)
+private void acceptLoop(socket_t fd, immutable(Pattern)[] patterns, string token)
 {
     import core.atomic : atomicOp, atomicLoad;
     import nano.safeio : acceptFd;
@@ -159,7 +218,7 @@ private void acceptLoop(socket_t fd, immutable(Pattern)[] patterns)
         }
         import core.thread : ThreadException;
         atomicOp!"+="(activeConnections, 1);
-        try spawnDaemon(&serveConnection, conn, patterns);
+        try spawnDaemon(&serveConnection, conn, patterns, token);
         catch (ThreadException) // the thread couldn't start (out of threads or memory)
         {
             // No worker owns `conn`: close it, release its slot and keep accepting.
@@ -170,14 +229,14 @@ private void acceptLoop(socket_t fd, immutable(Pattern)[] patterns)
     }
 }
 
-private void serveConnection(socket_t fd, immutable(Pattern)[] patterns)
+private void serveConnection(socket_t fd, immutable(Pattern)[] patterns, string token)
 {
     import core.atomic : atomicOp;
     scope (exit) atomicOp!"-="(activeConnections, 1);
     auto client = new Socket(fd, AddressFamily.INET);
     scope (exit) client.close();
     // The proxy thread must not die on a peer that vanished.
-    try handle(client, patterns);
+    try handle(client, patterns, token);
     catch (SocketException) {} // a socket error ends this connection only; both ends are closed above
 }
 
@@ -189,6 +248,7 @@ string reply(int status, string message) pure
     {
         case 400: reason = "Bad Request"; break;
         case 403: reason = "Forbidden"; break;
+        case 407: reason = "Proxy Authentication Required"; break;
         case 501: reason = "Not Implemented"; break;
         case 502: reason = "Bad Gateway"; break;
         case 503: reason = "Service Unavailable"; break;
@@ -240,7 +300,7 @@ private bool readHead(Socket s, Duration limit, out string head, out ubyte[] ext
     return false;
 }
 
-private void handle(Socket client, immutable(Pattern)[] patterns)
+private void handle(Socket client, immutable(Pattern)[] patterns, string token)
 {
     import nano.result : match;
     client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 30.seconds);
@@ -258,6 +318,12 @@ private void handle(Socket client, immutable(Pattern)[] patterns)
     if (err.length)
     {
         sendAll(client, reply(400, "nano-coder egress proxy: " ~ err));
+        return;
+    }
+    if (!proxyAuthorized(head, token))
+    {
+        // No denial is recorded: this client isn't one of this session's commands.
+        sendAll(client, reply(407, "nano-coder egress proxy: this proxy serves only its own session's commands"));
         return;
     }
     if (!req.connect)
@@ -519,13 +585,16 @@ unittest // the proxy tunnels to an allowed host and refuses others with 403
     import std.algorithm : canFind;
     import nano.result : unwrap;
     auto patterns = parsePatterns(["127.0.0.1:*"]).unwrap("valid");
-    auto proxy = startProxy(patterns);
+    import std.base64 : Base64;
+    import std.string : representation;
+    auto proxy = startProxy(patterns, "tok");
+    immutable auth = ("Proxy-Authorization: Basic " ~ Base64.encode("nano:tok".representation) ~ "\r\n").idup;
     auto echo = echoServer();
     auto established = "HTTP/1.1 200 Connection established\r\n\r\n";
-    auto ok = roundTrip(proxy, format("CONNECT 127.0.0.1:%s HTTP/1.1\r\n\r\nping", echo), established.length + 4);
+    auto ok = roundTrip(proxy, format("CONNECT 127.0.0.1:%s HTTP/1.1\r\n%s\r\nping", echo, auth), established.length + 4);
     assert(ok == established ~ "ping", ok);
     auto mark = denialMark();
-    auto denied = roundTrip(proxy, "CONNECT example.com:443 HTTP/1.1\r\n\r\n", size_t.max);
+    auto denied = roundTrip(proxy, "CONNECT example.com:443 HTTP/1.1\r\n" ~ auth ~ "\r\n", size_t.max);
     assert(denied.canFind("403 Forbidden") && denied.canFind("example.com:443") && denied.canFind("allow_hosts"), "[" ~ denied ~ "]");
     assert(deniedSince(mark).canFind("example.com:443"), format("%s %s %s", mark, denialMark(), deniedSince(mark)));
     // Malformed UTF-8 in the head is a 400, not a dropped connection.
@@ -534,6 +603,9 @@ unittest // the proxy tunnels to an allowed host and refuses others with 403
     auto bad = roundTrip(proxy, "NONSENSE\r\n\r\n", size_t.max);
     assert(bad.canFind("400 Bad Request"), "[" ~ bad ~ "]");
     // Plain HTTP is refused even to an allowed host (only CONNECT is relayed).
-    auto plain = roundTrip(proxy, format("GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: evil.test\r\n\r\n", echo), size_t.max);
+    auto plain = roundTrip(proxy, format("GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: evil.test\r\n%s\r\n", echo, auth), size_t.max);
     assert(plain.canFind("501 Not Implemented"), "[" ~ plain ~ "]");
+    // Another session's (or any unauthenticated) client gets 407 even for an allowed host.
+    auto anon = roundTrip(proxy, format("CONNECT 127.0.0.1:%s HTTP/1.1\r\n\r\n", echo), size_t.max);
+    assert(anon.canFind("407 Proxy Authentication Required"), "[" ~ anon ~ "]");
 }

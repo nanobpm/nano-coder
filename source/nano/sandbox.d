@@ -960,6 +960,10 @@ struct SandboxConfig
     /// caller once it started; 0 when it isn't running, which blocks the
     /// network (fail closed).
     ushort proxyPort;
+    /// The per-session secret clients must present to the egress proxy
+    /// (`Proxy-Authorization`), so a command in another session's sandbox
+    /// can't borrow this session's allowlist through the shared loopback.
+    string proxyToken;
 
     /// Whether sandboxed commands may connect anywhere: `network`, unless an
     /// `allow_hosts` list sends them through the egress proxy.
@@ -980,7 +984,7 @@ struct SandboxConfig
         string[string] current;
         if (auto v = environment.get("GIT_CONFIG_COUNT")) current["GIT_CONFIG_COUNT"] = v;
         import nano.egress : proxyEnv;
-        return proxyEnv(egressPort, current);
+        return proxyEnv(egressPort, current, proxyToken);
     }
 
     /// A copy with its own arrays (hooks keep one for the session).
@@ -988,7 +992,8 @@ struct SandboxConfig
     {
         SandboxConfig c = { mode: mode, writable: writable.dup, network: network, toolCaches: toolCaches,
             modeSet: modeSet, readConfine: readConfine, denyRead: denyRead.dup, readable: readable.dup, shmSize: shmSize,
-            privateShm: privateShm, allowHosts: allowHosts.dup, allowHostsSet: allowHostsSet, proxyPort: proxyPort };
+            privateShm: privateShm, allowHosts: allowHosts.dup, allowHostsSet: allowHostsSet, proxyPort: proxyPort,
+            proxyToken: proxyToken };
         return c;
     }
 
@@ -1404,6 +1409,8 @@ unittest // issue #334: allow_hosts replaces network and fails closed without th
     assert(!c.profile(null).canFind("localhost"), "no proxy yet: no localhost exception");
     c.proxyPort = 4242;
     assert(c.dup.egressPort == 4242 && c.egressEnv()["HTTPS_PROXY"] == "http://127.0.0.1:4242");
+    c.proxyToken = "t0k";
+    assert(c.dup.egressEnv()["HTTPS_PROXY"] == "http://nano:t0k@127.0.0.1:4242", "the session token reaches commands");
     assert(c.describe("/").canFind("allow_hosts"));
     assert(c.profile(null).canFind(`(allow network-outbound (remote ip "localhost:4242"))`));
     auto empty = SandboxConfig.fromJSON(parseToml("allow_hosts = []").unwrap("valid TOML"));
