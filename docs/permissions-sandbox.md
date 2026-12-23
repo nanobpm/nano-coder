@@ -231,6 +231,11 @@ Landlock's connect rule is port-scoped, not address-scoped: a command can also r
 on any other host listening on the proxy's port number. A host in the list can still receive
 whatever a command sends it (for example a gist or a fork on github.com). If the proxy can't
 start, sandboxed commands get no network (fail closed) and nano-coder prints a note.
+The proxy port is chosen at each start, so a background process that outlives nano-coder
+(`/relaunch`, or started with `keep: true`) keeps the old port in its environment and sandbox
+rules and loses network access once the old proxy is gone: restart it to regain access. An
+unreachable upstream is given up on after 15 seconds of connecting (`502`); a slow DNS answer
+is bounded only by the system resolver's own timeout.
 The OS rules cover IP (TCP) connections only: Unix-domain sockets (for example a local Docker
 or SSH agent socket) stay reachable as with `network = false`, so a local daemon reachable that
 way can make connections the proxy never sees.

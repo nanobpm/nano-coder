@@ -114,7 +114,16 @@ ushort startProxy(immutable(Pattern)[] patterns)
     auto port = listener.localAddress.toPortString.to!ushort;
     auto fd = dupSocket(listener.handle);
     if (fd == socket_t.init) throw new SocketException("egress proxy: cannot dup the listener");
-    spawnDaemon(&acceptLoop, fd, patterns);
+    // A thread that can't start leaves the dup without an owner: close it and
+    // report a SocketException so startup continues with networking blocked.
+    import core.thread : ThreadException;
+    import nano.safeio : closeFd;
+    try spawnDaemon(&acceptLoop, fd, patterns);
+    catch (ThreadException e)
+    {
+        closeFd(fd);
+        throw new SocketException("egress proxy: cannot start the accept thread: " ~ e.msg);
+    }
     return port;
 }
 
@@ -214,12 +223,16 @@ private bool readHead(Socket s, Duration limit, out string head, out ubyte[] ext
         if (got <= 0) return false;
         n += got;
         import std.algorithm : countUntil;
-        import std.string : assumeUTF;
         immutable ubyte[4] blank = [13, 10, 13, 10];
         auto end = buf[0 .. n].countUntil(blank[]);
         if (end >= 0)
         {
-            head = buf[0 .. end + 4].assumeUTF.idup;
+            // Validated: malformed UTF-8 is a bad head (400), never a
+            // UTFException from the parser's Unicode operations.
+            import nano.safeio : utf8Text;
+            import std.utf : UTFException;
+            try head = utf8Text(buf[0 .. end + 4]);
+            catch (UTFException) return false;
             extra = buf[end + 4 .. n].dup;
             return true;
         }
@@ -276,16 +289,25 @@ private void handle(Socket client, immutable(Pattern)[] patterns)
     relay(client, upstream, 10.minutes);
 }
 
+/// How long resolving and connecting to an upstream may take in total, so
+/// an unreachable host can't hold a worker slot through per-address OS
+/// connect timeouts.
+private enum connectBudget = 15.seconds;
+
 private Socket connectTo(const Target t)
 {
     import std.socket : getAddress;
     import nano.safeio : setCloexec;
+    import nano.clock : monoNow;
+    immutable deadline = monoNow + connectBudget;
     // A name is resolved as absolute (trailing dot), so the resolver's search
     // suffixes can't turn an allowed name into a different one.
     auto addrs = getAddress(isIpLiteral(t.host) || t.host == "localhost" ? t.host : t.host ~ ".", t.port);
     SocketException last;
     foreach (a; addrs)
     {
+        auto left = deadline - monoNow;
+        if (left <= Duration.zero) break;
         auto s = new Socket(a.addressFamily, SocketType.STREAM);
         if (!setCloexec(s.handle))
         {
@@ -294,7 +316,7 @@ private Socket connectTo(const Target t)
         }
         try
         {
-            s.connect(a);
+            connectWithin(s, a, left);
             return s;
         }
         catch (SocketException e)
@@ -303,7 +325,28 @@ private Socket connectTo(const Target t)
             last = e;
         }
     }
+    if (monoNow >= deadline) throw new SocketException(format("timed out after %s", connectBudget));
     throw last !is null ? last : new SocketException("no address");
+}
+
+/// Connect `s` to `a`, nonblocking, giving up after `limit`; `s` is left
+/// blocking. Throws SocketException on failure or timeout.
+private void connectWithin(Socket s, imported!"std.socket".Address a, Duration limit)
+{
+    s.blocking = false;
+    s.connect(a); // nonblocking: returns at once while in progress
+    auto w = new SocketSet;
+    w.add(s);
+    if (Socket.select(null, w, null, limit) <= 0)
+        throw new SocketException(format("connect timed out after %s", limit));
+    int err;
+    s.getOption(SocketOptionLevel.SOCKET, SocketOption.ERROR, err);
+    if (err != 0)
+    {
+        import std.socket : formatSocketError;
+        throw new SocketException("connect failed: " ~ formatSocketError(err));
+    }
+    s.blocking = true;
 }
 
 private void sendAll(Socket s, string text)
@@ -428,9 +471,16 @@ version (unittest)
         int err;
         auto c = new Socket(acceptFd(l.handle, err), AddressFamily.INET);
         scope (exit) c.close();
-        auto buf = new ubyte[64];
-        auto n = receiveRetry(c, buf);
-        if (n > 0) c.send(buf[0 .. n]);
+        // TCP may split the payload: read all four bytes, then echo them whole.
+        auto buf = new ubyte[4];
+        size_t n;
+        while (n < buf.length)
+        {
+            auto got = receiveRetry(c, buf[n .. $]);
+            if (got <= 0) return;
+            n += got;
+        }
+        sendBytes(c, buf);
     }
 
     private string roundTrip(ushort proxy, string request, size_t want)
@@ -467,6 +517,9 @@ unittest // the proxy tunnels to an allowed host and refuses others with 403
     auto denied = roundTrip(proxy, "CONNECT example.com:443 HTTP/1.1\r\n\r\n", size_t.max);
     assert(denied.canFind("403 Forbidden") && denied.canFind("example.com:443") && denied.canFind("allow_hosts"), "[" ~ denied ~ "]");
     assert(deniedSince(mark).canFind("example.com:443"), format("%s %s %s", mark, denialMark(), deniedSince(mark)));
+    // Malformed UTF-8 in the head is a 400, not a dropped connection.
+    auto badUtf = roundTrip(proxy, "CONNECT \xff\xfe.example:443 HTTP/1.1\r\n\r\n", size_t.max);
+    assert(badUtf.canFind("400 "), "[" ~ badUtf ~ "]");
     auto bad = roundTrip(proxy, "NONSENSE\r\n\r\n", size_t.max);
     assert(bad.canFind("400 Bad Request"), "[" ~ bad ~ "]");
     // Plain HTTP is refused even to an allowed host (only CONNECT is relayed).

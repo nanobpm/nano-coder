@@ -417,7 +417,15 @@ string denialMessage(string host, ushort port)
 {
     return format("nano-coder sandbox: outbound connection to %s:%s blocked: the host is not in [sandbox] "
         ~ "allow_hosts. To allow it, the user can add %s to allow_hosts in the config.",
-        host, port, isIpLiteral(host) && host.canFind(':') ? "\"[" ~ host ~ "]\"" : "\"" ~ host ~ "\"");
+        host, port, suggestedEntry(host, port));
+}
+
+/// The allow_hosts entry that admits `host:port`: IPv6 bracketed, and the
+/// port included unless it is 80 or 443 (a bare host only admits those).
+string suggestedEntry(string host, ushort port)
+{
+    auto h = isIpLiteral(host) && host.canFind(':') ? "[" ~ host ~ "]" : host;
+    return port == 80 || port == 443 ? format(`"%s"`, h) : format(`"%s:%s"`, h, port);
 }
 
 /// The environment variables that point a sandboxed command at the proxy on
@@ -541,4 +549,10 @@ unittest // the proxy environment and the denial message
     auto m = denialMessage("example.com", 443);
     assert(m.canFind("example.com:443") && m.canFind("allow_hosts") && m.canFind(`"example.com"`));
     assert(denialMessage("::1", 80).canFind(`"[::1]"`));
+    assert(denialMessage("example.com", 8443).canFind(`"example.com:8443"`));
+    assert(denialMessage("::1", 8443).canFind(`"[::1]:8443"`));
+    import nano.result : unwrap;
+    // The suggestion is itself a valid entry that admits the target.
+    assert(allowed(parsePatterns([suggestedEntry("example.com", 8443)[1 .. $ - 1]]).unwrap("valid"),
+        Target("example.com", 8443)));
 }

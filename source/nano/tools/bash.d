@@ -1134,6 +1134,11 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     string text;
     if (o.length) text ~= o;
     if (e.length) text ~= (text.length && text[$ - 1] != '\n' ? "\n" : "") ~ "\nStderr:\n" ~ e;
+    // Before the exit trailer (the setuid hint stays last) and masked like
+    // the output, so hooks never see unmasked host text; none on a cancel.
+    if (sandbox.egressPort && !r.cancelled)
+        if (auto note = denialNote(deniedSince(denialsBefore)))
+            text ~= (text.length ? "\n\n" : "") ~ (toMask.length ? maskText(stem, note, toMask) : note);
     if (r.cancelled) text ~= "\n\nError: the turn was cancelled; the command was killed";
     else if (r.timedOut) text ~= format("\n\n[killed after %s seconds; raise timeout_seconds if it needs longer]", secs);
     else if (r.exitCode != 0)
@@ -1146,9 +1151,6 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         }
         if (setuidNote.length) text ~= "\n\n" ~ setuidNote;
     }
-    if (sandbox.egressPort)
-        if (auto note = denialNote(deniedSince(denialsBefore)))
-            text ~= (text.length ? "\n\n" : "") ~ note;
     if (!text.length) text = "(no output)";
     return text;
 }
