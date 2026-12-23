@@ -1991,7 +1991,7 @@ version (unittest)
 
     /// A fresh directory outside the temp roots (which are always writable);
     /// check `skipUnderTempRoot` first.
-    string outsideDir()
+    public string outsideDir()
     {
         import std.file : getcwd, mkdirRecurse;
         import std.process : thisProcessID;

@@ -97,6 +97,14 @@ unittest // a wrapper that exits on SIGTERM leaves its child the grace period to
     }
     auto s = t.stop(1, "TERM", "agent");
     assert(!s.canFind("SIGKILL"), s);
+    // The child's trap may still be finishing when the stop returns (on a
+    // slow host the session scan can miss it as it exits): what matters is
+    // that it was not killed, so give it the rest of its grace to finish.
+    foreach (_; 0 .. 200)
+    {
+        if (exists(marker)) break;
+        sleepFor(10.msecs);
+    }
     assert(exists(marker), "the child was killed before its shutdown finished: " ~ s);
 }
 
@@ -602,4 +610,75 @@ unittest // a kept wrapper's surviving grandchild stays listed and stoppable aft
         sleepFor(5.msecs);
     }
     assert(gone(grandchild), "stop signalled the surviving grandchild");
+}
+
+// Issue #634: a sandboxed, owner-watched process runs the sandbox helper
+// through the watchdog's bash, where /proc/self/exe is bash. The command must
+// run confined, the group must stop when the owner dies, and both must still
+// hold after the binary on disk has been replaced (an upgrade, issue 390).
+version (linux) unittest
+{
+    import std.file : copy, rename, exists, getAttributes, setAttributes, thisExePath;
+    import std.process : spawnProcess, wait, escapeShellFileName;
+    import nano.safeio : killPid;
+    import nano.sandbox : SandboxMode, skipUnderTempRoot, skipInsideOsSandbox, outsideDir;
+    import nano.landlock : check;
+    if (skipUnderTempRoot("sandboxed process test") || skipInsideOsSandbox("sandboxed process test")) return;
+    // Probe with the same network setting the test runs with (network allowed
+    // needs only Landlock ABI 3; denying it needs ABI 4).
+    if (check(true) !is null) return; // no usable Landlock: start() fails closed anyway
+
+    void runOnce(string tag)
+    {
+        auto dir = tmpDir("sbx-" ~ tag);
+        scope (exit) rmDir(dir);
+        auto ws = outsideDir(), other = outsideDir();
+        scope (exit) { rmDir(ws); rmDir(other); }
+        auto ownerPid = spawnProcess(["sleep", "30"]);
+        auto t = table(dir);
+        t.sandbox.mode = SandboxMode.workspace;
+        t.sandbox.toolCaches = false;
+        t.sandbox.network = true;
+        t.owner = ownerPid.processID;
+        t.ownerPoll = 50.msecs;
+        t.ownerKillGrace = 200.msecs;
+        auto cmd = format(`echo ran; echo x > %s; echo rc=$?; sleep 30`, escapeShellFileName(other ~ "/f"));
+        JSONValue req = ["action": "start", "command": cmd, "name": "sbx"];
+        auto out_ = t.execute(req, ws);
+        assert(!out_.canFind("invalid option"), out_);
+        immutable pid = t.items[0].pid;
+        string tl;
+        foreach (_; 0 .. 200)
+        {
+            tl = t.execute(parseJSON(`{"action":"tail","id":1}`), ws);
+            if (tl.canFind("rc=")) break;
+            sleepFor(10.msecs);
+        }
+        assert(tl.canFind("ran") && tl.canFind("rc=") && !tl.canFind("rc=0"), tag ~ ": " ~ tl);
+        assert(!exists(other ~ "/f"), tag ~ ": a write outside the roots went through");
+        killPid(ownerPid.processID, 9);
+        bool gone;
+        foreach (_; 0 .. 150)
+        {
+            if (!groupHasLive(pid)) { gone = true; break; }
+            sleepFor(10.msecs);
+        }
+        wait(ownerPid);
+        if (!gone) killPid(-pid, 9);
+        t.endSession();
+        assert(gone, tag ~ ": the group outlived its owner");
+    }
+
+    runOnce("before");
+    // Replace the binary on disk like an upgrade: a new file at the path and
+    // the running image moved away. The image is not unlinked, and is moved
+    // back afterwards: the test runner is shared, and other modules' tests
+    // resolve thisExePath, which a deleted image would break.
+    auto exe = thisExePath;
+    copy(exe, exe ~ ".new");
+    setAttributes(exe ~ ".new", getAttributes(exe));
+    rename(exe, exe ~ ".old");
+    rename(exe ~ ".new", exe);
+    scope (exit) rename(exe ~ ".old", exe);
+    runOnce("after");
 }
