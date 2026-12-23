@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.74.0", "date": "2026-12-23", "items": [
+      {"type":"feat","scope":"sandbox","title":"add read-deny paths at launch without editing the config","pr":626}
+    ]},
     {"version": "1.73.4", "date": "2026-12-23", "items": [
       {"type":"fix","scope":"permissions","title":"check loop bodies like top-level commands; leave redirects to the sandbox","pr":618}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.33.0", "date": "2026-11-24", "items": [
       {"type":"feat","scope":"compaction","title":"hierarchical summary DAG expandable via history_read","pr":366}
-    ]},
-    {"version": "1.32.0", "date": "2026-11-24", "items": [
-      {"type":"feat","scope":"messages","title":"replace the peer-turn send block with a hop limit when confirmation is off","pr":359}
     ]}
   ]
 }
