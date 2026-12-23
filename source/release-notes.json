@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.78.1", "date": "2026-12-24", "items": [
+      {"type":"fix","scope":"process","title":"run the sandbox helper through the owner's exe link under the owner watch","pr":635}
+    ]},
     {"version": "1.78.0", "date": "2026-12-23", "items": [
       {"type":"feat","scope":"frame","title":"clickable ▸/▾ carets in transcript browse mode","pr":632}
     ]},
@@ -304,9 +307,6 @@
     {"version": "1.33.5", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"status","title":"count running sub-agents' tokens and AIC in the status line","pr":344},
       {"type":"fix","scope":"messages","title":"write the owner pid file before bind","pr":373}
-    ]},
-    {"version": "1.33.4", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"session","title":"keep a restored context-window override across /model switch","pr":364}
     ]}
   ]
 }
