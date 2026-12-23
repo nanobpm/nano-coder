@@ -956,7 +956,12 @@ final class AcpServer : AgentEvents
             agent.control.nonNull.startTurn();
             try done = agent.compact(rep, CompactTrigger.manual, hasMode ? new CompactionMode(mode) : null, focus.length ? focus : null);
             catch (Exception e) return rpcError(id, -32603, e.msg);
-            if (!done) return rpcResult(id, JSONValue(["stopReason": JSONValue("end_turn"), "compacted": JSONValue(false)]));
+            if (!done)
+            {
+                JSONValue nb = ["stopReason": JSONValue("end_turn"), "compacted": JSONValue(false)];
+                if (rep.blockedBy !is null) nb["blockedBy"] = rep.blockedBy;
+                return rpcResult(id, nb);
+            }
             JSONValue b = ["stopReason": JSONValue("end_turn"), "compacted": JSONValue(true)];
             b["before"] = rep.messagesBefore;
             b["after"] = rep.messagesAfter;

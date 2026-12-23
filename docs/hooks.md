@@ -42,10 +42,53 @@ translates its tool names (`bash`→`Bash`, `read_file`→`Read`, `write_file`�
 `Write`, `edit_file`→`Edit`, `grep`→`Grep`, `glob`→`Glob`) and the `file_path`/
 `path` argument so Claude-authored matchers and scripts match correctly.
 
-Supported events: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-`PostToolUse`, and `Stop`. A `PreToolUse` hook that fails (crashes, times out,
-or exits non-zero) **fails closed** and blocks the tool call; failures in other
-events are non-blocking.
+Supported events:
+
+| Event | When | Matcher selects on | Can it block? |
+|---|---|---|---|
+| `SessionStart` | the first prompt of a session (new or resumed) | `startup` / `resume` | no; output adds context |
+| `UserPromptSubmit` | before a prompt is added | – | yes: the prompt is rejected |
+| `PreToolUse` | after the permission check, before a tool runs | tool name | yes: deny, ask (blocks), rewrite the input |
+| `PostToolUse` | after a tool call that succeeded | tool name | no; the reason and context go to the model |
+| `PostToolUseFailure` | after a tool call that failed (instead of `PostToolUse`) | tool name | no; the reason and context go to the model |
+| `PostToolBatch` | after every call of one model reply ran, before the next request | – | no; the reason and context go to the model |
+| `Stop` | the agent is about to end its turn | – | yes: it keeps going (at most 3 times a turn) |
+| `PreCompact` | before a compaction | `manual` / `auto` | yes: the compaction is skipped (except when the context overflowed) |
+| `SessionEnd` | the session ends: exit, `/restart`, `/resume`, ACP `session/load` | `prompt_input_exit` / `clear` / `resume` / `other` | no |
+
+`PostToolUseFailure` gets the call's output as `error` (plus `is_interrupt`).
+`PostToolBatch` gets `tool_calls`, a list of `{tool_name, tool_input,
+tool_use_id, tool_response, is_error}`. `PreCompact` gets `trigger` and
+`custom_instructions` (the `/compact` focus); `SessionEnd` gets `reason`.
+
+A `PreToolUse` hook that fails (crashes, times out, or exits non-zero)
+**fails closed** and blocks the tool call; failures in other events are
+non-blocking.
+
+#### Handler types
+
+- `command` runs a shell command (or, with `args`, an executable directly).
+- `http` POSTs the event's JSON to `url` and reads the response body as the
+  hook's JSON output (a 2xx response counts as exit code 0). Any other status,
+  a connection failure or a timeout counts as a failed hook, so it blocks a
+  `PreToolUse` call. `headers` adds request headers; `$VAR` and `${VAR}` in a
+  header value expand only for variables listed in `allowedEnvVars` (others
+  expand to nothing). Only `http://` and `https://` URLs load. A project
+  `http` hook doesn't run while the sandbox has the network off.
+
+```json
+{ "type": "http", "url": "https://hooks.example.com/check", "timeout": 10,
+  "headers": { "Authorization": "Bearer $HOOK_TOKEN" }, "allowedEnvVars": ["HOOK_TOKEN"] }
+```
+
+`mcp_tool`, `prompt` and `agent` handlers are skipped and listed by `/hooks`.
+
+#### Async hooks
+
+A hook with `"async": true` starts in the background: the agent doesn't wait
+for it, and its output and exit code are ignored, so it can't block or add
+context. Use it for notifications and logging. At most 16 async hooks run at
+once; more are dropped.
 
 Run `/hooks` at the prompt to list the loaded hooks, which files they came
 from, and any that were skipped (e.g. unsupported events reserved for later

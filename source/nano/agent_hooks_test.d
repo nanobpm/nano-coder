@@ -183,3 +183,84 @@ unittest
     auto countFile = buildPath(dir, "session_start_count");
     assert(countFile.exists && readText(countFile).count("ran") == 1, "SessionStart runs once per session");
 }
+
+ToolRegistry failingTools()
+{
+    import nano.tools : ToolError;
+    auto reg = echoTools;
+    reg.register(ToolDefinition("fail", "fail", parseJSON(`{"type":"object"}`)), (JSONValue a) {
+        throw new ToolError("it broke");
+        return "";
+    });
+    return reg;
+}
+
+// Issue #93: a failed call runs PostToolUseFailure (not PostToolUse); a
+// successful one runs PostToolUse (not PostToolUseFailure).
+unittest
+{
+    auto dir = freshDir("post-failure");
+    scope (exit) rmdirRecurse(dir);
+    auto mock = new MockClient([call("f1", "fail", `{}`), call("e1", "echo", `{}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, failingTools, Policy.init, "sys");
+    agent.hooks = some(new HookManager([
+        hook(Event.postToolUse, `echo '{"hookSpecificOutput":{"additionalContext":"post-ok"}}'`),
+        hook(Event.postToolUseFailure, `grep -q 'it broke' && echo '{"hookSpecificOutput":{"additionalContext":"post-failed"}}'`)], dir));
+    agent.run("go", new NullEvents);
+    auto failed = agent.messages.filter!(m => m.role == Role.tool && m.toolName == "fail").array;
+    auto ok = agent.messages.filter!(m => m.role == Role.tool && m.toolName == "echo").array;
+    assert(failed.length == 1 && failed[0].content.canFind("post-failed") && !failed[0].content.canFind("post-ok"), failed[0].content);
+    assert(ok.length == 1 && ok[0].content.canFind("post-ok") && !ok[0].content.canFind("post-failed"), ok[0].content);
+}
+
+// Issue #93: PostToolBatch runs once per reply, after its calls, and its
+// block reason reaches the model before the next request.
+unittest
+{
+    auto dir = freshDir("post-batch");
+    scope (exit) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("", "", [ToolCall.fromRaw("a", "echo", `{"text":"one"}`),
+        ToolCall.fromRaw("b", "echo", `{"text":"two"}`)]), LLMResponse("done")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    agent.hooks = some(new HookManager([hook(Event.postToolBatch,
+        `in=$(cat); echo ran >> batch_count; case "$in" in *'"one"'*'"two"'*) echo '{"decision":"block","reason":"batch-review"}';; esac`)], dir));
+    agent.run("go", new NullEvents);
+    assert(readText(buildPath(dir, "batch_count")).count("ran") == 1, "one run per reply");
+    assert(mock.seen[1].any!(m => m.role == Role.user && m.content.canFind("batch-review")), "the reason reaches the model");
+}
+
+// Issue #93: a PreCompact block skips a manual compaction and says why.
+unittest
+{
+    auto dir = freshDir("pre-compact");
+    scope (exit) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("one"), LLMResponse("two")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    agent.run("first", new NullEvents);
+    agent.run("second", new NullEvents);
+    agent.hooks = some(new HookManager([hook(Event.preCompact, `grep -q '"trigger":"manual"' && { echo not now >&2; exit 2; }`, "manual")], dir));
+    auto before = agent.messages.length;
+    CompactReport report;
+    assert(!agent.compact(report));
+    assert(report.blockedBy == "not now", report.blockedBy);
+    assert(agent.messages.length == before);
+}
+
+// Issue #93: SessionEnd runs once when a started session ends, with the reason.
+unittest
+{
+    import nano.option : Option;
+    import nano.session : SessionLog;
+    auto dir = freshDir("session-end");
+    scope (exit) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("hi")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    agent.hooks = some(new HookManager([hook(Event.sessionEnd, `cat >> session_end`)], dir));
+    agent.endSession("other");
+    assert(!buildPath(dir, "session_end").exists, "no prompt started the session");
+    agent.run("hello", new NullEvents);
+    agent.restart("sys", Option!SessionLog.init);
+    agent.endSession("other");
+    auto got = readText(buildPath(dir, "session_end"));
+    assert(got.count(`"hook_event_name":"SessionEnd"`) == 1 && got.canFind(`"reason":"clear"`), got);
+}

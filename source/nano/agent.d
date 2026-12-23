@@ -60,7 +60,7 @@ import nano.timers : Timers, TimerError, isTimerTool, timerDefinitions = definit
 import nano.permissions;
 import nano.session;
 import nano.control;
-import nano.claude_hooks : HookManager, Decision, HookOutcome = Outcome, applyUpdatedInput, maxStopBlocks;
+import nano.claude_hooks : HookManager, Decision, HookOutcome = Outcome, applyUpdatedInput, maxStopBlocks, BatchCall;
 import nano.subagent : SubClientFactory, SubLimits, SubSlot, SubGate, SubMsg, SubKind, SubResult, SubProgress,
     ToolReply, SubAbort, SubSpec, subToolName = toolName, subDefinition = definition, SubCandidate,
     isSubControlTool = isControlTool, subControlDefinitions = controlDefinitions;
@@ -210,6 +210,9 @@ struct CompactReport
     string fallback;
     bool truncated;
     ctx.CompactionMode mode;
+    /// Why a `PreCompact` hook blocked the compaction (`compact` returned
+    /// false without compacting), or null.
+    string blockedBy;
 
     string toString() pure const
     {
@@ -1648,6 +1651,7 @@ class Agent
             }
             finishCall(call, c, ev, loopStop);
         }
+        runBatchHooks();
         return Event(ToolsRan(loopStop !is null, hasReported, reported.response, control.isCancelled));
     }
 
@@ -1878,7 +1882,7 @@ class Agent
                 c.ran = c.dispatched = true;
                 c.isError = res.error;
                 auto text = res.crashed ? format("%s failed: %s", call.name, res.text) : res.text;
-                c.result = afterTool(call, c.effectiveArgs, text, contexts[k]);
+                c.result = afterTool(call, c.effectiveArgs, text, contexts[k], c.isError);
             }
             finishCall(call, *c, ev, loopStop);
         }
@@ -1887,8 +1891,37 @@ class Agent
     /// A call's result after it ran (truncated, annotated, the loop detector
     /// consulted), shown (`toolEnd`) and logged. `c.ran` false: cancelled or
     /// loop-stopped, logged as it is.
+    /// The calls of the reply being run, for `PostToolBatch` hooks (only
+    /// collected when one is loaded; emptied after each reply).
+    private BatchCall[] batchCalls;
+
+    /// Run the `PostToolBatch` hooks on the reply's finished calls; their
+    /// context and block reasons go to the model before the next request.
+    private void runBatchHooks()
+    {
+        auto calls = batchCalls;
+        batchCalls = null;
+        if (!calls.length || control.isCancelled) return;
+        string[] context;
+        foreach (h; hooks)
+        {
+            syncHookSession(h);
+            auto o = h.runPostToolBatch(calls);
+            if (auto c = o.contextBlock) context ~= c;
+            if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
+        }
+        if (!context.length) return;
+        auto note = Message.user(wrapReminder(context.join("\n\n")));
+        note.hookContext = true;
+        push(note);
+    }
+
     private void finishCall(const ref ToolCall call, ref CallRun c, AgentEvents ev, ref string loopStop)
     {
+        // `c.result` is the call's own output here, before the annotations
+        // finishCall adds; that is what a PostToolBatch hook sees.
+        if (c.ran && hooks.match!(m => m.hasBatchHooks, () => false))
+            batchCalls ~= BatchCall(call.name, c.effectiveArgs, c.result, call.id, c.isError);
         string result = c.result;
         // A call that did not finish normally never reads its hint back.
         scope (exit) takeSetuidHint(call.id);
@@ -2771,6 +2804,18 @@ class Agent
         if (split == boundaries[0]) split = boundaries[$ - 1];
         auto summarized = messages[bodyStart .. split].dup;
         if (!summarized.length) return false;
+        // PreCompact hooks may veto it, except when the context overflowed:
+        // the next request can't be sent without compacting.
+        foreach (h; hooks)
+        {
+            syncHookSession(h);
+            auto o = h.runPreCompact(trigger == CompactTrigger.manual ? "manual" : "auto", focus);
+            if (o.blocked && trigger != CompactTrigger.overflow)
+            {
+                report.blockedBy = o.blockReason.strip.length ? o.blockReason : "blocked by a PreCompact hook";
+                return false;
+            }
+        }
         auto tokensBefore = estimateContextTokens();
         // Layered (issue #274): the previous summary's nodes are carried
         // forward verbatim and only the new span is summarized.
@@ -3958,7 +4003,9 @@ class Agent
         }
         foreach (h; hooks)
         {
-            auto o = h.runPostToolUse(call.name, args, out_, call.id);
+            // A failed call goes to PostToolUseFailure instead (as in Claude Code).
+            auto o = isError ? h.runPostToolUseFailure(call.name, args, out_, call.id)
+                : h.runPostToolUse(call.name, args, out_, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
             if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
         }
@@ -5044,6 +5091,7 @@ class Agent
     {
         import nano.mode : AgentMode;
         string[] dropped;
+        endSession("resume");
         // Sub-agents belong to the session being left (issue #266): stop them
         // before the conversation and log are replaced, for every loader
         // (`/resume`, ACP `session/load`).
@@ -5242,6 +5290,7 @@ class Agent
 
     void restart(string system, Option!SessionLog newLog)
     {
+        endSession("clear");
         // Sub-agents belong to the session being left (issue #266).
         leaveSessionSubagents();
         // So do its background processes (issue #490).
@@ -6413,6 +6462,7 @@ class Agent
     /// are recorded in the session log for the audit trail.
     void useHooks(HookManager h, bool resumed)
     {
+        endSession("other");
         hooks = some(h);
         this.resumed = resumed;
         sessionStarted = false;
@@ -6422,6 +6472,20 @@ class Agent
         string[3][] files;
         foreach (f; h.files) files ~= [f.path, f.source.label, f.hash];
         log.ifSome((SessionLog l) { l.hooks(files); });
+    }
+
+    /// The session is ending (`reason`: `clear`, `resume`,
+    /// `prompt_input_exit` or `other`): run the `SessionEnd` hooks, once per
+    /// started session (a session no prompt started ran no `SessionStart`).
+    void endSession(string reason)
+    {
+        if (!sessionStarted) return;
+        sessionStarted = false;
+        foreach (h; hooks)
+        {
+            syncHookSession(h);
+            h.runSessionEnd(reason);
+        }
     }
 
     private void syncHookSession(HookManager h) pure
