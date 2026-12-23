@@ -174,7 +174,9 @@ struct FrameUi
         // The reset goes to the saved tty, which has a non-blocking shadow;
         // fd 1 has none, so a write there could block (issue #499).
         leaveKeyMode(0, tty);
-        writeFd(tty, "\x1b[?25h\x1b[?2004l\r\n");
+        // Mouse reporting too: a frame stalled in browse mode never serves
+        // the request that would turn it off.
+        writeFd(tty, mouseOffSeq ~ "\x1b[?25h\x1b[?2004l\r\n");
     }
 
     /// Writes `line` straight to the saved terminal, bypassing the capture
@@ -475,27 +477,26 @@ private bool serveRequests(FrameState f, Chan!Request requests)
 /// Turns mouse reporting (button presses, SGR coordinates) on or off.
 enum mouseOnSeq = "\x1b[?1000h\x1b[?1006h", mouseOffSeq = "\x1b[?1006l\x1b[?1000l";
 
-/// The rendered transcript row (of `lines`, carets at `carets`) that a
-/// drawn row reads `row` and sits near drawn index `near`: drawn history
-/// can carry frozen or blank rows, so the index alone may be off, but a
-/// caret row matches by its text. `size_t.max` when none does.
-size_t caretRowFor(const string[] lines, const size_t[] carets, string row, size_t near) pure nothrow @nogc
+/// The caret row of `lines` (carets at `carets`) that drawn row text
+/// `row` stands for, given the renderer's logical index `logical` for it:
+/// the row must be a caret row and its text must match, or the click hit
+/// something else (an editor row, a stale frame). `size_t.max` when not.
+size_t caretRowFor(const string[] lines, const size_t[] carets, string row, size_t logical) pure nothrow @nogc
 {
-    size_t best = size_t.max, dist = size_t.max;
+    if (logical >= lines.length || lines[logical] != row) return size_t.max;
     foreach (c; carets)
-    {
-        if (c >= lines.length || lines[c] != row) continue;
-        immutable d = c > near ? c - near : near - c;
-        if (d < dist) { best = c; dist = d; }
-    }
-    return best;
+        if (c == logical) return c;
+    return size_t.max;
 }
 
 unittest
 {
-    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 4) == 3);
-    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 0) == 1);
+    // Duplicate labels: only the exact logical row counts, never the nearest match.
+    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 3) == 3);
+    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 1) == 1);
+    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 2) == size_t.max);
     assert(caretRowFor(["a", "▸ x"], [1], "a", 0) == size_t.max);
+    assert(caretRowFor(["a", "▸ x"], [1], "▸ x", 5) == size_t.max);
 }
 
 /// The frame's state, owned by the frame thread.
@@ -576,8 +577,10 @@ private final class FrameState
         auto at = renderer.drawnIndexAt(y);
         if (at.isNone) return false;
         immutable i = at.unwrap("checked above");
-        auto row = renderer.drawnRow(i);
-        return transcript.browseClick(caretRowFor(shown, transcript.caretRows, row, i));
+        auto logical = renderer.logicalIndex(i);
+        if (logical.isNone) return false;
+        return transcript.browseClick(caretRowFor(shown, transcript.caretRows,
+            renderer.drawnRow(i), logical.unwrap("checked above")));
     }
 
     /// Reads what's waiting in the pipe into the transcript; false at EOF.

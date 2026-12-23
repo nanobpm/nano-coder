@@ -463,6 +463,16 @@ final class FrameRenderer
     /// The text of drawn row `i` (`drawnIndexAt`).
     string drawnRow(size_t i) const pure nothrow { return i < prev.length ? prev[i] : null; }
 
+    /// The logical frame index drawn row `i` stands for, for a transcript
+    /// row (above any gap): past an editor shrink the first `frozen` drawn
+    /// rows are retained history with no logical row of their own, and the
+    /// rest are shifted by the difference. None for a frozen row.
+    Option!size_t logicalIndex(size_t i) const pure nothrow
+    {
+        if (i >= prev.length || i < frozen) return Option!size_t(none);
+        return some(i - frozen + frozenLogical);
+    }
+
     /// The next render is a full redraw (something else drew on the screen).
     void invalidate() pure { started = false; }
 
@@ -3418,4 +3428,24 @@ unittest
     assert(repeatAlloc < 3 * t.byteCap, format("repeat renders allocated %s bytes", repeatAlloc));
     // Differential shrink copies only slice headers, never the text.
     assert(shrinkAlloc < t.byteCap, format("expected < %s bytes for shrink, got %s bytes", t.byteCap, shrinkAlloc));
+}
+
+unittest
+{
+    // Issue #624: after an editor shrink freezes history, drawn indices
+    // and logical indices differ; logicalIndex maps them exactly, so a
+    // click on one of two identical caret labels hits the right one.
+    import std.format : format;
+    auto r = new FrameRenderer((string s) {});
+    string[] t = ["▸ x", "a", "▸ x"];
+    string[] big;
+    foreach (i; 0 .. 30) big ~= format("e%s", i);
+    r.render(t ~ big, 80, 10, t.length);
+    r.render(t ~ ["e0"], 80, 10, t.length);
+    assert(r.frozen > 0);
+    foreach (i; 0 .. r.frozen) assert(r.logicalIndex(i).isNone);
+    r.render(t ~ ["▸ x", "e0"], 80, 10, t.length + 1);
+    foreach (i; r.frozen .. r.prev.length)
+        if (r.drawnRow(i) == "▸ x")
+            assert(r.logicalIndex(i).unwrap("not frozen") == 3);
 }
