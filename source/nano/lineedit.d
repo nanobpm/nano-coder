@@ -940,6 +940,10 @@ final class LineEditor
             return false;
         }
         immutable act = a.unwrap("checked above");
+        // `decodeEscape` read a second queued Esc into `key.text`: re-read
+        // it as its own key, as the editor and picker paths do, so Esc Esc
+        // (and a turn's cancel) still sees every press.
+        if (key.kind == K.escape && key.text.length) pushback = 0x1b;
         // The transcript can end browsing on its own (its selection was
         // pruned): follow its answer so keys stop routing here.
         immutable still = onBrowse(act);
@@ -1508,6 +1512,34 @@ unittest // Browse mode ends when the transcript says so (its selection was prun
     e.onBrowse = (BrowseAction x) { seen ~= x; return false; };
     assert(e.readLine("> ", "> ").text == "y");
     with (BrowseAction) assert(seen == [enter], format("%s", seen));
+}
+
+unittest // Leaving browse mode with Esc keeps a second queued Esc (decodeEscape reads it into key.text)
+{
+    auto screen = new Screen;
+    long t;
+    int idleStops;
+    BrowseAction[] seen;
+    LineEditor make(string keys)
+    {
+        auto e = editor(keys, screen);
+        e.nowMs = () => t += 100;
+        e.onBrowse = (BrowseAction x) { seen ~= x; return x == BrowseAction.enter; };
+        e.onIdleEscEsc = () { idleStops++; };
+        return e;
+    }
+    // Idle, two queued presses: the first leaves, the second counts, so one
+    // more press makes Esc Esc and clears the line.
+    assert(make("abc\x14\x1b\x1b\xff\x1b\xffok\r").readLine("> ", "> ").text == "ok");
+    assert(idleStops == 1);
+    // Idle, three queued presses: leave, then Esc Esc.
+    assert(make("abc\x14\x1b\x1b\x1b\xffok\r").readLine("> ", "> ").text == "ok");
+    assert(idleStops == 2);
+    // During a turn, two queued presses and one more cancel it.
+    assert(make("\x14\x1b\x1b\xff\x1b").readLine("", "", true).outcome == Outcome.cancel);
+    // During a turn, three queued presses cancel it.
+    assert(make("\x14\x1b\x1b\x1b").readLine("", "", true).outcome == Outcome.cancel);
+    with (BrowseAction) assert(seen == [enter, leave, enter, leave, enter, leave, enter, leave], format("%s", seen));
 }
 
 unittest // A browse mode left by a stopped turn read is left before the next read handles keys

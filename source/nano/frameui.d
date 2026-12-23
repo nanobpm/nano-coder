@@ -20,7 +20,8 @@ private TimeOfDay wallTime()
 import nano.option : NotNull;
 import nano.frame;
 import nano.lineedit : writeFd, ttyOut, terminalWidth, terminalHeight;
-import nano.safeio : closeFd, dup2Fd, dupFd, lineBufferStdout, pipeFds, pollFds, readFd_ = readFd, setNonBlocking, stdErr, stdOut, Chan, Isolated, spawnDaemon;
+import nano.option : Option, ifSome, none, some;
+import nano.safeio : Shared, closeFd, dup2Fd, dupFd, lineBufferStdout, pipeFds, pollFds, readFd_ = readFd, setNonBlocking, stdErr, stdOut, Chan, Isolated, spawnDaemon;
 import std.sumtype : SumType, match;
 
 /// The status line at a width ("" for none). A plain function: the frame
@@ -41,15 +42,38 @@ private struct Busy { bool on; }
 private struct WorkPause { bool paused; }
 private struct Toggle {}
 private struct Verbose { bool on; }
-private struct Browse { bool on; }
-private struct BrowseMove { bool up; }
-private struct BrowseToggle {}
+private struct Browse { bool on; ulong seq; }
+private struct BrowseMove { bool up; ulong seq; }
+private struct BrowseToggle { ulong seq; }
 private struct BrowseText { Chan!string text; }
-private struct BrowseState { Chan!bool on; }
+
+/// Browse mode as the key-reader thread sees it, without waiting on the
+/// frame thread (which may sit in a write to a stalled terminal): the
+/// reader numbers each browse request (`sent`) and predicts its outcome;
+/// the frame thread publishes the outcome of the last one it served
+/// (`seen`). Until the frame catches up, the prediction stands.
+private struct BrowseCell
+{
+    ulong sent, seen;
+    bool predicted, actual;
+
+    /// Browse mode is on, as far as the reader can know right now.
+    bool on() const pure nothrow @nogc { return seen == sent ? actual : predicted; }
+}
+
+unittest
+{
+    BrowseCell c;
+    assert(!c.on);
+    c.sent = 1; c.predicted = true;
+    assert(c.on, "a pending enter is predicted on");
+    c.seen = 1; c.actual = false;
+    assert(!c.on, "the frame's answer wins once it served the request");
+}
 private struct Hold { bool on; Chan!bool done; }
 private struct Status { string bytes; }
 private alias Request = SumType!(Draw, Commit, Redraw, Clear, Suspend, Resume, Close, Busy, WorkPause, Toggle, Verbose, Hold, Status,
-    Browse, BrowseMove, BrowseToggle, BrowseText, BrowseState);
+    Browse, BrowseMove, BrowseToggle, BrowseText);
 
 /// The frame renderer, as seen from other threads: a sendable handle to the
 /// thread that owns the transcript and the renderer (an actor). Copies
@@ -58,6 +82,7 @@ struct FrameUi
 {
     private Chan!Request requests;
     private int tty = -1, writeEnd = -1, wake = -1;
+    private Shared!BrowseCell browseCell;
 
     /// Whether this is a running frame.
     bool opCast(B : bool)() pure const { return !!requests; }
@@ -91,7 +116,8 @@ struct FrameUi
         lineBufferStdout();
         writeFd(f.tty, "\x1b[?25l");
         f.render();
-        auto ui = FrameUi(Chan!Request.make, f.tty, p[1], w[1]);
+        auto ui = FrameUi(Chan!Request.make, f.tty, p[1], w[1], Shared!BrowseCell.make);
+        f.browseCell = ui.browseCell;
         // Isolated: `f` was built just above, and only the frame thread keeps it.
         spawnDaemon(&frameThread, Isolated!FrameState.assumeIsolated(f), ui.requests);
         return ui;
@@ -209,13 +235,25 @@ struct FrameUi
 
     /// Browse mode (issue #155): enters it on the latest expandable item
     /// (`on`) or leaves it.
-    void browse(bool on) { send(Request(Browse(on))); }
+    void browse(bool on) { send(Request(Browse(on, nextBrowseSeq(some(on))))); }
 
     /// Browse mode: moves the selection to the previous (`up`) or next item.
-    void browseMove(bool up) { send(Request(BrowseMove(up))); }
+    void browseMove(bool up) { send(Request(BrowseMove(up, nextBrowseSeq(Option!bool(none))))); }
 
     /// Browse mode: expands or collapses the selected item.
-    void browseToggle() { send(Request(BrowseToggle())); }
+    void browseToggle() { send(Request(BrowseToggle(nextBrowseSeq(Option!bool(none))))); }
+
+    /// Numbers the next browse request and records its predicted outcome
+    /// (`on`, or unchanged when absent).
+    private ulong nextBrowseSeq(Option!bool on)
+    {
+        return browseCell.update!ulong((ref BrowseCell c) {
+            if (c.seen == c.sent) c.predicted = c.actual;
+            c.sent++;
+            on.ifSome((bool v) { c.predicted = v; });
+            return c.sent;
+        });
+    }
 
     /// Browse mode: the selected item's full text (for a pager); empty when
     /// nothing is selected.
@@ -228,17 +266,13 @@ struct FrameUi
         return text;
     }
 
-    /// Whether browse mode is still on, after every request sent before
-    /// this one: pruning the selected item ends it without a key, so the
-    /// editor asks after each browse key to keep its key routing in step.
-    bool browsing()
-    {
-        auto reply = Chan!bool.make;
-        send(Request(BrowseState(reply)));
-        bool on;
-        reply.take(on);
-        return on;
-    }
+    /// Whether browse mode is still on: pruning the selected item ends it
+    /// without a key, so the editor asks after each browse key to keep its
+    /// key routing in step. Never waits on the frame thread (a stalled
+    /// terminal must not block Ctrl-C or Esc Esc on the key reader): it
+    /// answers from what the frame last published, or the predicted
+    /// outcome of browse requests the frame has not served yet.
+    bool browsing() { return browseCell.get.on; }
 
     /// The saved terminal fd (fd 1 is the capture pipe while installed).
     int terminalFd() const pure nothrow @nogc { return tty; }
@@ -308,6 +342,8 @@ private void frameThread(Isolated!FrameState state, Chan!Request requests)
         if (pipeOpen && ps[1].revents)
         {
             pipeOpen = f.drain();
+            // A prune can end browsing: say so before a render can block.
+            f.publishBrowse(f.browseSeq);
             f.render();
         }
         f.tick();
@@ -356,20 +392,25 @@ private bool serveRequests(FrameState f, Chan!Request requests)
             },
             (Browse b) {
                 f.drain();
-                if (f.transcript.browse(b.on)) f.render();
+                immutable changed = f.transcript.browse(b.on);
+                f.publishBrowse(b.seq);
+                if (changed) f.render();
                 return false;
             },
             (BrowseMove m) {
-                if (f.transcript.browseMove(m.up)) f.render();
+                immutable changed = f.transcript.browseMove(m.up);
+                f.publishBrowse(m.seq);
+                if (changed) f.render();
                 return false;
             },
-            (BrowseToggle _) {
+            (BrowseToggle t) {
                 f.drain();
-                if (f.transcript.browseToggle()) f.render();
+                immutable changed = f.transcript.browseToggle();
+                f.publishBrowse(t.seq);
+                if (changed) f.render();
                 return false;
             },
             (BrowseText b) { b.text.put(f.transcript.browseText()); return false; },
-            (BrowseState b) { b.on.put(f.transcript.browsing); return false; },
             (Verbose v) {
                 f.drain();
                 if (f.transcript.setVerbose(v.on)) f.render();
@@ -414,6 +455,8 @@ private bool serveRequests(FrameState f, Chan!Request requests)
         );
         if (closed) return true;
     }
+    // Output a request drained may have pruned the selection.
+    f.publishBrowse(f.browseSeq);
     if (f.dirty) f.render();
     return false;
 }
@@ -440,6 +483,20 @@ private final class FrameState
     /// A render is due at the end of the current request batch
     /// (`serveRequests`).
     bool dirty;
+    /// Where browse mode is published for the key reader (`BrowseCell`),
+    /// and the number of the last browse request served.
+    Shared!BrowseCell browseCell;
+    ulong browseSeq;
+
+    /// Publishes browse mode after serving browse request `seq` (or after
+    /// output that may have pruned the selection, with the last one).
+    void publishBrowse(ulong seq)
+    {
+        browseSeq = seq;
+        if (!browseCell) return;
+        immutable on = transcript.browsing;
+        browseCell.update((ref BrowseCell c) { c.seen = seq; c.actual = on; });
+    }
 
     void render()
     {
@@ -561,4 +618,45 @@ unittest // the framed path stamps the live prompt with the (fake) clock while t
     requests.put(Request(c));
     assert(!serveRequests(f, requests));
     assert(f.transcript.lines.canFind!(l => l.canFind("03:04:08")));
+}
+
+unittest // browse state never waits on the frame thread: a stalled terminal keeps the key reader live (issue #155)
+{
+    import std.algorithm : canFind;
+    auto requests = Chan!Request.make;
+    auto ui = FrameUi(requests, -1, -1, -1, Shared!BrowseCell.make);
+    // The frame thread is stalled (nobody serves `requests`): the reader
+    // still gets an answer, the predicted one.
+    assert(!ui.browsing);
+    ui.browse(true);
+    assert(ui.browsing, "a pending enter reads as on");
+    ui.browseMove(true);
+    assert(ui.browsing, "a pending move keeps the prediction");
+
+    // The frame serves them while its terminal write blocks: a browsing()
+    // from inside the write (where a waiting query would deadlock) answers.
+    bool[] duringWrite;
+    auto f = new FrameState(new FrameRenderer((string s) { duringWrite ~= ui.browsing; }));
+    f.browseCell = ui.browseCell;
+    f.transcript.feed(("● bash ls\n" ~ foldMark("c1", 1, "● bash ls\n    x\n")).representation);
+    assert(!serveRequests(f, requests));
+    assert(duringWrite.length && duringWrite[$ - 1], "answered during the write");
+    assert(ui.browsing && f.transcript.browsing);
+
+    // Nothing to browse: the frame's answer replaces the prediction.
+    auto empty = new FrameState(new FrameRenderer((string s) {}));
+    empty.browseCell = ui.browseCell;
+    ui.browse(false);
+    assert(!ui.browsing);
+    ui.browse(true);
+    assert(ui.browsing);
+    assert(!serveRequests(empty, requests));
+    assert(!ui.browsing, "an enter with nothing to browse ends up off");
+    // Output that prunes the selection is published without a browse key.
+    ui.browse(true);
+    assert(!serveRequests(f, requests));
+    assert(ui.browsing && f.transcript.browsing);
+    f.transcript.clear();
+    assert(!serveRequests(f, requests));
+    assert(!ui.browsing, "a pruned selection is published");
 }
