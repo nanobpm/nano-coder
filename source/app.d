@@ -629,6 +629,27 @@ bool isTerminal(int fd)
 shared(TurnControl) gControl() nothrow @nogc { return atomicLoad(gControl_); }
 void gControl(shared TurnControl c) nothrow @nogc { atomicStore(gControl_, c); }
 shared bool gTurnRunning;
+/// Set while compaction (idle or manual) runs outside a turn, so the
+/// key reader does not open a blocking pager over it.
+shared bool gCompacting;
+
+/// Whether browse mode's `p` may open the pager: only at an idle prompt
+/// (no turn, no compaction) with stdin and the terminal both ttys, because
+/// the pager blocks the key reader that delivers Esc Esc cancels.
+bool pagerAllowed(bool turnRunning, bool compacting, bool stdinTty, bool termTty)
+    pure nothrow @nogc
+{
+    return !turnRunning && !compacting && stdinTty && termTty;
+}
+
+unittest
+{
+    assert(pagerAllowed(false, false, true, true));
+    assert(!pagerAllowed(false, true, true, true));
+    assert(!pagerAllowed(true, false, true, true));
+    assert(!pagerAllowed(false, false, false, true));
+    assert(!pagerAllowed(false, false, true, false));
+}
 
 /// Set by `onLoginInterrupt` when Ctrl-C arrives during `--login`.
 shared bool gLoginInterrupted;
@@ -1400,7 +1421,8 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
             case BrowseAction.toggle: f.browseToggle(); break;
             case BrowseAction.page:
                 // fd 1 is the frame's capture pipe: check the saved terminal.
-                if (atomicLoad(gTurnRunning) || !isTerminal(0) || !isTerminal(f.terminalFd)) break;
+                if (!pagerAllowed(atomicLoad(gTurnRunning), atomicLoad(gCompacting),
+                        isTerminal(0), isTerminal(f.terminalFd))) break;
                 auto text = f.browseText();
                 if (!text.length) break;
                 static import nano.trajectory;
@@ -6553,11 +6575,13 @@ int runMain(string[] args)
                 bool did;
                 string failed;
                 compactingByHand = true;
+                atomicStore(gCompacting, true);
                 driven(() @safe {
                     try did = agent.runIdleCompaction(rep);
                     catch (Exception e) failed = e.msg;
                     return true;
                 });
+                atomicStore(gCompacting, false);
                 compactingByHand = false;
                 updateStatus((ref Stats s) { s.activity = Activity.idle; });
                 if (did) writeln(console.dim("[" ~ rep.toString ~ "]"));
@@ -6802,6 +6826,8 @@ int runMain(string[] args)
                     CompactReport rep;
                     compactingByHand = true;
                     scope (exit) compactingByHand = false;
+                    atomicStore(gCompacting, true);
+                    scope (exit) atomicStore(gCompacting, false);
                     agent.control.startTurn();
                     bool done;
                     try done = agent.compact(rep, CompactTrigger.manual, hasMode ? new CompactionMode(mode) : null, focus);
