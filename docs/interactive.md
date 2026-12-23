@@ -86,6 +86,12 @@ you can just start typing. The highlight is drawn in the transcript, so an item 
 far above the screen is highlighted in the scrollback where the terminal can no longer
 redraw it: use the pager for those.
 
+While browsing, each collapsible item shows a caret in a two-column gutter: **▸**
+when it is collapsed, **▾** when it is expanded. Clicking a caret selects that item and
+expands or collapses it. nano-coder turns on the terminal's mouse reporting only while
+browse mode is on, so outside it the mouse wheel scrolls and text selection works as
+usual; inside it, hold Shift (in most terminals) to select text.
+
 ### Answering questions
 
 When the agent asks a question (the `question` tool), pick an option with Up/Down (or its

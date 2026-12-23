@@ -13,6 +13,7 @@ module nano.frame;
 
 import std.string : representation;
 import nano.arith : saturatingSub;
+import nano.option : Option, some, none, unwrap;
 
 import std.array : Appender, appender, replace, replicate;
 import std.format : format;
@@ -446,6 +447,31 @@ final class FrameRenderer
     private size_t staleJoin = size_t.max;
 
     this(void delegate(string) @safe out_) pure { this.out_ = out_; }
+
+    /// The row last drawn on 1-based screen row `y` and its index in the
+    /// drawn history, or none for a row above or below it. The frame sits
+    /// at the bottom of the screen (`fullRedraw`), one row per entry.
+    Option!(size_t) drawnIndexAt(size_t y) const pure nothrow
+    {
+        if (!started || y < 1 || y > height) return Option!size_t(none);
+        immutable top = saturatingSub(prev.length, height);
+        immutable blank = saturatingSub(height, prev.length);
+        if (y - 1 < blank) return Option!size_t(none);
+        return some(top + (y - 1 - blank));
+    }
+
+    /// The text of drawn row `i` (`drawnIndexAt`).
+    string drawnRow(size_t i) const pure nothrow { return i < prev.length ? prev[i] : null; }
+
+    /// The logical frame index drawn row `i` stands for, for a transcript
+    /// row (above any gap): past an editor shrink the first `frozen` drawn
+    /// rows are retained history with no logical row of their own, and the
+    /// rest are shifted by the difference. None for a frozen row.
+    Option!size_t logicalIndex(size_t i) const pure nothrow
+    {
+        if (i >= prev.length || i < frozen) return Option!size_t(none);
+        return some(i - frozen + frozenLogical);
+    }
 
     /// The next render is a full redraw (something else drew on the screen).
     void invalidate() pure { started = false; }
@@ -965,6 +991,7 @@ struct Transcript
         heldBytes = 0;
         sweepFloor = size_t.max;
         browseAt = size_t.max;
+        carets = null;
         prunedIds = null;
         prunedOrder = null;
         deferred = null;
@@ -1606,6 +1633,7 @@ struct Transcript
         if (sweepFloor != size_t.max) sweepFloor = saturatingSub(sweepFloor, gone);
         // The selection follows its fold; a pruned one ends browsing.
         if (browsing) browseAt = browseAt < gone ? size_t.max : browseAt - gone;
+        carets = null; // their fold indices moved
     }
 
     /// Verbose: expands the latest `verboseCap` folds, and every new one;
@@ -1691,11 +1719,73 @@ struct Transcript
         return true;
     }
 
+    /// A browse item's caret on a rendered row (`render`, issue #624).
+    private static struct Caret { size_t row, fold; }
+    /// The carets of the last render, in row order; empty when not browsing.
+    private Caret[] carets;
+    private static struct ItemMark { size_t fold; bool open; }
+
+    /// Every browse item (`isItem`) in fold order, with whether any of its
+    /// folds is expanded. One pass: `isItem` per fold would be quadratic.
+    private ItemMark[] itemMarks() const pure
+    {
+        size_t[string] head;
+        ItemMark[] marks;
+        bool[] readable;
+        size_t[] markOf = new size_t[folds.length];
+        foreach (j, ref f; folds)
+        {
+            size_t h = j;
+            if (f.id.length)
+            {
+                if (auto p = f.id in head) h = *p;
+                else head[f.id] = j;
+            }
+            if (h == j) { markOf[j] = marks.length; marks ~= ItemMark(j, false); readable ~= false; }
+            else markOf[j] = markOf[h];
+            readable[markOf[j]] |= !f.lost;
+            marks[markOf[j]].open |= f.expanded;
+        }
+        ItemMark[] kept;
+        foreach (i, mk; marks) if (readable[i]) kept ~= mk;
+        return kept;
+    }
+
+    /// Browse mode: selects the item whose caret is on rendered row `row`
+    /// of the last render, then expands or collapses it (a mouse click,
+    /// issue #624). False when no caret is there or nothing changed.
+    bool browseClick(size_t row)
+    {
+        if (!browsing) return false;
+        foreach (c; carets)
+            if (c.row == row)
+            {
+                if (c.fold >= folds.length) return false;
+                browseAt = c.fold;
+                browseToggle();
+                return true;
+            }
+        return false;
+    }
+
+    /// The rendered rows of the last render that carry a caret.
+    size_t[] caretRows() const pure
+    {
+        size_t[] rows;
+        foreach (c; carets) rows ~= c.row;
+        return rows;
+    }
+
     /// Every line wrapped to `width` (the unfinished line last, if any).
     /// Ready deferred folds are drawn but not committed: a fold mark for
     /// the line they waited on may still arrive in a later feed.
     string[] render(size_t width) pure
     {
+        // Browse mode draws a two-column gutter for the carets (issue #624):
+        // the text wraps that much narrower, so no row grows past `width`.
+        immutable gutter = browsing && width > gutterWidth + 1;
+        immutable wrap = gutter ? width - gutterWidth : width;
+        width = wrap;
         if (width != cacheWidth) { cache = null; cacheWidth = width; }
         // Reserve once: growing element by element from empty re-copies the
         // array a varying number of times (whether it extends in place
@@ -1707,28 +1797,51 @@ struct Transcript
         foreach (w; cache) total += w.length;
         string[] out_;
         out_.reserve(total);
+        carets = null;
         if (browsing && browseAt < folds.length)
         {
             // The selected item's line ranges, found once per render.
             size_t[2][] spans;
             foreach (j; browseAt .. folds.length)
                 if (sameItem(j, browseAt)) spans ~= [folds[j].start, folds[j].start + folds[j].length];
+            // Each item's caret (issue #624): on its head's first row, open
+            // when any of its folds is expanded.
+            auto marks = itemMarks();
+            size_t m;
             foreach (i, w; cache)
             {
                 bool sel;
                 foreach (sp; spans) sel |= i >= sp[0] && i < sp[1];
-                if (!sel) { out_ ~= w; continue; }
-                foreach (row; w) out_ ~= highlightRow(row);
+                while (m < marks.length && folds[marks[m].fold].start < i) m++;
+                foreach (r, row; w)
+                {
+                    string g = gutterBlank;
+                    if (gutter && r == 0 && m < marks.length && folds[marks[m].fold].start == i)
+                    {
+                        g = marks[m].open ? caretOpen : caretClosed;
+                        carets ~= Caret(out_.length, marks[m].fold);
+                    }
+                    if (!gutter) g = null;
+                    out_ ~= sel ? highlightRow(g ~ row) : g ~ row;
+                }
             }
         }
         else foreach (w; cache) out_ ~= w;
+        immutable pad = browsing && gutter ? gutterBlank : null;
         if (deferredReady)
             foreach (d; deferred)
-                foreach (l; d.shown) out_ ~= wrapAnsi(l, width);
-        if (cur.length) out_ ~= wrapAnsi(cur, width);
+                foreach (l; d.shown)
+                    foreach (row; wrapAnsi(l, wrap)) out_ ~= pad ~ row;
+        if (cur.length) foreach (row; wrapAnsi(cur, wrap)) out_ ~= pad ~ row;
         return out_;
     }
 }
+
+/// Browse mode's gutter (issue #624): a caret marks each item's first
+/// row, collapsed or expanded; other rows get blanks of the same width.
+enum caretClosed = "▸ ", caretOpen = "▾ ", gutterBlank = "  ";
+/// Columns the browse gutter takes.
+enum size_t gutterWidth = 2;
 
 /// `row` in reverse video for the browse selection: reapplied after every
 /// reset inside it, so styled text stays highlighted; no cell is added.
@@ -2300,6 +2413,52 @@ unittest
     assert(d.ready(0));
     d.record(0);
     assert(!d.ready(10) && d.ready(40));
+}
+
+unittest // browse mode draws ▸/▾ carets in a gutter; a click on one toggles that item (issue #624)
+{
+    import std.algorithm : all, canFind, startsWith;
+    void put(ref Transcript t, string s) { t.feed(s.representation); }
+    Transcript t;
+    put(t, "● bash ls\n" ~ foldMark("call_1", 1, "● bash ls\n    {\"command\": \"ls\"}\n"));
+    put(t, "thinking…\n" ~ foldMark("", 1, "thought one\nthought two\n"));
+    put(t, "  ⎿ a (+1 lines)\n" ~ foldMark("call_1", 1, "  ⎿ a\n    b\n"));
+    put(t, "plain\n");
+    assert(t.render(20) == ["● bash ls", "thinking…", "  ⎿ a (+1 lines)", "plain"], "no gutter outside browse mode");
+    assert(t.browse(true));
+    auto rows = t.render(20);
+    assert(rows.length == 4 && rows.all!(r => visibleWidth(r) <= 20), format("%s", rows));
+    assert(rows[0].canFind(caretClosed ~ "● bash") && rows[1].startsWith(caretClosed ~ "thinking"), format("%s", rows));
+    assert(rows[2].canFind(gutterBlank ~ "  ⎿") && rows[3] == gutterBlank ~ "plain", format("%s", rows));
+    assert(t.caretRows == [0, 1]);
+    // A click off a caret does nothing; on the thought's caret it selects and expands it.
+    assert(!t.browseClick(3) && !t.browseClick(2));
+    assert(t.browseClick(1));
+    assert(t.lines == ["● bash ls", "thought one", "thought two", "  ⎿ a (+1 lines)", "plain"], format("%s", t.lines));
+    rows = t.render(20);
+    assert(rows[1].canFind(caretOpen ~ "thought one") && rows[1].canFind("\x1b[7m"), format("%s", rows));
+    assert(rows[2].canFind(gutterBlank ~ "thought two"));
+    // Clicking again collapses it.
+    assert(t.browseClick(1));
+    assert(t.lines[1] == "thinking…");
+    // Leaving browse mode drops the gutter and the carets.
+    assert(t.browse(false));
+    assert(t.render(20)[0] == "● bash ls" && t.caretRows.length == 0 && !t.browseClick(0));
+    // Too narrow for a gutter: rows stay within the width, no carets.
+    assert(t.browse(true));
+    assert(t.render(2).all!(r => visibleWidth(r) <= 2) && t.caretRows.length == 0);
+}
+
+unittest // the renderer maps screen rows to drawn rows, bottom-anchored (issue #624)
+{
+    auto r = new FrameRenderer((string s) {});
+    assert(r.drawnIndexAt(1).isNone, "nothing drawn yet");
+    r.render(["a", "b"], 10, 4);
+    assert(r.drawnIndexAt(1).isNone && r.drawnIndexAt(2).isNone);
+    assert(r.drawnIndexAt(3).unwrap("drawn") == 0 && r.drawnRow(0) == "a");
+    assert(r.drawnIndexAt(4).unwrap("drawn") == 1 && r.drawnIndexAt(5).isNone);
+    r.render(["a", "b", "c", "d", "e"], 10, 4);
+    assert(r.drawnIndexAt(1).unwrap("drawn") == 1 && r.drawnRow(4) == "e");
 }
 
 unittest // browse mode (issue #155): Up/Down move over items, Enter toggles one, Esc leaves
@@ -3269,4 +3428,24 @@ unittest
     assert(repeatAlloc < 3 * t.byteCap, format("repeat renders allocated %s bytes", repeatAlloc));
     // Differential shrink copies only slice headers, never the text.
     assert(shrinkAlloc < t.byteCap, format("expected < %s bytes for shrink, got %s bytes", t.byteCap, shrinkAlloc));
+}
+
+unittest
+{
+    // Issue #624: after an editor shrink freezes history, drawn indices
+    // and logical indices differ; logicalIndex maps them exactly, so a
+    // click on one of two identical caret labels hits the right one.
+    import std.format : format;
+    auto r = new FrameRenderer((string s) {});
+    string[] t = ["▸ x", "a", "▸ x"];
+    string[] big;
+    foreach (i; 0 .. 30) big ~= format("e%s", i);
+    r.render(t ~ big, 80, 10, t.length);
+    r.render(t ~ ["e0"], 80, 10, t.length);
+    assert(r.frozen > 0);
+    foreach (i; 0 .. r.frozen) assert(r.logicalIndex(i).isNone);
+    r.render(t ~ ["▸ x", "e0"], 80, 10, t.length + 1);
+    foreach (i; r.frozen .. r.prev.length)
+        if (r.drawnRow(i) == "▸ x")
+            assert(r.logicalIndex(i).unwrap("not frozen") == 3);
 }
