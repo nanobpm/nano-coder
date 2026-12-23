@@ -942,6 +942,10 @@ struct ProcessTable
         if (!keep)
         {
             import std.process : thisProcessID;
+            // The watchdog's bash execs the sandbox helper, so the helper is
+            // named through this process's exe link, not /proc/self/exe,
+            // which there would be bash (issue #634).
+            version (linux) argv = imported!"nano.landlock".viaWrapper(argv, thisProcessID);
             argv = ownerWatchArgv(owner ? owner : thisProcessID, ownerPoll, ownerKillGrace, argv);
         }
         Pid pid;

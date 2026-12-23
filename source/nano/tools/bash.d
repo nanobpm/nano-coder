@@ -1206,20 +1206,21 @@ unittest
     }
     auto t = runTo("sleep 5", 50.msecs);
     assert(t.timedOut && t.exitCode != 0);
-    // A slow scan (one blocks 120 ms from 10 ms in) can't change the
+    // A slow scan (one blocks 300 ms from 10 ms in) can't change the
     // outcome: a command exiting during it keeps its exit status, and one
     // overrunning its timeout during it is still a timeout.
     static long slowScan(int, ref bool[int], out bool complete)
     {
         complete = true;
-        sleepFor(120.msecs);
+        sleepFor(300.msecs);
         return 4096;
     }
     auto savedScan = rssScanner;
     rssScanner = &slowScan;
-    auto onTime = runTo("sleep 0.03; exit 3", 80.msecs);
+    // The 250 ms deadline leaves room for a slow shell start (macOS CI).
+    auto onTime = runTo("sleep 0.03; exit 3", 250.msecs);
     assert(onTime.exitCode == 3 && !onTime.timedOut && !onTime.cancelled);
-    auto over = runTo("sleep 0.1", 50.msecs);
+    auto over = runTo("sleep 1", 50.msecs);
     assert(over.timedOut && !over.cancelled && over.exitCode != 0);
     rssScanner = savedScan;
     memorySampleMs = none;
