@@ -60,7 +60,7 @@ import nano.timers : Timers, TimerError, isTimerTool, timerDefinitions = definit
 import nano.permissions;
 import nano.session;
 import nano.control;
-import nano.claude_hooks : HookManager, Decision, HookOutcome = Outcome, applyUpdatedInput, maxStopBlocks;
+import nano.claude_hooks : HookManager, Decision, HookOutcome = Outcome, applyUpdatedInput, maxStopBlocks, BatchCall;
 import nano.subagent : SubClientFactory, SubLimits, SubSlot, SubGate, SubMsg, SubKind, SubResult, SubProgress,
     ToolReply, SubAbort, SubSpec, subToolName = toolName, subDefinition = definition, SubCandidate,
     isSubControlTool = isControlTool, subControlDefinitions = controlDefinitions;
@@ -210,6 +210,9 @@ struct CompactReport
     string fallback;
     bool truncated;
     ctx.CompactionMode mode;
+    /// Why a `PreCompact` hook blocked the compaction (`compact` returned
+    /// false without compacting), or null.
+    string blockedBy;
 
     string toString() pure const
     {
@@ -1480,11 +1483,15 @@ class Agent
                 agentCompactFocus.length ? agentCompactFocus : null, some(ev));
             if (control.isCancelled) return false;
         }
+        // A PreCompact veto holds for this whole preparation pass, so an
+        // auto hook runs once per request rather than being asked again.
+        bool compactVetoed;
         if (overThreshold())
         {
             CompactReport rep;
             compact(rep, CompactTrigger.threshold, null, null, some(ev));
             if (control.isCancelled) return false;
+            compactVetoed = rep.blockedBy.length > 0;
         }
         version (unittest) if (onThresholdChecked !is null) onThresholdChecked();
         // A switch (or a probe collected with it) can lower the window
@@ -1494,7 +1501,7 @@ class Agent
         // forward the events so this compaction notifies like the one above.
         applyModelRequest();
         collectProbes();
-        if (overThreshold())
+        if (!compactVetoed && overThreshold())
         {
             CompactReport rep;
             compact(rep, CompactTrigger.threshold, null, null, some(ev));
@@ -1604,6 +1611,10 @@ class Agent
     private Event runToolCalls(const ref LLMResponse r, AgentEvents ev, ref string loopStop)
     {
         loopStop = null;
+        // Whatever way this exits, no collected call leaks into a later batch.
+        batchCalls = null;
+        batchBytes = 0;
+        scope (exit) { batchCalls = null; batchBytes = 0; }
         // A turn that fails after the reply's calls were logged must still
         // answer every call, or each later request is rejected ("tool_use
         // without tool_result") and the session is stuck (issue #575). The
@@ -1648,6 +1659,7 @@ class Agent
             }
             finishCall(call, c, ev, loopStop);
         }
+        runBatchHooks();
         return Event(ToolsRan(loopStop !is null, hasReported, reported.response, control.isCancelled));
     }
 
@@ -1772,6 +1784,7 @@ class Agent
         auto offloaded = new bool[n];
         auto finished = new bool[n];
         auto results = new JobResult[n];
+        auto hookFailures = new bool[n];
         // Calls never admitted because a cancel arrived first: no hooks,
         // reported as interrupted.
         auto skipped = new bool[n];
@@ -1839,9 +1852,10 @@ class Agent
         foreach (k, ref call; calls)
             if (admitted[k] && !offloaded[k] && !finished[k] && !control.isCancelled)
             {
-                bool isError;
-                results[k].text = execute(call, runs[k].effectiveArgs, isError);
+                bool isError, hookFailure;
+                results[k].text = execute(call, runs[k].effectiveArgs, isError, hookFailure);
                 results[k].error = isError;
+                hookFailures[k] = hookFailure;
                 // Finished after a cancellation (the worker rule): interrupted.
                 finished[k] = !control.isCancelled;
             }
@@ -1878,7 +1892,7 @@ class Agent
                 c.ran = c.dispatched = true;
                 c.isError = res.error;
                 auto text = res.crashed ? format("%s failed: %s", call.name, res.text) : res.text;
-                c.result = afterTool(call, c.effectiveArgs, text, contexts[k]);
+                c.result = afterTool(call, c.effectiveArgs, text, contexts[k], c.isError, null, hookFailures[k]);
             }
             finishCall(call, *c, ev, loopStop);
         }
@@ -1887,8 +1901,58 @@ class Agent
     /// A call's result after it ran (truncated, annotated, the loop detector
     /// consulted), shown (`toolEnd`) and logged. `c.ran` false: cancelled or
     /// loop-stopped, logged as it is.
+    /// The calls of the reply being run, for `PostToolBatch` hooks (only
+    /// collected when one is loaded; emptied after each reply).
+    private BatchCall[] batchCalls;
+    /// Response bytes collected in `batchCalls`; past `maxBatchHookBytes`
+    /// further responses are sent empty.
+    private size_t batchBytes;
+    /// Cap on the raw responses one `PostToolBatch` payload carries.
+    enum maxBatchHookBytes = 1 << 20;
+
+    /// Run the `PostToolBatch` hooks on the reply's finished calls; their
+    /// context and block reasons go to the model before the next request.
+    private void runBatchHooks()
+    {
+        auto calls = batchCalls;
+        batchCalls = null;
+        batchBytes = 0;
+        if (!calls.length || control.isCancelled) return;
+        string[] context;
+        foreach (h; hooks)
+        {
+            syncHookSession(h);
+            auto o = h.runPostToolBatch(calls);
+            if (auto c = o.contextBlock) context ~= c;
+            if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
+        }
+        if (!context.length) return;
+        // A hook may echo a credential from the raw results it was given:
+        // mask its feedback like a tool result before the model or log see it.
+        import nano.secretmask : maskSecrets;
+        auto m = maskSecrets(context.join("\n\n"), secretMask);
+        secretMask.learn(m.learned);
+        auto note = Message.user(wrapReminder(m.text));
+        note.hookContext = true;
+        push(note);
+    }
+
     private void finishCall(const ref ToolCall call, ref CallRun c, AgentEvents ev, ref string loopStop)
     {
+        // `c.result` is the call's own output here, before the annotations
+        // finishCall adds; that is what a PostToolBatch hook sees.
+        if (c.ran && hooks.match!(m => m.hasBatchHooks, () => false))
+        {
+            // A rejected call never got effective arguments: report what
+            // the model asked for, so a hook can see the denied input.
+            auto args = c.effectiveArgs.type == JSONType.object ? c.effectiveArgs : call.arguments;
+            // Bounded per call (the model's own limit) and per batch, so a
+            // reply of huge raw outputs can't pile up in memory.
+            auto resp = utf8Prefix(c.result, toolOutputLimit);
+            batchBytes += resp.length;
+            if (batchBytes > maxBatchHookBytes) resp = null;
+            batchCalls ~= BatchCall(call.name, args, call.id, resp, c.isError);
+        }
         string result = c.result;
         // A call that did not finish normally never reads its hint back.
         scope (exit) takeSetuidHint(call.id);
@@ -2771,6 +2835,18 @@ class Agent
         if (split == boundaries[0]) split = boundaries[$ - 1];
         auto summarized = messages[bodyStart .. split].dup;
         if (!summarized.length) return false;
+        // PreCompact hooks may veto it, except when the context overflowed:
+        // the next request can't be sent without compacting.
+        foreach (h; hooks)
+        {
+            syncHookSession(h);
+            auto o = h.runPreCompact(trigger == CompactTrigger.manual ? "manual" : "auto", focus);
+            if (o.blocked && trigger != CompactTrigger.overflow)
+            {
+                report.blockedBy = o.blockReason.strip.length ? o.blockReason : "blocked by a PreCompact hook";
+                return false;
+            }
+        }
         auto tokensBefore = estimateContextTokens();
         // Layered (issue #274): the previous summary's nodes are carried
         // forward verbatim and only the new span is summarized.
@@ -3363,8 +3439,9 @@ class Agent
                 if (d.type == JSONType.true_) { patchInputs = null; originals = null; }
         }
         dispatched = true;
-        auto out_ = execute(call, args, isError, originals);
-        return afterTool(call, args, out_, context, isError, patchInputs);
+        bool hookFailure;
+        auto out_ = execute(call, args, isError, hookFailure, originals);
+        return afterTool(call, args, out_, context, isError, patchInputs, hookFailure);
     }
 
     /// Before a call runs: its arguments, the tool, plan mode, the permission
@@ -3475,6 +3552,16 @@ class Agent
     private string execute(const ref ToolCall call, JSONValue args, out bool isError,
         PatchSnapshot[] originals = null)
     {
+        bool hookFailure;
+        return execute(call, args, isError, hookFailure, originals);
+    }
+
+    /// As above; `hookFailure` is also set for a call that succeeded for the
+    /// model but failed as a command (a bash nonzero exit or timeout), which
+    /// the post-tool hooks see as PostToolUseFailure.
+    private string execute(const ref ToolCall call, JSONValue args, out bool isError,
+        out bool hookFailure, PatchSnapshot[] originals = null)
+    {
         isError = true;
         bool isPlan = planTools && isPlanTool(call.name);
         bool isOutcome = outcomeTool && call.name == outcomeToolName;
@@ -3553,7 +3640,10 @@ class Agent
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
             else
             {
+                import nano.tools.bash : lastCommandFailed;
+                lastCommandFailed = false;
                 out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
+                hookFailure = call.name == "bash" && lastCommandFailed;
             }
             isError = false;
         }
@@ -3941,7 +4031,7 @@ class Agent
 
     /// After a call ran: the PostToolUse hooks, and the hooks' context added.
     private string afterTool(const ref ToolCall call, JSONValue args, string out_, string[] context,
-        bool isError = true, PatchEdit[] patchInputs = null)
+        bool isError = true, PatchEdit[] patchInputs = null, bool hookFailure = false)
     {
         // The bash tool's generated setuid hint (#492) is split off while it
         // is still the last paragraph, before hook context and later
@@ -3958,7 +4048,9 @@ class Agent
         }
         foreach (h; hooks)
         {
-            auto o = h.runPostToolUse(call.name, args, out_, call.id);
+            // A failed call goes to PostToolUseFailure instead (as in Claude Code).
+            auto o = isError || hookFailure ? h.runPostToolUseFailure(call.name, args, out_, call.id, control.isCancelled)
+                : h.runPostToolUse(call.name, args, out_, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
             if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
         }
@@ -5071,6 +5163,13 @@ class Agent
             if (!m.timestamp.length) m.timestamp = nowStamp();
             newLog.ifSome((SessionLog l) { m.logLine = l.append(m); });
         }
+        // Only now, with the repairs written, is the live session left: a
+        // failed write above keeps it started, so no second SessionStart.
+        endSession("resume");
+        // The adopted session's next SessionStart is a resume, with no
+        // context left over from the session just ended.
+        resumed = true;
+        pendingStartContext = null;
         // Keep only the system message of the replaced conversation — and
         // copy it: `messages[0 .. 1]` would stay a slice of the old backing
         // array, keeping the whole previous conversation reachable through
@@ -5242,6 +5341,7 @@ class Agent
 
     void restart(string system, Option!SessionLog newLog)
     {
+        endSession("clear");
         // Sub-agents belong to the session being left (issue #266).
         leaveSessionSubagents();
         // So do its background processes (issue #490).
@@ -6413,6 +6513,7 @@ class Agent
     /// are recorded in the session log for the audit trail.
     void useHooks(HookManager h, bool resumed)
     {
+        endSession("other");
         hooks = some(h);
         this.resumed = resumed;
         sessionStarted = false;
@@ -6422,6 +6523,20 @@ class Agent
         string[3][] files;
         foreach (f; h.files) files ~= [f.path, f.source.label, f.hash];
         log.ifSome((SessionLog l) { l.hooks(files); });
+    }
+
+    /// The session is ending (`reason`: `clear`, `resume`,
+    /// `prompt_input_exit` or `other`): run the `SessionEnd` hooks, once per
+    /// started session (a session no prompt started ran no `SessionStart`).
+    void endSession(string reason)
+    {
+        if (!sessionStarted) return;
+        sessionStarted = false;
+        foreach (h; hooks)
+        {
+            syncHookSession(h);
+            h.runSessionEnd(reason);
+        }
     }
 
     private void syncHookSession(HookManager h) pure
@@ -8087,4 +8202,29 @@ unittest // forgetting a recalled memory as an input's first call still counts i
     agent.run("forget it", new NullEvents);
     auto log = readText(buildPath(store.root, mem.recallLog));
     assert(log.splitLines.count!(l => l.canFind(`"used"`) && l.canFind(e.id)) == 1, log);
+}
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a code-point
+/// boundary, so a byte cap never leaves a split UTF-8 character (which would
+/// break JSON serialization of a PostToolBatch payload).
+private string utf8Prefix(return scope string s, size_t max) pure nothrow @nogc
+{
+    if (s.length <= max) return s;
+    size_t end = max;
+    while (end > 0 && (s[end] & 0xC0) == 0x80) --end;
+    return s[0 .. end];
+}
+
+unittest
+{
+    import std.utf : validate;
+    import std.array : replicate;
+    auto s = "\u20AC".replicate(5); // 3 bytes each
+    foreach (max; 0 .. s.length + 2)
+    {
+        auto p = utf8Prefix(s, max);
+        assert((p.length <= max && p.length % 3 == 0) || p == s);
+        validate(p);
+    }
+    assert(utf8Prefix("abc", 2) == "ab");
 }

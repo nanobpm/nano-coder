@@ -79,6 +79,9 @@ struct Request
     /// Connect directly, ignoring any proxy from the environment: a proxy
     /// resolves the host itself and would bypass `pinned`.
     bool noProxy;
+    /// Keep transferring after a turn cancel (a session-end hook runs after
+    /// the cancelled turn and must still reach its endpoint).
+    bool ignoreCancel;
 }
 
 /// Perform `req`; each received chunk goes to `onChunk` (when set) as it
@@ -322,7 +325,8 @@ int perform(const ref Request req, out string body_, out ResponseMeta meta,
     }
     // A cancelled turn aborts the transfer (libcurl polls this about once a second
     // and on every chunk).
-    http.onProgress = (size_t a, size_t b, size_t c, size_t d) => cancelRequested() ? 1 : 0;
+    const ignoreCancel = req.ignoreCancel;
+    http.onProgress = (size_t a, size_t b, size_t c, size_t d) => !ignoreCancel && cancelRequested() ? 1 : 0;
     ubyte[] buf;
     size_t received; // bytes of the final response, buffered or streamed
     ushort statusCode;
@@ -1248,4 +1252,23 @@ unittest
     srv.finish();
     assert(seen == ["usage", "reset", "done"], imported!"std.conv".text(seen));
     assert(resetAt >= 1.seconds, "reset before the backoff: " ~ resetAt.toString);
+}
+
+// `ignoreCancel` keeps a transfer going after a turn cancel (a session-end
+// hook runs after the cancelled turn); without it the transfer is aborted.
+unittest
+{
+    import nano.control : TurnControl;
+    import nano.testserver : serve, Reply;
+    auto c = new shared TurnControl;
+    c.cancel();
+    scope (exit) c.startTurn();
+    auto srv = serve([Reply(200, "", "ok")]);
+    Request req;
+    req.url = srv.url ~ "/x";
+    req.body_ = "{}";
+    req.ignoreCancel = true;
+    string body_;
+    assert(perform(req, body_) == 200 && body_ == "ok");
+    srv.finish();
 }

@@ -1141,8 +1141,15 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         if (setuidNote.length) text ~= "\n\n" ~ setuidNote;
     }
     if (!text.length) text = "(no output)";
+    lastCommandFailed = r.cancelled || r.timedOut || r.exitCode != 0;
     return text;
 }
+
+/// Whether this thread's last `execute` ran a command that exited nonzero,
+/// timed out or was cancelled. The model sees the same text either way; the
+/// agent reads this to route hooks to PostToolUseFailure (as Claude Code
+/// does). Thread-local: set and read on the thread that ran the command.
+bool lastCommandFailed;
 
 // rust: bash.rs::formats_stdout_stderr_and_exit_code
 // rust: bash.rs::kills_on_timeout_without_waiting_for_background_children

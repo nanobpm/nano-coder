@@ -46,6 +46,10 @@ enum Event
     preToolUse,
     postToolUse,
     stop,
+    preCompact, /// before a compaction; a block skips it
+    sessionEnd, /// the session ends (exit, `/new`, `/resume`); can't block
+    postToolUseFailure, /// after a tool call that failed (instead of `PostToolUse`)
+    postToolBatch, /// after every call of one reply ran, before the next request
 }
 
 string claudeName(Event e) @safe pure nothrow
@@ -57,6 +61,10 @@ string claudeName(Event e) @safe pure nothrow
     case Event.preToolUse: return "PreToolUse";
     case Event.postToolUse: return "PostToolUse";
     case Event.stop: return "Stop";
+    case Event.preCompact: return "PreCompact";
+    case Event.sessionEnd: return "SessionEnd";
+    case Event.postToolUseFailure: return "PostToolUseFailure";
+    case Event.postToolBatch: return "PostToolBatch";
     }
 }
 
@@ -69,6 +77,10 @@ private bool eventFromName(string name, out Event e) @safe pure nothrow
     case "PreToolUse": e = Event.preToolUse; return true;
     case "PostToolUse": e = Event.postToolUse; return true;
     case "Stop": e = Event.stop; return true;
+    case "PreCompact": e = Event.preCompact; return true;
+    case "SessionEnd": e = Event.sessionEnd; return true;
+    case "PostToolUseFailure": e = Event.postToolUseFailure; return true;
+    case "PostToolBatch": e = Event.postToolBatch; return true;
     default: return false;
     }
 }
@@ -97,10 +109,32 @@ bool isProject(Source s) @safe pure nothrow
     return s == Source.project || s == Source.projectLocal;
 }
 
+/// How a hook is run.
+enum Handler
+{
+    command, /// an external command (shell or exec form)
+    http, /// a JSON POST to `url`; the response body is the hook's output
+}
+
+/// One header an `http` hook sends; `$VAR`/`${VAR}` in the value expand only
+/// for variables the hook lists in `allowedEnvVars`.
+struct Header
+{
+    string name;
+    string value;
+}
+
 /// A supported, runnable hook.
 struct Hook
 {
     Event event;
+    Handler handler;
+    /// Run in the background: the agent doesn't wait, and the output is
+    /// ignored (it can neither block nor add context).
+    bool async_;
+    string url; /// `http` handlers: where the input is POSTed
+    Header[] headers; /// `http` handlers: extra request headers
+    string[] allowedEnvVars; /// `http` handlers: variables headers may expand
     string matcher; /// null = none
     string ifRule; /// null = none
     string command;
@@ -111,6 +145,9 @@ struct Hook
     /// How long the hook's pipes may stay open after its deadline or exit
     /// (`graceTime`; tests shorten it).
     Duration grace = graceTime;
+    /// `command` and `args` are the final argv (an async hook's, already
+    /// expanded and sandboxed): run them as they are.
+    bool prepared;
 }
 
 /// A hook nano could not run, and why.
@@ -379,21 +416,50 @@ class HookManager
                     }
                     auto kind = optString(entry, "type");
                     if (kind is null) kind = "command";
-                    if (kind != "command")
+                    if (kind != "command" && kind != "http")
                     {
                         skipped ~= Skipped(eventName, format("handler type `%s` not supported", kind), source);
                         continue;
                     }
-                    auto command = optString(entry, "command");
-                    if (command is null || !command.strip.length)
+                    Hook h;
+                    string command;
+                    if (kind == "http")
                     {
-                        skipped ~= Skipped(eventName, "command hook has no `command`", source);
-                        continue;
+                        h.handler = Handler.http;
+                        h.url = optString(entry, "url");
+                        if (h.url is null || !h.url.strip.length)
+                        {
+                            skipped ~= Skipped(eventName, "http hook has no `url`", source);
+                            continue;
+                        }
+                        if (!h.url.startsWith("http://") && !h.url.startsWith("https://"))
+                        {
+                            skipped ~= Skipped(eventName, "http hook `url` is not http or https", source);
+                            continue;
+                        }
+                        if (auto hs = "headers" in entry)
+                            if (hs.type == JSONType.object)
+                                foreach (k; hs.objectNoRef.keys.sort.release)
+                                    if ((*hs)[k].type == JSONType.string) h.headers ~= Header(k, (*hs)[k].str);
+                        if (auto av = "allowedEnvVars" in entry)
+                            if (av.type == JSONType.array)
+                                foreach (x; av.arrayNoRef)
+                                    if (x.type == JSONType.string) h.allowedEnvVars ~= x.str;
                     }
+                    else
+                    {
+                        command = optString(entry, "command");
+                        if (command is null || !command.strip.length)
+                        {
+                            skipped ~= Skipped(eventName, "command hook has no `command`", source);
+                            continue;
+                        }
+                    }
+                    if (auto as = "async" in entry) h.async_ = as.type == JSONType.true_;
                     // Herdr's Claude integration reports this pane to Herdr as
                     // `claude`, so Herdr would restore a nano session with
                     // `claude --resume`. nano-coder reports itself (nano.herdr).
-                    if (isHerdrIntegration(command))
+                    if (command !is null && isHerdrIntegration(command))
                     {
                         skipped ~= Skipped(eventName, "Herdr's Claude integration; nano-coder reports to Herdr itself", source);
                         continue;
@@ -408,7 +474,6 @@ class HookManager
                             skipped ~= Skipped(eventName, format("invalid `if` filter %s: %s", JSONValue(ifRule).jsonText, err), source);
                             continue;
                         }
-                    Hook h;
                     h.event = event;
                     h.matcher = matcher !is null && matcher.length ? matcher : null;
                     h.ifRule = ifRule;
@@ -440,8 +505,12 @@ class HookManager
         Hook[] kept;
         foreach (h; hooks)
         {
+            JSONValue[] hdrs;
+            foreach (x; h.headers) hdrs ~= JSONValue([x.name, x.value]);
             auto key = JSONValue([JSONValue(claudeName(h.event)), JSONValue(h.matcher), JSONValue(h.ifRule),
-                JSONValue(h.command), h.hasArgs ? JSONValue(h.args) : JSONValue(null)]).jsonText;
+                JSONValue(h.command), h.hasArgs ? JSONValue(h.args) : JSONValue(null),
+                JSONValue(h.handler == Handler.http), JSONValue(h.url), JSONValue(hdrs), JSONValue(h.allowedEnvVars),
+                JSONValue(h.async_)]).jsonText;
             if (key in seen) continue;
             seen[key] = true;
             kept ~= h;
@@ -485,8 +554,9 @@ class HookManager
         {
             out_ ~= "Hooks:\n";
             foreach (h; hooks)
-                out_ ~= format("  [%s] %s %s -> %s\n", h.source.label, claudeName(h.event),
-                    listingField(h.matcher !is null ? h.matcher : "*"), listingField(h.command));
+                out_ ~= format("  [%s] %s %s -> %s%s\n", h.source.label, claudeName(h.event),
+                    listingField(h.matcher !is null ? h.matcher : "*"),
+                    listingField(h.handler == Handler.http ? "http " ~ h.url : h.command), h.async_ ? " (async)" : "");
         }
         if (skipped.length)
         {
@@ -553,7 +623,7 @@ class HookManager
     {
         auto claude = claudeToolName(nanoTool);
         foreach (ref h; hooks)
-            if ((h.event == Event.preToolUse || h.event == Event.postToolUse)
+            if ((h.event == Event.preToolUse || h.event == Event.postToolUse || h.event == Event.postToolUseFailure)
                 && matcherSelects(h.matcher, claude, nanoTool))
                 return true;
         return false;
@@ -588,11 +658,84 @@ class HookManager
         return runAll(selected(Event.stop, null, null, JSONValue.init, null), Event.stop, input);
     }
 
-    private Outcome runAll(const(Hook)[] selected, Event event, JSONValue input)
+    /// After a tool call that failed (it ran and reported an error, or was
+    /// refused after it was admitted). `error` is the call's output.
+    Outcome runPostToolUseFailure(string nanoTool, JSONValue args, string error, string toolUseId, bool interrupted = false)
+    {
+        auto claude = claudeToolName(nanoTool);
+        auto input = commonInput(Event.postToolUseFailure);
+        input["tool_name"] = claude;
+        input["tool_input"] = toolInputFor(nanoTool, args);
+        input["tool_use_id"] = toolUseId;
+        input["error"] = error;
+        input["is_interrupt"] = interrupted;
+        // An interrupted call's notification runs after the cancel that
+        // interrupted it, so that cancel must not abort it; each handler is
+        // still bounded by its own timeout.
+        return runAll(selected(Event.postToolUseFailure, claude, nanoTool, args, null), Event.postToolUseFailure, input,
+            interrupted);
+    }
+
+    /// Whether any `PostToolBatch` hook is loaded (so the caller only
+    /// collects the batch when one is).
+    bool hasBatchHooks() const pure nothrow
+    {
+        foreach (ref h; hooks) if (h.event == Event.postToolBatch) return true;
+        return false;
+    }
+
+    /// After every call of one model reply ran, before the next request.
+    /// Each call is reported with its Claude name, input, id and response.
+    Outcome runPostToolBatch(const BatchCall[] calls)
+    {
+        auto input = commonInput(Event.postToolBatch);
+        JSONValue[] list;
+        foreach (ref c; calls)
+        {
+            JSONValue m = JSONValue(string[string].init);
+            m["tool_name"] = claudeToolName(c.nanoTool);
+            m["tool_input"] = toolInputFor(c.nanoTool, c.args);
+            m["tool_use_id"] = c.toolUseId;
+            m["tool_response"] = c.response;
+            m["is_error"] = c.isError;
+            list ~= m;
+        }
+        input["tool_calls"] = JSONValue(list);
+        return runAll(selected(Event.postToolBatch, null, null, JSONValue.init, null), Event.postToolBatch, input);
+    }
+
+    /// Before a compaction; `trigger` is `manual` or `auto` (what a matcher
+    /// selects on), `instructions` the compaction's focus. A block skips it.
+    Outcome runPreCompact(string trigger, string instructions)
+    {
+        auto input = commonInput(Event.preCompact);
+        input["trigger"] = trigger;
+        input["custom_instructions"] = instructions;
+        return runAll(selected(Event.preCompact, null, null, JSONValue.init, trigger), Event.preCompact, input);
+    }
+
+    /// The session ends; `reason` (`clear`, `resume`, `prompt_input_exit`,
+    /// `other`) is what a matcher selects on. The output is ignored.
+    void runSessionEnd(string reason)
+    {
+        auto input = commonInput(Event.sessionEnd);
+        input["reason"] = reason;
+        runAll(selected(Event.sessionEnd, null, null, JSONValue.init, reason), Event.sessionEnd, input);
+    }
+
+    private Outcome runAll(const(Hook)[] selected, Event event, JSONValue input, bool ignoreCancel = false)
     {
         Outcome o;
         auto json = input.jsonText;
-        foreach (ref h; selected) o.absorb(interpret(event, h, execute(h, json, projectDir, h.source.isProject ? sandbox : SandboxConfig.init)));
+        foreach (ref h; selected)
+        {
+            auto sb = h.source.isProject ? sandbox : SandboxConfig.init;
+            // A session's end runs after its turn, so a cancel left from that
+            // turn must not abort the notification.
+            const lifecycle = ignoreCancel || event == Event.sessionEnd;
+            if (h.async_) startAsync(h, json, projectDir, sb, lifecycle);
+            else o.absorb(interpret(event, h, execute(h, json, projectDir, sb, lifecycle)));
+        }
         return o;
     }
 }
@@ -710,6 +853,186 @@ private string shellQuote(string text) pure
     return "'" ~ text.replace("'", `'\''`) ~ "'";
 }
 
+/// One call of a tool batch, as `runPostToolBatch` reports it.
+struct BatchCall
+{
+    string nanoTool;
+    JSONValue args;
+    string toolUseId;
+    string response;
+    bool isError;
+}
+
+/// Most async hooks running at once; more are dropped (and counted), so a
+/// burst of tool calls can't pile up threads and processes.
+enum maxAsyncHooks = 16;
+
+private shared int asyncRunning;
+private shared size_t asyncDropped;
+
+/// How many async hooks were dropped because `maxAsyncHooks` were running.
+size_t droppedAsyncHooks() nothrow @nogc
+{
+    import core.atomic : atomicLoad;
+    return atomicLoad(asyncDropped);
+}
+
+/// How many async hooks are running now.
+int runningAsyncHooks() nothrow @nogc
+{
+    import core.atomic : atomicLoad;
+    return atomicLoad(asyncRunning);
+}
+
+/// Start `hook` on a daemon thread and return at once; its result is
+/// discarded. The sandbox is applied here, on the caller's thread, so the
+/// thread gets only the finished argv (plain immutable data).
+private void startAsync(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox, bool ignoreCancel = false)
+{
+    import core.atomic : atomicOp;
+    import nano.safeio : spawnDaemon;
+    if (atomicOp!"+="(asyncRunning, 1) > maxAsyncHooks)
+    {
+        atomicOp!"-="(asyncRunning, 1);
+        atomicOp!"+="(asyncDropped, 1);
+        return;
+    }
+    scope (failure) atomicOp!"-="(asyncRunning, 1);
+    if (hook.handler == Handler.http)
+    {
+        if (httpBlockedBySandbox(hook, sandbox) !is null) { atomicOp!"-="(asyncRunning, 1); return; }
+        string url = hook.url;
+        Duration timeout = hook.timeout;
+        spawnDaemon(&asyncHttp, url, hook.headers.idup, hook.allowedEnvVars.idup, timeout, input, ignoreCancel);
+        return;
+    }
+    string error;
+    auto argv = hookArgv(hook, projectDir, sandbox, error);
+    if (error !is null) { atomicOp!"-="(asyncRunning, 1); return; }
+    Duration timeout = hook.timeout, grace = hook.grace;
+    spawnDaemon(&asyncCommand, argv.idup, timeout, grace, input, projectDir);
+}
+
+private void asyncCommand(immutable(string)[] argv, Duration timeout, Duration grace, string input, string projectDir)
+{
+    import core.atomic : atomicOp;
+    scope (exit) atomicOp!"-="(asyncRunning, 1);
+    Hook h;
+    h.command = argv[0];
+    h.args = argv[1 .. $].dup;
+    h.hasArgs = true;
+    h.prepared = true;
+    h.timeout = timeout;
+    h.grace = grace;
+    execute(h, input, projectDir);
+}
+
+private void asyncHttp(string url, immutable(Header)[] headers, immutable(string)[] allowed, Duration timeout, string input, bool ignoreCancel)
+{
+    import core.atomic : atomicOp;
+    scope (exit) atomicOp!"-="(asyncRunning, 1);
+    Hook h;
+    h.handler = Handler.http;
+    h.url = url;
+    h.headers = headers.dup;
+    h.allowedEnvVars = allowed.dup;
+    h.timeout = timeout;
+    execute(h, input, null, SandboxConfig.init, ignoreCancel);
+}
+
+/// Why an `http` hook may not run under `sandbox`, or null: a sandbox with
+/// the network off keeps project hooks off the network too.
+private string httpBlockedBySandbox(const ref Hook hook, const SandboxConfig sandbox) pure nothrow
+{
+    return sandbox.active && !sandbox.network ? "the sandbox has the network off" : null;
+}
+
+/// Expand `$VAR` and `${VAR}` in `text`: variables in `allowed` take their
+/// value from `lookup`, any other reference expands to nothing (Claude Code's
+/// rule, so a header can't leak a variable the hook didn't name).
+string expandAllowedVars(string text, const string[] allowed, scope string delegate(string) @safe lookup)
+{
+    import std.ascii : isAlphaNum;
+    string out_;
+    size_t i;
+    while (i < text.length)
+    {
+        if (text[i] != '$') { out_ ~= text[i++]; continue; }
+        size_t start = i + 1, end;
+        bool braced = start < text.length && text[start] == '{';
+        if (braced)
+        {
+            import std.string : indexOf;
+            auto close = text[start .. $].indexOf('}');
+            if (close < 0) { out_ ~= text[i++]; continue; }
+            end = start + close;
+            auto name = text[start + 1 .. end];
+            if (allowed.canFind(name)) out_ ~= lookup(name);
+            i = end + 1;
+            continue;
+        }
+        end = start;
+        while (end < text.length && (text[end].isAlphaNum || text[end] == '_')) end++;
+        if (end == start) { out_ ~= text[i++]; continue; }
+        auto name = text[start .. end];
+        if (allowed.canFind(name)) out_ ~= lookup(name);
+        i = end;
+    }
+    return out_;
+}
+
+/// POST `input` to an `http` hook. A 2xx response's body is the hook's
+/// output (as a command's stdout with exit 0); anything else (another
+/// status, a connection failure, a timeout) fails the run, which blocks a
+/// `PreToolUse` call as a failed command hook does.
+private ProcessRun executeHttp(const ref Hook hook, string input, const SandboxConfig sandbox, bool ignoreCancel)
+{
+    import nano.http : Request, perform;
+    import std.process : environment;
+    ProcessRun r;
+    if (hook.timeout == Duration.max)
+    {
+        r.launchError = "hook timeout is not representable";
+        return r;
+    }
+    if (auto why = httpBlockedBySandbox(hook, sandbox))
+    {
+        r.launchError = "http hook not run: " ~ why;
+        return r;
+    }
+    Request req;
+    req.url = hook.url;
+    req.body_ = input;
+    req.httpOnly = true;
+    // A redirect is a non-2xx answer, not something to follow to a 2xx.
+    req.noRedirects = true;
+    req.ignoreCancel = ignoreCancel;
+    req.maxBytes = outputCap;
+    auto t = hook.timeout > Duration.zero ? hook.timeout : 1.seconds;
+    req.totalTimeout = t;
+    req.idleTimeout = t;
+    req.connectTimeout = t < 30.seconds ? t : 30.seconds;
+    foreach (x; hook.headers)
+        req.headers[x.name] = expandAllowedVars(x.value, hook.allowedEnvVars, (string n) => environment.get(n, ""));
+    import std.exception : collectException;
+    string body_;
+    int status;
+    if (auto e = collectException(status = perform(req, body_)))
+    {
+        r.launchError = "http hook failed: " ~ e.msg;
+        return r;
+    }
+    if (status < 200 || status >= 300)
+    {
+        r.launchError = format("http hook returned status %s", status);
+        return r;
+    }
+    r.exited = true;
+    r.exit = 0;
+    r.stdout_ = body_;
+    return r;
+}
+
 /// Raw result of running the hook process.
 struct ProcessRun
 {
@@ -799,7 +1122,46 @@ unittest
 /// terminal) and its own process group, bounded by its timeout. Output past
 /// `outputCap`, a descendant still holding a pipe past the deadline, or a read
 /// error each fail the run (closed) rather than parsing partial output.
-ProcessRun execute(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox = SandboxConfig.init)
+ProcessRun execute(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox = SandboxConfig.init,
+    bool ignoreCancel = false)
+{
+    if (hook.handler == Handler.http) return executeHttp(hook, input, sandbox, ignoreCancel);
+    return executeCommand(hook, input, projectDir, sandbox);
+}
+
+/// The argv a command hook runs: exec form with `${CLAUDE_PROJECT_DIR}`
+/// expanded, or `bash -c`, wrapped by the sandbox when one is active. Null
+/// with `error` set when the sandbox can't be applied.
+private string[] hookArgv(const ref Hook hook, string projectDir, const SandboxConfig sandbox, out string error)
+{
+    string[] argv;
+    if (hook.prepared)
+    {
+        argv ~= hook.command;
+        foreach (a; hook.args) argv ~= a;
+        return argv;
+    }
+    if (hook.hasArgs)
+    {
+        argv ~= expandProjectDir(hook.command, projectDir);
+        foreach (a; hook.args) argv ~= expandProjectDir(a, projectDir);
+    }
+    else argv = ["bash", "-c", hook.command];
+    if (sandbox.active)
+    {
+        string script = hook.command;
+        if (hook.hasArgs) script = argv.map!shellQuote.join(" ");
+        try argv = sandbox.command("bash", script, projectDir);
+        catch (Exception e)
+        {
+            error = "sandbox could not be applied: " ~ e.msg;
+            return null;
+        }
+    }
+    return argv;
+}
+
+private ProcessRun executeCommand(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox)
 {
     import std.process : spawnProcess, pipe, tryWait, wait, Config, Pid;
     import core.sys.posix.poll : pollfd, poll, POLLIN, POLLOUT, POLLHUP, POLLERR;
@@ -814,25 +1176,14 @@ ProcessRun execute(const ref Hook hook, string input, string projectDir, const S
         r.launchError = "hook timeout is not representable";
         return r;
     }
-    string[] argv;
-    if (hook.hasArgs)
+    string argvError;
+    auto argv = hookArgv(hook, projectDir, sandbox, argvError);
+    // Fail closed: a hook that can't be sandboxed counts as failed (so a
+    // PreToolUse hook blocks the call).
+    if (argvError !is null)
     {
-        argv ~= expandProjectDir(hook.command, projectDir);
-        foreach (a; hook.args) argv ~= expandProjectDir(a, projectDir);
-    }
-    else argv = ["bash", "-c", hook.command];
-    if (sandbox.active)
-    {
-        // Fail closed: a hook that can't be sandboxed counts as failed (so a
-        // PreToolUse hook blocks the call).
-        string script = hook.command;
-        if (hook.hasArgs) script = argv.map!shellQuote.join(" ");
-        try argv = sandbox.command("bash", script, projectDir);
-        catch (Exception e)
-        {
-            r.launchError = "sandbox could not be applied: " ~ e.msg;
-            return r;
-        }
+        r.launchError = argvError;
+        return r;
     }
 
     // A hook that exits without reading stdin must not kill nano with SIGPIPE.
@@ -1600,4 +1951,143 @@ version (OSX) unittest
     ex.source = Source.project;
     auto run = execute(ex, "{}", ws, m.sandbox);
     assert(run.exited && !exists(outside ~ "/exec"), run.stdout_ ~ run.stderr_);
+}
+
+unittest // phase 2 events load; http and async handlers parse; listing shows them
+{
+    auto m = loadProject(tdir("phase2"), `{"hooks":{
+        "PreCompact":[{"matcher":"manual","hooks":[{"type":"command","command":"exit 2"}]}],
+        "SessionEnd":[{"hooks":[{"type":"command","command":"echo bye","async":true}]}],
+        "PostToolUseFailure":[{"matcher":"Bash","hooks":[{"type":"http","url":"http://localhost:1/x",
+            "headers":{"Authorization":"Bearer $TOKEN"},"allowedEnvVars":["TOKEN"]}]}],
+        "PostToolBatch":[{"hooks":[{"type":"command","command":"true"}]}],
+        "Notification":[{"hooks":[{"type":"command","command":"true"}]}],
+        "Stop":[{"hooks":[{"type":"http"},{"type":"http","url":"ftp://x"},{"type":"prompt","prompt":"x"}]}]}}`);
+    assert(m.hooks.length == 4, m.listing);
+    assert(m.skipped.length == 4, m.listing);
+    auto http = m.hooks[1];
+    assert(http.event == Event.postToolUseFailure && http.handler == Handler.http && http.url == "http://localhost:1/x");
+    assert(http.headers == [Header("Authorization", "Bearer $TOKEN")] && http.allowedEnvVars == ["TOKEN"]);
+    assert(m.hooks[3].event == Event.sessionEnd && m.hooks[3].async_);
+    assert(m.listing.canFind("http http://localhost:1/x") && m.listing.canFind("(async)"), m.listing);
+    assert(m.hasToolHooks("bash") && m.hasBatchHooks);
+    // PreCompact selects on its trigger, and its exit 2 blocks.
+    assert(m.runPreCompact("manual", null).blocked);
+    assert(!m.runPreCompact("auto", null).blocked);
+}
+
+unittest // header variables expand only when allowed
+{
+    string look(string n) { return n == "A" ? "1" : n == "B" ? "2" : "?"; }
+    assert(expandAllowedVars("x $A ${A} $B ${B} $$ $ ${A", ["A"], &look) == "x 1 1   $$ $ ${A");
+    assert(expandAllowedVars("Bearer ${B}-end", ["B"], &look) == "Bearer 2-end");
+}
+
+unittest // PostToolUseFailure, PostToolBatch and SessionEnd inputs reach the hook
+{
+    auto dir = tdir("p2input");
+    auto out_ = buildPath(dir, "in.json");
+    auto fail = cmd(Event.postToolUseFailure, "cat > '" ~ out_ ~ "'; echo '{\"hookSpecificOutput\":{\"additionalContext\":\"why\"}}'");
+    auto o = with_([fail], dir).runPostToolUseFailure("read_file", j(`{"path":"a"}`), "no such file", "t1");
+    assert(o.contextBlock == "why");
+    auto got = parseJSON(readText(out_));
+    assert(got["hook_event_name"].str == "PostToolUseFailure" && got["tool_name"].str == "Read");
+    assert(got["tool_input"]["file_path"].str == "a" && got["error"].str == "no such file");
+
+    auto batch = cmd(Event.postToolBatch, "cat > '" ~ out_ ~ "'; echo '{\"decision\":\"block\",\"reason\":\"fix it\"}'");
+    auto b = with_([batch], dir).runPostToolBatch([BatchCall("bash", j(`{"command":"ls"}`), "t1", "out", false)]);
+    assert(b.blocked && b.blockReason == "fix it");
+    got = parseJSON(readText(out_));
+    assert(got["tool_calls"].arrayNoRef.length == 1 && got["tool_calls"][0]["tool_name"].str == "Bash");
+    assert(got["tool_calls"][0]["tool_response"].str == "out");
+
+    auto end = cmd(Event.sessionEnd, "cat > '" ~ out_ ~ "'");
+    end.matcher = "clear|resume";
+    auto em = with_([end], dir);
+    em.runSessionEnd("clear");
+    assert(parseJSON(readText(out_))["reason"].str == "clear");
+    import std.file : remove;
+    remove(out_);
+    em.runSessionEnd("other");
+    assert(!exists(out_), "the matcher selects on the reason");
+}
+
+unittest // an async hook runs in the background and can't block
+{
+    import core.atomic : atomicLoad;
+    auto dir = tdir("async");
+    auto marker = buildPath(dir, "done");
+    auto h = cmd(Event.preToolUse, "sleep 0.2; touch '" ~ marker ~ "'; exit 2");
+    h.async_ = true;
+    auto start = monoNow;
+    auto o = with_([h], dir).runPreToolUse("bash", j(`{"command":"ls"}`), "t1");
+    assert(!o.denies && monoNow - start < 150.msecs, "the caller doesn't wait for it");
+    auto by = monoNow + 5.seconds;
+    while ((!exists(marker) || runningAsyncHooks > 0) && monoNow < by) sleepFor(10.msecs);
+    assert(exists(marker), "it still ran");
+}
+
+unittest // an interrupted PostToolUseFailure http hook runs despite the turn's cancel
+{
+    import nano.control : TurnControl;
+    import nano.testserver : serve, Reply;
+    auto dir = tdir("http-interrupt");
+    auto c = new shared TurnControl;
+    c.cancel();
+    scope (exit) c.startTurn();
+    auto srv = serve([Reply(200, "Content-Type: application/json\r\n",
+        `{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"seen"}}`)]);
+    Hook h;
+    h.event = Event.postToolUseFailure;
+    h.handler = Handler.http;
+    h.url = srv.url ~ "/hook";
+    h.timeout = 10.seconds;
+    auto o = with_([h], dir).runPostToolUseFailure("web_fetch", j(`{"url":"https://example.com"}`),
+        "interrupted", "t1", true);
+    auto seen = srv.finish();
+    assert(seen.length == 1 && seen[0].body_.canFind(`"is_interrupt":true`), "the notification was aborted");
+    assert(o.contextBlock.canFind("seen"), o.contextBlock);
+}
+
+unittest // http hooks: a 2xx body is the output; other statuses and refusals fail closed
+{
+    import nano.testserver : serve, Reply;
+    import std.process : environment;
+    auto dir = tdir("http");
+    auto srv = serve([
+        Reply(200, "Content-Type: application/json\r\n",
+            `{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"remote says no"}}`),
+        Reply(500, "", "oops"),
+        Reply(302, "Location: /ok\r\n", ""),
+    ]);
+    Hook h;
+    h.event = Event.preToolUse;
+    h.handler = Handler.http;
+    h.url = srv.url ~ "/hook";
+    h.timeout = 10.seconds;
+    h.headers = [Header("X-Token", "${NANO_HOOK_TEST_TOKEN}"), Header("X-Other", "$HOME")];
+    h.allowedEnvVars = ["NANO_HOOK_TEST_TOKEN"];
+    environment["NANO_HOOK_TEST_TOKEN"] = "sekrit";
+    scope (exit) environment.remove("NANO_HOOK_TEST_TOKEN");
+    auto m = with_([h], dir);
+    auto o = m.runPreToolUse("bash", j(`{"command":"ls"}`), "t1");
+    assert(o.denies && o.blockReason == "remote says no", o.blockReason);
+    auto failed = m.runPreToolUse("bash", j(`{"command":"ls"}`), "t2");
+    assert(failed.denies && failed.blockReason.canFind("status 500"), failed.blockReason);
+    // A redirect is not followed to a 2xx: it fails like any other status.
+    auto moved = m.runPreToolUse("bash", j(`{"command":"ls"}`), "t3");
+    assert(moved.denies && moved.blockReason.canFind("status 302"), moved.blockReason);
+    auto seen = srv.finish();
+    assert(seen.length == 3);
+    assert(seen[0].method == "POST" && seen[0].body_.canFind(`"tool_use_id":"t1"`), seen[0].body_);
+    import std.uni : toLower;
+    assert(seen[0].headers.toLower.canFind("x-token: sekrit"), seen[0].headers);
+    assert(!seen[0].headers.canFind(environment.get("HOME", "/nonexistent-home")), "unlisted variables don't expand");
+    // A sandbox with the network off keeps a project http hook offline.
+    import nano.sandbox : SandboxMode;
+    SandboxConfig sb;
+    sb.mode = SandboxMode.workspace;
+    sb.network = false;
+    auto blocked = execute(h, "{}", dir, sb);
+    assert(blocked.launchError.canFind("network off"));
 }

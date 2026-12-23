@@ -4936,6 +4936,8 @@ int runMain(string[] args)
     agent.processes.collectorExe = imported!"std.file".thisExePath;
     void endOwnedProcesses()
     {
+        // SessionEnd hooks first, while the session's processes still run.
+        agent.endSession(!o.acp && !o.prompt.length ? "prompt_input_exit" : "other");
         agent.endSessionProcesses();
         // ACP's stdout is the protocol: its notes go to stderr.
         foreach (n; cleanupNotesShown(agent.takeProcessNotes, verbosity)) (o.acp ? stdErr : stdOut).writeln(n);
@@ -6784,7 +6786,8 @@ int runMain(string[] args)
                     bool done;
                     try done = agent.compact(rep, CompactTrigger.manual, hasMode ? new CompactionMode(mode) : null, focus);
                     catch (Exception e) { stdErr.writeln(console.red("error: " ~ e.msg)); continue; }
-                    writeln(done ? "Conversation " ~ rep.toString : "Nothing to compact");
+                    writeln(done ? "Conversation " ~ rep.toString
+                        : rep.blockedBy !is null ? "Compaction blocked by a PreCompact hook: " ~ rep.blockedBy : "Nothing to compact");
                     continue;
                 }
                 case "/thinking":
