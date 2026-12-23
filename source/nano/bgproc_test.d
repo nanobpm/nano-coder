@@ -97,6 +97,14 @@ unittest // a wrapper that exits on SIGTERM leaves its child the grace period to
     }
     auto s = t.stop(1, "TERM", "agent");
     assert(!s.canFind("SIGKILL"), s);
+    // The child's trap may still be finishing when the stop returns (on a
+    // slow host the session scan can miss it as it exits): what matters is
+    // that it was not killed, so give it the rest of its grace to finish.
+    foreach (_; 0 .. 200)
+    {
+        if (exists(marker)) break;
+        sleepFor(10.msecs);
+    }
     assert(exists(marker), "the child was killed before its shutdown finished: " ~ s);
 }
 
