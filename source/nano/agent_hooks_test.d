@@ -288,3 +288,44 @@ unittest
     auto notes = mock.seen[1].filter!(m => m.role == Role.user && m.content.canFind("saw ")).array;
     assert(notes.length == 1 && !notes[0].content.canFind("tok-SECRETVALUE-1"), notes.length ? notes[0].content : "none");
 }
+
+// Issue #93: a bash command that exits nonzero runs PostToolUseFailure, not
+// PostToolUse, while the model still sees the normal result with its exit code.
+unittest
+{
+    import bash = nano.tools.bash;
+    auto dir = freshDir("bash-failure");
+    scope (exit) rmdirRecurse(dir);
+    auto reg = new ToolRegistry;
+    reg.register(bash.definition(), (JSONValue a) => bash.execute(a));
+    auto mock = new MockClient([call("b1", "bash", `{"command":"exit 3"}`),
+        call("b2", "bash", `{"command":"true"}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.hooks = some(new HookManager([
+        hook(Event.postToolUse, `echo '{"hookSpecificOutput":{"additionalContext":"post-ok"}}'`),
+        hook(Event.postToolUseFailure, `echo '{"hookSpecificOutput":{"additionalContext":"post-failed"}}'`)], dir));
+    agent.run("go", new NullEvents);
+    auto results = agent.messages.filter!(m => m.role == Role.tool && m.toolName == "bash").array;
+    assert(results.length == 2);
+    assert(!results[0].isError && results[0].content.canFind("Exit code: 3"), results[0].content);
+    assert(results[0].content.canFind("post-failed") && !results[0].content.canFind("post-ok"), results[0].content);
+    assert(results[1].content.canFind("post-ok") && !results[1].content.canFind("post-failed"), results[1].content);
+}
+
+// Issue #93: a PreCompact veto of the auto compaction holds for the whole
+// request preparation: the hook runs once per request, not once per check.
+unittest
+{
+    auto dir = freshDir("pre-compact-auto");
+    scope (exit) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("done")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    agent.setConfiguredWindow(ConfiguredWindow(20_000, "test"));
+    import std.array : replicate;
+    auto big = "word ".replicate(20_000);
+    agent.messages ~= [Message.user(big), Message.assistant(big), Message.user("q"), Message.assistant("a")];
+    assert(agent.overThreshold());
+    agent.hooks = some(new HookManager([hook(Event.preCompact, `echo ran >> runs; exit 2`, "auto")], dir));
+    assert(agent.run("go", new NullEvents) == "done");
+    assert(readText(buildPath(dir, "runs")).count("ran") == 1, readText(buildPath(dir, "runs")));
+}

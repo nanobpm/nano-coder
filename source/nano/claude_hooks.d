@@ -669,7 +669,11 @@ class HookManager
         input["tool_use_id"] = toolUseId;
         input["error"] = error;
         input["is_interrupt"] = interrupted;
-        return runAll(selected(Event.postToolUseFailure, claude, nanoTool, args, null), Event.postToolUseFailure, input);
+        // An interrupted call's notification runs after the cancel that
+        // interrupted it, so that cancel must not abort it; each handler is
+        // still bounded by its own timeout.
+        return runAll(selected(Event.postToolUseFailure, claude, nanoTool, args, null), Event.postToolUseFailure, input,
+            interrupted);
     }
 
     /// Whether any `PostToolBatch` hook is loaded (so the caller only
@@ -719,7 +723,7 @@ class HookManager
         runAll(selected(Event.sessionEnd, null, null, JSONValue.init, reason), Event.sessionEnd, input);
     }
 
-    private Outcome runAll(const(Hook)[] selected, Event event, JSONValue input)
+    private Outcome runAll(const(Hook)[] selected, Event event, JSONValue input, bool ignoreCancel = false)
     {
         Outcome o;
         auto json = input.jsonText;
@@ -728,7 +732,7 @@ class HookManager
             auto sb = h.source.isProject ? sandbox : SandboxConfig.init;
             // A session's end runs after its turn, so a cancel left from that
             // turn must not abort the notification.
-            const lifecycle = event == Event.sessionEnd;
+            const lifecycle = ignoreCancel || event == Event.sessionEnd;
             if (h.async_) startAsync(h, json, projectDir, sb, lifecycle);
             else o.absorb(interpret(event, h, execute(h, json, projectDir, sb, lifecycle)));
         }
@@ -2021,6 +2025,28 @@ unittest // an async hook runs in the background and can't block
     auto by = monoNow + 5.seconds;
     while ((!exists(marker) || runningAsyncHooks > 0) && monoNow < by) sleepFor(10.msecs);
     assert(exists(marker), "it still ran");
+}
+
+unittest // an interrupted PostToolUseFailure http hook runs despite the turn's cancel
+{
+    import nano.control : TurnControl;
+    import nano.testserver : serve, Reply;
+    auto dir = tdir("http-interrupt");
+    auto c = new shared TurnControl;
+    c.cancel();
+    scope (exit) c.startTurn();
+    auto srv = serve([Reply(200, "Content-Type: application/json\r\n",
+        `{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"seen"}}`)]);
+    Hook h;
+    h.event = Event.postToolUseFailure;
+    h.handler = Handler.http;
+    h.url = srv.url ~ "/hook";
+    h.timeout = 10.seconds;
+    auto o = with_([h], dir).runPostToolUseFailure("web_fetch", j(`{"url":"https://example.com"}`),
+        "interrupted", "t1", true);
+    auto seen = srv.finish();
+    assert(seen.length == 1 && seen[0].body_.canFind(`"is_interrupt":true`), "the notification was aborted");
+    assert(o.contextBlock.canFind("seen"), o.contextBlock);
 }
 
 unittest // http hooks: a 2xx body is the output; other statuses and refusals fail closed

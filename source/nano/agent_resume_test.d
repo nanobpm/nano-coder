@@ -1131,3 +1131,38 @@ unittest // a fork logged before `fork_noted` existed gets the record backfilled
     resumed.loadRestored(r, some(new SessionLog(path)));
     assert(resumed.messages.count!(m => m.content.canFind(forkNoteMarker)) == 0, "the note is not shown again");
 }
+
+// Issue #93: a failed repair write on resume keeps the live session started:
+// no SessionEnd runs, so the next prompt does not start it again.
+unittest
+{
+    import std.exception : assertThrown;
+    import std.algorithm : count;
+    import core.time : seconds;
+    import nano.claude_hooks : Event, Hook, HookManager;
+    auto dir = freshDir("failed-repair-session-end");
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), echoTools, Policy.init, "sys");
+    Hook end, start;
+    end.event = Event.sessionEnd;
+    end.command = "echo end >> hook_runs";
+    end.timeout = 10.seconds;
+    start.event = Event.sessionStart;
+    start.command = "echo start >> hook_runs";
+    start.timeout = 10.seconds;
+    agent.hooks = some(new HookManager([end, start], dir));
+    auto live = new SessionLog(dir, "mock/m", "/w");
+    live.append(agent.messages[0]);
+    agent.log = some(live);
+    assert(agent.run("hello", new NullEvents) == "one");
+
+    auto call = Message.assistant("");
+    call.toolCalls = [echoCall("c9")];
+    auto path = crashedSession(dir, [Message.user("run it"), call]);
+    auto r = restore(path);
+    auto target = new SessionLog(path);
+    target.failNextWrite = true;
+    assertThrown(agent.loadRestored(r, some(target)));
+    assert(agent.run("again", new NullEvents) == "two");
+    auto runs = readText(buildPath(dir, "hook_runs"));
+    assert(runs.count("end") == 0 && runs.count("start") == 1, runs);
+}

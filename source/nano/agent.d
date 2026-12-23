@@ -1483,11 +1483,15 @@ class Agent
                 agentCompactFocus.length ? agentCompactFocus : null, some(ev));
             if (control.isCancelled) return false;
         }
+        // A PreCompact veto holds for this whole preparation pass, so an
+        // auto hook runs once per request rather than being asked again.
+        bool compactVetoed;
         if (overThreshold())
         {
             CompactReport rep;
             compact(rep, CompactTrigger.threshold, null, null, some(ev));
             if (control.isCancelled) return false;
+            compactVetoed = rep.blockedBy.length > 0;
         }
         version (unittest) if (onThresholdChecked !is null) onThresholdChecked();
         // A switch (or a probe collected with it) can lower the window
@@ -1497,7 +1501,7 @@ class Agent
         // forward the events so this compaction notifies like the one above.
         applyModelRequest();
         collectProbes();
-        if (overThreshold())
+        if (!compactVetoed && overThreshold())
         {
             CompactReport rep;
             compact(rep, CompactTrigger.threshold, null, null, some(ev));
@@ -1780,6 +1784,7 @@ class Agent
         auto offloaded = new bool[n];
         auto finished = new bool[n];
         auto results = new JobResult[n];
+        auto hookFailures = new bool[n];
         // Calls never admitted because a cancel arrived first: no hooks,
         // reported as interrupted.
         auto skipped = new bool[n];
@@ -1847,9 +1852,10 @@ class Agent
         foreach (k, ref call; calls)
             if (admitted[k] && !offloaded[k] && !finished[k] && !control.isCancelled)
             {
-                bool isError;
-                results[k].text = execute(call, runs[k].effectiveArgs, isError);
+                bool isError, hookFailure;
+                results[k].text = execute(call, runs[k].effectiveArgs, isError, hookFailure);
                 results[k].error = isError;
+                hookFailures[k] = hookFailure;
                 // Finished after a cancellation (the worker rule): interrupted.
                 finished[k] = !control.isCancelled;
             }
@@ -1886,7 +1892,7 @@ class Agent
                 c.ran = c.dispatched = true;
                 c.isError = res.error;
                 auto text = res.crashed ? format("%s failed: %s", call.name, res.text) : res.text;
-                c.result = afterTool(call, c.effectiveArgs, text, contexts[k], c.isError);
+                c.result = afterTool(call, c.effectiveArgs, text, contexts[k], c.isError, null, hookFailures[k]);
             }
             finishCall(call, *c, ev, loopStop);
         }
@@ -3433,8 +3439,9 @@ class Agent
                 if (d.type == JSONType.true_) { patchInputs = null; originals = null; }
         }
         dispatched = true;
-        auto out_ = execute(call, args, isError, originals);
-        return afterTool(call, args, out_, context, isError, patchInputs);
+        bool hookFailure;
+        auto out_ = execute(call, args, isError, hookFailure, originals);
+        return afterTool(call, args, out_, context, isError, patchInputs, hookFailure);
     }
 
     /// Before a call runs: its arguments, the tool, plan mode, the permission
@@ -3545,6 +3552,16 @@ class Agent
     private string execute(const ref ToolCall call, JSONValue args, out bool isError,
         PatchSnapshot[] originals = null)
     {
+        bool hookFailure;
+        return execute(call, args, isError, hookFailure, originals);
+    }
+
+    /// As above; `hookFailure` is also set for a call that succeeded for the
+    /// model but failed as a command (a bash nonzero exit or timeout), which
+    /// the post-tool hooks see as PostToolUseFailure.
+    private string execute(const ref ToolCall call, JSONValue args, out bool isError,
+        out bool hookFailure, PatchSnapshot[] originals = null)
+    {
         isError = true;
         bool isPlan = planTools && isPlanTool(call.name);
         bool isOutcome = outcomeTool && call.name == outcomeToolName;
@@ -3623,7 +3640,10 @@ class Agent
             else if (call.name == "apply_patch") out_ = applyPatchPrepared(args, tools, originals);
             else
             {
+                import nano.tools.bash : lastCommandFailed;
+                lastCommandFailed = false;
                 out_ = isPlan ? runPlanTool(call.name, args) : tools.execute(call.name, args);
+                hookFailure = call.name == "bash" && lastCommandFailed;
             }
             isError = false;
         }
@@ -4011,7 +4031,7 @@ class Agent
 
     /// After a call ran: the PostToolUse hooks, and the hooks' context added.
     private string afterTool(const ref ToolCall call, JSONValue args, string out_, string[] context,
-        bool isError = true, PatchEdit[] patchInputs = null)
+        bool isError = true, PatchEdit[] patchInputs = null, bool hookFailure = false)
     {
         // The bash tool's generated setuid hint (#492) is split off while it
         // is still the last paragraph, before hook context and later
@@ -4029,7 +4049,7 @@ class Agent
         foreach (h; hooks)
         {
             // A failed call goes to PostToolUseFailure instead (as in Claude Code).
-            auto o = isError ? h.runPostToolUseFailure(call.name, args, out_, call.id, control.isCancelled)
+            auto o = isError || hookFailure ? h.runPostToolUseFailure(call.name, args, out_, call.id, control.isCancelled)
                 : h.runPostToolUse(call.name, args, out_, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
             if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
@@ -5116,11 +5136,6 @@ class Agent
     {
         import nano.mode : AgentMode;
         string[] dropped;
-        endSession("resume");
-        // The adopted session's next SessionStart is a resume, with no
-        // context left over from the session just ended.
-        resumed = true;
-        pendingStartContext = null;
         // Sub-agents belong to the session being left (issue #266): stop them
         // before the conversation and log are replaced, for every loader
         // (`/resume`, ACP `session/load`).
@@ -5148,6 +5163,13 @@ class Agent
             if (!m.timestamp.length) m.timestamp = nowStamp();
             newLog.ifSome((SessionLog l) { m.logLine = l.append(m); });
         }
+        // Only now, with the repairs written, is the live session left: a
+        // failed write above keeps it started, so no second SessionStart.
+        endSession("resume");
+        // The adopted session's next SessionStart is a resume, with no
+        // context left over from the session just ended.
+        resumed = true;
+        pendingStartContext = null;
         // Keep only the system message of the replaced conversation — and
         // copy it: `messages[0 .. 1]` would stay a slice of the old backing
         // array, keeping the whole previous conversation reachable through
