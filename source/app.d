@@ -1405,8 +1405,12 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
                 if (!text.length) break;
                 static import nano.trajectory;
                 f.suspend();
-                scope (exit) f.resume();
-                nano.trajectory.page(text);
+                immutable paged = nano.trajectory.page(text);
+                f.resume();
+                // The frame redraw hides whatever the shell printed: say why
+                // nothing showed, after resuming so it lands in the transcript.
+                if (!paged)
+                    stdErr.writeln(console.dim("[pager failed to start: set $PAGER, or install less]"));
                 break;
         }
         return f.browsing();
