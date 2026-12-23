@@ -2998,3 +2998,42 @@ unittest
     assert(f("${VAULT:-'~'/private}/token") == null, "a quoted tilde stays literal (relative)");
     assert(f("${VAULT:-~bob/x}/t") == ["/"]);
 }
+
+// issue #334: the OS, not only the generated rules, lets a sandboxed command
+// reach the egress proxy's port and refuses every other local TCP port. Two
+// local listeners stand in for the proxy and for a host outside the
+// allowlist, so no public service is involved.
+version (HasOsSandbox) unittest
+{
+    import std.socket : TcpSocket, InternetAddress;
+    import nano.safeio : stdErr;
+    if (skipUnderTempRoot("egress port enforcement test")) return;
+    TcpSocket listen()
+    {
+        auto s = new TcpSocket;
+        s.bind(new InternetAddress("127.0.0.1", InternetAddress.PORT_ANY));
+        s.listen(4);
+        return s;
+    }
+    auto proxy = listen(), other = listen();
+    scope (exit) { proxy.close(); other.close(); }
+    ushort port(TcpSocket s) { import std.conv : to; return s.localAddress.toPortString.to!ushort; }
+    auto ws = outsideDir();
+    scope (exit) rmTree(ws);
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, allowHosts: ["example.com"],
+        allowHostsSet: true, proxyPort: port(proxy) };
+    assert(c.egressPort == port(proxy) && !c.networkOpen);
+    // A connect completes against the listen backlog, so nothing needs to accept.
+    auto script = format(`(exec 3<>/dev/tcp/127.0.0.1/%s) 2>/dev/null && echo proxy-ok || echo proxy-refused; `
+        ~ `(exec 3<>/dev/tcp/127.0.0.1/%s) 2>/dev/null && echo other-ok || echo other-refused`, port(proxy), port(other));
+    bool ok; string text;
+    if (!run(c, ws, script, ok, text)) return;
+    if (text.canFind("Landlock ABI 4"))
+    {
+        stdErr.writeln("note: skipped egress port enforcement test: this kernel has no Landlock network rules (Linux 6.7+)");
+        return;
+    }
+    assert(text.canFind("proxy-ok"), "the sandbox refused the egress proxy port: " ~ text);
+    assert(text.canFind("other-refused") && !text.canFind("other-ok"),
+        "the sandbox let a command reach a local port other than the proxy: " ~ text);
+}
