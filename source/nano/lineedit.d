@@ -955,6 +955,14 @@ final class LineEditor
         // turn-time press) must not complete an idle clear after it.
         esc.disarm();
         inTurn = turn;
+        // A browse mode left over from an earlier read (Ctrl-T mid-turn,
+        // then the turn ended) would route keys to the transcript with no
+        // hint on screen: leave it so a new prompt starts editing.
+        if (browsing)
+        {
+            browsing = false;
+            onBrowse(BrowseAction.leave);
+        }
         notice = hint;
         hint = null;
         render();
@@ -1500,6 +1508,28 @@ unittest // Browse mode ends when the transcript says so (its selection was prun
     e.onBrowse = (BrowseAction x) { seen ~= x; return false; };
     assert(e.readLine("> ", "> ").text == "y");
     with (BrowseAction) assert(seen == [enter], format("%s", seen));
+}
+
+unittest // A browse mode left by a stopped turn read is left before the next read handles keys
+{
+    string screen;
+    size_t i;
+    auto keys = "\x14\x1b[A\r";
+    bool turnDone;
+    auto e = new LineEditor((int) => (turnDone || i < 1) && i < keys.length ? cast(int) keys[i++] : -1,
+        (string[] rows) { screen ~= "."; }, (string line) { screen ~= line; }, () => 40);
+    BrowseAction[] seen;
+    size_t atSecondRead;
+    e.onBrowse = (BrowseAction x) { seen ~= x; return true; };
+    e.state.history.record("old");
+    assert(e.readLine("", "", true, () => i >= 1).outcome == Outcome.stopped);
+    with (BrowseAction) assert(seen == [enter], format("%s", seen));
+    turnDone = true;
+    atSecondRead = seen.length;
+    // Up recalls history and Enter submits it: neither goes to onBrowse.
+    assert(e.readLine("> ", "> ").text == "old");
+    with (BrowseAction) assert(seen == [enter, leave], format("%s", seen));
+    assert(seen.length == atSecondRead + 1);
 }
 
 unittest // Shift-Tab runs the action with the input erased, keeping the text; Ctrl-O toggles
