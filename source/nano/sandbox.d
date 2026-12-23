@@ -3026,13 +3026,19 @@ version (HasOsSandbox) unittest
     // A connect completes against the listen backlog, so nothing needs to accept.
     auto script = format(`(exec 3<>/dev/tcp/127.0.0.1/%s) 2>/dev/null && echo proxy-ok || echo proxy-refused; `
         ~ `(exec 3<>/dev/tcp/127.0.0.1/%s) 2>/dev/null && echo other-ok || echo other-refused`, port(proxy), port(other));
+    version (linux)
+    {
+        // `command()` refuses to build a network-blocking sandbox without
+        // Landlock ABI 4, so check before running rather than after.
+        import nano.landlock : check;
+        if (auto why = check(false))
+        {
+            stdErr.writeln("note: skipped egress port enforcement test: " ~ why);
+            return;
+        }
+    }
     bool ok; string text;
     if (!run(c, ws, script, ok, text)) return;
-    if (text.canFind("Landlock ABI 4"))
-    {
-        stdErr.writeln("note: skipped egress port enforcement test: this kernel has no Landlock network rules (Linux 6.7+)");
-        return;
-    }
     assert(text.canFind("proxy-ok"), "the sandbox refused the egress proxy port: " ~ text);
     assert(text.canFind("other-refused") && !text.canFind("other-ok"),
         "the sandbox let a command reach a local port other than the proxy: " ~ text);
