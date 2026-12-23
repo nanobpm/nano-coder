@@ -2,7 +2,7 @@
 
 nano-coder is a terminal coding agent written in D (LDC, dub). This file is the
 coding standard for anyone changing it, human or agent. Most rules below are
-enforced by the shared Safer D checker (`dub run safer-d:check@~>2`,
+enforced by the shared Safer D checker (`dub run 'safer-d:check@~>2'`,
 configured in `safer-d.json`; rules in camunda/safer-d's SAFER-D.md); the
 reasons are in REVIEW.md.
 
@@ -33,7 +33,7 @@ reasons are in REVIEW.md.
   classes, nullable references and more; project rules P004/P005 set
   floors for `pure` attributes and `pure:` modules. When a count comes in
   under its budget, lower it in the same PR
-  (`dub run safer-d:check@~>2 -- --ratchet`). Raising one, or lowering a
+  (`dub run 'safer-d:check@~>2' -- --ratchet`). Raising one, or lowering a
   floor, needs a stated reason in the PR description.
 - What `safer-d.json` encodes, and why: `safeio.d` is the io module (the
   reviewed `@trusted` wrappers); `context.d` and `agent.d` are the

@@ -130,11 +130,11 @@ test helper that uses them, never in a file-level `version (unittest)` block, wh
 code could use them and pass `dub test` but fail the release build. All code is `@safe`: every module starts with `@safe:`, and calls the
 compiler can't check are wrapped in small, commented `@trusted` functions (shared ones in
 `source/nano/safeio.d`). The shared [Safer D](https://github.com/camunda/safer-d) checker
-(`dub run safer-d:check@~>2`, run by `scripts/ci.sh` and the pre-push hook) fails on a module
+(`dub run 'safer-d:check@~>2'`, run by `scripts/ci.sh` and the pre-push hook) fails on a module
 without `@safe:`, an uncommented `@trusted`, raw threads or `__gshared` outside `safeio.d`, and
 more. Its configuration is `safer-d.json`: counts such as `@trusted` sites, casts and
 `catch (Exception)` are budgets that may only go down, and a few (the `pure` count) are floors
-that may only go up. When a count comes in under its budget, `dub run safer-d:check@~>2 --
+that may only go up. When a count comes in under its budget, `dub run 'safer-d:check@~>2' --
 --ratchet` lowers it; raising one is a visible diff in `safer-d.json` that needs a reason in the
 PR. The build uses `-preview=dip1000` and `-preview=nosharedaccess`.
 
