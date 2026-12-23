@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.76.0", "date": "2026-12-23", "items": [
+      {"type":"feat","scope":"frame","title":"transcript browse mode for expandable items","pr":625}
+    ]},
     {"version": "1.75.0", "date": "2026-12-23", "items": [
       {"type":"feat","scope":"hooks","title":"phase 2 events, async and http handlers","pr":623}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.33.2", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"herdr","title":"nested nano-coder runs no longer release the session's pane","pr":368}
-    ]},
-    {"version": "1.33.1", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"messages","title":"don't delete a live session's socket; recover orphaned listeners","pr":355}
     ]}
   ]
 }
