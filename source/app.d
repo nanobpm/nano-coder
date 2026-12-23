@@ -1390,7 +1390,7 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
     // would land on top of it.
     editor.onBrowse = (BrowseAction b) {
         auto f = gFrame;
-        if (!f) return;
+        if (!f) return false;
         final switch (b)
         {
             case BrowseAction.enter: f.browse(true); break;
@@ -1399,7 +1399,8 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
             case BrowseAction.down: f.browseMove(false); break;
             case BrowseAction.toggle: f.browseToggle(); break;
             case BrowseAction.page:
-                if (atomicLoad(gTurnRunning) || !isTerminal(0) || !isTerminal(1)) break;
+                // fd 1 is the frame's capture pipe: check the saved terminal.
+                if (atomicLoad(gTurnRunning) || !isTerminal(0) || !isTerminal(f.terminalFd)) break;
                 auto text = f.browseText();
                 if (!text.length) break;
                 static import nano.trajectory;
@@ -1408,6 +1409,7 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
                 nano.trajectory.page(text);
                 break;
         }
+        return f.browsing();
     };
     return editor;
 }

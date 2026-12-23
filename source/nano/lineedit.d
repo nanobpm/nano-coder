@@ -822,7 +822,7 @@ final class LineEditor
     /// Transcript browse mode (issue #155): Ctrl-T enters it, then the
     /// arrows, Enter/Space, `p` and Esc go here instead of to the input.
     /// Null: Ctrl-T does nothing.
-    void delegate(BrowseAction) @safe onBrowse;
+    bool delegate(BrowseAction) @safe onBrowse;
     /// Browse mode is on (`onBrowse`).
     private bool browsing;
     /// Esc Esc at the idle prompt (after clearing the input): the app
@@ -940,8 +940,10 @@ final class LineEditor
             return false;
         }
         immutable act = a.unwrap("checked above");
-        if (act == BrowseAction.leave) browsing = false;
-        onBrowse(act);
+        // The transcript can end browsing on its own (its selection was
+        // pruned): follow its answer so keys stop routing here.
+        immutable still = onBrowse(act);
+        browsing = act != BrowseAction.leave && still;
         return true;
     }
 
@@ -977,9 +979,8 @@ final class LineEditor
                 case K.none, K.ignored: break;
                 case K.browse:
                     if (onBrowse is null) break;
-                    browsing = true;
-                    onBrowse(BrowseAction.enter);
-                    notice = browseHint;
+                    browsing = onBrowse(BrowseAction.enter);
+                    if (browsing) notice = browseHint;
                     break;
                 case K.submit:
                     if (plain) { auto t = state.text; finish(); state.clear(); return Result(Outcome.line, t); }
@@ -1473,7 +1474,7 @@ unittest // Ctrl-T browses the transcript: its keys go to onBrowse, any other ke
     auto screen = new Screen;
     BrowseAction[] seen;
     auto e = editor("a\x14\x1b[A\x1b[B\r p\x14\x14\x1b[Ab\r", screen);
-    e.onBrowse = (BrowseAction x) { seen ~= x; };
+    e.onBrowse = (BrowseAction x) { seen ~= x; return true; };
     // The keys while browsing don't edit; "b" leaves and is typed.
     assert(e.readLine("> ", "> ").text == "ab");
     with (BrowseAction)
@@ -1481,6 +1482,24 @@ unittest // Ctrl-T browses the transcript: its keys go to onBrowse, any other ke
     // Without a handler Ctrl-T does nothing.
     e = editor("a\x14\x1b[Ab\r", screen);
     assert(e.readLine("> ", "> ").text == "ab");
+}
+
+unittest // Browse mode ends when the transcript says so (its selection was pruned)
+{
+    auto screen = new Screen;
+    BrowseAction[] seen;
+    // After the first Up the transcript has left browsing: Down is an edit
+    // key again (history), and "x" is typed.
+    auto e = editor("\x14\x1b[A\x1b[Bx\r", screen);
+    e.onBrowse = (BrowseAction x) { seen ~= x; return x == BrowseAction.enter; };
+    assert(e.readLine("> ", "> ").text == "x");
+    with (BrowseAction) assert(seen == [enter, up], format("%s", seen));
+    // Nothing to browse: Ctrl-T doesn't enter the mode.
+    seen = null;
+    e = editor("\x14\x1b[Ay\r", screen);
+    e.onBrowse = (BrowseAction x) { seen ~= x; return false; };
+    assert(e.readLine("> ", "> ").text == "y");
+    with (BrowseAction) assert(seen == [enter], format("%s", seen));
 }
 
 unittest // Shift-Tab runs the action with the input erased, keeping the text; Ctrl-O toggles

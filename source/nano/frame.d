@@ -1374,28 +1374,42 @@ struct Transcript
     bool browseMove(bool up) pure
     {
         if (!browsing) return false;
+        // Both directions walk the same list: group heads with a readable
+        // fold, so interleaved folds are visited in one order either way.
         if (up)
         {
             foreach_reverse (j; 0 .. browseAt)
-                if (!folds[j].lost && !sameItem(j, browseAt)) { browseAt = groupHead(j); return true; }
+                if (isItem(j)) { browseAt = j; return true; }
         }
         else
         {
             foreach (j; browseAt + 1 .. folds.length)
-                if (!folds[j].lost && !sameItem(j, browseAt) && groupHead(j) > browseAt)
-                    { browseAt = groupHead(j); return true; }
+                if (isItem(j)) { browseAt = j; return true; }
         }
         return false;
     }
 
+    /// Whether fold `k` heads a browse item with at least one readable fold.
+    private bool isItem(size_t k) const pure nothrow @nogc
+    {
+        if (groupHead(k) != k) return false;
+        foreach (j; k .. folds.length)
+            if (sameItem(j, k) && !folds[j].lost) return true;
+        return false;
+    }
+
     /// Expands the selected item (with its siblings by id), or collapses it
-    /// when it is expanded. False when nothing changed.
+    /// when any of its folds is expanded (the head alone can stay collapsed:
+    /// the byte cap or a missing stash). False when nothing changed.
     bool browseToggle()
     {
         if (!browsing) return false;
         settle();
         immutable k = browseAt;
-        immutable want = !folds[k].expanded;
+        bool open;
+        foreach (j; k .. folds.length)
+            if (sameItem(j, k) && folds[j].expanded) { open = true; break; }
+        immutable want = !open;
         bool any;
         foreach (j; k .. folds.length)
             if (sameItem(j, k)) any |= swap(j, want);
@@ -2322,6 +2336,29 @@ unittest // browse mode (issue #155): Up/Down move over items, Enter toggles one
     assert(!t.browseToggle() && !t.browseMove(true) && t.browseText() is null);
     t.clear();
     assert(!t.browsing);
+}
+
+unittest // browse mode: both directions visit interleaved items in one order; a half-open pair collapses
+{
+    void put(ref Transcript t, string s) { t.feed(s.representation); }
+    Transcript t;
+    put(t, "● call A\n" ~ foldMark("a", 1, "● call A\n    args\n"));
+    put(t, "X…\n" ~ foldMark("", 1, "x1\nx2\n"));
+    put(t, "  ⎿ A (+1)\n" ~ foldMark("a", 1, "  ⎿ A\n    more\n"));
+    put(t, "Y…\n" ~ foldMark("", 1, "y1\ny2\n"));
+    assert(t.browse(true));
+    assert(t.browseText() == "y1\ny2\n");
+    assert(t.browseMove(true) && t.browseText() == "x1\nx2\n", "Up from Y reaches X, not A");
+    assert(t.browseMove(true) && t.browseText().canFind("args"));
+    assert(!t.browseMove(true));
+    assert(t.browseMove(false) && t.browseText() == "x1\nx2\n");
+    assert(t.browseMove(false) && t.browseText() == "y1\ny2\n");
+    // Only the result of pair A expanded: the toggle collapses it.
+    assert(t.browseMove(true) && t.browseMove(true));
+    assert(t.swap(2, true));
+    assert(!t.folds[0].expanded && t.folds[2].expanded);
+    assert(t.browseToggle());
+    assert(!t.folds[0].expanded && !t.folds[2].expanded);
 }
 
 // rust: frame.rs::ctrl_o_toggles_the_latest_tool_call_and_result_in_place

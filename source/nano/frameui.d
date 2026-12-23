@@ -45,10 +45,11 @@ private struct Browse { bool on; }
 private struct BrowseMove { bool up; }
 private struct BrowseToggle {}
 private struct BrowseText { Chan!string text; }
+private struct BrowseState { Chan!bool on; }
 private struct Hold { bool on; Chan!bool done; }
 private struct Status { string bytes; }
 private alias Request = SumType!(Draw, Commit, Redraw, Clear, Suspend, Resume, Close, Busy, WorkPause, Toggle, Verbose, Hold, Status,
-    Browse, BrowseMove, BrowseToggle, BrowseText);
+    Browse, BrowseMove, BrowseToggle, BrowseText, BrowseState);
 
 /// The frame renderer, as seen from other threads: a sendable handle to the
 /// thread that owns the transcript and the renderer (an actor). Copies
@@ -227,6 +228,21 @@ struct FrameUi
         return text;
     }
 
+    /// Whether browse mode is still on, after every request sent before
+    /// this one: pruning the selected item ends it without a key, so the
+    /// editor asks after each browse key to keep its key routing in step.
+    bool browsing()
+    {
+        auto reply = Chan!bool.make;
+        send(Request(BrowseState(reply)));
+        bool on;
+        reply.take(on);
+        return on;
+    }
+
+    /// The saved terminal fd (fd 1 is the capture pipe while installed).
+    int terminalFd() const pure nothrow @nogc { return tty; }
+
     /// Verbose on: expands the existing folds and every new one; off
     /// collapses them.
     void setVerbose(bool on) { send(Request(Verbose(on))); }
@@ -353,6 +369,7 @@ private bool serveRequests(FrameState f, Chan!Request requests)
                 return false;
             },
             (BrowseText b) { b.text.put(f.transcript.browseText()); return false; },
+            (BrowseState b) { b.on.put(f.transcript.browsing); return false; },
             (Verbose v) {
                 f.drain();
                 if (f.transcript.setVerbose(v.on)) f.render();
