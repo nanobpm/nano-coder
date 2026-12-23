@@ -124,6 +124,8 @@ enum K
     toggleExpand,
     /// Ctrl-T: enter (or leave) transcript browse mode (issue #155).
     browse,
+    /// A left mouse-button press (SGR report), at `Key.row` (issue #624).
+    click,
 }
 
 /// What a key does in transcript browse mode (`LineEditor.onBrowse`).
@@ -141,6 +143,9 @@ enum BrowseAction
     toggle,
     /// `p`: open the selected item's full text in `$PAGER`.
     page,
+    /// A mouse click (issue #624): on an item's caret, select and toggle it
+    /// (`LineEditor.onBrowseClick` gets the row).
+    click,
 }
 
 /// What `key` does in browse mode; none for a key that leaves it and then
@@ -153,16 +158,18 @@ Option!BrowseAction browseActionOf(Key key) pure
     if (key.kind == K.submit || (key.kind == K.insert && key.text == " ")) return some(B.toggle);
     if (key.kind == K.insert && key.text == "p") return some(B.page);
     if (key.kind == K.escape || key.kind == K.browse) return some(B.leave);
+    if (key.kind == K.click) return some(B.click);
     return Option!B(none);
 }
 
 /// The hint shown under the prompt while browsing.
-enum browseHint = "\x1b[2mbrowse: ↑/↓ move · Enter/Space expand or collapse · p pager · Esc leave\x1b[0m";
+enum browseHint = "\x1b[2mbrowse: ↑/↓ move · Enter/Space or click ▸/▾ expand or collapse · p pager · Esc leave\x1b[0m";
 
 struct Key
 {
     K kind;
     string text; /// insert / paste
+    size_t row; /// click: the 1-based screen row
 }
 
 /// Reads one byte, waiting at most `timeoutMs` (-1 = forever): the byte, or
@@ -255,6 +262,16 @@ private Key decodeEscape(ByteSource next)
     return Key(K.ignored);
 }
 
+/// An SGR mouse report `button;column;row` ending in `fin` (`M` press,
+/// `m` release): a left press is a click at its row; anything else (wheel,
+/// motion, other buttons, releases) is ignored.
+private Key sgrMouse(string body_, char fin) pure
+{
+    auto parts = splitNums(body_);
+    if (fin != 'M' || parts.length != 3 || parts[0] != 0 || parts[2] < 1) return Key(K.ignored);
+    return Key(K.click, null, parts[2]);
+}
+
 /// Interpret a complete escape sequence (CSI `ESC [ …` or SS3 `ESC O x`).
 Key parseEscape(string seq)
 {
@@ -271,7 +288,7 @@ Key parseEscape(string seq)
     if (seq.length < 3 || !seq.startsWith("\x1b[")) return Key(K.ignored);
     auto body_ = seq[2 .. $ - 1];
     auto fin = seq[$ - 1];
-    if (body_.startsWith("<")) return Key(K.ignored); // SGR mouse
+    if (body_.startsWith("<")) return sgrMouse(body_[1 .. $], fin);
     if (fin == '~')
     {
         switch (body_)
@@ -823,6 +840,9 @@ final class LineEditor
     /// arrows, Enter/Space, `p` and Esc go here instead of to the input.
     /// Null: Ctrl-T does nothing.
     bool delegate(BrowseAction) @safe onBrowse;
+    /// Browse mode: a click's 1-based screen row, just before `onBrowse`
+    /// gets `BrowseAction.click` (issue #624).
+    void delegate(size_t) @safe onBrowseClick;
     /// Browse mode is on (`onBrowse`).
     private bool browsing;
     /// Esc Esc at the idle prompt (after clearing the input): the app
@@ -946,6 +966,7 @@ final class LineEditor
         if (key.kind == K.escape && key.text.length) pushback = 0x1b;
         // The transcript can end browsing on its own (its selection was
         // pruned): follow its answer so keys stop routing here.
+        if (act == BrowseAction.click && onBrowseClick !is null) onBrowseClick(key.row);
         immutable still = onBrowse(act);
         browsing = act != BrowseAction.leave && still;
         return true;
@@ -988,7 +1009,7 @@ final class LineEditor
             if (browsing && browseKey(key)) { if (browsing) notice = browseHint; render(); continue; }
             final switch (key.kind)
             {
-                case K.none, K.ignored: break;
+                case K.none, K.ignored, K.click: break;
                 case K.browse:
                     if (onBrowse is null) break;
                     browsing = onBrowse(BrowseAction.enter);
@@ -1209,7 +1230,7 @@ final class LineEditor
                 case K.clearLine:
                     if (onType) text = null;
                     break;
-                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.ignored, K.cycleMode, K.toggleExpand, K.browse: break;
+                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.ignored, K.cycleMode, K.toggleExpand, K.browse, K.click: break;
             }
             draw(false);
         }
@@ -1494,6 +1515,19 @@ unittest // Ctrl-T browses the transcript: its keys go to onBrowse, any other ke
     // Without a handler Ctrl-T does nothing.
     e = editor("a\x14\x1b[Ab\r", screen);
     assert(e.readLine("> ", "> ").text == "ab");
+}
+
+unittest // a click in browse mode reaches onBrowseClick with its row; outside it is ignored (issue #624)
+{
+    auto screen = new Screen;
+    BrowseAction[] seen;
+    size_t[] rows;
+    auto e = editor("\x1b[<0;1;9Ma\x14\x1b[<0;4;7M\x1b[<0;4;7m\x14b\r", screen);
+    e.onBrowse = (BrowseAction x) { seen ~= x; return true; };
+    e.onBrowseClick = (size_t r) { rows ~= r; };
+    assert(e.readLine("> ", "> ").text == "ab");
+    with (BrowseAction) assert(seen == [enter, click, leave], format("%s", seen));
+    assert(rows == [7]);
 }
 
 unittest // Browse mode ends when the transcript says so (its selection was pruned)
@@ -1858,7 +1892,11 @@ unittest // stop keeps the typed text
 unittest // escape parsing
 {
     assert(parseEscape("\x1b[1;3D").kind == K.wordLeft && parseEscape("\x1bOH").kind == K.home);
-    assert(parseEscape("\x1b[<0;1;1M").kind == K.ignored && parseEscape("\x1b[Z").kind == K.ignored);
+    assert(parseEscape("\x1b[<0;1;1m").kind == K.ignored && parseEscape("\x1b[Z").kind == K.ignored);
+    // A left press is a click at its row (issue #624); wheel, other buttons
+    // and releases stay ignored.
+    assert(parseEscape("\x1b[<0;3;17M") == Key(K.click, null, 17));
+    assert(parseEscape("\x1b[<64;3;17M").kind == K.ignored && parseEscape("\x1b[<2;3;17M").kind == K.ignored);
     assert(parseEscape("\x1b[119;5u").kind == K.eraseWord); // kitty Ctrl-W
     assert(parseEscape("\x1b[27;6;87~").kind == K.eraseWord); // Ctrl-Shift-W
 }

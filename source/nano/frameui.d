@@ -20,7 +20,7 @@ private TimeOfDay wallTime()
 import nano.option : NotNull;
 import nano.frame;
 import nano.lineedit : writeFd, ttyOut, terminalWidth, terminalHeight;
-import nano.option : Option, ifSome, none, some;
+import nano.option : Option, ifSome, unwrap, none, some;
 import nano.safeio : Shared, closeFd, dup2Fd, dupFd, lineBufferStdout, pipeFds, pollFds, readFd_ = readFd, setNonBlocking, stdErr, stdOut, Chan, Isolated, spawnDaemon;
 import std.sumtype : SumType, match;
 
@@ -46,6 +46,7 @@ private struct Browse { bool on; ulong seq; }
 private struct BrowseMove { bool up; ulong seq; }
 private struct BrowseToggle { ulong seq; }
 private struct BrowseText { Chan!string text; }
+private struct BrowseClick { size_t row; }
 
 /// Browse mode as the key-reader thread sees it, without waiting on the
 /// frame thread (which may sit in a write to a stalled terminal): the
@@ -73,7 +74,7 @@ unittest
 private struct Hold { bool on; Chan!bool done; }
 private struct Status { string bytes; }
 private alias Request = SumType!(Draw, Commit, Redraw, Clear, Suspend, Resume, Close, Busy, WorkPause, Toggle, Verbose, Hold, Status,
-    Browse, BrowseMove, BrowseToggle, BrowseText);
+    Browse, BrowseMove, BrowseToggle, BrowseText, BrowseClick);
 
 /// The frame renderer, as seen from other threads: a sendable handle to the
 /// thread that owns the transcript and the renderer (an actor). Copies
@@ -243,6 +244,10 @@ struct FrameUi
     /// Browse mode: expands or collapses the selected item.
     void browseToggle() { send(Request(BrowseToggle(nextBrowseSeq(Option!bool(none))))); }
 
+    /// Browse mode: a left click on 1-based screen row `row` (issue #624);
+    /// on an item's caret it selects that item and expands or collapses it.
+    void browseClick(size_t row) { send(Request(BrowseClick(row))); }
+
     /// Numbers the next browse request and records its predicted outcome
     /// (`on`, or unchanged when absent).
     private ulong nextBrowseSeq(Option!bool on)
@@ -411,6 +416,11 @@ private bool serveRequests(FrameState f, Chan!Request requests)
                 return false;
             },
             (BrowseText b) { b.text.put(f.transcript.browseText()); return false; },
+            (BrowseClick c) {
+                f.drain();
+                if (f.click(c.row)) f.render();
+                return false;
+            },
             (Verbose v) {
                 f.drain();
                 if (f.transcript.setVerbose(v.on)) f.render();
@@ -424,7 +434,7 @@ private bool serveRequests(FrameState f, Chan!Request requests)
                 c.done.put(true);
                 return false;
             },
-            (Suspend c) { f.drain(); f.paused = true; c.done.put(true); return false; },
+            (Suspend c) { f.drain(); f.mouse(false); f.paused = true; c.done.put(true); return false; },
             (Resume c) {
                 f.paused = false;
                 f.renderer.invalidate();
@@ -446,6 +456,7 @@ private bool serveRequests(FrameState f, Chan!Request requests)
             (Close c) {
                 f.drain();
                 f.render();
+                f.mouse(false);
                 f.paused = true;
                 auto lines = f.transcript.lines.idup;
                 if (f.transcript.cur.length) lines ~= f.transcript.cur.idup;
@@ -459,6 +470,32 @@ private bool serveRequests(FrameState f, Chan!Request requests)
     f.publishBrowse(f.browseSeq);
     if (f.dirty) f.render();
     return false;
+}
+
+/// Turns mouse reporting (button presses, SGR coordinates) on or off.
+enum mouseOnSeq = "\x1b[?1000h\x1b[?1006h", mouseOffSeq = "\x1b[?1006l\x1b[?1000l";
+
+/// The rendered transcript row (of `lines`, carets at `carets`) that a
+/// drawn row reads `row` and sits near drawn index `near`: drawn history
+/// can carry frozen or blank rows, so the index alone may be off, but a
+/// caret row matches by its text. `size_t.max` when none does.
+size_t caretRowFor(const string[] lines, const size_t[] carets, string row, size_t near) pure nothrow @nogc
+{
+    size_t best = size_t.max, dist = size_t.max;
+    foreach (c; carets)
+    {
+        if (c >= lines.length || lines[c] != row) continue;
+        immutable d = c > near ? c - near : near - c;
+        if (d < dist) { best = c; dist = d; }
+    }
+    return best;
+}
+
+unittest
+{
+    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 4) == 3);
+    assert(caretRowFor(["a", "▸ x", "b", "▸ x"], [1, 3], "▸ x", 0) == 1);
+    assert(caretRowFor(["a", "▸ x"], [1], "a", 0) == size_t.max);
 }
 
 /// The frame's state, owned by the frame thread.
@@ -511,6 +548,36 @@ private final class FrameState
         auto lines = transcript.render(w);
         auto rows = decorate(editorRows, busy, clock.elapsed(now), w, wallTime);
         renderer.render(compose(lines, rows, status is null ? "" : status(w)), w, h, lines.length);
+        // Kept only while browsing, for `click`: the next render replaces it.
+        shown = transcript.browsing ? lines : null;
+        mouse(transcript.browsing);
+    }
+
+    /// The transcript rows of the last render while browsing (`click`).
+    string[] shown;
+    /// Mouse reporting is on (`mouse`).
+    bool mouseOn;
+
+    /// Turns mouse reporting on or off (issue #624): on only in browse
+    /// mode, so normal use keeps the terminal's own wheel scrolling and
+    /// text selection. SGR encoding (1006) reports any row number.
+    void mouse(bool on)
+    {
+        if (on == mouseOn || tty < 0) return;
+        mouseOn = on;
+        writeFd(tty, on ? mouseOnSeq : mouseOffSeq);
+    }
+
+    /// A left click on 1-based screen row `y` while browsing: toggles the
+    /// item whose caret is drawn there. True when the transcript changed.
+    bool click(size_t y)
+    {
+        if (!transcript.browsing) return false;
+        auto at = renderer.drawnIndexAt(y);
+        if (at.isNone) return false;
+        immutable i = at.unwrap("checked above");
+        auto row = renderer.drawnRow(i);
+        return transcript.browseClick(caretRowFor(shown, transcript.caretRows, row, i));
     }
 
     /// Reads what's waiting in the pipe into the transcript; false at EOF.

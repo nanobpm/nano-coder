@@ -1413,6 +1413,10 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
     // Ctrl-T browse mode (issue #155): the frame owns the selection. The
     // pager only opens at the idle prompt: mid-turn the agent's output
     // would land on top of it.
+    editor.onBrowseClick = (size_t row) {
+        auto f = gFrame;
+        if (f) f.browseClick(row);
+    };
     editor.onBrowse = (BrowseAction b) {
         auto f = gFrame;
         if (!f) return false;
@@ -1423,6 +1427,7 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
             case BrowseAction.up: f.browseMove(true); break;
             case BrowseAction.down: f.browseMove(false); break;
             case BrowseAction.toggle: f.browseToggle(); break;
+            case BrowseAction.click: break; // `onBrowseClick` sent the row
             case BrowseAction.page:
                 // fd 1 is the frame's capture pipe: check the saved terminal.
                 if (!pagerAllowed(atomicLoad(gTurnRunning), atomicLoad(gCompacting),
