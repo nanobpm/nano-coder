@@ -29,6 +29,7 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--name` |  | `HANDLE` | Name the session with a handle other sessions reach it by (as `/name` does) |
 | `--plan` |  |  | Start in plan mode (read-only tools) |
 | `--sandbox` |  | `off\|workspace\|read-only` | Sandbox mode for bash (overrides `[sandbox] mode`) |
+| `--deny-read` |  | `PATH` | Add a path to `[sandbox] deny_read` for this run (repeatable; also `NANO_CODER_SANDBOX_DENY_READ`) |
 | `--allow` |  | `RULE` | Add a permission allow rule (repeatable) |
 | `--deny` |  | `RULE` | Add a permission deny rule (repeatable) |
 | `--no-session` |  |  | Don't write a session log |

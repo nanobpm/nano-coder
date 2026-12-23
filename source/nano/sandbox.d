@@ -927,6 +927,35 @@ enum ulong defaultShmSize = 1UL << 30;
 /// deliberately excluded; grant them through `writable` if really needed.
 immutable string[] deviceDirs = ["/dev/fd"];
 
+/// The read-deny paths given at launch (issue #620): `env` is a path list
+/// separated like `PATH` (`:`, or `;` on Windows) from
+/// `NANO_CODER_SANDBOX_DENY_READ`, `flags` the `--deny-read` values. Empty
+/// entries are dropped. The result is appended to `[sandbox] deny_read`.
+string[] launchDenyRead(string env, const string[] flags) pure nothrow
+{
+    version (Windows) enum sep = ';'; else enum sep = ':';
+    // Split on the byte, not a decoded char, so this stays `nothrow`.
+    string[] r;
+    size_t start;
+    foreach (i; 0 .. env.length + 1)
+        if (i == env.length || env[i] == sep)
+        {
+            if (i > start) r ~= env[start .. i];
+            start = i + 1;
+        }
+    foreach (f; flags) if (f.length) r ~= f;
+    return r;
+}
+
+unittest // launchDenyRead: env list split like PATH, flags appended, empties dropped
+{
+    version (Windows) {} else
+    {
+        assert(launchDenyRead("", []).length == 0);
+        assert(launchDenyRead("/a/s.env::~/k", ["/c.toml", ""]) == ["/a/s.env", "~/k", "/c.toml"]);
+    }
+}
+
 struct SandboxConfig
 {
     SandboxMode mode;

@@ -173,6 +173,12 @@ the old "read everywhere" behaviour. File tools (`read_file`, `grep`, `glob`, an
 read side of `apply_patch`) are held to the same deny list. The agent process itself is
 not confined: only sandboxed commands and those tools are.
 
+To add read-deny paths for one run without editing the config (for example a supervisor
+hiding its own secret files from an unattended job), list them in
+`NANO_CODER_SANDBOX_DENY_READ` (separated like `PATH`: `:`, or `;` on Windows) or pass
+`--deny-read PATH` (repeatable). These add to `deny_read`, never replace it, and are
+enforced the same way for file tools and sandboxed commands.
+
 On Linux, Landlock denies reads by path and can't stop a command from hard-linking a
 denied file to a new name in the same writable directory. So when a denied path lies
 inside a writable directory (a `deny_read` entry inside the workspace, or running from
