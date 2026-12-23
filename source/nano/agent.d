@@ -1942,7 +1942,7 @@ class Agent
             auto args = c.effectiveArgs.type == JSONType.object ? c.effectiveArgs : call.arguments;
             // Bounded per call (the model's own limit) and per batch, so a
             // reply of huge raw outputs can't pile up in memory.
-            auto resp = c.result.length > toolOutputLimit ? c.result[0 .. toolOutputLimit] : c.result;
+            auto resp = utf8Prefix(c.result, toolOutputLimit);
             batchBytes += resp.length;
             if (batchBytes > maxBatchHookBytes) resp = null;
             batchCalls ~= BatchCall(call.name, args, call.id, resp, c.isError);
@@ -8180,4 +8180,29 @@ unittest // forgetting a recalled memory as an input's first call still counts i
     agent.run("forget it", new NullEvents);
     auto log = readText(buildPath(store.root, mem.recallLog));
     assert(log.splitLines.count!(l => l.canFind(`"used"`) && l.canFind(e.id)) == 1, log);
+}
+
+/// The longest prefix of `s` of at most `max` bytes that ends on a code-point
+/// boundary, so a byte cap never leaves a split UTF-8 character (which would
+/// break JSON serialization of a PostToolBatch payload).
+private string utf8Prefix(return scope string s, size_t max) pure nothrow @nogc
+{
+    if (s.length <= max) return s;
+    size_t end = max;
+    while (end > 0 && (s[end] & 0xC0) == 0x80) --end;
+    return s[0 .. end];
+}
+
+unittest
+{
+    import std.utf : validate;
+    import std.array : replicate;
+    auto s = "\u20AC".replicate(5); // 3 bytes each
+    foreach (max; 0 .. s.length + 2)
+    {
+        auto p = utf8Prefix(s, max);
+        assert(p.length <= max && p.length % 3 == 0 || p == s);
+        validate(p);
+    }
+    assert(utf8Prefix("abc", 2) == "ab");
 }
