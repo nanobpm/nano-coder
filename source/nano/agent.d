@@ -8201,7 +8201,7 @@ unittest
     foreach (max; 0 .. s.length + 2)
     {
         auto p = utf8Prefix(s, max);
-        assert(p.length <= max && p.length % 3 == 0 || p == s);
+        assert((p.length <= max && p.length % 3 == 0) || p == s);
         validate(p);
     }
     assert(utf8Prefix("abc", 2) == "ab");
