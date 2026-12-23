@@ -65,7 +65,7 @@ enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
                     [--resume [SESSION|last] | --fork SESSION|last [--at N]] [--name HANDLE] [--plan] [--sandbox off|workspace|read-only]
-                    [--allow RULE]... [--deny RULE]...
+                    [--allow RULE]... [--deny RULE]... [--deny-read PATH]...
                     [--no-session] [--no-hooks] [--yolo] [--web|--no-web] [--wait-timers] [--verbosity quiet|normal|verbose|debug] [--acp [--session-messages]]
        nano-coder --list-sessions [--all] [--json]
        nano-coder --trajectory SESSION_ID [--json|--markdown]
