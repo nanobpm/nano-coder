@@ -76,6 +76,16 @@ everything is expanded, the next Ctrl-O collapses it all. Switching to `verbose`
 collapses them. The expanded text is not kept in memory: it lives in a temporary file
 that is removed when nano-coder exits (without one, only the latest 4 MB of it).
 
+**Ctrl-T** (at the prompt or mid-turn) enters transcript browse mode, to open or close
+one item at a time instead of a whole batch. The latest collapsible item (a tool call
+with its result, or a thinking block) is highlighted; **Up**/**Down** move the highlight,
+**Enter** or **Space** expands or collapses it, and **p** opens its full text in `$PAGER`
+(default `less`; at the idle prompt only, since a running turn would write over it).
+**Esc** or Ctrl-T leaves browse mode; any other key leaves it and then acts as usual, so
+you can just start typing. The highlight is drawn in the transcript, so an item scrolled
+far above the screen is highlighted in the scrollback where the terminal can no longer
+redraw it: use the pager for those.
+
 ### Answering questions
 
 When the agent asks a question (the `question` tool), pick an option with Up/Down (or its

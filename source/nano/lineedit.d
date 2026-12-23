@@ -11,6 +11,7 @@ import std.algorithm : min, max, canFind, startsWith;
 import std.array : join;
 import std.conv : to;
 import std.format : format;
+import nano.option : Option, some, none, unwrap;
 import std.string : indexOf;
 import std.uni : isWhite, isAlphaNum;
 
@@ -121,7 +122,42 @@ enum K
     cycleMode,
     /// Ctrl-O: expand the next batch of tool calls/results and thoughts, or collapse them.
     toggleExpand,
+    /// Ctrl-T: enter (or leave) transcript browse mode (issue #155).
+    browse,
 }
+
+/// What a key does in transcript browse mode (`LineEditor.onBrowse`).
+enum BrowseAction
+{
+    /// Ctrl-T: start browsing at the latest expandable item.
+    enter,
+    /// Esc or Ctrl-T again (or any other key, which then acts as usual).
+    leave,
+    /// Up: the previous item.
+    up,
+    /// Down: the next item.
+    down,
+    /// Enter or Space: expand or collapse the selected item.
+    toggle,
+    /// `p`: open the selected item's full text in `$PAGER`.
+    page,
+}
+
+/// What `key` does in browse mode; none for a key that leaves it and then
+/// acts as usual.
+Option!BrowseAction browseActionOf(Key key) pure
+{
+    alias B = BrowseAction;
+    if (key.kind == K.up) return some(B.up);
+    if (key.kind == K.down) return some(B.down);
+    if (key.kind == K.submit || (key.kind == K.insert && key.text == " ")) return some(B.toggle);
+    if (key.kind == K.insert && key.text == "p") return some(B.page);
+    if (key.kind == K.escape || key.kind == K.browse) return some(B.leave);
+    return Option!B(none);
+}
+
+/// The hint shown under the prompt while browsing.
+enum browseHint = "\x1b[2mbrowse: ↑/↓ move · Enter/Space expand or collapse · p pager · Esc leave\x1b[0m";
 
 struct Key
 {
@@ -158,6 +194,7 @@ Key decode(ByteSource next, int timeoutMs, ref ubyte[] utf8)
         case 0x0e: return Key(K.down);
         case 0x0f: return Key(K.toggleExpand);
         case 0x10: return Key(K.up);
+        case 0x14: return Key(K.browse);
         case 0x15: return Key(K.clearLine);
         case 0x17: return Key(K.eraseWord);
         case 0x1b: return decodeEscape(next);
@@ -782,6 +819,12 @@ final class LineEditor
     void delegate(K) @safe onAction;
     /// Ctrl-O, at the prompt or mid-turn; the editor is left as it is.
     void delegate() @safe onToggle;
+    /// Transcript browse mode (issue #155): Ctrl-T enters it, then the
+    /// arrows, Enter/Space, `p` and Esc go here instead of to the input.
+    /// Null: Ctrl-T does nothing.
+    bool delegate(BrowseAction) @safe onBrowse;
+    /// Browse mode is on (`onBrowse`).
+    private bool browsing;
     /// Esc Esc at the idle prompt (after clearing the input): the app
     /// stops background sub-agents with it (issue #266). Null: clear only.
     void delegate() @safe onIdleEscEsc;
@@ -884,6 +927,30 @@ final class LineEditor
     /// Put a parked draft back after the turn (see `EditState.restoreDraft`).
     void restoreDraft(ParkedDraft parked) pure { state.restoreDraft(parked); }
 
+    /// Handles `key` in browse mode: true when it was a browse key; any
+    /// other key leaves browse mode and is then handled as usual (false).
+    private bool browseKey(Key key)
+    {
+        if (key.kind == K.none || key.kind == K.ignored) return true;
+        auto a = browseActionOf(key);
+        if (a.isNone)
+        {
+            browsing = false;
+            onBrowse(BrowseAction.leave);
+            return false;
+        }
+        immutable act = a.unwrap("checked above");
+        // `decodeEscape` read a second queued Esc into `key.text`: re-read
+        // it as its own key, as the editor and picker paths do, so Esc Esc
+        // (and a turn's cancel) still sees every press.
+        if (key.kind == K.escape && key.text.length) pushback = 0x1b;
+        // The transcript can end browsing on its own (its selection was
+        // pruned): follow its answer so keys stop routing here.
+        immutable still = onBrowse(act);
+        browsing = act != BrowseAction.leave && still;
+        return true;
+    }
+
     private Result read(string prompt, string styledPrompt, bool turn, bool delegate() @safe stop)
     {
         this.prompt = prompt;
@@ -892,6 +959,14 @@ final class LineEditor
         // turn-time press) must not complete an idle clear after it.
         esc.disarm();
         inTurn = turn;
+        // A browse mode left over from an earlier read (Ctrl-T mid-turn,
+        // then the turn ended) would route keys to the transcript with no
+        // hint on screen: leave it so a new prompt starts editing.
+        if (browsing)
+        {
+            browsing = false;
+            onBrowse(BrowseAction.leave);
+        }
         notice = hint;
         hint = null;
         render();
@@ -910,9 +985,15 @@ final class LineEditor
             // (K.ignored) and a closed input are not the user at the keys.
             if (onKey !is null && key.kind != K.ignored && key.kind != K.closed) onKey();
             notice = null;
+            if (browsing && browseKey(key)) { if (browsing) notice = browseHint; render(); continue; }
             final switch (key.kind)
             {
                 case K.none, K.ignored: break;
+                case K.browse:
+                    if (onBrowse is null) break;
+                    browsing = onBrowse(BrowseAction.enter);
+                    if (browsing) notice = browseHint;
+                    break;
                 case K.submit:
                     if (plain) { auto t = state.text; finish(); state.clear(); return Result(Outcome.line, t); }
                     // Nothing to send: Return on an empty prompt does nothing
@@ -1128,7 +1209,7 @@ final class LineEditor
                 case K.clearLine:
                     if (onType) text = null;
                     break;
-                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.ignored, K.cycleMode, K.toggleExpand: break;
+                case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.ignored, K.cycleMode, K.toggleExpand, K.browse: break;
             }
             draw(false);
         }
@@ -1398,6 +1479,89 @@ unittest // editing keys
     assert(e.readLine("> ", "> ").text == "fix it ");
     e = editor("/compact focus\tx\r", screen);
     assert(e.readLine("> ", "> ").text == "/compact focus x");
+}
+
+unittest // Ctrl-T browses the transcript: its keys go to onBrowse, any other key leaves and acts
+{
+    auto screen = new Screen;
+    BrowseAction[] seen;
+    auto e = editor("a\x14\x1b[A\x1b[B\r p\x14\x14\x1b[Ab\r", screen);
+    e.onBrowse = (BrowseAction x) { seen ~= x; return true; };
+    // The keys while browsing don't edit; "b" leaves and is typed.
+    assert(e.readLine("> ", "> ").text == "ab");
+    with (BrowseAction)
+        assert(seen == [enter, up, down, toggle, toggle, page, leave, enter, up, leave], format("%s", seen));
+    // Without a handler Ctrl-T does nothing.
+    e = editor("a\x14\x1b[Ab\r", screen);
+    assert(e.readLine("> ", "> ").text == "ab");
+}
+
+unittest // Browse mode ends when the transcript says so (its selection was pruned)
+{
+    auto screen = new Screen;
+    BrowseAction[] seen;
+    // After the first Up the transcript has left browsing: Down is an edit
+    // key again (history), and "x" is typed.
+    auto e = editor("\x14\x1b[A\x1b[Bx\r", screen);
+    e.onBrowse = (BrowseAction x) { seen ~= x; return x == BrowseAction.enter; };
+    assert(e.readLine("> ", "> ").text == "x");
+    with (BrowseAction) assert(seen == [enter, up], format("%s", seen));
+    // Nothing to browse: Ctrl-T doesn't enter the mode.
+    seen = null;
+    e = editor("\x14\x1b[Ay\r", screen);
+    e.onBrowse = (BrowseAction x) { seen ~= x; return false; };
+    assert(e.readLine("> ", "> ").text == "y");
+    with (BrowseAction) assert(seen == [enter], format("%s", seen));
+}
+
+unittest // Leaving browse mode with Esc keeps a second queued Esc (decodeEscape reads it into key.text)
+{
+    auto screen = new Screen;
+    long t;
+    int idleStops;
+    BrowseAction[] seen;
+    LineEditor make(string keys)
+    {
+        auto e = editor(keys, screen);
+        e.nowMs = () => t += 100;
+        e.onBrowse = (BrowseAction x) { seen ~= x; return x == BrowseAction.enter; };
+        e.onIdleEscEsc = () { idleStops++; };
+        return e;
+    }
+    // Idle, two queued presses: the first leaves, the second counts, so one
+    // more press makes Esc Esc and clears the line.
+    assert(make("abc\x14\x1b\x1b\xff\x1b\xffok\r").readLine("> ", "> ").text == "ok");
+    assert(idleStops == 1);
+    // Idle, three queued presses: leave, then Esc Esc.
+    assert(make("abc\x14\x1b\x1b\x1b\xffok\r").readLine("> ", "> ").text == "ok");
+    assert(idleStops == 2);
+    // During a turn, two queued presses and one more cancel it.
+    assert(make("\x14\x1b\x1b\xff\x1b").readLine("", "", true).outcome == Outcome.cancel);
+    // During a turn, three queued presses cancel it.
+    assert(make("\x14\x1b\x1b\x1b").readLine("", "", true).outcome == Outcome.cancel);
+    with (BrowseAction) assert(seen == [enter, leave, enter, leave, enter, leave, enter, leave], format("%s", seen));
+}
+
+unittest // A browse mode left by a stopped turn read is left before the next read handles keys
+{
+    string screen;
+    size_t i;
+    immutable ubyte[] keys = [0x14, 0x1b, '[', 'A', '\r'];
+    bool turnDone;
+    auto e = new LineEditor((int) => (turnDone || i < 1) && i < keys.length ? keys[i++] : -1,
+        (string[] rows) { screen ~= "."; }, (string line) { screen ~= line; }, () => 40);
+    BrowseAction[] seen;
+    size_t atSecondRead;
+    e.onBrowse = (BrowseAction x) { seen ~= x; return true; };
+    e.state.history.record("old");
+    assert(e.readLine("", "", true, () => i >= 1).outcome == Outcome.stopped);
+    with (BrowseAction) assert(seen == [enter], format("%s", seen));
+    turnDone = true;
+    atSecondRead = seen.length;
+    // Up recalls history and Enter submits it: neither goes to onBrowse.
+    assert(e.readLine("> ", "> ").text == "old");
+    with (BrowseAction) assert(seen == [enter, leave], format("%s", seen));
+    assert(seen.length == atSecondRead + 1);
 }
 
 unittest // Shift-Tab runs the action with the input erased, keeping the text; Ctrl-O toggles

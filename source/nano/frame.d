@@ -964,6 +964,7 @@ struct Transcript
         foldOscBuf = null;
         heldBytes = 0;
         sweepFloor = size_t.max;
+        browseAt = size_t.max;
         prunedIds = null;
         prunedOrder = null;
         deferred = null;
@@ -1327,6 +1328,114 @@ struct Transcript
         return collapseAll();
     }
 
+    /// Browse mode (issue #155): the selected fold, or `size_t.max` when
+    /// not browsing. Folds sharing a non-empty id (a tool call and its
+    /// result) are one item; the selection is the group's topmost fold.
+    private size_t browseAt = size_t.max;
+
+    /// Whether browse mode is on.
+    bool browsing() const pure nothrow @nogc { return browseAt != size_t.max; }
+
+    /// The topmost fold of `k`'s group (itself when its id is empty).
+    private size_t groupHead(size_t k) const pure nothrow @nogc
+    {
+        if (!folds[k].id.length) return k;
+        foreach (j; 0 .. k)
+            if (folds[j].id == folds[k].id) return j;
+        return k;
+    }
+
+    /// Whether folds `a` and `b` are the same browse item.
+    private bool sameItem(size_t a, size_t b) const pure nothrow @nogc
+    {
+        return a == b || (folds[a].id.length && folds[a].id == folds[b].id);
+    }
+
+    /// Enters (`on`) browse mode on the latest item, or leaves it. False
+    /// when nothing changed (already so, or no fold to browse).
+    bool browse(bool on)
+    {
+        flushDeferred();
+        settle();
+        if (!on)
+        {
+            if (!browsing) return false;
+            browseAt = size_t.max;
+            return true;
+        }
+        if (browsing) return false;
+        foreach_reverse (k; 0 .. folds.length)
+            if (!folds[k].lost) { browseAt = groupHead(k); return true; }
+        return false;
+    }
+
+    /// Moves the browse selection to the previous (`up`) or next item.
+    /// False at either end, or when not browsing.
+    bool browseMove(bool up) pure
+    {
+        if (!browsing) return false;
+        // Both directions walk the same list: group heads with a readable
+        // fold, so interleaved folds are visited in one order either way.
+        if (up)
+        {
+            foreach_reverse (j; 0 .. browseAt)
+                if (isItem(j)) { browseAt = j; return true; }
+        }
+        else
+        {
+            foreach (j; browseAt + 1 .. folds.length)
+                if (isItem(j)) { browseAt = j; return true; }
+        }
+        return false;
+    }
+
+    /// Whether fold `k` heads a browse item with at least one readable fold.
+    private bool isItem(size_t k) const pure nothrow @nogc
+    {
+        if (groupHead(k) != k) return false;
+        foreach (j; k .. folds.length)
+            if (sameItem(j, k) && !folds[j].lost) return true;
+        return false;
+    }
+
+    /// Expands the selected item (with its siblings by id), or collapses it
+    /// when any of its folds is expanded (the head alone can stay collapsed:
+    /// the byte cap or a missing stash). False when nothing changed.
+    bool browseToggle()
+    {
+        if (!browsing) return false;
+        settle();
+        immutable k = browseAt;
+        bool open;
+        foreach (j; k .. folds.length)
+            if (sameItem(j, k) && folds[j].expanded) { open = true; break; }
+        immutable want = !open;
+        bool any;
+        foreach (j; k .. folds.length)
+            if (sameItem(j, k)) any |= swap(j, want);
+        if (any && want) enforceByteCap(k, k + 1);
+        return any;
+    }
+
+    /// The selected item's full text (a call and its result joined), for a
+    /// pager; empty when not browsing or the text is gone.
+    string browseText()
+    {
+        import std.algorithm.searching : endsWith;
+        if (!browsing) return null;
+        settle();
+        string all;
+        foreach (j; browseAt .. folds.length)
+        {
+            if (!sameItem(j, browseAt) || folds[j].lost) continue;
+            string text = folds[j].fresh;
+            if (folds[j].stored && !store.get(folds[j].text, text)) continue;
+            if (all.length && !all.endsWith("\n")) all ~= "\n";
+            all ~= text;
+        }
+        return all;
+    }
+
     /// Where the Ctrl-O sweep continues: the lowest fold it has reached
     /// (issue #248 review). `size_t.max` before the first press and after a
     /// collapse, so the next sweep starts from the bottom.
@@ -1495,6 +1604,8 @@ struct Transcript
         }
         folds = kept;
         if (sweepFloor != size_t.max) sweepFloor = saturatingSub(sweepFloor, gone);
+        // The selection follows its fold; a pruned one ends browsing.
+        if (browsing) browseAt = browseAt < gone ? size_t.max : browseAt - gone;
     }
 
     /// Verbose: expands the latest `verboseCap` folds, and every new one;
@@ -1596,13 +1707,42 @@ struct Transcript
         foreach (w; cache) total += w.length;
         string[] out_;
         out_.reserve(total);
-        foreach (w; cache) out_ ~= w;
+        if (browsing && browseAt < folds.length)
+        {
+            // The selected item's line ranges, found once per render.
+            size_t[2][] spans;
+            foreach (j; browseAt .. folds.length)
+                if (sameItem(j, browseAt)) spans ~= [folds[j].start, folds[j].start + folds[j].length];
+            foreach (i, w; cache)
+            {
+                bool sel;
+                foreach (sp; spans) sel |= i >= sp[0] && i < sp[1];
+                if (!sel) { out_ ~= w; continue; }
+                foreach (row; w) out_ ~= highlightRow(row);
+            }
+        }
+        else foreach (w; cache) out_ ~= w;
         if (deferredReady)
             foreach (d; deferred)
                 foreach (l; d.shown) out_ ~= wrapAnsi(l, width);
         if (cur.length) out_ ~= wrapAnsi(cur, width);
         return out_;
     }
+}
+
+/// `row` in reverse video for the browse selection: reapplied after every
+/// reset inside it, so styled text stays highlighted; no cell is added.
+string highlightRow(string row) pure
+{
+    import std.array : replace;
+    return "\x1b[7m" ~ row.replace("\x1b[0m", "\x1b[0m\x1b[7m").replace("\x1b[m", "\x1b[m\x1b[7m")
+        .replace("\x1b[27m", "") ~ "\x1b[0m";
+}
+
+unittest
+{
+    assert(highlightRow("a\x1b[1mb\x1b[0mc") == "\x1b[7ma\x1b[1mb\x1b[0m\x1b[7mc\x1b[0m");
+    assert(visibleWidth(highlightRow("ab\x1b[0mcd")) == 4);
 }
 
 // rust: frame.rs::wraps_words_at_the_width
@@ -2160,6 +2300,66 @@ unittest
     assert(d.ready(0));
     d.record(0);
     assert(!d.ready(10) && d.ready(40));
+}
+
+unittest // browse mode (issue #155): Up/Down move over items, Enter toggles one, Esc leaves
+{
+    import std.algorithm : canFind, count;
+    void put(ref Transcript t, string s) { t.feed(s.representation); }
+    Transcript t;
+    assert(!t.browse(true), "nothing to browse");
+    put(t, "● bash ls\n" ~ foldMark("call_1", 1, "● bash ls\n    {\"command\": \"ls\"}\n"));
+    put(t, "thinking…\n" ~ foldMark("", 1, "thought one\nthought two\n"));
+    put(t, "  ⎿ a (+1 lines)\n" ~ foldMark("call_1", 1, "  ⎿ a\n    b\n"));
+    auto collapsed = t.lines.dup;
+    assert(t.browse(true) && t.browsing);
+    // The latest item is the call_1 pair (its head is the call, at the top).
+    auto rows = t.render(80);
+    assert(rows[0].canFind("\x1b[7m") && !rows[1].canFind("\x1b[7m") && rows[2].canFind("\x1b[7m"), format("%s", rows));
+    // Down from the pair: the thought, then nothing further.
+    assert(t.browseMove(false));
+    assert(!t.browseMove(false));
+    assert(t.render(80)[1].canFind("\x1b[7m"));
+    assert(t.browseText() == "thought one\nthought two\n");
+    assert(t.browseToggle());
+    assert(t.lines == ["● bash ls", "thought one", "thought two", "  ⎿ a (+1 lines)"], format("%s", t.lines));
+    assert(t.browseToggle());
+    assert(t.lines == collapsed);
+    // Up to the pair; toggling expands the call and its result together.
+    assert(t.browseMove(true) && !t.browseMove(true));
+    assert(t.browseText().canFind("\"command\"") && t.browseText().canFind("    b"));
+    assert(t.browseToggle());
+    assert(t.lines == ["● bash ls", "    {\"command\": \"ls\"}", "thinking…", "  ⎿ a", "    b"], format("%s", t.lines));
+    assert(t.render(80).count!(r => r.canFind("\x1b[7m")) == 4);
+    assert(t.browse(false) && !t.browsing && !t.browse(false));
+    assert(!t.render(80).canFind!(r => r.canFind("\x1b[7m")));
+    assert(!t.browseToggle() && !t.browseMove(true) && t.browseText() is null);
+    t.clear();
+    assert(!t.browsing);
+}
+
+unittest // browse mode: both directions visit interleaved items in one order; a half-open pair collapses
+{
+    void put(ref Transcript t, string s) { t.feed(s.representation); }
+    Transcript t;
+    put(t, "● call A\n" ~ foldMark("a", 1, "● call A\n    args\n"));
+    put(t, "X…\n" ~ foldMark("", 1, "x1\nx2\n"));
+    put(t, "  ⎿ A (+1)\n" ~ foldMark("a", 1, "  ⎿ A\n    more\n"));
+    put(t, "Y…\n" ~ foldMark("", 1, "y1\ny2\n"));
+    assert(t.browse(true));
+    assert(t.browseText() == "y1\ny2\n");
+    assert(t.browseMove(true) && t.browseText() == "x1\nx2\n", "Up from Y reaches X, not A");
+    assert(t.browseMove(true) && t.browseText().canFind("args"));
+    assert(!t.browseMove(true));
+    assert(t.browseMove(false) && t.browseText() == "x1\nx2\n");
+    assert(t.browseMove(false) && t.browseText() == "y1\ny2\n");
+    // Only the result of pair A expanded: the toggle collapses it.
+    assert(t.browseMove(true));
+    assert(t.browseMove(true));
+    assert(t.swap(2, true));
+    assert(!t.folds[0].expanded && t.folds[2].expanded);
+    assert(t.browseToggle());
+    assert(!t.folds[0].expanded && !t.folds[2].expanded);
 }
 
 // rust: frame.rs::ctrl_o_toggles_the_latest_tool_call_and_result_in_place
