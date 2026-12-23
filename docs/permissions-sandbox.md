@@ -190,6 +190,64 @@ Also on Linux, in `secrets` mode the ancestors of denied paths are not listable:
 `ls ~/.config` or `ls /etc` fail and shell globs can't enumerate those directories, though
 their other children stay readable by full path.
 
+**Network.** By default sandboxed commands can connect anywhere; `network = false` blocks
+outbound connections (on macOS except to localhost; on Linux all TCP, which needs Landlock
+ABI 4, Linux 6.7+). Most jobs need GitHub and package registries, so `allow_hosts` sets a
+per-host allowlist instead:
+
+```toml
+[sandbox]
+allow_hosts = ["@default", "example.com", "*.internal.example.com", "registry.example.com:8443"]
+```
+
+nano-coder then starts an HTTP proxy on `127.0.0.1` (an ephemeral port) and the OS sandbox
+lets commands connect only to that port (Seatbelt: `localhost:<port>`; Landlock: TCP connect to
+that port only, Linux 6.7+). Commands get `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and their
+lowercase forms), npm's proxy settings and git's `http.proxy` pointing at it, and an empty
+`NO_PROXY`. The proxy URL carries a random per-session secret (`http://nano:<secret>@127.0.0.1:<port>`)
+that clients send as `Proxy-Authorization`; a client without it, such as a command in another
+nano-coder session's sandbox, gets `407`, so it can't use this session's allow list. The proxy accepts `CONNECT host:port` tunnels (HTTPS, git, `gh`) and refuses
+any host not in the list with `403` and a message saying how to allow it. Plain-HTTP requests
+(`http://` URLs) are refused with `501`: use HTTPS. The bash tool adds a note naming the hosts
+the proxy blocked while the command ran, so the model knows what happened; the proxy can't tell
+which process asked, so the note can include a background process's or hook's refusals. `curl`, `git`, `gh`, `npm`, `cargo`, `dub`, `go` and `pip` all honour these
+variables; a tool that ignores proxy variables gets no network at all.
+
+Entries:
+
+- `example.com` matches that host; `*.example.com` its subdomains (not `example.com` itself);
+  `*` any host.
+- Without a port an entry allows ports 80 and 443; `host:8443` that port; `host:*` any port.
+- IP addresses (`192.0.2.10`, `[2001:db8::1]`) match only an exact entry; no wildcard,
+  not even `*`, matches an IP.
+- Names are case-insensitive, and international names match in either their Unicode or
+  `xn--` (punycode) spelling.
+- `@default` stands for GitHub (`github.com`, `*.github.com`, `*.githubusercontent.com`,
+  `ghcr.io`) and the common package registries (npm, yarn, crates.io, the Go module proxy,
+  code.dlang.org, PyPI, Maven Central, Gradle, RubyGems, NuGet).
+- `allow_hosts = []` blocks the network like `network = false`. When `allow_hosts` is set it
+  replaces `network`; unset, `network` decides as before.
+
+SSH can't go through an HTTP proxy, so git is told to fetch and push GitHub SSH remotes
+(`git@github.com:` and `ssh://git@github.com/`) over HTTPS instead
+(`url.https://github.com/.insteadOf`); pushing then uses HTTPS credentials. SSH to other hosts
+is blocked.
+
+Limits: the proxy resolves names itself, so commands need no DNS; but on Linux Landlock covers
+only TCP, so UDP (including DNS queries to a resolver) is not blocked and could carry data out.
+Landlock's connect rule is port-scoped, not address-scoped: a command can also reach a service
+on any other host listening on the proxy's port number. A host in the list can still receive
+whatever a command sends it (for example a gist or a fork on github.com). If the proxy can't
+start, sandboxed commands get no network (fail closed) and nano-coder prints a note.
+The proxy port is chosen at each start, so a background process that outlives nano-coder
+(`/relaunch`, or started with `keep: true`) keeps the old port in its environment and sandbox
+rules and loses network access once the old proxy is gone: restart it to regain access. An
+unreachable upstream is given up on after 15 seconds of connecting (`502`); a slow DNS answer
+is bounded only by the system resolver's own timeout.
+The OS rules cover IP (TCP) connections only: Unix-domain sockets (for example a local Docker
+or SSH agent socket) stay reachable as with `network = false`, so a local daemon reachable that
+way can make connections the proxy never sees.
+
 **Signal isolation** (Linux 6.12+, Landlock ABI 6): a sandboxed command can signal only
 processes inside its own sandbox, its children and their process trees, so a test that kills
 its own child keeps working, but `kill` on any other process of your user (your shell, the

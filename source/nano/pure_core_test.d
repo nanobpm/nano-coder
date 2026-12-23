@@ -36,6 +36,7 @@ static import nano.shell;
 static import nano.status;
 static import nano.temperature;
 static import nano.thinking;
+static import nano.egress;
 static import nano.toml;
 static import nano.toml_edit;
 static import nano.tools.webtext;
@@ -67,6 +68,7 @@ alias pureCore = AliasSeq!(
     nano.status,
     nano.temperature,
     nano.thinking,
+    nano.egress,
     nano.toml,
     nano.turn,
     nano.toml_edit,

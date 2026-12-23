@@ -87,7 +87,15 @@ a command can actually *do* regardless of how the command is spelled:
   which checks at access time, has no such gap. The nano-coder process itself is **not**
   confined — it needs its API key — only the commands, hooks and file tools it
   runs for the model;
-- `network = false` blocks outbound connections;
+- `network = false` blocks outbound connections; `allow_hosts` instead limits
+  them to listed hosts: the OS sandbox lets commands connect only to a
+  localhost HTTP proxy run by nano-coder, which refuses every other host (see
+  docs/permissions-sandbox.md). Known gaps: on Linux, Landlock does not cover
+  UDP (DNS to a resolver can carry data out) and its connect rule is
+  port-scoped, so any host listening on the proxy's port number is reachable;
+  on every platform the rules cover IP traffic only, not Unix-domain sockets
+  (a local daemon reached through one can connect on a command's behalf);
+  and an allowed host (e.g. github.com) can still receive what a command sends;
 - it **fails closed**: if the sandbox is enabled but cannot be applied, the
   command does not run.
 
@@ -108,7 +116,8 @@ guard is active, with the known limitations above. The effective mode and its
 source are printed to stderr in ACP mode and shown in `/settings`.
 
 **For untrusted or prompt-injectable model use, enable the sandbox**
-(`workspace` or `read-only` mode, and `network = false` where possible). That is
+(`workspace` or `read-only` mode, and `network = false` or an `allow_hosts`
+list where possible). That is
 the recommended posture and the layer you should rely on for containment. The
 static guard remains a helpful early-warning footgun filter on top of it, not a
 substitute for it.

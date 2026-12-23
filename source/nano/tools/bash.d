@@ -312,6 +312,8 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         // Toolchain caches go to a writable per-run dir, not `$HOME` (#434).
         env = sandboxCacheEnv();
+        // Through the egress proxy when `allow_hosts` is set (issue #334).
+        foreach (k, v; sandbox.egressEnv()) env[k] = v;
         import std.file : getcwd;
         try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
         catch (Exception e) throw new ToolError(e.msg);
@@ -1072,6 +1074,10 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
         if (outPath.exists) remove(outPath);
         if (errPath.exists) remove(errPath);
     }
+    import nano.egress_proxy : denialMark, deniedSince, denialNote;
+    // Hosts the egress proxy refuses while this command runs are reported
+    // to the model with how to allow them (issue #334).
+    immutable denialsBefore = sandbox.egressPort ? denialMark() : 0;
     auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv,
         imported!"nano.named_secrets".envSourceVars(secrets.specs));
     lastUsage = r.usage;
@@ -1128,6 +1134,11 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     string text;
     if (o.length) text ~= o;
     if (e.length) text ~= (text.length && text[$ - 1] != '\n' ? "\n" : "") ~ "\nStderr:\n" ~ e;
+    // Before the exit trailer (the setuid hint stays last) and masked like
+    // the output, so hooks never see unmasked host text; none on a cancel.
+    if (sandbox.egressPort && !r.cancelled)
+        if (auto note = denialNote(deniedSince(denialsBefore)))
+            text ~= (text.length ? "\n\n" : "") ~ (toMask.length ? maskText(stem, note, toMask) : note);
     if (r.cancelled) text ~= "\n\nError: the turn was cancelled; the command was killed";
     else if (r.timedOut) text ~= format("\n\n[killed after %s seconds; raise timeout_seconds if it needs longer]", secs);
     else if (r.exitCode != 0)

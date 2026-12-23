@@ -4651,6 +4651,27 @@ int runMain(string[] args)
         import nano.sandbox : launchDenyRead;
         cfg.sandbox.denyRead ~= launchDenyRead(environment.get("NANO_CODER_SANDBOX_DENY_READ", ""), o.denyRead);
     }
+    // `[sandbox] allow_hosts`: sandboxed commands reach the network only
+    // through the egress proxy, which allows only those hosts (issue #334).
+    // When it can't start, the network stays blocked (fail closed).
+    if (cfg.sandbox.wantsProxy)
+    {
+        import nano.egress : parsePatterns;
+        import nano.egress_proxy : startProxy, newProxyToken;
+        import nano.result : unwrap;
+        import std.socket : SocketException;
+        // fromJSON already refused a bad entry.
+        auto patterns = parsePatterns(cfg.sandbox.allowHosts).unwrap("allow_hosts was validated at config load");
+        try
+        {
+            auto token = newProxyToken();
+            cfg.sandbox.proxyPort = startProxy(patterns, token);
+            cfg.sandbox.proxyToken = token;
+        }
+        catch (SocketException e)
+            stdErr.writefln("nano-coder: note: the egress proxy could not start (%s); sandboxed commands have no "
+                ~ "network", e.msg);
+    }
     if (headless && cfg.sandbox.active)
         if (auto why = applyFailure(cfg.sandbox, getcwd()))
             die(format("the %s sandbox (%s) can't be applied: %s. To run unsandboxed, opt out explicitly with "
