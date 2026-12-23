@@ -7,11 +7,11 @@
 ///
 /// - `NotNull!C`: always there (construction halts on null);
 /// - `Option!C`: may be absent, and using it forces the absent case;
-/// - `@nullable("why") C`: a reviewed exception, counted by check-safe.
+/// - `@nullable("why") C`: a reviewed exception, counted by safer-d-check.
 ///
 /// The compiler resolves the types, so `auto`, aliases and types from other
 /// modules are all seen. It can't see inside function bodies: locals,
-/// parameters and `is null` tests there are left to scripts/class-null.awk.
+/// parameters and `is null` tests there are left to safer-d-check (SD015, SD022).
 /// Arrays and associative arrays of classes are not checked.
 ///
 /// Run by `null_audit_test.d`, which imports every module.

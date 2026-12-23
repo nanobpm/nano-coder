@@ -2,11 +2,13 @@
 
 nano-coder is a terminal coding agent written in D (LDC, dub). This file is the
 coding standard for anyone changing it, human or agent. Most rules below are
-enforced by `scripts/check-safe.sh`; the reasons are in REVIEW.md.
+enforced by the shared Safer D checker (`dub run 'safer-d:check@~>2'`,
+configured in `safer-d.json`; rules in camunda/safer-d's SAFER-D.md); the
+reasons are in REVIEW.md.
 
 ## Before you push
 
-- `scripts/ci.sh all` must pass. It is exactly what CI runs: check-safe,
+- `scripts/ci.sh all` must pass. It is exactly what CI runs: safer-d-check,
   dscanner, both builds typechecked, `dub test`, the release build and the
   smoke checks. Enable the hooks once per clone with
   `git config core.hooksPath .githooks` (pre-push runs `ci.sh quick`).
@@ -26,15 +28,25 @@ enforced by `scripts/check-safe.sh`; the reasons are in REVIEW.md.
 - Unsafe operations live in `source/nano/safeio.d`. Anywhere else, an
   `@trusted` is the smallest possible lambda or function, with a comment
   directly above it saying why it is safe.
-- Budgets only go down. `scripts/*-budget` files cap `@trusted`, casts,
-  `catch (Exception)`, classes, nullable references and more; the `*-floor`
-  files set minimums for `pure`. If you remove an escape, lower the budget in
-  the same PR. Raising one needs a stated reason in the PR description.
-  Ratchets are measured against the merge base; a worse count fails unless
-  a commit carries a `Ratchet-Override: <name> <reason>` trailer. A squash
-  merge drops that trailer, so on main `scripts/check-safe.sh` also reads
-  the trailers of the commits of the merged PR named by the squash subject (only when that PR's merge commit is the commit being checked)
-  (`… (#N)`), through the GitHub API.
+- Budgets only go down. `safer-d.json` `budgets` cap `@trusted` (`trusted`
+  outside safeio.d, `trusted-io` inside it), casts, `catch (Exception)`,
+  classes, nullable references and more; project rules P004/P005 set
+  floors for `pure` attributes and `pure:` modules. When a count comes in
+  under its budget, lower it in the same PR
+  (`dub run 'safer-d:check@~>2' -- --ratchet`). Raising one, or lowering a
+  floor, needs a stated reason in the PR description.
+- What `safer-d.json` encodes, and why: `safeio.d` is the io module (the
+  reviewed `@trusted` wrappers); `context.d` and `agent.d` are the
+  token-budget modules where a wrapped `size_t` is a real bug, so their raw
+  subtractions are counted (SD011); `arith.d` is exempt from SD010 because
+  it implements `saturatingSub`; the null audit skips `app.d` (it audits
+  itself) and `entry.d` (only `main`); `requireHook` is off because the
+  checker runs from `scripts/ci.sh` and the pre-push hook rather than as a
+  `safer-d` library dependency. Project rules: P001 only `clock.d` reads
+  the clock or sleeps (tests fake time); P002 no `setlocale` (`cStrtod` is
+  pure only in the "C" locale); P003 no `Socket.accept()` (on macOS its
+  finalizer can close another thread's reused fd; use `safeio.acceptFd`);
+  P006 every `pure:` module is listed in `pure_core_test.d`.
 - Compiler flags include `-preview=dip1000 -preview=nosharedaccess`: scope and
   shared errors are real bugs, not noise.
 

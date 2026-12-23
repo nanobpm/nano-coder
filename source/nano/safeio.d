@@ -2,7 +2,7 @@
 /// from Phobos/POSIX calls that are not marked @safe. Each one is `@trusted`
 /// on its own, with the reason it is memory safe next to it, so the rest of
 /// the code base can be `@safe:` throughout (enforced by
-/// `scripts/check-safe.sh`).
+/// `safer-d-check`).
 module nano.safeio;
 
 @safe:
@@ -2260,7 +2260,7 @@ struct Shared(T)
 // The "E profile": threads start only through `spawn`, which takes a plain
 // `function` (no hidden closure context) and arguments that are sendable,
 // and threads talk through `Channel`s of sendable values or `Locked` state.
-// check-safe.sh bans `new Thread` outside this module (bar a shrinking
+// safer-d-check bans `new Thread` outside this module (bar a shrinking
 // budget), so data shared between threads is visible in the types.
 
 /// Whether a value of type `T` may be handed to another thread: it holds no
@@ -2278,8 +2278,8 @@ struct Isolated(T)
     @disable this(this);
 
     /// Claim that nothing else refers to `value` (e.g. it was just built).
-    /// The compiler can't check this; check-safe.sh counts every call
-    /// against scripts/isolation-budget, so each claim gets reviewed.
+    /// The compiler can't check this; safer-d-check counts every call
+    /// against the `isolation` budget (safer-d.json), so each claim gets reviewed.
     static Isolated assumeIsolated(T value) pure
     {
         Isolated r;
@@ -2549,7 +2549,7 @@ size_t[2] terminalSize(int fd = 1) @trusted nothrow @nogc
 /// C `strtod` (correctly rounded, unlike `std.conv.to!double`) on `text`;
 /// `consumed` is how many characters it read. The string is copied to a
 /// NUL-terminated buffer, and `end` only points into that copy. Pure: strtod
-/// reads only its input and the C locale, which stays "C" (check-safe bans
+/// reads only its input and the C locale, which stays "C" (safer-d-check bans
 /// setlocale); the errno it may set on overflow is never read.
 double cStrtod(string text, out size_t consumed) pure @trusted
 {

@@ -5,7 +5,7 @@
 /// underflow: `window - reserved` with `reserved > window` is a number near
 /// 2^64, which then reads as an enormous budget. The token-budget modules
 /// (context.d, agent.d) do their size arithmetic through these helpers, and
-/// scripts/check-safe.sh caps the raw subtractions left there and bans the
+/// safer-d-check caps the raw subtractions left there and bans the
 /// hand-written guard these replace (`a > b ? a - b : 0`, which is easy to
 /// get subtly wrong: swapped operands, `>=` against `>`, a third term).
 ///

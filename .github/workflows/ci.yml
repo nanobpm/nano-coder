@@ -13,21 +13,13 @@ permissions:
 
 # Cancel a superseded run of the same PR (convergence loops push many rounds
 # and the macOS runners are shared with the org). Runs on main get a per-SHA
-# group and are never cancelled: they gate releases and are the ratchet base.
+# group and are never cancelled: they gate releases.
 # A `labeled` event for any label other than ci:macos (e.g. an automerge label
 # added by a bot) gets its own per-run group, so it never cancels the PR's
 # in-flight run.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci:macos') && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}-{2}', github.ref, github.sha, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-# Ratchet base for check-safe: on a push to main, HEAD and origin/main are the
-# pushed commit, so compare against the commit before the push instead.
-env:
-  NANO_RATCHET_BASE: ${{ github.event_name == 'push' && github.event.before || 'origin/main' }}
-  # check-safe reads the Ratchet-Override trailers of a squash-merged PR's
-  # commits through the GitHub API (the squash message drops them).
-  GH_TOKEN: ${{ github.token }}
 
 jobs:
   # Decides, per os, whether `test (<os>)` runs for real or as a stub (#477).
@@ -78,8 +70,6 @@ jobs:
       - name: Skipped (stub)
         if: ${{ !fromJSON(needs.plan.outputs.real)[matrix.os] }}
         run: echo "test (${{ matrix.os }}) skipped on this PR - macOS runs on main or with the ci:macos label; docs-only PRs run no test legs."
-      # Full history: check-safe compares the ratchets against the merge
-      # base with origin/main (scripts/ratchets.sh).
       - uses: actions/checkout@v5
         if: ${{ fromJSON(needs.plan.outputs.real)[matrix.os] }}
         with:
@@ -100,8 +90,6 @@ jobs:
     name: lint
     runs-on: ubuntu-24.04
     steps:
-      # Full history: check-safe compares the ratchets against the merge
-      # base with origin/main (scripts/ratchets.sh).
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0

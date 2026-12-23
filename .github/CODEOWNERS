@@ -1,9 +1,8 @@
 # Changes to the D port's unchecked code need the owner's review: safeio.d
 # holds almost every `@trusted` escape (the D equivalent of `unsafe`), and the
-# ratchet and check scripts decide how many escapes are allowed.
+# safer-d.json budgets decide how many escapes are allowed.
 /source/nano/safeio.d @jwulf
 /source/nano/landlock.d @jwulf
 /source/nano/http.d @jwulf
-/scripts/check-safe.sh @jwulf
-/scripts/ratchets.sh @jwulf
+/safer-d.json @jwulf
 /dub.json @jwulf
