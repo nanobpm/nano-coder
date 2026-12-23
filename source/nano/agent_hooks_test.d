@@ -268,3 +268,23 @@ unittest
     auto got = readText(buildPath(dir, "session_end"));
     assert(got.count(`"hook_event_name":"SessionEnd"`) == 1 && got.canFind(`"reason":"clear"`), got);
 }
+
+// Issue #93: PostToolBatch feedback is masked like a tool result, and a
+// rejected call reports the arguments the model asked for.
+unittest
+{
+    import nano.secretmask : KnownSecret;
+    auto dir = freshDir("post-batch-mask");
+    scope (exit) rmdirRecurse(dir);
+    auto mock = new MockClient([LLMResponse("", "", [ToolCall.fromRaw("a", "echo", `{"text":"tok-SECRETVALUE-1"}`),
+        ToolCall.fromRaw("b", "nope", `{"path":"denied.txt"}`)]), LLMResponse("done")]);
+    auto agent = new Agent(mock, echoTools, Policy.init, "sys");
+    agent.secretMask.known = [KnownSecret("declared:t", "tok-SECRETVALUE-1")];
+    agent.hooks = some(new HookManager([hook(Event.postToolBatch,
+        `in=$(cat); printf %s "$in" > batch_input; echo '{"decision":"block","reason":"saw tok-SECRETVALUE-1"}'`)], dir));
+    agent.run("go", new NullEvents);
+    auto calls = parseJSON(readText(buildPath(dir, "batch_input")))["tool_calls"].arrayNoRef;
+    assert(calls.length == 2 && calls[1]["tool_input"]["path"].str == "denied.txt", calls[1].toString);
+    auto notes = mock.seen[1].filter!(m => m.role == Role.user && m.content.canFind("saw ")).array;
+    assert(notes.length == 1 && !notes[0].content.canFind("tok-SECRETVALUE-1"), notes.length ? notes[0].content : "none");
+}

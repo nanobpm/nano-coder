@@ -1609,7 +1609,8 @@ class Agent
         loopStop = null;
         // Whatever way this exits, no collected call leaks into a later batch.
         batchCalls = null;
-        scope (exit) batchCalls = null;
+        batchBytes = 0;
+        scope (exit) { batchCalls = null; batchBytes = 0; }
         // A turn that fails after the reply's calls were logged must still
         // answer every call, or each later request is rejected ("tool_use
         // without tool_result") and the session is stuck (issue #575). The
@@ -1897,6 +1898,11 @@ class Agent
     /// The calls of the reply being run, for `PostToolBatch` hooks (only
     /// collected when one is loaded; emptied after each reply).
     private BatchCall[] batchCalls;
+    /// Response bytes collected in `batchCalls`; past `maxBatchHookBytes`
+    /// further responses are sent empty.
+    private size_t batchBytes;
+    /// Cap on the raw responses one `PostToolBatch` payload carries.
+    enum maxBatchHookBytes = 1 << 20;
 
     /// Run the `PostToolBatch` hooks on the reply's finished calls; their
     /// context and block reasons go to the model before the next request.
@@ -1904,6 +1910,7 @@ class Agent
     {
         auto calls = batchCalls;
         batchCalls = null;
+        batchBytes = 0;
         if (!calls.length || control.isCancelled) return;
         string[] context;
         foreach (h; hooks)
@@ -1914,7 +1921,12 @@ class Agent
             if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
         }
         if (!context.length) return;
-        auto note = Message.user(wrapReminder(context.join("\n\n")));
+        // A hook may echo a credential from the raw results it was given:
+        // mask its feedback like a tool result before the model or log see it.
+        import nano.secretmask : maskSecrets;
+        auto m = maskSecrets(context.join("\n\n"), secretMask);
+        secretMask.learn(m.learned);
+        auto note = Message.user(wrapReminder(m.text));
         note.hookContext = true;
         push(note);
     }
@@ -1924,7 +1936,17 @@ class Agent
         // `c.result` is the call's own output here, before the annotations
         // finishCall adds; that is what a PostToolBatch hook sees.
         if (c.ran && hooks.match!(m => m.hasBatchHooks, () => false))
-            batchCalls ~= BatchCall(call.name, c.effectiveArgs, call.id, c.result, c.isError);
+        {
+            // A rejected call never got effective arguments: report what
+            // the model asked for, so a hook can see the denied input.
+            auto args = c.effectiveArgs.type == JSONType.object ? c.effectiveArgs : call.arguments;
+            // Bounded per call (the model's own limit) and per batch, so a
+            // reply of huge raw outputs can't pile up in memory.
+            auto resp = c.result.length > toolOutputLimit ? c.result[0 .. toolOutputLimit] : c.result;
+            batchBytes += resp.length;
+            if (batchBytes > maxBatchHookBytes) resp = null;
+            batchCalls ~= BatchCall(call.name, args, call.id, resp, c.isError);
+        }
         string result = c.result;
         // A call that did not finish normally never reads its hint back.
         scope (exit) takeSetuidHint(call.id);
