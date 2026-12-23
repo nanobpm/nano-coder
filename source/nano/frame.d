@@ -2354,7 +2354,8 @@ unittest // browse mode: both directions visit interleaved items in one order; a
     assert(t.browseMove(false) && t.browseText() == "x1\nx2\n");
     assert(t.browseMove(false) && t.browseText() == "y1\ny2\n");
     // Only the result of pair A expanded: the toggle collapses it.
-    assert(t.browseMove(true) && t.browseMove(true));
+    assert(t.browseMove(true));
+    assert(t.browseMove(true));
     assert(t.swap(2, true));
     assert(!t.folds[0].expanded && t.folds[2].expanded);
     assert(t.browseToggle());
