@@ -1251,8 +1251,11 @@ unittest
     // scheduling delays (not the ordering) eat into it.
     immutable limit = 600.msecs;
     atomicStore(scanUntilTicks, limit.total!"msecs" + 20);
-    auto onTime = runTo("i=0; while [ ! -e '" ~ gateStem ~ ".scan' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; "
-        ~ ": > '" ~ gateStem ~ ".done'; exit 3", limit);
+    import std.array : replace;
+    // Escaped so a temp dir with an apostrophe keeps the quoting intact.
+    immutable qStem = gateStem.replace("'", "'\\''");
+    auto onTime = runTo("i=0; while [ ! -e '" ~ qStem ~ ".scan' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; "
+        ~ ": > '" ~ qStem ~ ".done'; exit 3", limit);
     assert(onTime.exitCode == 3 && !onTime.timedOut && !onTime.cancelled);
     assert((gateStem ~ ".done").exists);
     foreach (f; [gateStem ~ ".scan", gateStem ~ ".done"]) if (f.exists) remove(f);
