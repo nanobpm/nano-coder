@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.78.0", "date": "2026-12-23", "items": [
+      {"type":"feat","scope":"frame","title":"clickable ▸/▾ carets in transcript browse mode","pr":632}
+    ]},
     {"version": "1.77.0", "date": "2026-12-23", "items": [
       {"type":"feat","scope":"sandbox","title":"per-host egress allowlist via a localhost proxy","pr":627}
     ]},
@@ -304,9 +307,6 @@
     ]},
     {"version": "1.33.4", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"session","title":"keep a restored context-window override across /model switch","pr":364}
-    ]},
-    {"version": "1.33.3", "date": "2026-11-24", "items": [
-      {"type":"perf","scope":"sessions","title":"bound cold-index summarizing and per-record buffering","pr":367}
     ]}
   ]
 }
