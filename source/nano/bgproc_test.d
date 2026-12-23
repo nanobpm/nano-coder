@@ -603,3 +603,69 @@ unittest // a kept wrapper's surviving grandchild stays listed and stoppable aft
     }
     assert(gone(grandchild), "stop signalled the surviving grandchild");
 }
+
+// Issue #634: a sandboxed, owner-watched process runs the sandbox helper
+// through the watchdog's bash, where /proc/self/exe is bash. The command must
+// run confined, the group must stop when the owner dies, and both must still
+// hold after the binary on disk has been replaced (an upgrade, issue 390).
+version (linux) unittest
+{
+    import std.file : copy, rename, remove, exists, getAttributes, setAttributes, thisExePath;
+    import std.process : spawnProcess, wait;
+    import nano.safeio : killPid;
+    import nano.sandbox : SandboxMode, skipUnderTempRoot, skipInsideOsSandbox, outsideDir;
+    import nano.landlock : check;
+    if (skipUnderTempRoot("sandboxed process test") || skipInsideOsSandbox("sandboxed process test")) return;
+    if (check(false) !is null) return; // no usable Landlock: start() fails closed anyway
+
+    void runOnce(string tag)
+    {
+        auto dir = tmpDir("sbx-" ~ tag);
+        scope (exit) rmDir(dir);
+        auto ws = outsideDir(), other = outsideDir();
+        scope (exit) { rmDir(ws); rmDir(other); }
+        auto ownerPid = spawnProcess(["sleep", "30"]);
+        auto t = table(dir);
+        t.sandbox.mode = SandboxMode.workspace;
+        t.sandbox.toolCaches = false;
+        t.owner = ownerPid.processID;
+        t.ownerPoll = 50.msecs;
+        t.ownerKillGrace = 200.msecs;
+        auto cmd = format(`echo ran; echo x > %s/f; echo rc=$?; sleep 30`, other);
+        JSONValue req = ["action": "start", "command": cmd, "name": "sbx"];
+        auto out_ = t.execute(req, ws);
+        assert(!out_.canFind("invalid option"), out_);
+        immutable pid = t.items[0].pid;
+        string tl;
+        foreach (_; 0 .. 200)
+        {
+            tl = t.execute(parseJSON(`{"action":"tail","id":1}`), ws);
+            if (tl.canFind("rc=")) break;
+            sleepFor(10.msecs);
+        }
+        assert(tl.canFind("ran") && tl.canFind("rc=") && !tl.canFind("rc=0"), tag ~ ": " ~ tl);
+        assert(!exists(other ~ "/f"), tag ~ ": a write outside the roots went through");
+        killPid(ownerPid.processID, 9);
+        bool gone;
+        foreach (_; 0 .. 150)
+        {
+            if (!groupHasLive(pid)) { gone = true; break; }
+            sleepFor(10.msecs);
+        }
+        wait(ownerPid);
+        if (!gone) killPid(-pid, 9);
+        t.endSession();
+        assert(gone, tag ~ ": the group outlived its owner");
+    }
+
+    runOnce("before");
+    // Replace the binary on disk like an upgrade: a new file at the path and
+    // the running image deleted. The copy keeps the path runnable for other tests.
+    auto exe = thisExePath;
+    copy(exe, exe ~ ".new");
+    setAttributes(exe ~ ".new", getAttributes(exe));
+    rename(exe, exe ~ ".old");
+    rename(exe ~ ".new", exe);
+    remove(exe ~ ".old");
+    runOnce("after");
+}

@@ -247,6 +247,34 @@ string signalNote()
 /// so the bash tool keeps working under a long-lived session (issue 390).
 enum helperExe = "/proc/self/exe";
 
+/// The helper executable as seen from another process that `pid` (this
+/// nano-coder) spawns and that later execs the helper itself, such as the
+/// owner watch's `bash` (issue #634): there `/proc/self/exe` would be that
+/// process's own image. `/proc/<pid>/exe` is the same magic link for the
+/// running nano-coder, so it still reaches the running image after an
+/// upgrade replaced the installed file (issue 390).
+string helperExeOf(int pid) pure
+{
+    import std.conv : to;
+    return "/proc/" ~ pid.to!string ~ "/exe";
+}
+
+/// `argv` with a leading `helperExe` replaced by `helperExeOf(pid)`, for
+/// running it through a wrapper process that execs it; any other argv is
+/// returned unchanged.
+string[] viaWrapper(string[] argv, int pid) pure
+{
+    if (argv.length && argv[0] == helperExe) return [helperExeOf(pid)] ~ argv[1 .. $];
+    return argv;
+}
+
+unittest
+{
+    assert(helperExeOf(42) == "/proc/42/exe");
+    assert(viaWrapper([helperExe, execFlag, "x"], 7) == ["/proc/7/exe", execFlag, "x"]);
+    assert(viaWrapper(["bash", "-c", "x"], 7) == ["bash", "-c", "x"]);
+}
+
 /// The argv that runs `shell -c script` writing only to `roots` and, when
 /// `confineReads`, reading only `reads` (issue #333).
 /// Each command gets a private `/dev/shm` of at most `shmBytes` when the
