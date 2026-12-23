@@ -103,6 +103,8 @@ static import nano.subagent;
 static import nano.temperature;
 static import nano.thinking;
 static import nano.timers;
+static import nano.egress;
+static import nano.egress_proxy;
 static import nano.toml;
 static import nano.toml_edit;
 static import nano.turn;
@@ -217,6 +219,8 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.thinking,
     nano.timers,
     nano.bgproc,
+    nano.egress,
+    nano.egress_proxy,
     nano.toml,
     nano.turn,
     nano.toml_edit,

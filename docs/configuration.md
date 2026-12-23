@@ -86,6 +86,7 @@ protected_branches = ["main", "master", "trunk", "develop"]
 # mode = "workspace"                    # off | workspace | read-only (or --sandbox); unset: workspace headless, off interactive
 writable = []                           # extra writable paths, e.g. ["~/.local/state/myapp"]
 network = true                          # false blocks outbound connections
+# allow_hosts = ["@default"]            # egress allowlist through a localhost proxy; replaces network when set
 tool_caches = true                      # workspace mode: allow ~/.cargo/registry, ~/.npm, ~/.cache, ...
 # read_confine = "secrets"              # secrets | workspace | off (default secrets whenever the sandbox is on)
 deny_read = []                          # extra paths never readable
@@ -207,6 +208,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `sandbox.mode` | string |  | off \| workspace \| read-only (or `--sandbox`); unset: workspace headless, off interactive |
 | `sandbox.writable` | array | `[]` | Extra writable paths |
 | `sandbox.network` | boolean | `true` | false blocks outbound connections |
+| `sandbox.allow_hosts` | array |  | Egress allowlist: commands reach only these hosts, through a localhost proxy ("@default": GitHub and package registries; [] blocks all; unset: `network` decides) |
 | `sandbox.tool_caches` | boolean | `true` | Workspace mode: allow ~/.cargo/registry, ~/.npm, ~/.cache, ... |
 | `sandbox.read_confine` | string | `"secrets"` | secrets \| workspace \| off: how far sandboxed commands and file tools may read |
 | `sandbox.deny_read` | array | `[]` | Extra paths never readable, on top of the built-in credential deny list |

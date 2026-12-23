@@ -40,7 +40,7 @@ struct OpenHow
 {
     ulong flags, mode, resolve;
 }
-enum uint createRulesetVersion = 1, rulePathBeneath = 1;
+enum uint createRulesetVersion = 1, rulePathBeneath = 1, ruleNetPort = 2;
 enum int prSetNoNewPrivs = 38;
 enum int oPath = 0x200000, oCloexec = 0x80000;
 
@@ -78,6 +78,15 @@ align(1):
 }
 
 static assert(PathBeneathAttr.sizeof == 12);
+
+/// `struct landlock_net_port_attr` (Landlock ABI 4).
+struct NetPortAttr
+{
+    ulong allowedAccess;
+    ulong port;
+}
+
+static assert(NetPortAttr.sizeof == 16);
 
 /// The kernel's Landlock ABI version (negative when unsupported).
 /// `@trusted`: a raw syscall whose only pointer argument is null.
@@ -121,7 +130,7 @@ string rightsAt(long abiVersion, bool network, out ulong fs, out ulong net) pure
     if (!network)
     {
         if (abiVersion < 4)
-            return "sandbox unavailable: blocking the network needs Landlock ABI 4 (Linux 6.7+); set network = true";
+            return "sandbox unavailable: blocking the network needs Landlock ABI 4 (Linux 6.7+); set network = true and leave allow_hosts unset";
         net = bindTcp | connectTcp;
     }
     return null;
@@ -242,18 +251,36 @@ enum helperExe = "/proc/self/exe";
 /// `confineReads`, reading only `reads` (issue #333).
 /// Each command gets a private `/dev/shm` of at most `shmBytes` when the
 /// kernel allows it (issue #437).
+/// With `network` false and a `proxyPort`, the command may connect only to
+/// that TCP port (the egress proxy, issue #334).
 string[] argv(bool network, ulong shmBytes, const string[] roots, bool confineReads, const string[] reads,
-    string shell, string script)
+    string shell, string script, ushort proxyPort = 0)
 {
-    return helperArgs(helperExe, network, shmBytes, roots, confineReads, reads) ~ [shell, "-c", script];
+    return helperArgs(helperExe, network, shmBytes, roots, confineReads, reads, proxyPort) ~ [shell, "-c", script];
+}
+
+/// The TCP ports a command may connect to when the network is blocked: the
+/// egress proxy's, or none. Landlock rules are port-scoped, not
+/// address-scoped: any host on that port is reachable (issue #334).
+ushort[] connectPorts(bool network, ushort proxyPort) pure nothrow
+{
+    return network || !proxyPort ? null : [proxyPort];
+}
+
+/// The helper's network argument: "1" open, "0" blocked, "p<port>" blocked
+/// except connecting to the egress proxy's port.
+string networkArg(bool network, ushort proxyPort) pure
+{
+    import std.conv : to;
+    return network ? "1" : proxyPort ? "p" ~ proxyPort.to!string : "0";
 }
 
 /// The helper's argv prefix: [exe, execFlag, network, shmBytes, n, roots..., m|"-", reads...].
 string[] helperArgs(string exe, bool network, ulong shmBytes, const string[] roots, bool confineReads,
-    const string[] reads) pure
+    const string[] reads, ushort proxyPort = 0) pure
 {
     import std.conv : to;
-    return [exe, execFlag, network ? "1" : "0", shmBytes.to!string, roots.length.to!string] ~ roots.dup
+    return [exe, execFlag, networkArg(network, proxyPort), shmBytes.to!string, roots.length.to!string] ~ roots.dup
         ~ [confineReads ? reads.length.to!string : "-"] ~ reads.dup;
 }
 
@@ -298,7 +325,8 @@ Rule[] ruleSet(ulong fs, const string[] roots, bool confineReads, const string[]
 
 /// Restrict this process to writing `roots` and, when `confineReads`,
 /// reading `reads` (call it single-threaded, before exec).
-string restrict(bool network, const string[] roots, bool confineReads, const string[] reads) @trusted
+string restrict(bool network, const string[] roots, bool confineReads, const string[] reads,
+    ushort proxyPort = 0) @trusted
 {
     import core.sys.posix.fcntl : open;
     import core.sys.posix.unistd : close;
@@ -336,6 +364,12 @@ string restrict(bool network, const string[] roots, bool confineReads, const str
         if (syscall(sysAddRule, fd, rulePathBeneath, &rule, 0u) < 0)
             return format("sandbox: landlock_add_rule %s: %s", r.path, lastError());
     }
+    foreach (port; connectPorts(network, proxyPort))
+    {
+        auto rule = NetPortAttr(connectTcp, port);
+        if (syscall(sysAddRule, fd, ruleNetPort, &rule, 0u) < 0)
+            return format("sandbox: landlock_add_rule port %s: %s", port, lastError());
+    }
     if (prctl(prSetNoNewPrivs, 1, 0, 0, 0) != 0) return "sandbox: prctl(PR_SET_NO_NEW_PRIVS): " ~ lastError();
     if (syscall(sysRestrictSelf, fd, 0u) != 0) return "sandbox: landlock_restrict_self: " ~ lastError();
     return null;
@@ -353,6 +387,8 @@ int helperMain(string[] args) @trusted
     try
     {
         auto network = args[2] == "1";
+        ushort proxyPort;
+        if (args[2].startsWith("p")) proxyPort = args[2][1 .. $].to!ushort;
         auto shmBytes = args[3].to!ulong;
         auto n = args[4].to!size_t;
         auto roots = args[5 .. 5 + n].dup;
@@ -375,7 +411,7 @@ int helperMain(string[] args) @trusted
             if (auto e = commandShm(shmBytes, &enterPrivateShm)) { fail(e); return 126; }
             roots ~= "/dev/shm";
         }
-        if (auto e = restrict(network, roots, confineReads, reads)) { fail(e); return 126; }
+        if (auto e = restrict(network, roots, confineReads, reads, proxyPort)) { fail(e); return 126; }
         const(char)*[] cargs;
         foreach (a; rest) cargs ~= a.toStringz;
         cargs ~= null;
@@ -463,6 +499,18 @@ unittest // issue #333: the Landlock rule set grants reads only on the read root
     auto g = ruleSet(fs | removeDir | removeFile | refer, ["!/w", "/w/sub"], false, null, &dir);
     assert(g[0] == Rule("/w", writeFile | truncate | makeDir), "guarded root lost REMOVE_*/REFER");
     assert(g[1] == Rule("/w/sub", writeFile | truncate | makeDir | removeDir | removeFile | refer));
+}
+
+unittest // issue #334: the egress proxy's port is the only one a blocked network may connect to
+{
+    assert(helperArgs("/x", false, 1, ["/w"], false, null, 4242)[2] == "p4242");
+    assert(helperArgs("/x", true, 1, ["/w"], false, null, 4242)[2] == "1", "an open network needs no proxy rule");
+    assert(helperArgs("/x", false, 1, ["/w"], false, null)[2] == "0");
+    assert(connectPorts(false, 4242) == [4242] && connectPorts(true, 4242) is null && connectPorts(false, 0) is null);
+    // The proxy needs ABI 4 like a blocked network does.
+    ulong fs, net;
+    assert(rightsAt(3, false, fs, net) !is null);
+    assert(rightsAt(4, false, fs, net) is null && net == (bindTcp | connectTcp));
 }
 
 unittest // issue #443: shm_size = 0 tells the helper to skip the private /dev/shm

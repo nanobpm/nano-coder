@@ -77,6 +77,7 @@ source/
     ├── shell.d      # Bash parser used by the permission checks
     ├── permissions.d, guard.d # Allow/deny rules and built-in guards against destructive commands
     ├── sandbox.d, landlock.d  # Seatbelt (macOS) / Landlock (Linux) sandbox for shell commands
+    ├── egress.d, egress_proxy.d  # egress allowlist and the localhost proxy sandboxed commands go through
     ├── session.d    # Versioned append-only JSONL session log
     ├── session_index.d # Session summaries (.index.jsonl) for the --resume picker
     ├── resume.d     # --resume picker, --resume last, --list-sessions

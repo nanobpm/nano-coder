@@ -127,6 +127,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("sandbox.mode", "string", "", "off | workspace | read-only (or `--sandbox`); unset: workspace headless, off interactive"),
     ConfigKey("sandbox.writable", "array", "[]", "Extra writable paths"),
     ConfigKey("sandbox.network", "boolean", "true", "false blocks outbound connections"),
+    ConfigKey("sandbox.allow_hosts", "array", "", "Egress allowlist: commands reach only these hosts, through a localhost proxy (\"@default\": GitHub and package registries; [] blocks all; unset: `network` decides)"),
     ConfigKey("sandbox.tool_caches", "boolean", "true", "Workspace mode: allow ~/.cargo/registry, ~/.npm, ~/.cache, ..."),
     ConfigKey("sandbox.read_confine", "string", `"secrets"`, "secrets | workspace | off: how far sandboxed commands and file tools may read"),
     ConfigKey("sandbox.deny_read", "array", "[]", "Extra paths never readable, on top of the built-in credential deny list"),

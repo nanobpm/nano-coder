@@ -924,6 +924,8 @@ struct ProcessTable
         if (sandbox.active)
         {
             env = sandboxCacheEnv();
+            // Through the egress proxy when `allow_hosts` is set (issue #334).
+            foreach (k, v; sandbox.egressEnv()) env[k] = v;
             // Fails closed: an exception when the sandbox can't be applied.
             argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd,
                 cwd.length ? imported!"std.path".absolutePath(cwd) : null);

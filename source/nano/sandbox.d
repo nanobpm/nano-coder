@@ -168,7 +168,7 @@ unittest
 /// already-sandboxed process has the backend yet can't apply it (#118).
 string applyFailure(const SandboxConfig c, string cwd)
 {
-    if (auto why = unavailableReason(c.network)) return why;
+    if (auto why = unavailableReason(c.networkOpen)) return why;
     import std.process : execute, Config;
     // A denied path inside a writable root makes command() refuse: report it.
     if (auto why = c.overlapRefusal(cwd)) return why;
@@ -951,13 +951,44 @@ struct SandboxConfig
     /// Linux: whether the startup probe (`nano.landlock.shmProbe`) found a
     /// private `/dev/shm` possible; set by the caller, never from config.
     bool privateShm;
+    /// The egress allowlist (`allow_hosts`, issue #334), `@default` expanded
+    /// when the proxy starts. Set (even empty), it replaces `network`.
+    string[] allowHosts;
+    /// Whether the config named `allow_hosts`.
+    bool allowHostsSet;
+    /// The port of the running egress proxy (`nano.egress_proxy`), set by the
+    /// caller once it started; 0 when it isn't running, which blocks the
+    /// network (fail closed).
+    ushort proxyPort;
+
+    /// Whether sandboxed commands may connect anywhere: `network`, unless an
+    /// `allow_hosts` list sends them through the egress proxy.
+    bool networkOpen() const pure nothrow { return allowHostsSet ? false : network; }
+
+    /// The egress proxy port commands may (only) connect to, or 0.
+    ushort egressPort() const pure nothrow { return allowHostsSet && allowHosts.length ? proxyPort : 0; }
+
+    /// Whether `allow_hosts` asks for the egress proxy (a non-empty list).
+    bool wantsProxy() const pure nothrow { return active && allowHostsSet && allowHosts.length > 0; }
+
+    /// The variables that point a sandboxed command at the egress proxy
+    /// (`nano.egress.proxyEnv`), or none when it doesn't run.
+    string[string] egressEnv() const
+    {
+        if (!active || !egressPort) return null;
+        import std.process : environment;
+        string[string] current;
+        if (auto v = environment.get("GIT_CONFIG_COUNT")) current["GIT_CONFIG_COUNT"] = v;
+        import nano.egress : proxyEnv;
+        return proxyEnv(egressPort, current);
+    }
 
     /// A copy with its own arrays (hooks keep one for the session).
     SandboxConfig dup() const pure
     {
         SandboxConfig c = { mode: mode, writable: writable.dup, network: network, toolCaches: toolCaches,
             modeSet: modeSet, readConfine: readConfine, denyRead: denyRead.dup, readable: readable.dup, shmSize: shmSize,
-            privateShm: privateShm };
+            privateShm: privateShm, allowHosts: allowHosts.dup, allowHostsSet: allowHostsSet, proxyPort: proxyPort };
         return c;
     }
 
@@ -973,6 +1004,17 @@ struct SandboxConfig
         if (auto x = "read_confine" in v) c.readConfine = parseReadConfine(x.str);
         if (auto x = "deny_read" in v) foreach (w; x.arrayNoRef) c.denyRead ~= w.str;
         if (auto x = "readable" in v) foreach (w; x.arrayNoRef) c.readable ~= w.str;
+        if (auto x = "allow_hosts" in v)
+        {
+            if (x.type != JSONType.array)
+                throw new Exception("sandbox.allow_hosts must be a list of host names (e.g. [\"@default\", \"example.com\"])");
+            foreach (w; x.arrayNoRef) c.allowHosts ~= w.str;
+            c.allowHostsSet = true;
+            import nano.egress : parsePatterns;
+            import nano.result : errOption;
+            import nano.option : orElse;
+            if (auto e = parsePatterns(c.allowHosts).errOption.orElse(null)) throw new Exception("sandbox." ~ e);
+        }
         if (auto x = "shm_size" in v)
         {
             if (x.type != JSONType.integer || x.integer < 0)
@@ -1247,7 +1289,9 @@ struct SandboxConfig
         }
         return format("commands run in a %s sandbox: they can write only to %s%s%s%s", mode.modeName, shown.join(", "),
             more > 0 ? format(" and %s cache directories", more) : "",
-            network ? "" : "; outbound network is blocked", reads);
+            networkOpen ? "" : egressPort
+                ? "; outbound network goes only to the hosts in [sandbox] allow_hosts, through a proxy"
+                : "; outbound network is blocked", reads);
     }
 
     /// Why `command` refuses to run in `cwd` on Linux because a denied path
@@ -1292,7 +1336,7 @@ struct SandboxConfig
         else version (linux)
         {
             import nano.landlock : check, argv;
-            if (auto e = check(network)) throw new Exception(e);
+            if (auto e = check(networkOpen)) throw new Exception(e);
             // Discover the writable roots once per command (issue #410): never
             // cached across commands, so no grant outlives the state it saw.
             auto roots = writableRoots(cwd);
@@ -1306,7 +1350,8 @@ struct SandboxConfig
             auto writes = plan.confine == ReadConfine.off ? roots
                 : landlockWriteRoots(roots, plan.denied, (string d) => listDir(d),
                     (string d) => isDir(d), (string d) => isSymlink(d));
-            return argv(network, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, shell, script);
+            return argv(networkOpen, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, shell, script,
+                egressPort);
         }
         else
             throw new Exception("sandbox unavailable on this platform");
@@ -1321,10 +1366,45 @@ struct SandboxConfig
         // Roots are listed literally (including /dev/tty); no broad ^/dev/tty
         // regex, which would also grant serial/USB nodes.
         auto p = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*" ~ allowed ~ ")\n";
-        if (!network)
-            p ~= "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:*\"))\n";
+        p ~= seatbeltNetRules(networkOpen, egressPort);
         return p ~ seatbeltReadRules(plan);
     }
+}
+
+/// The Seatbelt network rules: none when the network is open; with the
+/// egress proxy on `proxyPort`, outbound IP connections only to that port on
+/// localhost (issue #334); otherwise only to localhost.
+string seatbeltNetRules(bool network, ushort proxyPort) pure
+{
+    if (network) return null;
+    return format("(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:%s\"))\n",
+        proxyPort ? format("%s", proxyPort) : "*");
+}
+
+unittest // issue #334: the proxy port is the only outbound IP destination
+{
+    assert(seatbeltNetRules(true, 4242) is null);
+    assert(seatbeltNetRules(false, 0) == "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:*\"))\n");
+    assert(seatbeltNetRules(false, 4242) == "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:4242\"))\n");
+}
+
+unittest // issue #334: allow_hosts replaces network and fails closed without the proxy
+{
+    import nano.toml : parseToml;
+    import nano.result : unwrap;
+    auto c = SandboxConfig.fromJSON(parseToml("mode = \"workspace\"\nallow_hosts = [\"@default\", \"example.com:8443\"]").unwrap("valid TOML"));
+    assert(c.allowHostsSet && c.allowHosts == ["@default", "example.com:8443"] && c.wantsProxy);
+    assert(!c.networkOpen && c.egressPort == 0 && c.egressEnv() is null, "no proxy yet: blocked");
+    c.proxyPort = 4242;
+    assert(c.dup.egressPort == 4242 && c.egressEnv()["HTTPS_PROXY"] == "http://127.0.0.1:4242");
+    assert(c.describe("/").canFind("allow_hosts"));
+    assert(c.profile(null).canFind(`(allow network-outbound (remote ip "localhost:4242"))`));
+    auto empty = SandboxConfig.fromJSON(parseToml("allow_hosts = []").unwrap("valid TOML"));
+    assert(!empty.networkOpen && !empty.wantsProxy && empty.egressPort == 0);
+    import std.exception : collectExceptionMsg;
+    assert(collectExceptionMsg(SandboxConfig.fromJSON(parseToml("allow_hosts = [\"bad host\"]").unwrap("valid TOML")))
+        .canFind("bad host"));
+    assert(SandboxConfig.fromJSON(parseToml("network = false").unwrap("valid TOML")).egressPort == 0);
 }
 
 /// The Seatbelt rules confining reads to `plan` (appended after the write
