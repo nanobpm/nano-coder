@@ -335,10 +335,21 @@ private void connectWithin(Socket s, imported!"std.socket".Address a, Duration l
 {
     s.blocking = false;
     s.connect(a); // nonblocking: returns at once while in progress
+    import nano.clock : monoNow;
+    immutable deadline = monoNow + limit;
     auto w = new SocketSet;
-    w.add(s);
-    if (Socket.select(null, w, null, limit) <= 0)
-        throw new SocketException(format("connect timed out after %s", limit));
+    while (true)
+    {
+        auto left = deadline - monoNow;
+        if (left <= Duration.zero)
+            throw new SocketException(format("connect timed out after %s", limit));
+        // The set is rebuilt each pass: select clears it on return.
+        w.reset();
+        w.add(s);
+        // -1 is EINTR (a signal such as a GC stop-the-world): retry with the
+        // time left on the same deadline instead of reporting a timeout.
+        if (Socket.select(null, w, null, left) > 0) break;
+    }
     int err;
     s.getOption(SocketOptionLevel.SOCKET, SocketOption.ERROR, err);
     if (err != 0)
