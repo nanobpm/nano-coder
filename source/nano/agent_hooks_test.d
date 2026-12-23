@@ -223,9 +223,13 @@ unittest
         ToolCall.fromRaw("b", "echo", `{"text":"two"}`)]), LLMResponse("done")]);
     auto agent = new Agent(mock, echoTools, Policy.init, "sys");
     agent.hooks = some(new HookManager([hook(Event.postToolBatch,
-        `in=$(cat); echo ran >> batch_count; case "$in" in *'"one"'*'"two"'*) echo '{"decision":"block","reason":"batch-review"}';; esac`)], dir));
+        `in=$(cat); printf %s "$in" > batch_input; echo ran >> batch_count; case "$in" in *'"one"'*'"two"'*) echo '{"decision":"block","reason":"batch-review"}';; esac`)], dir));
     agent.run("go", new NullEvents);
     assert(readText(buildPath(dir, "batch_count")).count("ran") == 1, "one run per reply");
+    auto input = parseJSON(readText(buildPath(dir, "batch_input")));
+    auto calls = input["tool_calls"].arrayNoRef;
+    assert(calls.length == 2 && calls[0]["tool_use_id"].str == "a" && calls[1]["tool_use_id"].str == "b",
+        "each call keeps its own id");
     assert(mock.seen[1].any!(m => m.role == Role.user && m.content.canFind("batch-review")), "the reason reaches the model");
 }
 

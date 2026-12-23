@@ -726,8 +726,11 @@ class HookManager
         foreach (ref h; selected)
         {
             auto sb = h.source.isProject ? sandbox : SandboxConfig.init;
-            if (h.async_) startAsync(h, json, projectDir, sb);
-            else o.absorb(interpret(event, h, execute(h, json, projectDir, sb)));
+            // A session's end runs after its turn, so a cancel left from that
+            // turn must not abort the notification.
+            const lifecycle = event == Event.sessionEnd;
+            if (h.async_) startAsync(h, json, projectDir, sb, lifecycle);
+            else o.absorb(interpret(event, h, execute(h, json, projectDir, sb, lifecycle)));
         }
         return o;
     }
@@ -880,7 +883,7 @@ int runningAsyncHooks() nothrow @nogc
 /// Start `hook` on a daemon thread and return at once; its result is
 /// discarded. The sandbox is applied here, on the caller's thread, so the
 /// thread gets only the finished argv (plain immutable data).
-private void startAsync(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox)
+private void startAsync(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox, bool ignoreCancel = false)
 {
     import core.atomic : atomicOp;
     import nano.safeio : spawnDaemon;
@@ -896,7 +899,7 @@ private void startAsync(const ref Hook hook, string input, string projectDir, co
         if (httpBlockedBySandbox(hook, sandbox) !is null) { atomicOp!"-="(asyncRunning, 1); return; }
         string url = hook.url;
         Duration timeout = hook.timeout;
-        spawnDaemon(&asyncHttp, url, hook.headers.idup, hook.allowedEnvVars.idup, timeout, input);
+        spawnDaemon(&asyncHttp, url, hook.headers.idup, hook.allowedEnvVars.idup, timeout, input, ignoreCancel);
         return;
     }
     string error;
@@ -920,7 +923,7 @@ private void asyncCommand(immutable(string)[] argv, Duration timeout, Duration g
     execute(h, input, projectDir);
 }
 
-private void asyncHttp(string url, immutable(Header)[] headers, immutable(string)[] allowed, Duration timeout, string input)
+private void asyncHttp(string url, immutable(Header)[] headers, immutable(string)[] allowed, Duration timeout, string input, bool ignoreCancel)
 {
     import core.atomic : atomicOp;
     scope (exit) atomicOp!"-="(asyncRunning, 1);
@@ -930,7 +933,7 @@ private void asyncHttp(string url, immutable(Header)[] headers, immutable(string
     h.headers = headers.dup;
     h.allowedEnvVars = allowed.dup;
     h.timeout = timeout;
-    execute(h, input, null);
+    execute(h, input, null, SandboxConfig.init, ignoreCancel);
 }
 
 /// Why an `http` hook may not run under `sandbox`, or null: a sandbox with
@@ -978,7 +981,7 @@ string expandAllowedVars(string text, const string[] allowed, scope string deleg
 /// output (as a command's stdout with exit 0); anything else (another
 /// status, a connection failure, a timeout) fails the run, which blocks a
 /// `PreToolUse` call as a failed command hook does.
-private ProcessRun executeHttp(const ref Hook hook, string input, const SandboxConfig sandbox)
+private ProcessRun executeHttp(const ref Hook hook, string input, const SandboxConfig sandbox, bool ignoreCancel)
 {
     import nano.http : Request, perform;
     import std.process : environment;
@@ -997,6 +1000,9 @@ private ProcessRun executeHttp(const ref Hook hook, string input, const SandboxC
     req.url = hook.url;
     req.body_ = input;
     req.httpOnly = true;
+    // A redirect is a non-2xx answer, not something to follow to a 2xx.
+    req.noRedirects = true;
+    req.ignoreCancel = ignoreCancel;
     req.maxBytes = outputCap;
     auto t = hook.timeout > Duration.zero ? hook.timeout : 1.seconds;
     req.totalTimeout = t;
@@ -1112,9 +1118,10 @@ unittest
 /// terminal) and its own process group, bounded by its timeout. Output past
 /// `outputCap`, a descendant still holding a pipe past the deadline, or a read
 /// error each fail the run (closed) rather than parsing partial output.
-ProcessRun execute(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox = SandboxConfig.init)
+ProcessRun execute(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox = SandboxConfig.init,
+    bool ignoreCancel = false)
 {
-    if (hook.handler == Handler.http) return executeHttp(hook, input, sandbox);
+    if (hook.handler == Handler.http) return executeHttp(hook, input, sandbox, ignoreCancel);
     return executeCommand(hook, input, projectDir, sandbox);
 }
 
@@ -2025,6 +2032,7 @@ unittest // http hooks: a 2xx body is the output; other statuses and refusals fa
         Reply(200, "Content-Type: application/json\r\n",
             `{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"remote says no"}}`),
         Reply(500, "", "oops"),
+        Reply(302, "Location: /ok\r\n", ""),
     ]);
     Hook h;
     h.event = Event.preToolUse;
@@ -2040,8 +2048,11 @@ unittest // http hooks: a 2xx body is the output; other statuses and refusals fa
     assert(o.denies && o.blockReason == "remote says no", o.blockReason);
     auto failed = m.runPreToolUse("bash", j(`{"command":"ls"}`), "t2");
     assert(failed.denies && failed.blockReason.canFind("status 500"), failed.blockReason);
+    // A redirect is not followed to a 2xx: it fails like any other status.
+    auto moved = m.runPreToolUse("bash", j(`{"command":"ls"}`), "t3");
+    assert(moved.denies && moved.blockReason.canFind("status 302"), moved.blockReason);
     auto seen = srv.finish();
-    assert(seen.length == 2);
+    assert(seen.length == 3);
     assert(seen[0].method == "POST" && seen[0].body_.canFind(`"tool_use_id":"t1"`), seen[0].body_);
     import std.uni : toLower;
     assert(seen[0].headers.toLower.canFind("x-token: sekrit"), seen[0].headers);

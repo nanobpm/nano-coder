@@ -1607,6 +1607,9 @@ class Agent
     private Event runToolCalls(const ref LLMResponse r, AgentEvents ev, ref string loopStop)
     {
         loopStop = null;
+        // Whatever way this exits, no collected call leaks into a later batch.
+        batchCalls = null;
+        scope (exit) batchCalls = null;
         // A turn that fails after the reply's calls were logged must still
         // answer every call, or each later request is rejected ("tool_use
         // without tool_result") and the session is stuck (issue #575). The
@@ -1921,7 +1924,7 @@ class Agent
         // `c.result` is the call's own output here, before the annotations
         // finishCall adds; that is what a PostToolBatch hook sees.
         if (c.ran && hooks.match!(m => m.hasBatchHooks, () => false))
-            batchCalls ~= BatchCall(call.name, c.effectiveArgs, c.result, call.id, c.isError);
+            batchCalls ~= BatchCall(call.name, c.effectiveArgs, call.id, c.result, c.isError);
         string result = c.result;
         // A call that did not finish normally never reads its hint back.
         scope (exit) takeSetuidHint(call.id);
@@ -4004,7 +4007,7 @@ class Agent
         foreach (h; hooks)
         {
             // A failed call goes to PostToolUseFailure instead (as in Claude Code).
-            auto o = isError ? h.runPostToolUseFailure(call.name, args, out_, call.id)
+            auto o = isError ? h.runPostToolUseFailure(call.name, args, out_, call.id, control.isCancelled)
                 : h.runPostToolUse(call.name, args, out_, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
             if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
@@ -5092,6 +5095,10 @@ class Agent
         import nano.mode : AgentMode;
         string[] dropped;
         endSession("resume");
+        // The adopted session's next SessionStart is a resume, with no
+        // context left over from the session just ended.
+        resumed = true;
+        pendingStartContext = null;
         // Sub-agents belong to the session being left (issue #266): stop them
         // before the conversation and log are replaced, for every loader
         // (`/resume`, ACP `session/load`).
