@@ -5,9 +5,9 @@
 #
 #   scripts/ci.sh [all|lint|test|quick]   (default: all)
 #
-#   lint   platform matrix, check-safe, parity manifest, docs links, ratchet tests, dscanner                   (CI job `lint`)
+#   lint   platform matrix, safer-d-check, parity manifest, docs links, dscanner                   (CI job `lint`)
 #   test   unit tests, release build, docs reference drift and smoke checks (CI jobs `test (<os>)`)
-#   quick  check-safe, both builds typechecked, unit tests (pre-push)
+#   quick  safer-d-check, both builds typechecked, unit tests (pre-push)
 #   all    lint + test
 set -eu
 cd "$(dirname "$0")/.."
@@ -33,15 +33,7 @@ typecheck() {
 lint() {
     step "platforms: PR CI tests every Release platform"
     ./scripts/check-platforms.sh
-    step "check-safe"
-    # In CI the ratchets must be compared against the merge base (the
-    # workflow fetches full history so origin/main is there); outside CI the
-    # caller's NANO_RATCHET_REQUIRE is kept.
-    if [ -n "${CI:-}" ]; then
-        NANO_RATCHET_REQUIRE=1 ./scripts/check-safe.sh
-    else
-        ./scripts/check-safe.sh
-    fi
+    safer_d
     step "parity manifest"
     # Needs the rust-final tag (CI checks out with fetch-depth 0, which
     # fetches tags); a shallow or tagless clone skips it.
@@ -67,8 +59,6 @@ lint() {
     python3 scripts/stats-merge.py --self-test
     step "tool-batching-stats self-test"
     python3 scripts/tool-batching-stats.py --self-test
-    step "ratchet tests"
-    ./scripts/test-ratchets.sh
     step "dscanner"
     dub run -q dscanner@0.16.0-beta.5 -- --styleCheck --config dscanner.ini source
 }
@@ -173,9 +163,19 @@ test_() {
     done
 }
 
+# The Safer D rules and budgets (safer-d.json; camunda/safer-d SAFER-D.md has
+# the rules and why). In CI, findings print as workflow annotations.
+safer_d() {
+    step "safer-d-check"
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        dub run -q safer-d:check@~\>2 -- --format github
+    else
+        dub run -q safer-d:check@~\>2
+    fi
+}
+
 quick() {
-    step "check-safe"
-    ./scripts/check-safe.sh
+    safer_d
     typecheck
     unit
     hostile_home

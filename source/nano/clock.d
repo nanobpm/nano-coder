@@ -1,4 +1,4 @@
-/// The one place nano reads the clock or sleeps. check-safe bans
+/// The one place nano reads the clock or sleeps. safer-d-check bans
 /// `Clock.currTime`, `MonoTime.currTime`, `Clock.currStdTime`, `StopWatch` and
 /// `Thread.sleep` everywhere else, so every time-dependent path can be run
 /// against a `FakeClock` in tests.

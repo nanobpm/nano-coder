@@ -1,7 +1,7 @@
 /// Runs nano.nullaudit over every module except app (checked by a static
 /// assert at the end of app.d, since dub test leaves it out) and the *_test
 /// modules: a field or global holding a bare class reference must become
-/// `NotNull!C`, `Option!C` or `@nullable("why") C`. check-safe fails when a
+/// `NotNull!C`, `Option!C` or `@nullable("why") C`. safer-d-check fails when a
 /// module is missing from this list.
 module nano.null_audit_test;
 @safe:

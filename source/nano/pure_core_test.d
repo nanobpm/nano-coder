@@ -1,4 +1,4 @@
-/// The pure core: every module that starts with `pure:` (check-safe keeps
+/// The pure core: every module that starts with `pure:` (safer-d-check keeps
 /// this list in step with them; nano.pureaudit itself is left out, as its
 /// test declares impure members on purpose). `pure:` makes the compiler reject
 /// impure free functions; this rejects impure member functions, which the

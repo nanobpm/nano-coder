@@ -26,7 +26,7 @@
 /// holds a reference is @system, and optional references get reassigned.
 /// The forcing comes from the private field, not the representation.)
 ///
-/// scripts/check-safe.sh caps `Nullable!` uses and null checks on class
+/// safer-d-check caps `Nullable!` uses and null checks on class
 /// references, so new optional values use this.
 module nano.option;
 @safe:
@@ -83,8 +83,8 @@ struct Option(T)
 
 /// Marks a class-typed field or global that may be null on purpose, with
 /// the reason: `@nullable("set once startup finishes") Agent agent;`.
-/// nano.nullaudit reports bare class references without it, and check-safe
-/// counts the marks (scripts/nullable-mark-budget).
+/// nano.nullaudit reports bare class references without it, and safer-d-check
+/// counts the marks (budget `nullable-mark` in safer-d.json).
 struct nullable { string why; }
 
 /// A class or interface reference that is never null: construction and

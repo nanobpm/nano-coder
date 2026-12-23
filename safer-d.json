@@ -1,0 +1,42 @@
+{
+  "sources": ["source"],
+  "ioModules": ["source/nano/safeio.d"],
+  "subtractionScope": ["source/nano/context.d", "source/nano/agent.d"],
+  "nullAudit": { "module": "source/nano/null_audit_test.d", "skip": ["source/app.d", "source/entry.d"] },
+  "allow": {
+    "SD010": ["source/nano/arith.d"]
+  },
+  "requireHook": false,
+  "projectRules": [
+    { "id": "P001", "kind": "ban", "pattern": "\\bClock\\.curr(Std)?Time\\b|\\bMonoTime\\.currTime\\b|\\bThread\\.sleep\\b|\\bStopWatch\\b",
+      "except": ["source/nano/clock.d", "source/nano/safeio.d"], "testFiles": true,
+      "message": "read the clock and sleep through nano.clock (wallNow, monoNow, since, sleepFor) so tests can fake time" },
+    { "id": "P002", "kind": "ban", "pattern": "\\bsetlocale\\b", "testFiles": true,
+      "message": "don't call setlocale; cStrtod (toml, trajectory) is pure only while the C locale is \"C\"" },
+    { "id": "P003", "kind": "ban", "pattern": "\\.accept\\(\\)",
+      "except": ["source/nano/safeio.d"], "testFiles": true,
+      "message": "don't call Socket.accept(): on macOS its GC finalizer can close another thread's reused fd; use nano.safeio.acceptFd" },
+    { "id": "P004", "kind": "floor", "pattern": "\\bpure\\b(?!:)", "floor": 1857,
+      "message": "`pure` attributes outside test files may only grow; removing one is a reviewed choice" },
+    { "id": "P005", "kind": "floor", "pattern": "^pure:\\s*$", "floor": 31,
+      "except": ["source/nano/pureaudit.d"],
+      "message": "pure-core modules (`pure:`) may only grow" },
+    { "id": "P006", "kind": "listed", "select": "^pure:\\s*$", "listIn": "source/nano/pure_core_test.d", "exact": true,
+      "except": ["source/nano/pureaudit.d"],
+      "message": "every pure-core module is listed in source/nano/pure_core_test.d, which audits its member functions" }
+  ],
+  "budgets": {
+    "cast": 90,
+    "catch": 233,
+    "class": 33,
+    "class-null": 0,
+    "isolation": 7,
+    "null-local": 1,
+    "nullable": 85,
+    "nullable-mark": 5,
+    "pure-throw": 15,
+    "subtraction": 23,
+    "trusted": 17,
+    "trusted-io": 117
+  }
+}

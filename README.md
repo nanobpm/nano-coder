@@ -129,22 +129,17 @@ pre-push hook runs `quick` before every push. Test-only imports go inside the un
 test helper that uses them, never in a file-level `version (unittest)` block, where non-test
 code could use them and pass `dub test` but fail the release build. All code is `@safe`: every module starts with `@safe:`, and calls the
 compiler can't check are wrapped in small, commented `@trusted` functions (shared ones in
-`source/nano/safeio.d`). `check-safe.sh` fails the build on a module without `@safe:`, an
-uncommented `@trusted`, raw threads or `__gshared` outside `safeio.d`, or more `@trusted` than
-the merge base had. These counts are ratchets (`scripts/ratchets.sh`): check-safe measures each
-one on the working tree and on the merge base with `origin/main` (`NANO_RATCHET_BASE` overrides),
-in a temporary worktree, and fails when one gets worse. Nothing is committed, so improving a count
-needs no edit and parallel PRs can't conflict; a deliberate loosening is a commit trailer
-`Ratchet-Override: <ratchet> <reason>`, which check-safe prints. Because this repository allows
-only squash merges (RELEASING.md), the trailer must survive the squash: check-safe reads the
-trailers of the squashed commit on `main`, so an override that is dropped from the squash commit
-message leaves the post-merge CI run comparing a loosened count against the pre-push commit with
-no approval in `base..HEAD`, and the build fails. When merging such a PR, copy every approved
-`Ratchet-Override:` trailer into the squash commit message's footer (GitHub's default squash
-message lists the PR's commits; keep the trailer lines). The build uses `-preview=dip1000` and `-preview=nosharedaccess`.
+`source/nano/safeio.d`). The shared [Safer D](https://github.com/camunda/safer-d) checker
+(`dub run safer-d:check@~>2`, run by `scripts/ci.sh` and the pre-push hook) fails on a module
+without `@safe:`, an uncommented `@trusted`, raw threads or `__gshared` outside `safeio.d`, and
+more. Its configuration is `safer-d.json`: counts such as `@trusted` sites, casts and
+`catch (Exception)` are budgets that may only go down, and a few (the `pure` count) are floors
+that may only go up. When a count comes in under its budget, `dub run safer-d:check@~>2 --
+--ratchet` lowers it; raising one is a visible diff in `safer-d.json` that needs a reason in the
+PR. The build uses `-preview=dip1000` and `-preview=nosharedaccess`.
 
 Time goes through `nano.clock`: `wallNow`, `monoNow`, `since` and `sleepFor` instead of
-`Clock.currTime`, `MonoTime.currTime`, `StopWatch` and `Thread.sleep`, which check-safe bans
+`Clock.currTime`, `MonoTime.currTime`, `StopWatch` and `Thread.sleep`, which safer-d-check bans
 elsewhere. A test can then install a `FakeClock` (per thread) to pick "now" and make sleeps
 instant. Timeouts and grace periods that tests run into are parameters, so a test passes a
 short one rather than waiting out the production value. The test runner
@@ -171,9 +166,9 @@ Functions are `pure` wherever they can be: the result depends only on the argume
 clock, environment, files or global state. Modules that start with `pure:` (parsing, markdown,
 plans, context arithmetic, the status line and others) make up a pure core, and the I/O stays
 in their callers. `pure:` doesn't reach member functions, so `source/nano/pure_core_test.d`
-runs a compile-time audit (`nano.pureaudit`) over those modules. check-safe keeps that list in
-step with the `pure:` modules, and the `pure` count and the number of pure modules can only
-grow (ratchets `pure-floor` and `pure-module-floor`).
+runs a compile-time audit (`nano.pureaudit`) over those modules. safer-d-check keeps that list in
+step with the `pure:` modules (project rule P006), and the `pure` count and the number of pure
+modules can only grow (floors P004 and P005 in `safer-d.json`).
 
 The pure core is also strongly pure: no public function takes a `ref`, `out` or other mutable
 argument (the audit fails the build on one), so a call can't change what its caller passed.
@@ -181,8 +176,8 @@ Results come back as values, and so do errors: a function that can fail returns
 `nano.result.Result!(T, E)` (`ok`/`err`, `match`, `map`, `andThen`, `toOption`, and
 `orThrow!(e => new X(e))` for the code that still reports errors by throwing). A missing value is
 `Option!T`. Inside the core, only the shell and TOML parsers throw, to unwind to their own entry
-point, which returns the error. Their exception classes are private, and check-safe caps those
-`throw`s (ratchet `pure-throw-budget`).
+point, which returns the error. Their exception classes are private, and safer-d-check caps those
+`throw`s (SD023, budget `pure-throw`).
 
 The agent loop is part of that core too. `nano.turn` is a state machine: `step(state, event)`
 returns the next state and a list of effects. Events are what happened (a call is due, the model

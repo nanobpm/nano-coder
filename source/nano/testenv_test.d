@@ -174,7 +174,7 @@ private string findLastDot(string s) pure nothrow @nogc
 /// one. `NANO_TEST_JOBS=N` runs N modules at a time (default 1: serial);
 /// `NANO_TEST_TIMES=N` prints the N slowest modules.
 // @trusted: druntime's ModuleInfo walk and module test functions are typed
-// @system, but every module is `@safe:` (check-safe), so the tests are @safe code.
+// @system, but every module is `@safe:` (safer-d-check), so the tests are @safe code.
 UnitTestResult runModuleTests() @trusted
 {
     import std.algorithm : sort;
