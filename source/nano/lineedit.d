@@ -263,14 +263,20 @@ private Key decodeEscape(ByteSource next)
 }
 
 /// An SGR mouse report `button;column;row` ending in `fin` (`M` press,
-/// `m` release): a left press is a click at its row; anything else (wheel,
-/// motion, other buttons, releases) is ignored.
+/// `m` release): a left press in the caret gutter (columns 1-2, the
+/// width of `▸ `) is a click at its row; anything else (presses on the
+/// text, wheel, motion, other buttons, releases) is ignored, so only the
+/// caret toggles an item.
 private Key sgrMouse(string body_, char fin) pure
 {
     auto parts = splitNums(body_);
-    if (fin != 'M' || parts.length != 3 || parts[0] != 0 || parts[2] < 1) return Key(K.ignored);
+    if (fin != 'M' || parts.length != 3 || parts[0] != 0 || parts[1] < 1
+        || parts[1] > caretColumns || parts[2] < 1) return Key(K.ignored);
     return Key(K.click, null, parts[2]);
 }
+
+/// Columns of the browse caret gutter (`frame.gutterWidth`).
+private enum caretColumns = 2;
 
 /// Interpret a complete escape sequence (CSI `ESC [ …` or SS3 `ESC O x`).
 Key parseEscape(string seq)
@@ -1522,7 +1528,7 @@ unittest // a click in browse mode reaches onBrowseClick with its row; outside i
     auto screen = new Screen;
     BrowseAction[] seen;
     size_t[] rows;
-    auto e = editor("\x1b[<0;1;9Ma\x14\x1b[<0;4;7M\x1b[<0;4;7m\x14b\r", screen);
+    auto e = editor("\x1b[<0;1;9Ma\x14\x1b[<0;4;5M\x1b[<0;2;7M\x1b[<0;2;7m\x14b\r", screen);
     e.onBrowse = (BrowseAction x) { seen ~= x; return true; };
     e.onBrowseClick = (size_t r) { rows ~= r; };
     assert(e.readLine("> ", "> ").text == "ab");
@@ -1895,7 +1901,10 @@ unittest // escape parsing
     assert(parseEscape("\x1b[<0;1;1m").kind == K.ignored && parseEscape("\x1b[Z").kind == K.ignored);
     // A left press is a click at its row (issue #624); wheel, other buttons
     // and releases stay ignored.
-    assert(parseEscape("\x1b[<0;3;17M") == Key(K.click, null, 17));
+    assert(parseEscape("\x1b[<0;2;17M") == Key(K.click, null, 17));
+    // Off the caret gutter (the item text, the right edge) is not a click.
+    assert(parseEscape("\x1b[<0;3;17M") == Key(K.ignored));
+    assert(parseEscape("\x1b[<0;0;17M") == Key(K.ignored));
     assert(parseEscape("\x1b[<64;3;17M").kind == K.ignored && parseEscape("\x1b[<2;3;17M").kind == K.ignored);
     assert(parseEscape("\x1b[119;5u").kind == K.eraseWord); // kitty Ctrl-W
     assert(parseEscape("\x1b[27;6;87~").kind == K.eraseWord); // Ctrl-Shift-W
