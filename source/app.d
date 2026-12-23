@@ -65,7 +65,7 @@ enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
                     [--resume [SESSION|last] | --fork SESSION|last [--at N]] [--name HANDLE] [--plan] [--sandbox off|workspace|read-only]
-                    [--allow RULE]... [--deny RULE]...
+                    [--allow RULE]... [--deny RULE]... [--deny-read PATH]...
                     [--no-session] [--no-hooks] [--yolo] [--web|--no-web] [--wait-timers] [--verbosity quiet|normal|verbose|debug] [--acp [--session-messages]]
        nano-coder --list-sessions [--all] [--json]
        nano-coder --trajectory SESSION_ID [--json|--markdown]
@@ -127,6 +127,7 @@ immutable Flag[] flags = [
     Flag("--name", [], "HANDLE", "Name the session with a handle other sessions reach it by (as `/name` does)"),
     Flag("--plan", [], "", "Start in plan mode (read-only tools)"),
     Flag("--sandbox", [], "off|workspace|read-only", "Sandbox mode for bash (overrides `[sandbox] mode`)"),
+    Flag("--deny-read", [], "PATH", "Add a path to `[sandbox] deny_read` for this run (repeatable; also `NANO_CODER_SANDBOX_DENY_READ`)"),
     Flag("--allow", [], "RULE", "Add a permission allow rule (repeatable)"),
     Flag("--deny", [], "RULE", "Add a permission deny rule (repeatable)"),
     Flag("--no-session", [], "", "Don't write a session log"),
@@ -212,6 +213,8 @@ struct Options
     /// `--sessions` (with `--stats tools`): the session directories to read; empty: the configured one.
     string[] sessionDirs;
     string[] allow, deny;
+    /// `--deny-read PATH` values, added to `[sandbox] deny_read` (issue #620).
+    string[] denyRead;
 }
 
 /// A command line that doesn't parse; `main` prints it and exits 2.
@@ -251,6 +254,7 @@ Options parseArgs(string[] args)
             case "--login": o.login = value(); break;
             case "--allow": o.allow ~= value(); break;
             case "--deny": o.deny ~= value(); break;
+            case "--deny-read": o.denyRead ~= value(); break;
             case "--plan": o.plan = true; break;
             case "--memory-migrate": o.memoryMigrate = true; break;
             case "--dry-run": o.dryRun = true; break;
@@ -4590,6 +4594,10 @@ int runMain(string[] args)
         cfg.sandbox.denyRead ~= [absolutePath(cfgPath), absolutePath(imported!"nano.copilot".credentialsPath())];
         // A declared secret's `file` source is read by nano-coder only (issue #491).
         cfg.sandbox.denyRead ~= imported!"nano.named_secrets".deniedPaths(cfg.secretSpecs);
+        // A supervisor adds its own secret files at launch without editing the
+        // user's config (issue #620); these add to the list, never replace it.
+        import nano.sandbox : launchDenyRead;
+        cfg.sandbox.denyRead ~= launchDenyRead(environment.get("NANO_CODER_SANDBOX_DENY_READ", ""), o.denyRead);
     }
     if (headless && cfg.sandbox.active)
         if (auto why = applyFailure(cfg.sandbox, getcwd()))
