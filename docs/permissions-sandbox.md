@@ -198,10 +198,11 @@ nano-coder then starts an HTTP proxy on `127.0.0.1` (an ephemeral port) and the 
 lets commands connect only to that port (Seatbelt: `localhost:<port>`; Landlock: TCP connect to
 that port only, Linux 6.7+). Commands get `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and their
 lowercase forms), npm's proxy settings and git's `http.proxy` pointing at it, and an empty
-`NO_PROXY`. The proxy accepts `CONNECT host:port` tunnels (HTTPS, git, `gh`) and plain-HTTP
-requests, and refuses any host not in the list with `403` and a message saying how to allow it.
-The bash tool adds a note naming the blocked hosts to the command's output, so the model knows
-what happened. `curl`, `git`, `gh`, `npm`, `cargo`, `dub`, `go` and `pip` all honour these
+`NO_PROXY`. The proxy accepts `CONNECT host:port` tunnels (HTTPS, git, `gh`) and refuses
+any host not in the list with `403` and a message saying how to allow it. Plain-HTTP requests
+(`http://` URLs) are refused with `501`: use HTTPS. The bash tool adds a note naming the hosts
+the proxy blocked while the command ran, so the model knows what happened; the proxy can't tell
+which process asked, so the note can include a background process's or hook's refusals. `curl`, `git`, `gh`, `npm`, `cargo`, `dub`, `go` and `pip` all honour these
 variables; a tool that ignores proxy variables gets no network at all.
 
 Entries:
@@ -209,7 +210,8 @@ Entries:
 - `example.com` matches that host; `*.example.com` its subdomains (not `example.com` itself);
   `*` any host.
 - Without a port an entry allows ports 80 and 443; `host:8443` that port; `host:*` any port.
-- IP addresses (`192.0.2.10`, `[2001:db8::1]`) match exactly; wildcards never match an IP.
+- IP addresses (`192.0.2.10`, `[2001:db8::1]`) match only an exact entry; no wildcard,
+  not even `*`, matches an IP.
 - Names are case-insensitive, and international names match in either their Unicode or
   `xn--` (punycode) spelling.
 - `@default` stands for GitHub (`github.com`, `*.github.com`, `*.githubusercontent.com`,
@@ -229,6 +231,9 @@ Landlock's connect rule is port-scoped, not address-scoped: a command can also r
 on any other host listening on the proxy's port number. A host in the list can still receive
 whatever a command sends it (for example a gist or a fork on github.com). If the proxy can't
 start, sandboxed commands get no network (fail closed) and nano-coder prints a note.
+The OS rules cover IP (TCP) connections only: Unix-domain sockets (for example a local Docker
+or SSH agent socket) stay reachable as with `network = false`, so a local daemon reachable that
+way can make connections the proxy never sees.
 
 **Signal isolation** (Linux 6.12+, Landlock ABI 6): a sandboxed command can signal only
 processes inside its own sandbox, its children and their process trees, so a test that kills

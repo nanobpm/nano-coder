@@ -287,7 +287,8 @@ bool matches(const Pattern p, const Target t) nothrow
 {
     bool portOk = p.anyPort || (p.port ? t.port == p.port : t.port == 80 || t.port == 443);
     if (!portOk) return false;
-    if (p.any) return true;
+    // `*` matches names only: an IP literal needs an exact entry.
+    if (p.any) return !isIpLiteral(t.host);
     if (p.subdomains)
         return !isIpLiteral(t.host) && t.host.length > p.host.length + 1 && t.host[$ - p.host.length .. $] == p.host
             && t.host[$ - p.host.length - 1] == '.';
@@ -487,7 +488,8 @@ unittest // pattern matching: exact, wildcards, ports, IPs, IDNs
     assert(ok("xn--bcher-kva.example", 443) && ok("BÜCHER.example", 443));
     assert(ok("a.wild.test", 9) && !ok("wild.test", 443));
     auto any = parsePatterns(["*"]).unwrap("valid");
-    assert(allowed(any, Target("1.2.3.4", 443)) && !allowed(any, Target("1.2.3.4", 25)));
+    assert(allowed(any, Target("x.test", 443)) && !allowed(any, Target("x.test", 25)));
+    assert(!allowed(any, Target("1.2.3.4", 443)) && !allowed(any, Target("::1", 443)));
     // A wildcard never matches an IP literal.
     assert(!allowed(parsePatterns(["*.0.0.1"]).orElse(null), Target("10.0.0.1", 443)));
 }

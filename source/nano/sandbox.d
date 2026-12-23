@@ -1366,17 +1366,20 @@ struct SandboxConfig
         // Roots are listed literally (including /dev/tty); no broad ^/dev/tty
         // regex, which would also grant serial/USB nodes.
         auto p = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*" ~ allowed ~ ")\n";
-        p ~= seatbeltNetRules(networkOpen, egressPort);
+        p ~= seatbeltNetRules(networkOpen, egressPort, wantsProxy);
         return p ~ seatbeltReadRules(plan);
     }
 }
 
 /// The Seatbelt network rules: none when the network is open; with the
 /// egress proxy on `proxyPort`, outbound IP connections only to that port on
-/// localhost (issue #334); otherwise only to localhost.
-string seatbeltNetRules(bool network, ushort proxyPort) pure
+/// localhost (issue #334); with `allow_hosts` set but the proxy not running
+/// (`proxyWanted`, no port), none at all (fail closed); otherwise only to
+/// localhost.
+string seatbeltNetRules(bool network, ushort proxyPort, bool proxyWanted = false) pure
 {
     if (network) return null;
+    if (proxyWanted && !proxyPort) return "(deny network-outbound (remote ip))\n";
     return format("(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:%s\"))\n",
         proxyPort ? format("%s", proxyPort) : "*");
 }
@@ -1386,6 +1389,9 @@ unittest // issue #334: the proxy port is the only outbound IP destination
     assert(seatbeltNetRules(true, 4242) is null);
     assert(seatbeltNetRules(false, 0) == "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:*\"))\n");
     assert(seatbeltNetRules(false, 4242) == "(deny network-outbound (remote ip))\n(allow network-outbound (remote ip \"localhost:4242\"))\n");
+    // The proxy failed to start: no localhost exception either.
+    assert(seatbeltNetRules(false, 0, true) == "(deny network-outbound (remote ip))\n");
+    assert(seatbeltNetRules(false, 4242, true) == seatbeltNetRules(false, 4242));
 }
 
 unittest // issue #334: allow_hosts replaces network and fails closed without the proxy
@@ -1395,6 +1401,7 @@ unittest // issue #334: allow_hosts replaces network and fails closed without th
     auto c = SandboxConfig.fromJSON(parseToml("mode = \"workspace\"\nallow_hosts = [\"@default\", \"example.com:8443\"]").unwrap("valid TOML"));
     assert(c.allowHostsSet && c.allowHosts == ["@default", "example.com:8443"] && c.wantsProxy);
     assert(!c.networkOpen && c.egressPort == 0 && c.egressEnv() is null, "no proxy yet: blocked");
+    assert(!c.profile(null).canFind("localhost"), "no proxy yet: no localhost exception");
     c.proxyPort = 4242;
     assert(c.dup.egressPort == 4242 && c.egressEnv()["HTTPS_PROXY"] == "http://127.0.0.1:4242");
     assert(c.describe("/").canFind("allow_hosts"));

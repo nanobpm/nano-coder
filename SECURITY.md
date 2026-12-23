@@ -93,6 +93,8 @@ a command can actually *do* regardless of how the command is spelled:
   docs/permissions-sandbox.md). Known gaps: on Linux, Landlock does not cover
   UDP (DNS to a resolver can carry data out) and its connect rule is
   port-scoped, so any host listening on the proxy's port number is reachable;
+  on every platform the rules cover IP traffic only, not Unix-domain sockets
+  (a local daemon reached through one can connect on a command's behalf);
   and an allowed host (e.g. github.com) can still receive what a command sends;
 - it **fails closed**: if the sandbox is enabled but cannot be applied, the
   command does not run.

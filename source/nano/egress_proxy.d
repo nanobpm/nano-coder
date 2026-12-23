@@ -1,7 +1,9 @@
 /// The egress proxy (issue #334): an HTTP proxy on `127.0.0.1` that
 /// sandboxed commands are pointed at (`nano.egress.proxyEnv`) and that the OS
-/// sandbox leaves as their only way out. It accepts `CONNECT host:port`
-/// tunnels and plain-HTTP requests, lets through only targets that
+/// sandbox leaves as their only way out. It accepts only `CONNECT host:port`
+/// tunnels (plain-HTTP requests get `501`: forwarding them safely would mean
+/// authorizing every request of a kept-alive connection and rewriting its
+/// `Host`), lets through only targets that
 /// `[sandbox] allow_hosts` allows (`nano.egress`) and answers anything else
 /// with `403` and `denialMessage`.
 ///
@@ -85,12 +87,16 @@ void recordDenial(string target)
     });
 }
 
-/// The note added to a command's output when the proxy refused hosts for it.
+/// The note added to a command's output when the proxy refused hosts while
+/// it ran (session-wide: the proxy doesn't know which process asked).
 string denialNote(const string[] targets) pure
 {
     import std.array : join;
     if (!targets.length) return null;
-    return format("[sandbox: outbound connections to %s were blocked: not in [sandbox] allow_hosts. "
+    // The proxy can't tell which process asked, so this is reported as what
+    // the proxy refused while the command ran, from any sandboxed command.
+    return format("[sandbox: while this command ran, the egress proxy blocked outbound connections to %s "
+        ~ "(from this or another sandboxed command, e.g. a background process): not in [sandbox] allow_hosts. "
         ~ "The user can allow a host by adding it to allow_hosts in the config.]", targets.join(", "));
 }
 
@@ -130,15 +136,28 @@ private void acceptLoop(socket_t fd, immutable(Pattern)[] patterns)
             if (err != EINTR && err != ECONNABORTED) sleepFor(100.msecs); // EMFILE and the like: back off
             continue;
         }
+        import nano.safeio : setCloexec;
+        setCloexec(conn); // best effort: a /relaunch must not inherit client connections
         if (atomicLoad(activeConnections) >= maxConnections)
         {
             auto s = new Socket(conn, AddressFamily.INET);
             scope (exit) s.close();
-            sendAll(s, reply(503, "nano-coder egress proxy: too many connections"));
+            // Best effort and never blocking: a refused client can't stall or end the accept loop.
+            s.blocking = false;
+            import std.string : representation;
+            s.send(reply(503, "nano-coder egress proxy: too many connections").representation);
             continue;
         }
+        import core.thread : ThreadException;
         atomicOp!"+="(activeConnections, 1);
-        spawnDaemon(&serveConnection, conn, patterns);
+        try spawnDaemon(&serveConnection, conn, patterns);
+        catch (ThreadException) // the thread couldn't start (out of threads or memory)
+        {
+            // No worker owns `conn`: close it, release its slot and keep accepting.
+            atomicOp!"-="(activeConnections, 1);
+            new Socket(conn, AddressFamily.INET).close();
+            sleepFor(100.msecs);
+        }
     }
 }
 
@@ -161,6 +180,7 @@ string reply(int status, string message) pure
     {
         case 400: reason = "Bad Request"; break;
         case 403: reason = "Forbidden"; break;
+        case 501: reason = "Not Implemented"; break;
         case 502: reason = "Bad Gateway"; break;
         case 503: reason = "Service Unavailable"; break;
         default: reason = "Error"; break;
@@ -171,13 +191,25 @@ string reply(int status, string message) pure
 }
 
 /// Read the request head (up to `maxHeadBytes`): the head and any bytes
-/// already read past it, or null on EOF, timeout or an overlong head.
-private bool readHead(Socket s, out string head, out ubyte[] extra)
+/// already read past it, or false on EOF, an overlong head or when the
+/// whole head took longer than `limit` (a deadline, not a per-read timeout,
+/// so a slow sender can't hold a connection slot indefinitely).
+private bool readHead(Socket s, Duration limit, out string head, out ubyte[] extra)
 {
+    import nano.clock : monoNow;
+    import core.time : msecs;
     auto buf = new ubyte[maxHeadBytes];
     size_t n;
+    immutable deadline = monoNow + limit;
+    auto set = new SocketSet;
     while (n < buf.length)
     {
+        auto left = deadline - monoNow;
+        if (left <= Duration.zero) return false;
+        set.reset();
+        set.add(s);
+        immutable ready = Socket.select(set, null, null, left < 1.seconds ? left : 1.seconds);
+        if (ready <= 0) continue; // timeout slice or EINTR: recheck the deadline
         auto got = receiveRetry(s, buf[n .. $]);
         if (got <= 0) return false;
         n += got;
@@ -199,9 +231,10 @@ private void handle(Socket client, immutable(Pattern)[] patterns)
 {
     import nano.result : match;
     client.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 30.seconds);
+    client.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, sendTimeout);
     string head;
     ubyte[] extra;
-    if (!readHead(client, head, extra))
+    if (!readHead(client, 30.seconds, head, extra))
     {
         sendAll(client, reply(400, "nano-coder egress proxy: bad or overlong request"));
         return;
@@ -212,6 +245,11 @@ private void handle(Socket client, immutable(Pattern)[] patterns)
     if (err.length)
     {
         sendAll(client, reply(400, "nano-coder egress proxy: " ~ err));
+        return;
+    }
+    if (!req.connect)
+    {
+        sendAll(client, reply(501, "nano-coder egress proxy: plain HTTP is not supported; use https (CONNECT)"));
         return;
     }
     if (!allowed(patterns, req.target))
@@ -232,8 +270,8 @@ private void handle(Socket client, immutable(Pattern)[] patterns)
         return;
     }
     scope (exit) upstream.close();
-    if (req.connect) sendAll(client, "HTTP/1.1 200 Connection established\r\n\r\n");
-    else sendAll(upstream, req.forwardHead);
+    upstream.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, sendTimeout);
+    sendAll(client, "HTTP/1.1 200 Connection established\r\n\r\n");
     if (extra.length) sendBytes(upstream, extra);
     relay(client, upstream, 10.minutes);
 }
@@ -241,11 +279,19 @@ private void handle(Socket client, immutable(Pattern)[] patterns)
 private Socket connectTo(const Target t)
 {
     import std.socket : getAddress;
-    auto addrs = getAddress(t.host, t.port);
+    import nano.safeio : setCloexec;
+    // A name is resolved as absolute (trailing dot), so the resolver's search
+    // suffixes can't turn an allowed name into a different one.
+    auto addrs = getAddress(isIpLiteral(t.host) || t.host == "localhost" ? t.host : t.host ~ ".", t.port);
     SocketException last;
     foreach (a; addrs)
     {
         auto s = new Socket(a.addressFamily, SocketType.STREAM);
+        if (!setCloexec(s.handle))
+        {
+            s.close();
+            throw new SocketException("egress proxy: cannot set close-on-exec");
+        }
         try
         {
             s.connect(a);
@@ -291,6 +337,11 @@ private ptrdiff_t receiveRetry(Socket s, scope ubyte[] buf)
     }
 }
 
+/// How long one send may block on a peer that stopped reading before the
+/// connection is dropped (bounds backpressure, so a stalled peer can't hold
+/// a worker slot forever).
+enum sendTimeout = 60.seconds;
+
 /// Copy bytes both ways until both sides are done or nothing moved for `idle`.
 private void relay(Socket a, Socket b, Duration idle)
 {
@@ -304,10 +355,10 @@ private void relay(Socket a, Socket b, Duration idle)
         set.reset();
         if (aOpen) set.add(a);
         if (bOpen) set.add(b);
-        int n;
-        try n = Socket.select(set, null, null, 1.seconds);
-        catch (SocketException) continue; // EINTR (a GC stop-the-world): wait again
-        if (n == 0)
+        // Socket.select returns -1 on EINTR (a GC stop-the-world) and throws
+        // on other errors, which end this connection in serveConnection.
+        immutable n = Socket.select(set, null, null, 1.seconds);
+        if (n <= 0)
         {
             if (monoNow - last > idle) return;
             continue;
@@ -418,4 +469,7 @@ unittest // the proxy tunnels to an allowed host and refuses others with 403
     assert(deniedSince(mark).canFind("example.com:443"), format("%s %s %s", mark, denialMark(), deniedSince(mark)));
     auto bad = roundTrip(proxy, "NONSENSE\r\n\r\n", size_t.max);
     assert(bad.canFind("400 Bad Request"), "[" ~ bad ~ "]");
+    // Plain HTTP is refused even to an allowed host (only CONNECT is relayed).
+    auto plain = roundTrip(proxy, format("GET http://127.0.0.1:%s/ HTTP/1.1\r\nHost: evil.test\r\n\r\n", echo), size_t.max);
+    assert(plain.canFind("501 Not Implemented"), "[" ~ plain ~ "]");
 }
