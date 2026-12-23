@@ -41,9 +41,14 @@ private struct Busy { bool on; }
 private struct WorkPause { bool paused; }
 private struct Toggle {}
 private struct Verbose { bool on; }
+private struct Browse { bool on; }
+private struct BrowseMove { bool up; }
+private struct BrowseToggle {}
+private struct BrowseText { Chan!string text; }
 private struct Hold { bool on; Chan!bool done; }
 private struct Status { string bytes; }
-private alias Request = SumType!(Draw, Commit, Redraw, Clear, Suspend, Resume, Close, Busy, WorkPause, Toggle, Verbose, Hold, Status);
+private alias Request = SumType!(Draw, Commit, Redraw, Clear, Suspend, Resume, Close, Busy, WorkPause, Toggle, Verbose, Hold, Status,
+    Browse, BrowseMove, BrowseToggle, BrowseText);
 
 /// The frame renderer, as seen from other threads: a sendable handle to the
 /// thread that owns the transcript and the renderer (an actor). Copies
@@ -201,6 +206,27 @@ struct FrameUi
     /// the bottom, or collapses them all once every one is expanded.
     void toggleExpand() { send(Request(Toggle())); }
 
+    /// Browse mode (issue #155): enters it on the latest expandable item
+    /// (`on`) or leaves it.
+    void browse(bool on) { send(Request(Browse(on))); }
+
+    /// Browse mode: moves the selection to the previous (`up`) or next item.
+    void browseMove(bool up) { send(Request(BrowseMove(up))); }
+
+    /// Browse mode: expands or collapses the selected item.
+    void browseToggle() { send(Request(BrowseToggle())); }
+
+    /// Browse mode: the selected item's full text (for a pager); empty when
+    /// nothing is selected.
+    string browseText()
+    {
+        auto reply = Chan!string.make;
+        send(Request(BrowseText(reply)));
+        string text;
+        reply.take(text);
+        return text;
+    }
+
     /// Verbose on: expands the existing folds and every new one; off
     /// collapses them.
     void setVerbose(bool on) { send(Request(Verbose(on))); }
@@ -312,6 +338,21 @@ private bool serveRequests(FrameState f, Chan!Request requests)
                 if (f.transcript.toggle()) f.render();
                 return false;
             },
+            (Browse b) {
+                f.drain();
+                if (f.transcript.browse(b.on)) f.render();
+                return false;
+            },
+            (BrowseMove m) {
+                if (f.transcript.browseMove(m.up)) f.render();
+                return false;
+            },
+            (BrowseToggle _) {
+                f.drain();
+                if (f.transcript.browseToggle()) f.render();
+                return false;
+            },
+            (BrowseText b) { b.text.put(f.transcript.browseText()); return false; },
             (Verbose v) {
                 f.drain();
                 if (f.transcript.setVerbose(v.on)) f.render();

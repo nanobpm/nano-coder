@@ -378,7 +378,7 @@ struct Picker
                 foreach (dchar c; k.text) if (c >= 0x20 && c != 0x7f) search ~= c;
                 sel = top = 0;
                 return -1;
-            case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.clearLine, K.eraseWord, K.ignored, K.cycleMode, K.toggleExpand: return -1;
+            case K.none, K.newline, K.left, K.right, K.home, K.end, K.wordLeft, K.wordRight, K.delete_, K.killEnd, K.clearLine, K.eraseWord, K.ignored, K.cycleMode, K.toggleExpand, K.browse: return -1;
         }
     }
 }

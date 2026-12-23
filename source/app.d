@@ -47,7 +47,7 @@ import core.time : MonoTime, seconds;
 import std.sumtype : match;
 import nano.trajectory : terminalSafe;
 import nano.question : QuestionBroker, Question, Answer, Answered, Away, Dismissed, questionDefinition = definition;
-import nano.lineedit : LineEditor, Outcome, K, ParkedDraft, tweetLimit, applyTweetCommand, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
+import nano.lineedit : LineEditor, Outcome, K, BrowseAction, ParkedDraft, tweetLimit, applyTweetCommand, enterKeyMode, leaveKeyMode, fdSource, writeFd, terminalWidth, terminalHeight;
 import nano.frameui : FrameUi;
 import nano.settings_dialog : SettingsUi, SettingsHost, runSettings, pickModel, onVerbosity;
 import nano.commands : helpText, isCommand, unescapePrompt;
@@ -1385,6 +1385,30 @@ LineEditor makeEditor(ConsoleLink console, shared TurnControl control)
     };
     // Ctrl-O works at the prompt and mid-turn: the frame owns the folds.
     editor.onToggle = () { if (auto f = gFrame) f.toggleExpand(); };
+    // Ctrl-T browse mode (issue #155): the frame owns the selection. The
+    // pager only opens at the idle prompt: mid-turn the agent's output
+    // would land on top of it.
+    editor.onBrowse = (BrowseAction b) {
+        auto f = gFrame;
+        if (!f) return;
+        final switch (b)
+        {
+            case BrowseAction.enter: f.browse(true); break;
+            case BrowseAction.leave: f.browse(false); break;
+            case BrowseAction.up: f.browseMove(true); break;
+            case BrowseAction.down: f.browseMove(false); break;
+            case BrowseAction.toggle: f.browseToggle(); break;
+            case BrowseAction.page:
+                if (atomicLoad(gTurnRunning) || !isTerminal(0) || !isTerminal(1)) break;
+                auto text = f.browseText();
+                if (!text.length) break;
+                static import nano.trajectory;
+                f.suspend();
+                scope (exit) f.resume();
+                nano.trajectory.page(text);
+                break;
+        }
+    };
     return editor;
 }
 
