@@ -1546,9 +1546,9 @@ unittest // A browse mode left by a stopped turn read is left before the next re
 {
     string screen;
     size_t i;
-    auto keys = "\x14\x1b[A\r";
+    immutable ubyte[] keys = [0x14, 0x1b, '[', 'A', '\r'];
     bool turnDone;
-    auto e = new LineEditor((int) => (turnDone || i < 1) && i < keys.length ? cast(int) keys[i++] : -1,
+    auto e = new LineEditor((int) => (turnDone || i < 1) && i < keys.length ? keys[i++] : -1,
         (string[] rows) { screen ~= "."; }, (string line) { screen ~= line; }, () => 40);
     BrowseAction[] seen;
     size_t atSecondRead;
