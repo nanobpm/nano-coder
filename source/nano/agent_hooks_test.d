@@ -301,8 +301,6 @@ unittest
     auto mock = new MockClient([call("b1", "bash", `{"command":"exit 3"}`),
         call("b2", "bash", `{"command":"true"}`), LLMResponse("done")]);
     auto agent = new Agent(mock, reg, Policy.init, "sys");
-    // With vision on, the failure is the image read itself, not a capability check.
-    agent.globalVision = true;
     agent.hooks = some(new HookManager([
         hook(Event.postToolUse, `echo '{"hookSpecificOutput":{"additionalContext":"post-ok"}}'`),
         hook(Event.postToolUseFailure, `echo '{"hookSpecificOutput":{"additionalContext":"post-failed"}}'`)], dir));
@@ -344,6 +342,8 @@ unittest
         (JSONValue a) => JSONValue(["image": JSONValue(["path": missing, "media_type": "image/png"])]).toString);
     auto mock = new MockClient([call("r1", "read_file", `{}`), LLMResponse("done")]);
     auto agent = new Agent(mock, reg, Policy.init, "sys");
+    // With vision on, the failure is the image read itself, not a capability check.
+    agent.globalVision = true;
     agent.hooks = some(new HookManager([
         hook(Event.postToolUse, `echo '{"hookSpecificOutput":{"additionalContext":"post-ok"}}'`),
         hook(Event.postToolUseFailure, `echo '{"hookSpecificOutput":{"additionalContext":"post-failed"}}'`)], dir));
