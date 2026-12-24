@@ -1845,11 +1845,15 @@ struct Transcript
     }
 }
 
-/// The SGR sequences still in effect at the end of `row`: those after its
-/// last reset, so a row that follows can reopen them.
+/// The SGR state in effect at the end of `row`, as one sequence with no
+/// reset in it (empty when nothing is set), so the next wrapped row can
+/// reopen it without clearing the browse highlight. Only the effective
+/// attributes are kept, never the history: its size is bounded however
+/// many style changes the line has (issue #628).
 string openSgr(string row) pure nothrow
 {
-    size_t from, i;
+    SgrState st;
+    size_t i;
     while (i < row.length)
     {
         if (row[i] != '\x1b' || i + 1 >= row.length || row[i + 1] != '[') { i++; continue; }
@@ -1857,29 +1861,88 @@ string openSgr(string row) pure nothrow
         i += 2;
         while (i < row.length && (row[i] < 0x40 || row[i] > 0x7e)) i++;
         if (i >= row.length) break;
-        immutable fin = row[i++];
-        if (fin != 'm') continue;
-        immutable params = row[at + 2 .. i - 1];
-        if (params.length == 0 || params == "0") from = i;
+        if (row[i++] == 'm') st.apply(row[at + 2 .. i - 1]);
     }
-    return sgrOnly(row[from .. $]);
+    return st.toSgr();
 }
 
-/// The SGR sequences of `s`, in order, without its text.
-private string sgrOnly(string s) pure nothrow
+/// The parameters of one SGR sequence (`1;38;5;0`), split so that an
+/// extended colour (`38;5;n`, `38;2;r;g;b`) stays one group: its `0`s are
+/// colour values, not resets. Calls `dg` with each group.
+private void sgrGroups(string params, scope void delegate(string[] group) pure nothrow @safe dg) pure nothrow
 {
-    string out_;
-    size_t i;
-    while (i < s.length)
+    import std.array : split;
+    auto ps = params.split(";");
+    if (ps.length == 0) { dg([""]); return; }
+    size_t k;
+    while (k < ps.length)
     {
-        if (s[i] != '\x1b' || i + 1 >= s.length || s[i + 1] != '[') { i++; continue; }
-        immutable at = i;
-        i += 2;
-        while (i < s.length && (s[i] < 0x40 || s[i] > 0x7e)) i++;
-        if (i >= s.length) break;
-        if (s[i++] == 'm') out_ ~= s[at .. i];
+        size_t n = 1;
+        if ((ps[k] == "38" || ps[k] == "48" || ps[k] == "58") && k + 1 < ps.length)
+            n = ps[k + 1] == "5" ? 3 : ps[k + 1] == "2" ? 5 : 2;
+        immutable end = k + n < ps.length ? k + n : ps.length;
+        dg(ps[k .. end]);
+        k = end;
     }
-    return out_;
+}
+
+/// Whether the SGR `params` reset all attributes (`0`, or empty).
+private bool sgrResets(string params) pure nothrow
+{
+    bool r;
+    sgrGroups(params, (string[] g) { r |= g.length == 1 && (g[0] == "" || g[0] == "0"); });
+    return r;
+}
+
+/// The effective SGR attributes: one slot per attribute, so a later
+/// setting replaces an earlier one.
+private struct SgrState
+{
+    string bold, italic, underline, blink, reverse, conceal, strike, fg, bg, ul;
+
+    void apply(string params) pure nothrow
+    {
+        sgrGroups(params, (string[] g) {
+            import std.array : join;
+            immutable s = g.join(";");
+            switch (g[0])
+            {
+            case "", "0": this = SgrState.init; break;
+            case "1", "2": bold = s; break;
+            case "22": bold = null; break;
+            case "3": italic = s; break;
+            case "23": italic = null; break;
+            case "4", "21": underline = s; break;
+            case "24": underline = null; break;
+            case "5", "6": blink = s; break;
+            case "25": blink = null; break;
+            case "7": reverse = s; break;
+            case "27": reverse = null; break;
+            case "8": conceal = s; break;
+            case "28": conceal = null; break;
+            case "9": strike = s; break;
+            case "29": strike = null; break;
+            case "38": fg = s; break;
+            case "39": fg = null; break;
+            case "48": bg = s; break;
+            case "49": bg = null; break;
+            case "58": ul = s; break;
+            case "59": ul = null; break;
+            default:
+                if (s.length == 2 && (s[0] == '3' || s[0] == '9') && s[1] >= '0' && s[1] <= '7') fg = s;
+                else if (s.length == 2 && s[0] == '4' && s[1] >= '0' && s[1] <= '7') bg = s;
+                else if (s.length == 3 && s[0 .. 2] == "10" && s[2] >= '0' && s[2] <= '7') bg = s;
+            }
+        });
+    }
+
+    string toSgr() const pure nothrow
+    {
+        string p;
+        foreach (a; [bold, italic, underline, blink, reverse, conceal, strike, fg, bg, ul])
+            if (a.length) p ~= (p.length ? ";" : "") ~ a;
+        return p.length ? "\x1b[" ~ p ~ "m" : "";
+    }
 }
 
 unittest
@@ -1888,6 +1951,17 @@ unittest
     assert(openSgr("\x1b[2mab") == "\x1b[2m");
     assert(openSgr("\x1b[1ma\x1b[0m\x1b[2mb") == "\x1b[2m");
     assert(openSgr("\x1b[2mab\x1b[m") == "");
+    // A compound reset is replayed as its effective state, never as a reset.
+    assert(openSgr("\x1b[0;2mab") == "\x1b[2m");
+    // An extended colour's 0 is a value, not a reset.
+    assert(openSgr("\x1b[1;38;5;0mab") == "\x1b[1;38;5;0m");
+    assert(openSgr("\x1b[38;2;0;0;0mab") == "\x1b[38;2;0;0;0m");
+    // Overwritten colours are not replayed: the size stays bounded.
+    string many = "\x1b[2m";
+    foreach (k; 0 .. 200) many ~= (k % 2 ? "\x1b[31m" : "\x1b[32m") ~ "x";
+    assert(openSgr(many) == "\x1b[2;31m");
+    assert(openSgr("\x1b[1;31mx\x1b[22;39m") == "");
+    assert(sgrResets("") && sgrResets("0;2") && sgrResets("1;0") && !sgrResets("38;5;0") && !sgrResets("2"));
 }
 
 /// Browse mode's gutter (issue #624): a caret marks each item's first
@@ -1900,15 +1974,36 @@ enum size_t gutterWidth = 2;
 /// reset inside it, so styled text stays highlighted; no cell is added.
 string highlightRow(string row) pure
 {
-    import std.array : replace;
-    return "\x1b[7m" ~ row.replace("\x1b[0m", "\x1b[0m\x1b[7m").replace("\x1b[m", "\x1b[m\x1b[7m")
-        .replace("\x1b[27m", "") ~ "\x1b[0m";
+    import std.array : appender, replace;
+    // Reverse video goes back on after any SGR that resets, plain (`0m`,
+    // `m`) or compound (`0;2m`), so the whole row stays highlighted.
+    auto o = appender!string;
+    o ~= "\x1b[7m";
+    size_t i, from;
+    while (i < row.length)
+    {
+        if (row[i] != '\x1b' || i + 1 >= row.length || row[i + 1] != '[') { i++; continue; }
+        immutable at = i;
+        i += 2;
+        while (i < row.length && (row[i] < 0x40 || row[i] > 0x7e)) i++;
+        if (i >= row.length) break;
+        if (row[i++] == 'm' && sgrResets(row[at + 2 .. i - 1]))
+        {
+            o ~= row[from .. i];
+            o ~= "\x1b[7m";
+            from = i;
+        }
+    }
+    o ~= row[from .. $];
+    return o[].replace("\x1b[27m", "") ~ "\x1b[0m";
 }
 
 unittest
 {
     assert(highlightRow("a\x1b[1mb\x1b[0mc") == "\x1b[7ma\x1b[1mb\x1b[0m\x1b[7mc\x1b[0m");
     assert(visibleWidth(highlightRow("ab\x1b[0mcd")) == 4);
+    assert(highlightRow("a\x1b[0;2mb") == "\x1b[7ma\x1b[0;2m\x1b[7mb\x1b[0m");
+    assert(highlightRow("a\x1b[38;5;0mb") == "\x1b[7ma\x1b[38;5;0mb\x1b[0m");
 }
 
 // rust: frame.rs::wraps_words_at_the_width
@@ -2516,6 +2611,28 @@ unittest // a highlighted wrapped, styled result keeps its style and the highlig
     {
         assert(visibleWidth(r) <= 12, format("%s", rows));
         assert(r.canFind("\x1b[7m") && r.canFind("\x1b[2m"), format("row lost style or highlight: %s", rows));
+    }
+}
+
+unittest // a compound reset on a highlighted wrapped result keeps reverse video in effect on every row (issue #628)
+{
+    import std.algorithm : canFind;
+    Transcript t;
+    t.feed(("● bash ls\n" ~ foldMark("c", 1, "● bash ls\n    x\n")).representation);
+    t.feed(("\x1b[0;2m  ⎿ aaaa bbbb cccc dddd eeee ffff\x1b[0m\n"
+        ~ foldMark("c", 1, "  ⎿ a\n    b\n")).representation);
+    assert(t.browse(true));
+    auto rows = t.render(12);
+    assert(rows.length > 2, format("%s", rows));
+    foreach (r; rows[1 .. $])
+    {
+        // The effective state at the row's last visible cell.
+        import std.string : lastIndexOf;
+        string body_ = r;
+        while (body_.length && body_[$ - 1] == 'm' && body_.lastIndexOf("\x1b[") >= 0)
+            body_ = body_[0 .. body_.lastIndexOf("\x1b[")];
+        immutable st = openSgr(body_);
+        assert(st.canFind("7") && st.canFind("2"), format("row lost style or highlight: %(%s|%)", rows));
     }
 }
 
