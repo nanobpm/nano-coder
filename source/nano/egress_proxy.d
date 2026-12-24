@@ -255,8 +255,11 @@ string reply(int status, string message) pure
         default: reason = "Error"; break;
     }
     auto body_ = message ~ "\n";
+    // A client in `anyauth` mode (Git's default) picks a scheme from this challenge.
+    const challenge = status == 407 ? "Proxy-Authenticate: Basic realm=\"nano\"\r\n" : "";
     return format("HTTP/1.1 %s %s\r\nContent-Type: text/plain\r\nContent-Length: %s\r\nConnection: close\r\n"
-        ~ "X-Nano-Egress: %s\r\n\r\n%s", status, reason, body_.length, status == 403 ? "denied" : "error", body_);
+        ~ "%sX-Nano-Egress: %s\r\n\r\n%s", status, reason, body_.length, challenge,
+        status == 403 ? "denied" : "error", body_);
 }
 
 /// Read the request head (up to `maxHeadBytes`): the head and any bytes
@@ -608,4 +611,5 @@ unittest // the proxy tunnels to an allowed host and refuses others with 403
     // Another session's (or any unauthenticated) client gets 407 even for an allowed host.
     auto anon = roundTrip(proxy, format("CONNECT 127.0.0.1:%s HTTP/1.1\r\n\r\n", echo), size_t.max);
     assert(anon.canFind("407 Proxy Authentication Required"), "[" ~ anon ~ "]");
+    assert(anon.canFind("\r\nProxy-Authenticate: Basic realm=\"nano\"\r\n"), "[" ~ anon ~ "]");
 }
