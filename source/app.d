@@ -5096,6 +5096,13 @@ int runMain(string[] args)
             StoredCredentials sc;
             if (loadCredentials(sc)) agent.secretMask.addKnown("provider:github-copilot", sc.oauthToken);
         }
+        // The egress proxy's per-session token (issue #629): a sandboxed command
+        // sees it in its proxy URL, so a printed copy must not reach the log.
+        if (policy.sandbox.proxyToken.length)
+        {
+            agent.secretMask.addKnown("egress-proxy-token", policy.sandbox.proxyToken);
+            agent.secretMask.addKnown("egress-proxy-token", "nano:" ~ policy.sandbox.proxyToken);
+        }
         // Secret values in the credential files, read here (outside the
         // sandbox) and re-read when one changes (issue #467).
         {

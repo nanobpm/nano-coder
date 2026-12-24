@@ -206,7 +206,8 @@ that port only, Linux 6.7+). Commands get `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROX
 lowercase forms), npm's proxy settings and git's `http.proxy` pointing at it, and an empty
 `NO_PROXY`. The proxy URL carries a random per-session secret (`http://nano:<secret>@127.0.0.1:<port>`)
 that clients send as `Proxy-Authorization`; a client without it, such as a command in another
-nano-coder session's sandbox, gets `407`, so it can't use this session's allow list. The proxy accepts `CONNECT host:port` tunnels (HTTPS, git, `gh`) and refuses
+nano-coder session's sandbox, gets `407` (with a `Basic` challenge), so it can't use this session's allow list. The secret is
+masked like other known secrets if a command prints it. The proxy accepts `CONNECT host:port` tunnels (HTTPS, git, `gh`) and refuses
 any host not in the list with `403` and a message saying how to allow it. Plain-HTTP requests
 (`http://` URLs) are refused with `501`: use HTTPS. The bash tool adds a note naming the hosts
 the proxy blocked while the command ran, so the model knows what happened; the proxy can't tell
