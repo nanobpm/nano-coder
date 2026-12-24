@@ -358,7 +358,7 @@ unittest
             assert(compactAs(agent, ctx.CompactionMode.smart));
         }
         assert(condensations >= 1, "a condensation call was made");
-        assert(agent.uncountedRequests == 3 * condensations, agent.uncountedRequests.to!string);
+        assert(agent.meter.uncountedRequests == 3 * condensations, agent.meter.uncountedRequests.to!string);
     }
 }
 
@@ -411,7 +411,7 @@ unittest
         }
         assert(condensations >= 1, "a condensation call was made");
         immutable perCall = withUsage ? 2 : 3;
-        assert(agent.uncountedRequests == perCall * condensations, agent.uncountedRequests.to!string);
-        if (withUsage) assert(agent.sessionInputTokens >= 7 * condensations, agent.sessionInputTokens.to!string);
+        assert(agent.meter.uncountedRequests == perCall * condensations, agent.meter.uncountedRequests.to!string);
+        if (withUsage) assert(agent.meter.sessionInputTokens >= 7 * condensations, agent.meter.sessionInputTokens.to!string);
     }
 }

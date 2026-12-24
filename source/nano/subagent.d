@@ -605,7 +605,7 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
         m.turns = generations;
         m.tokens = tokens;
         m.spent = spent;
-        foreach (a; agent) { m.uncounted = a.uncountedRequests; m.aicReports = a.aicReports; }
+        foreach (a; agent) { m.uncounted = a.meter.uncountedRequests; m.aicReports = a.meter.aicReports; }
         up.put(m);
     }
 
@@ -1074,12 +1074,12 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
             answer = partial.length ? partial : "(no report: the sub-agent stopped before writing one)";
         }
         res.report = answer;
-        res.inputTokens = agent.sessionInputTokens;
-        res.outputTokens = agent.sessionOutputTokens;
-        res.hasAic = agent.hasSessionAic;
-        res.aic = agent.sessionAic;
-        res.uncountedRequests = agent.uncountedRequests;
-        res.aicReports = agent.aicReports;
+        res.inputTokens = agent.meter.sessionInputTokens;
+        res.outputTokens = agent.meter.sessionOutputTokens;
+        res.hasAic = agent.meter.hasSessionAic;
+        res.aic = agent.meter.sessionAic;
+        res.uncountedRequests = agent.meter.uncountedRequests;
+        res.aicReports = agent.meter.aicReports;
         if (st.limitHit !is null && !res.truncated)
         {
             res.truncated = true;
@@ -1099,12 +1099,12 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         res.report = "(the sub-agent failed: " ~ e.msg ~ ")";
         foreach (a; st.agent)
         {
-            res.inputTokens = a.sessionInputTokens;
-            res.outputTokens = a.sessionOutputTokens;
-            res.hasAic = a.hasSessionAic;
-            res.aic = a.sessionAic;
-            res.uncountedRequests = a.uncountedRequests;
-            res.aicReports = a.aicReports;
+            res.inputTokens = a.meter.sessionInputTokens;
+            res.outputTokens = a.meter.sessionOutputTokens;
+            res.hasAic = a.meter.hasSessionAic;
+            res.aic = a.meter.sessionAic;
+            res.uncountedRequests = a.meter.uncountedRequests;
+            res.aicReports = a.meter.aicReports;
         }
     }
     return res;

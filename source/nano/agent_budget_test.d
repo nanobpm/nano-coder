@@ -286,7 +286,7 @@ unittest
     assert(agent.estimateContextTokens(calibrated) == 1_050 && calibrated);
     agent.push(Message.user("abcdefgh"));
     assert(agent.estimateContextTokens(calibrated) == 1_050 + 2 + 4 && calibrated);
-    assert(agent.sessionInputTokens == 1_000);
+    assert(agent.meter.sessionInputTokens == 1_000);
 }
 
 // A malformed provider pair such as long.max + 1 must not wrap the signed

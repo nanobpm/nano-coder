@@ -254,7 +254,7 @@ unittest
     // A background child's usage counts once: per request while it runs,
     // and its final result adds nothing more (issue #340).
     import std.math : isClose;
-    assert(f.agent.sessionInputTokens == 300 && f.agent.hasSessionAic && isClose(f.agent.sessionAic, 0.75));
+    assert(f.agent.meter.sessionInputTokens == 300 && f.agent.meter.hasSessionAic && isClose(f.agent.meter.sessionAic, 0.75));
     auto seen = f.parent.seen[2];
     assert(seen.canFind!(m => m.content.canFind("parser at src/p.d:12")), "the model saw the result");
     assert(f.agent.run("again", new NullEvents) == "still nothing new");

@@ -176,7 +176,7 @@ unittest
     auto r = f.toolResult("c1");
     assert(r.canFind("parser at src/p.d:12") && r.canFind("2 tool calls") && r.canFind("330 tokens"), r);
     assert(f.grepped == [`"parse"`], "the child's call ran on the parent's registry");
-    assert(f.agent.sessionInputTokens == 300 && f.agent.sessionOutputTokens == 30, "usage rolls up");
+    assert(f.agent.meter.sessionInputTokens == 300 && f.agent.meter.sessionOutputTokens == 30, "usage rolls up");
     // The parent's request carried only the report, not the child's grep output.
     assert(!f.parent.seen[1].canFind!(m => m.content.canFind("parse()")));
     // The child was offered only the read-only tools it may use.
@@ -219,7 +219,7 @@ unittest
     assert(f.toolResult("h1").canFind("[truncated: cancelled"));
     // Each child's in-flight request was interrupted with no usage: left out
     // of the totals, but counted and reported (issue #340).
-    assert(f.agent.uncountedRequests == 2 && f.agent.sessionInputTokens == 0);
+    assert(f.agent.meter.uncountedRequests == 2 && f.agent.meter.sessionInputTokens == 0);
     assert(f.toolResult("h1").canFind("1 interrupted request not counted"), f.toolResult("h1"));
     f.agent.control.startTurn();
 }
@@ -681,8 +681,8 @@ unittest
         }
     };
     assert(f.agent.run("go", new NullEvents) == "done");
-    assert(f.agent.sessionInputTokens == 40, "the reported usage is counted");
-    assert(f.agent.uncountedRequests == 1, "only the request without usage is uncounted");
+    assert(f.agent.meter.sessionInputTokens == 40, "the reported usage is counted");
+    assert(f.agent.meter.uncountedRequests == 1, "only the request without usage is uncounted");
 }
 
 // Stream attempts retried inside a request add to the session totals and
@@ -713,9 +713,9 @@ unittest
         }
     };
     assert(f.agent.run("go", new NullEvents) == "done");
-    assert(f.agent.sessionInputTokens == 70 && f.agent.sessionOutputTokens == 5);
-    assert(f.agent.uncountedRequests == 4, "the usage-free final drop and both retries' usage-free attempts");
-    assert(f.agent.lastUsage.inputTokens == 20, "only the successful attempt sizes the context");
+    assert(f.agent.meter.sessionInputTokens == 70 && f.agent.meter.sessionOutputTokens == 5);
+    assert(f.agent.meter.uncountedRequests == 4, "the usage-free final drop and both retries' usage-free attempts");
+    assert(f.agent.meter.lastUsage.inputTokens == 20, "only the successful attempt sizes the context");
 }
 
 // A request whose retried stream attempts end in an HTTP error (or any other
@@ -746,8 +746,8 @@ unittest
     import std.exception : collectException;
     assert(collectException(f.agent.run("go", new NullEvents)) !is null);
     assert(collectException(f.agent.run("again", new NullEvents)) !is null);
-    assert(f.agent.sessionInputTokens == 34, "both failures' retried usage is counted once");
-    assert(f.agent.uncountedRequests >= 3, "their usage-free retried attempts are counted");
+    assert(f.agent.meter.sessionInputTokens == 34, "both failures' retried usage is counted once");
+    assert(f.agent.meter.uncountedRequests >= 3, "their usage-free retried attempts are counted");
 }
 
 /// The parent log's `subagent_usage` records (issue #341).

@@ -1480,8 +1480,8 @@ final class AcpServer : AgentEvents
         router.startTurn();
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);
-        immutable ulong[2] tokensBefore = [agent.sessionInputTokens, agent.sessionOutputTokens];
-        immutable aicBefore = AicTotal(agent.aicReports, agent.sessionAic);
+        immutable ulong[2] tokensBefore = [agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens];
+        immutable aicBefore = AicTotal(agent.meter.aicReports, agent.meter.sessionAic);
         string response;
         try response = agent.run(text, this, false, givenId, fromPeer, peerSender, peerHop, peerThread);
         catch (Exception e)
@@ -1499,8 +1499,8 @@ final class AcpServer : AgentEvents
                 auto reply = JSONValue(["stopReason": stop, "response": response]);
                 // Extension: the model's explicit completed/blocked report.
                 if (agent.hasOutcome && stop == "end_turn") reply["_meta"] = JSONValue(["outcome": agent.lastOutcome.toJSON]);
-                auto usage = turnUsage(tokensBefore, [agent.sessionInputTokens, agent.sessionOutputTokens],
-                    aicBefore, AicTotal(agent.aicReports, agent.sessionAic));
+                auto usage = turnUsage(tokensBefore, [agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens],
+                    aicBefore, AicTotal(agent.meter.aicReports, agent.meter.sessionAic));
                 if (usage.type != JSONType.null_) reply["usage"] = usage;
                 send(rpcResult(id, reply));
             }
