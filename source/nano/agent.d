@@ -1658,6 +1658,7 @@ class Agent
                 c.ran = true;
             }
             finishCall(call, c, ev, loopStop);
+            pendingImages = null;
         }
         runBatchHooks();
         return Event(ToolsRan(loopStop !is null, hasReported, reported.response, control.isCancelled));
@@ -1737,6 +1738,14 @@ class Agent
     {
         /// Test hook: called by a worker right after it reads `afterCancel`.
         static shared void function() @safe workerRecordedHook;
+        /// Test hook: called in a concurrent batch after each call is
+        /// finished, with what the batch still holds of its raw result
+        /// (both should be empty: issue #631).
+        static void function(string run, string job) @safe callFinishedHook;
+        /// Test hook: called when a PostToolBatch response is collected,
+        /// with the call's raw result and the kept response (the response
+        /// must not alias a longer raw result: issue #631).
+        static void function(string raw, string resp) @safe batchResponseHook;
     }
 
     /// What a worker hands back: the job's result, and whether the turn was
@@ -1881,9 +1890,10 @@ class Agent
             // an interrupted call reports the interrupted result even when an
             // earlier finished call tripped the loop detector.
             // A loop stop outranks a refusal, as in the sequential path.
-            if (skipped[k] || (admitted[k] && !finished[k])) c.result = cancelledToolResult;
-            else if (loopStop !is null) c.result = loopStoppedToolResult;
-            else if (!admitted[k]) c.ran = true;
+            // A discarded result is released too, on every path (issue #631).
+            if (skipped[k] || (admitted[k] && !finished[k])) { c.result = cancelledToolResult; results[k] = JobResult.init; }
+            else if (loopStop !is null) { c.result = loopStoppedToolResult; results[k] = JobResult.init; }
+            else if (!admitted[k]) { c.ran = true; results[k] = JobResult.init; }
             else
             {
                 auto res = results[k];
@@ -1892,9 +1902,14 @@ class Agent
                 c.ran = c.dispatched = true;
                 c.isError = res.error;
                 auto text = res.crashed ? format("%s failed: %s", call.name, res.text) : res.text;
+                // The raw result is released here: `c.result` now holds it
+                // (issue #631).
+                results[k] = JobResult.init;
                 c.result = afterTool(call, c.effectiveArgs, text, contexts[k], c.isError, null, hookFailures[k]);
             }
             finishCall(call, *c, ev, loopStop);
+            version (unittest)
+                if (callFinishedHook !is null) callFinishedHook(c.result, results[k].text);
         }
     }
 
@@ -1949,11 +1964,20 @@ class Agent
             // Bounded per call (the model's own limit) and per batch, so a
             // reply of huge raw outputs can't pile up in memory.
             auto resp = utf8Prefix(c.result, toolOutputLimit);
+            // A prefix slice would keep the whole raw result alive until
+            // the batch ends: copy it (issue #631).
+            if (resp.length < c.result.length) resp = resp.idup;
+            version (unittest)
+                if (batchResponseHook !is null) batchResponseHook(c.result, resp);
             batchBytes += resp.length;
             if (batchBytes > maxBatchHookBytes) resp = null;
             batchCalls ~= BatchCall(call.name, args, call.id, resp, c.isError);
         }
         string result = c.result;
+        // The batch no longer holds the raw result: once it is cut (and its
+        // spill file written) the original can be freed, rather than live
+        // until every call of the batch is finished (issue #631).
+        c.result = null;
         // A call that did not finish normally never reads its hint back.
         scope (exit) takeSetuidHint(call.id);
         bool isError = c.isError;
@@ -2050,7 +2074,14 @@ class Agent
             auto patched = call.name == "apply_patch" && dispatched ? patchTouches(effectiveArgs, isError) : null;
             if (!isError && (call.name == "write_file" || call.name == "edit_file" || patched.length)) editsSinceCheck = true;
             else if (dispatched && !isError && call.name == "bash") editsSinceCheck = false;
-            if (call.name == "read_file") result = imageResult(result, isError, attachments);
+            // The image was attached (or failed) in `afterTool`, before the
+            // post-tool hooks ran (issue #631).
+            if (auto a = call.id in pendingImages)
+            {
+                attachments = *a;
+                string id = call.id;
+                pendingImages.remove(id);
+            }
             // Deeper instruction files and scoped rules attach to the first
             // file-tool result that touches a matching path.
             if (!isError && (call.name == "read_file" || call.name == "write_file" || call.name == "edit_file"))
@@ -4030,9 +4061,25 @@ class Agent
     }
 
     /// After a call ran: the PostToolUse hooks, and the hooks' context added.
+    /// Images `afterTool` attached, by call id, for `finishCall` to put on
+    /// the result message.
+    private Attachment[][string] pendingImages;
+
     private string afterTool(const ref ToolCall call, JSONValue args, string out_, string[] context,
-        bool isError = true, PatchEdit[] patchInputs = null, bool hookFailure = false)
+        ref bool isError, PatchEdit[] patchInputs = null, bool hookFailure = false)
     {
+        // An image is attached before the hooks run: a late failure to
+        // attach it makes the call a failure, which the hooks must see as
+        // one (issue #631).
+        // A read forwarded from a sub-agent (`childReadState` set) is left
+        // as text: the child attaches the image itself, with its own
+        // capabilities, since the relay carries no attachments.
+        if (call.name == "read_file" && childReadState.isNone)
+        {
+            Attachment[] attachments;
+            out_ = imageResult(out_, isError, attachments);
+            if (attachments.length) pendingImages[call.id] = attachments;
+        }
         // The bash tool's generated setuid hint (#492) is split off while it
         // is still the last paragraph, before hook context and later
         // annotations bury it; `finishCall` puts it back (or drops it).
