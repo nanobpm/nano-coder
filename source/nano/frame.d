@@ -1898,21 +1898,28 @@ private bool sgrResets(string params) pure nothrow
 /// setting replaces an earlier one.
 private struct SgrState
 {
-    string bold, italic, underline, blink, reverse, conceal, strike, fg, bg, ul;
+    string bold, faint, italic, underline, blink, reverse, conceal, strike, fg, bg, ul;
 
     void apply(string params) pure nothrow
     {
         sgrGroups(params, (string[] g) {
             import std.array : join;
+            import std.string : indexOf;
             immutable s = g.join(";");
-            switch (g[0])
+            // Colon-form parameters (`38:5:200`, `4:3`) are keyed by the
+            // code before the first `:` and replayed whole.
+            immutable c = g[0].indexOf(':');
+            immutable key = c < 0 ? g[0] : g[0][0 .. c];
+            switch (key)
             {
             case "", "0": this = SgrState.init; break;
-            case "1", "2": bold = s; break;
-            case "22": bold = null; break;
+            // Bold and faint are independent: both stay until SGR 22.
+            case "1": bold = s; break;
+            case "2": faint = s; break;
+            case "22": bold = null; faint = null; break;
             case "3": italic = s; break;
             case "23": italic = null; break;
-            case "4", "21": underline = s; break;
+            case "4", "21": underline = s == "4:0" ? null : s; break;
             case "24": underline = null; break;
             case "5", "6": blink = s; break;
             case "25": blink = null; break;
@@ -1939,7 +1946,7 @@ private struct SgrState
     string toSgr() const pure nothrow
     {
         string p;
-        foreach (a; [bold, italic, underline, blink, reverse, conceal, strike, fg, bg, ul])
+        foreach (a; [bold, faint, italic, underline, blink, reverse, conceal, strike, fg, bg, ul])
             if (a.length) p ~= (p.length ? ";" : "") ~ a;
         return p.length ? "\x1b[" ~ p ~ "m" : "";
     }
@@ -1961,6 +1968,15 @@ unittest
     foreach (k; 0 .. 200) many ~= (k % 2 ? "\x1b[31m" : "\x1b[32m") ~ "x";
     assert(openSgr(many) == "\x1b[2;31m");
     assert(openSgr("\x1b[1;31mx\x1b[22;39m") == "");
+    // Bold and faint combine, in either order, until SGR 22.
+    assert(openSgr("\x1b[1;2mtext") == "\x1b[1;2m");
+    assert(openSgr("\x1b[2;1mtext") == "\x1b[1;2m");
+    assert(openSgr("\x1b[1;2mx\x1b[22mtext") == "");
+    // Colon-form colours and underline styles are replayed whole.
+    assert(openSgr("\x1b[1;38:5:200mtext") == "\x1b[1;38:5:200m");
+    assert(openSgr("\x1b[48:2::1:2:3;4:3mtext") == "\x1b[4:3;48:2::1:2:3m");
+    assert(openSgr("\x1b[4:3mx\x1b[4:0mtext") == "");
+    assert(openSgr("\x1b[38:5:200mx\x1b[39mtext") == "");
     assert(sgrResets("") && sgrResets("0;2") && sgrResets("1;0") && !sgrResets("38;5;0") && !sgrResets("2"));
 }
 
