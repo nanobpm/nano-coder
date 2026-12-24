@@ -1877,13 +1877,28 @@ private void sgrGroups(string params, scope void delegate(string[] group) pure n
     size_t k;
     while (k < ps.length)
     {
+        ps[k] = sgrNormCode(ps[k]);
         size_t n = 1;
+        if (k + 1 < ps.length && (ps[k] == "38" || ps[k] == "48" || ps[k] == "58"))
+            ps[k + 1] = sgrNormCode(ps[k + 1]);
         if ((ps[k] == "38" || ps[k] == "48" || ps[k] == "58") && k + 1 < ps.length)
             n = ps[k + 1] == "5" ? 3 : ps[k + 1] == "2" ? 5 : 2;
         immutable end = k + n < ps.length ? k + n : ps.length;
         dg(ps[k .. end]);
         k = end;
     }
+}
+
+/// `p` with leading zeros stripped from its code (the part before any
+/// `:`), so `01` matches `1` and `00` matches `0`; empty stays empty.
+private string sgrNormCode(string p) pure nothrow
+{
+    import std.string : indexOf;
+    immutable c = p.indexOf(':');
+    immutable code = c < 0 ? p : p[0 .. c];
+    size_t z;
+    while (z + 1 < code.length && code[z] == '0') z++;
+    return z ? p[z .. $] : p;
 }
 
 /// Whether the SGR `params` reset all attributes (`0`, or empty).
@@ -1977,6 +1992,10 @@ unittest
     assert(openSgr("\x1b[48:2::1:2:3;4:3mtext") == "\x1b[4:3;48:2::1:2:3m");
     assert(openSgr("\x1b[4:3mx\x1b[4:0mtext") == "");
     assert(openSgr("\x1b[38:5:200mx\x1b[39mtext") == "");
+    assert(openSgr("\x1b[01mx") == "\x1b[1m");
+    assert(openSgr("\x1b[02;031mx") == "\x1b[2;31m");
+    assert(openSgr("\x1b[1mx\x1b[00mtext") == "");
+    assert(sgrResets("00"));
     assert(sgrResets("") && sgrResets("0;2") && sgrResets("1;0") && !sgrResets("38;5;0") && !sgrResets("2"));
 }
 
@@ -2019,6 +2038,7 @@ unittest
     assert(highlightRow("a\x1b[1mb\x1b[0mc") == "\x1b[7ma\x1b[1mb\x1b[0m\x1b[7mc\x1b[0m");
     assert(visibleWidth(highlightRow("ab\x1b[0mcd")) == 4);
     assert(highlightRow("a\x1b[0;2mb") == "\x1b[7ma\x1b[0;2m\x1b[7mb\x1b[0m");
+    assert(highlightRow("a\x1b[00mb") == "\x1b[7ma\x1b[00m\x1b[7mb\x1b[0m");
     assert(highlightRow("a\x1b[38;5;0mb") == "\x1b[7ma\x1b[38;5;0mb\x1b[0m");
 }
 
