@@ -329,3 +329,24 @@ unittest
     assert(agent.run("go", new NullEvents) == "done");
     assert(readText(buildPath(dir, "runs")).count("ran") == 1, readText(buildPath(dir, "runs")));
 }
+
+// Issue #631: an image that fails to attach after read_file itself
+// succeeded is a failure, and the hooks see it as one.
+unittest
+{
+    auto dir = freshDir("late-image");
+    scope (exit) rmdirRecurse(dir);
+    auto reg = new ToolRegistry;
+    auto missing = buildPath(dir, "missing.png");
+    reg.register(ToolDefinition("read_file", "read", parseJSON(`{"type":"object"}`)),
+        (JSONValue a) => JSONValue(["image": JSONValue(["path": missing, "media_type": "image/png"])]).toString);
+    auto mock = new MockClient([call("r1", "read_file", `{}`), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.hooks = some(new HookManager([
+        hook(Event.postToolUse, `echo '{"hookSpecificOutput":{"additionalContext":"post-ok"}}'`),
+        hook(Event.postToolUseFailure, `echo '{"hookSpecificOutput":{"additionalContext":"post-failed"}}'`)], dir));
+    agent.run("go", new NullEvents);
+    auto r = agent.messages.filter!(m => m.role == Role.tool && m.toolName == "read_file").array;
+    assert(r.length == 1 && r[0].isError, r.to!string);
+    assert(r[0].content.canFind("post-failed") && !r[0].content.canFind("post-ok"), r[0].content);
+}
