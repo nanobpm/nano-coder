@@ -409,6 +409,14 @@ private enum maxDirWalks = 4096;
 /// ditto
 private string[] markdownFiles(string dir, string root, bool allowOutside, out string[] aliases)
 {
+    return markdownFiles(dir, root, allowOutside, aliases, maxDirWalks);
+}
+
+/// ditto; `walkCap` replaces `maxDirWalks` so tests can exhaust a small cap
+/// without thousands of real directory walks.
+private string[] markdownFiles(string dir, string root, bool allowOutside, out string[] aliases,
+    size_t walkCap)
+{
     import std.file : dirEntries, SpanMode;
     bool[string] visited, ancestors;
     string[] out_;
@@ -424,7 +432,7 @@ private string[] markdownFiles(string dir, string root, bool allowOutside, out s
         // a bound so a symlink lattice cannot blow up. Only revisits count,
         // so aliases never stop the first visit of a real directory.
         if (real_ in ancestors) return;
-        if ((asAlias || real_ in visited) && ++walks > maxDirWalks) return;
+        if ((asAlias || real_ in visited) && ++walks > walkCap) return;
         ancestors[real_] = true;
         scope (exit) ancestors.remove(real_);
         const outer = asAlias;
@@ -1662,7 +1670,10 @@ unittest // a symlink lattice exhausting alias revisits still finds later rules 
     scope (exit) rmdirRecurse(base);
     auto root = buildPath(base, "repo");
     auto rules = buildPath(root, ".claude/rules");
-    enum levels = 13; // 2^13 alias walks > maxDirWalks
+    // 2^6 alias walks exceed the cap of 16, as 2^13 would exceed maxDirWalks,
+    // without thousands of real directory walks (issue #639).
+    enum levels = 7;
+    enum walkCap = 16;
     foreach (i; 0 .. levels) mkdirRecurse(buildPath(root, "l" ~ i.to!string));
     foreach (i; 0 .. levels - 1)
         foreach (n; ["x", "y"])
@@ -1670,7 +1681,9 @@ unittest // a symlink lattice exhausting alias revisits still finds later rules 
     mkdirRecurse(rules);
     symlink(buildPath(root, "l0"), buildPath(rules, "a"));
     put(buildPath(rules, "z/important.md"), "important rule");
-    assert(markdownFiles(rules, root, false).canFind(buildPath(rules, "z/important.md")));
+    string[] aliases;
+    assert(markdownFiles(rules, root, false, aliases, walkCap).canFind(buildPath(rules, "z/important.md")));
+    assert(aliases.length == 0); // the lattice holds no rule files
 }
 
 unittest // an alias-only change in a searched nested directory is no change (issue #578)
