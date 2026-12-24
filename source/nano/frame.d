@@ -1813,8 +1813,16 @@ struct Transcript
                 bool sel;
                 foreach (sp; spans) sel |= i >= sp[0] && i < sp[1];
                 while (m < marks.length && folds[marks[m].fold].start < i) m++;
+                // The style open at the end of each wrapped row: a highlighted
+                // row ends in a reset, so the next row reopens it (issue #628).
+                import std.algorithm.searching : startsWith;
+                string open;
                 foreach (r, row; w)
                 {
+                    if (sel && open.length)
+                        row = row.startsWith(softWrapMark)
+                            ? softWrapMark ~ open ~ row[softWrapMark.length .. $] : open ~ row;
+                    if (sel) open = openSgr(row);
                     string g = gutterBlank;
                     if (gutter && r == 0 && m < marks.length && folds[marks[m].fold].start == i)
                     {
@@ -1835,6 +1843,51 @@ struct Transcript
         if (cur.length) foreach (row; wrapAnsi(cur, wrap)) out_ ~= pad ~ row;
         return out_;
     }
+}
+
+/// The SGR sequences still in effect at the end of `row`: those after its
+/// last reset, so a row that follows can reopen them.
+string openSgr(string row) pure nothrow
+{
+    size_t from, i;
+    while (i < row.length)
+    {
+        if (row[i] != '\x1b' || i + 1 >= row.length || row[i + 1] != '[') { i++; continue; }
+        immutable at = i;
+        i += 2;
+        while (i < row.length && (row[i] < 0x40 || row[i] > 0x7e)) i++;
+        if (i >= row.length) break;
+        immutable fin = row[i++];
+        if (fin != 'm') continue;
+        immutable params = row[at + 2 .. i - 1];
+        if (params.length == 0 || params == "0") from = i;
+    }
+    return sgrOnly(row[from .. $]);
+}
+
+/// The SGR sequences of `s`, in order, without its text.
+private string sgrOnly(string s) pure nothrow
+{
+    string out_;
+    size_t i;
+    while (i < s.length)
+    {
+        if (s[i] != '\x1b' || i + 1 >= s.length || s[i + 1] != '[') { i++; continue; }
+        immutable at = i;
+        i += 2;
+        while (i < s.length && (s[i] < 0x40 || s[i] > 0x7e)) i++;
+        if (i >= s.length) break;
+        if (s[i++] == 'm') out_ ~= s[at .. i];
+    }
+    return out_;
+}
+
+unittest
+{
+    assert(openSgr("plain") == "");
+    assert(openSgr("\x1b[2mab") == "\x1b[2m");
+    assert(openSgr("\x1b[1ma\x1b[0m\x1b[2mb") == "\x1b[2m");
+    assert(openSgr("\x1b[2mab\x1b[m") == "");
 }
 
 /// Browse mode's gutter (issue #624): a caret marks each item's first
@@ -2447,6 +2500,23 @@ unittest // browse mode draws ▸/▾ carets in a gutter; a click on one toggles
     // Too narrow for a gutter: rows stay within the width, no carets.
     assert(t.browse(true));
     assert(t.render(2).all!(r => visibleWidth(r) <= 2) && t.caretRows.length == 0);
+}
+
+unittest // a highlighted wrapped, styled result keeps its style and the highlight on every row (issue #628)
+{
+    import std.algorithm : all, canFind;
+    Transcript t;
+    t.feed(("● bash ls\n" ~ foldMark("c", 1, "● bash ls\n    x\n")).representation);
+    t.feed(("\x1b[2m  ⎿ aaaa bbbb cccc dddd eeee ffff\x1b[0m\n"
+        ~ foldMark("c", 1, "  ⎿ a\n    b\n")).representation);
+    assert(t.browse(true));
+    auto rows = t.render(12);
+    assert(rows.length > 2, format("%s", rows));
+    foreach (r; rows[1 .. $])
+    {
+        assert(visibleWidth(r) <= 12, format("%s", rows));
+        assert(r.canFind("\x1b[7m") && r.canFind("\x1b[2m"), format("row lost style or highlight: %s", rows));
+    }
 }
 
 unittest // the renderer maps screen rows to drawn rows, bottom-anchored (issue #624)

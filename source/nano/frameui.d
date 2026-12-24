@@ -405,9 +405,11 @@ private bool serveRequests(FrameState f, Chan!Request requests)
                 return false;
             },
             (BrowseMove m) {
+                // Held Up/Down queues a move per key: mark dirty so the
+                // batch renders once, not once per move (issue #628).
                 immutable changed = f.transcript.browseMove(m.up);
                 f.publishBrowse(m.seq);
-                if (changed) f.render();
+                if (changed) f.dirty = true;
                 return false;
             },
             (BrowseToggle t) {
@@ -658,6 +660,26 @@ unittest
     assert(!f.dirty);
 
     // Nothing waiting: nothing rendered.
+    assert(!serveRequests(f, requests));
+    assert(outs.length == 1);
+}
+
+unittest // queued browse moves render once per batch, at the final selection (issue #628)
+{
+    import std.algorithm : canFind;
+    string[] outs;
+    auto f = new FrameState(new FrameRenderer((string s) { outs ~= s; }));
+    import std.conv : to;
+    foreach (i; 0 .. 5)
+        f.transcript.feed(("● bash ls\n" ~ foldMark("c" ~ i.to!string, 1, "● bash ls\n    x\n")).representation);
+    assert(f.transcript.browse(true));
+    auto requests = Chan!Request.make;
+    foreach (i; 0 .. 4) requests.put(Request(BrowseMove(true, i + 1)));
+    assert(!serveRequests(f, requests));
+    assert(outs.length == 1, "a burst of moves renders once");
+    assert(!f.dirty && f.browseSeq == 4);
+    // A move that changes nothing (already at the top) renders nothing.
+    requests.put(Request(BrowseMove(true, 5)));
     assert(!serveRequests(f, requests));
     assert(outs.length == 1);
 }
