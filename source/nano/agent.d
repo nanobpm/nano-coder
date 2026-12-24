@@ -1886,9 +1886,10 @@ class Agent
             // an interrupted call reports the interrupted result even when an
             // earlier finished call tripped the loop detector.
             // A loop stop outranks a refusal, as in the sequential path.
-            if (skipped[k] || (admitted[k] && !finished[k])) c.result = cancelledToolResult;
-            else if (loopStop !is null) c.result = loopStoppedToolResult;
-            else if (!admitted[k]) c.ran = true;
+            // A discarded result is released too, on every path (issue #631).
+            if (skipped[k] || (admitted[k] && !finished[k])) { c.result = cancelledToolResult; results[k] = JobResult.init; }
+            else if (loopStop !is null) { c.result = loopStoppedToolResult; results[k] = JobResult.init; }
+            else if (!admitted[k]) { c.ran = true; results[k] = JobResult.init; }
             else
             {
                 auto res = results[k];
@@ -4064,7 +4065,10 @@ class Agent
         // An image is attached before the hooks run: a late failure to
         // attach it makes the call a failure, which the hooks must see as
         // one (issue #631).
-        if (call.name == "read_file")
+        // A read forwarded from a sub-agent (`childReadState` set) is left
+        // as text: the child attaches the image itself, with its own
+        // capabilities, since the relay carries no attachments.
+        if (call.name == "read_file" && childReadState.isNone)
         {
             Attachment[] attachments;
             out_ = imageResult(out_, isError, attachments);
