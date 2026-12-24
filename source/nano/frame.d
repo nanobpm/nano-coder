@@ -1901,6 +1901,34 @@ private string sgrNormCode(string p) pure nothrow
     return z ? p[z .. $] : p;
 }
 
+/// The longest SGR group kept for replay, in bytes: room for any valid
+/// attribute, including `38:2:<id>:255:255:255`.
+private enum size_t sgrMaxGroup = 32;
+
+/// `g` joined with `;`, every `:`-separated number in it stripped of
+/// leading zeros, so a padded parameter cannot inflate the replay prefix.
+private string sgrNormGroup(const string[] g) pure nothrow
+{
+    import std.array : appender;
+    auto a = appender!string;
+    foreach (k, p; g)
+    {
+        if (k) a ~= ';';
+        size_t i;
+        while (i < p.length)
+        {
+            size_t j = i;
+            while (j < p.length && p[j] != ':') j++;
+            auto n = p[i .. j];
+            while (n.length > 1 && n[0] == '0') n = n[1 .. $];
+            a ~= n;
+            if (j < p.length) a ~= ':';
+            i = j + 1;
+        }
+    }
+    return a[];
+}
+
 /// Whether the SGR `params` reset all attributes (`0`, or empty).
 private bool sgrResets(string params) pure nothrow
 {
@@ -1920,7 +1948,12 @@ private struct SgrState
         sgrGroups(params, (string[] g) {
             import std.array : join;
             import std.string : indexOf;
-            immutable s = g.join(";");
+            // Every number normalised (`0005` is `5`), and a group longer
+            // than any valid attribute (`38;2;255;255;255`, colon forms) is
+            // ignored: each stored slot is replayed on every continued row,
+            // so its bytes must be bounded, not just the slot count.
+            immutable s = sgrNormGroup(g);
+            if (s.length > sgrMaxGroup) return;
             // Colon-form parameters (`38:5:200`, `4:3`) are keyed by the
             // code before the first `:` and replayed whole.
             immutable c = g[0].indexOf(':');
@@ -1982,6 +2015,14 @@ unittest
     string many = "\x1b[2m";
     foreach (k; 0 .. 200) many ~= (k % 2 ? "\x1b[31m" : "\x1b[32m") ~ "x";
     assert(openSgr(many) == "\x1b[2;31m");
+    // Padded numbers are normalised and oversized groups dropped, so the
+    // replay prefix stays bounded in bytes (issue #628).
+    import std.array : replicate;
+    assert(openSgr("\x1b[38;5;0005mab") == "\x1b[38;5;5m");
+    assert(openSgr("\x1b[38:5:0200mab") == "\x1b[38:5:200m");
+    assert(openSgr("\x1b[38;5;" ~ "0".replicate(4096) ~ "1mab") == "\x1b[38;5;1m");
+    assert(openSgr("\x1b[38:5:" ~ "7".replicate(4096) ~ "mab") == "");
+    assert(openSgr("\x1b[31m\x1b[38;2;" ~ "9".replicate(100) ~ ";1;1mab") == "\x1b[31m");
     assert(openSgr("\x1b[1;31mx\x1b[22;39m") == "");
     // Bold and faint combine, in either order, until SGR 22.
     assert(openSgr("\x1b[1;2mtext") == "\x1b[1;2m");
