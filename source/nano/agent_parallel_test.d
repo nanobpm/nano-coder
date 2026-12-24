@@ -477,3 +477,40 @@ unittest
     foreach (ref m; agent.messages)
         if (m.role == Role.tool) assert(m.content.length < 5000, "the model sees the cut result");
 }
+
+/// Whether each PostToolBatch response kept a slice of its longer raw result.
+bool[] batchAliased;
+
+void recordBatch(string raw, string resp)
+{
+    import std.array : sameHead;
+    batchAliased ~= resp.length < raw.length && resp.length > 0 && sameHead(resp, raw);
+}
+
+// Issue #631: with a PostToolBatch hook, the response kept for the hook is
+// a copy, so it doesn't pin the oversized raw result until the batch ends.
+unittest
+{
+    import std.array : replicate;
+    import nano.claude_hooks : Event, Hook, HookManager;
+    import nano.option : some;
+    import core.time : seconds;
+    auto dir = buildPath(tempDir, "nano-par-batch-prefix");
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    batchAliased = null;
+    Agent.batchResponseHook = &recordBatch;
+    scope (exit) Agent.batchResponseHook = null;
+    auto reg = new ToolRegistry;
+    reg.register(def("big"), (JSONValue a) => "x".replicate(50_000), Concurrency(true));
+    auto mock = new MockClient([reply([call("a", "big"), call("b", "big")]), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.toolOutputLimit = 1000;
+    Hook h;
+    h.event = Event.postToolBatch;
+    h.command = "cat > /dev/null";
+    h.timeout = 10.seconds;
+    agent.hooks = some(new HookManager([h], dir));
+    assert(agent.run("go", new NullEvents) == "done");
+    assert(batchAliased == [false, false], batchAliased.to!string);
+}

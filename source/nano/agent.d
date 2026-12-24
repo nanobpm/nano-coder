@@ -1742,6 +1742,10 @@ class Agent
         /// finished, with what the batch still holds of its raw result
         /// (both should be empty: issue #631).
         static void function(string run, string job) @safe callFinishedHook;
+        /// Test hook: called when a PostToolBatch response is collected,
+        /// with the call's raw result and the kept response (the response
+        /// must not alias a longer raw result: issue #631).
+        static void function(string raw, string resp) @safe batchResponseHook;
     }
 
     /// What a worker hands back: the job's result, and whether the turn was
@@ -1963,6 +1967,8 @@ class Agent
             // A prefix slice would keep the whole raw result alive until
             // the batch ends: copy it (issue #631).
             if (resp.length < c.result.length) resp = resp.idup;
+            version (unittest)
+                if (batchResponseHook !is null) batchResponseHook(c.result, resp);
             batchBytes += resp.length;
             if (batchBytes > maxBatchHookBytes) resp = null;
             batchCalls ~= BatchCall(call.name, args, call.id, resp, c.isError);

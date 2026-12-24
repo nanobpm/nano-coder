@@ -301,6 +301,8 @@ unittest
     auto mock = new MockClient([call("b1", "bash", `{"command":"exit 3"}`),
         call("b2", "bash", `{"command":"true"}`), LLMResponse("done")]);
     auto agent = new Agent(mock, reg, Policy.init, "sys");
+    // With vision on, the failure is the image read itself, not a capability check.
+    agent.globalVision = true;
     agent.hooks = some(new HookManager([
         hook(Event.postToolUse, `echo '{"hookSpecificOutput":{"additionalContext":"post-ok"}}'`),
         hook(Event.postToolUseFailure, `echo '{"hookSpecificOutput":{"additionalContext":"post-failed"}}'`)], dir));
@@ -349,4 +351,5 @@ unittest
     auto r = agent.messages.filter!(m => m.role == Role.tool && m.toolName == "read_file").array;
     assert(r.length == 1 && r[0].isError, r.to!string);
     assert(r[0].content.canFind("post-failed") && !r[0].content.canFind("post-ok"), r[0].content);
+    assert(r[0].content.canFind("could not read image"), r[0].content);
 }
