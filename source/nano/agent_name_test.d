@@ -174,7 +174,7 @@ unittest
         LLMResponse("sent")]);
     auto sender = d.agent("sess-sender", mock);
     scope (exit) closeLog(sender);
-    sender.messagesOn = true;
+    sender.messaging.messagesOn = true;
     assert(sender.setName("perf-matrix") is null);
     sender.run("hand this to nano-engine", new NullEvents);
     string result;

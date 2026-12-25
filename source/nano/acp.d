@@ -554,7 +554,7 @@ final class AcpServer : AgentEvents
         peerRouter.confirm(host.sessionMessagesConfirm);
         peerRouter.confirmUnavailable(true);
         peerQueue = MessageQueue.make;
-        agent.messagesOn = host.sessionMessages;
+        agent.messaging.messagesOn = host.sessionMessages;
         writeLine_ = writeLine !is null ? writeLine : (string l) => writeStdoutLine(l);
         agent.onPlanChanged = () {
             JSONValue u = ["sessionUpdate": "plan"];
@@ -1127,7 +1127,7 @@ final class AcpServer : AgentEvents
         stopPeerListener();
         // Follow a log recovery to its new id (issue #338), as the CLI does.
         agent.log.ifSome((SessionLog l) { l.onIdChangeListener = &peerIdChanged; });
-        if (!agent.messagesOn || host.sessionDir is null || agent.log.isNone) return;
+        if (!agent.messaging.messagesOn || host.sessionDir is null || agent.log.isNone) return;
         auto dir = peers.peersDir();
         string dirFailed;
         {
@@ -1138,7 +1138,7 @@ final class AcpServer : AgentEvents
         if (dirFailed.length)
         {
             // As with a failed listen: messages off, the reason on stderr.
-            agent.messagesOn = false;
+            agent.messaging.messagesOn = false;
             stdErr.writeln("nano-coder: ACP: messages are off: ", dirFailed);
             return;
         }
@@ -1147,7 +1147,7 @@ final class AcpServer : AgentEvents
         {
             // A listener is best effort: the session runs without one, with
             // messages off (issue #336), and the reason goes to stderr.
-            agent.messagesOn = false;
+            agent.messaging.messagesOn = false;
             stdErr.writeln("nano-coder: ACP: messages are off: could not listen for peer messages (", e.msg, ")");
             return;
         }
@@ -1324,7 +1324,7 @@ final class AcpServer : AgentEvents
     {
         import nano.mode : AgentMode;
         agent.subagentsOn = defaultSubagentsOn;
-        agent.messagesOn = host.sessionMessages;
+        agent.messaging.messagesOn = host.sessionMessages;
         peerRouter.confirm(host.sessionMessagesConfirm);
         agent.compactionMode = defaultCompactionMode;
         agent.autoCompact = defaultAutoCompact;
@@ -1420,7 +1420,7 @@ final class AcpServer : AgentEvents
         // listener for the loaded id afterwards when they are on.
         // Only with the ACP opt-in (issue #347): a session saved with
         // messages on (say, an interactive one) stays off here without it.
-        if (st.messages >= 0) agent.messagesOn = host.sessionMessages && st.messages != 0;
+        if (st.messages >= 0) agent.messaging.messagesOn = host.sessionMessages && st.messages != 0;
         if (st.messagesConfirm >= 0) peerRouter.confirm(st.messagesConfirm != 0);
         if (st.compactionMode.length)
             parseCompactionMode(st.compactionMode).match!((m) { agent.compactionMode = m; }, () {});
@@ -2490,7 +2490,7 @@ unittest
         srv.receive(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}`);
         srv.close();
         srv.run();
-        assert(replied && agent.messagesOn == flag && listening == flag, format!"%s %s %s %s"(flag, replied, agent.messagesOn, listening));
+        assert(replied && agent.messaging.messagesOn == flag && listening == flag, format!"%s %s %s %s"(flag, replied, agent.messaging.messagesOn, listening));
         agent.log.ifSome((SessionLog l) { l.close(); });
     }
 }
