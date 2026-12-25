@@ -29,6 +29,10 @@ import nano.clock : monoNow;
 
 /// The result recorded for tool calls skipped because of a cancel.
 enum string cancelledToolResult = "Error: the turn was cancelled before this tool call ran.";
+
+/// The result for calls skipped after the loop detector's hard stop.
+enum string loopStoppedToolResult =
+    "Error: the turn is ending as blocked (repeated-call loop detected); this tool call was not run.";
 /// The response of a cancelled turn.
 enum string cancelledResponse = "[turn cancelled]";
 

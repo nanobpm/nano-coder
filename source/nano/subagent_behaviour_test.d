@@ -33,9 +33,9 @@ private:
 
 // ---- how the tests reach the agent's sub-agent state ----
 
-ref SubSlot slot(Agent a, size_t i) { return a.subSlots[i]; }
-size_t slotCount(Agent a) { return a.subSlots.length; }
-void post(Agent a, SubMsg m) { a.subUp.put(m); }
+ref SubSlot slot(Agent a, size_t i) { return a.subPool.slots[i]; }
+size_t slotCount(Agent a) { return a.subPool.slots.length; }
+void post(Agent a, SubMsg m) { a.subPool.up.put(m); }
 string waitFor(Agent a, string args) { return a.waitSubagents(parseJSON(args)); }
 string cancelAt(Agent a, size_t i, string reason) { return a.cancelSubagent(i, reason); }
 
