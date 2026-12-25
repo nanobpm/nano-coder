@@ -120,9 +120,12 @@ unittest
         Row(1_000_000, 0.99, 4_096, false, 975_904),
         Row(1_000_000, 0.99, 8_192, false, 975_904),
         Row(1_000_000, 0.8, 8_192, false, 800_000),
-        // A prompt-capped endpoint: the reserve is taken from the prompt cap too.
+        // A prompt-only cap: output isn't reserved from it, only the margin.
         Row(100_000, 0.8, 1_000, true, 80_000),
-        Row(100_000, 0.99, 1_000, true, 97_000),
+        Row(100_000, 0.99, 1_000, true, 98_000),
+        Row(100_000, 0.99, 8_192, true, 98_000),
+        // A total window of the same size reserves output.
+        Row(100_000, 0.99, 8_192, false, 93_904),
     ];
     foreach (r; rows)
     {

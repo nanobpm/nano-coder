@@ -137,10 +137,22 @@ struct WindowBudget
         if (!autoCompact) return false;
         auto threshold = effectiveAutoCompactThreshold;
         auto window = contextWindow(caps, model);
-        auto reserved = saturatingAdd(outputBase < ctx.minOutputReserve ? outputBase : ctx.minOutputReserve, ctx.outputMargin(window));
+        auto outputReserve = outputBase < ctx.minOutputReserve ? outputBase : ctx.minOutputReserve;
+        auto capped = promptCapped(caps);
+        // A prompt-only cap: output doesn't use up the window, so only the
+        // estimation margin is set aside from it.
+        auto reserved = capped ? ctx.outputMargin(window)
+            : saturatingAdd(outputReserve, ctx.outputMargin(window));
         double limit = window * threshold;
         auto headroom = saturatingSub(window, reserved);
         if (headroom && headroom < limit) limit = headroom;
+        if (capped)
+        {
+            // The combined prompt + output window still has to hold the output.
+            auto combined = combinedWindow(caps);
+            auto room = saturatingSub(combined, saturatingAdd(outputReserve, ctx.outputMargin(combined)));
+            if (combined && room < limit) limit = room;
+        }
         return tokens > limit && tokens > saturatingAdd(compactFloor, window / 10);
     }
 
@@ -272,12 +284,24 @@ unittest
     b.recordCompaction(0);
     b.autoCompact = false;
     assert(!b.overThresholdWith(size_t.max, 0, caps, ""));
-    // A prompt cap: the reserve is taken from the prompt cap too.
+    // A prompt-only cap: only the margin is set aside from it.
     WindowBudget p;
     caps.window = 100_000;
     caps.promptCap = true;
     p.autoCompactThreshold = 0.99;
-    assert(!p.overThresholdWith(97_000, 1_000, caps, "") && p.overThresholdWith(97_001, 1_000, caps, ""));
+    assert(!p.overThresholdWith(93_905, 8_192, caps, "") && !p.overThresholdWith(98_000, 8_192, caps, ""));
+    assert(p.overThresholdWith(98_001, 8_192, caps, ""));
+    // A combined window still reserves the output: 102,000 - 4,096 - 2,040.
+    caps.totalWindow = 102_000;
+    assert(!p.overThresholdWith(95_864, 8_192, caps, "") && p.overThresholdWith(95_865, 8_192, caps, ""));
+    // A combined window too small for the reserve: always due past the floor.
+    caps.totalWindow = 1_000;
+    assert(p.overThresholdWith(10_001, 8_192, caps, ""));
+    // A learned window below the prompt cap ends it: output is reserved again.
+    caps.totalWindow = 0;
+    p.learnedWindow = 50_000;
+    assert(!p.promptCapped(caps));
+    assert(!p.overThresholdWith(44_904, 8_192, caps, "") && p.overThresholdWith(44_905, 8_192, caps, ""));
 }
 
 unittest
