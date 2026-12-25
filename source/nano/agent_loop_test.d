@@ -159,7 +159,7 @@ unittest
     import nano.session : restore;
     auto resumed = agentFor(new MockClient([]));
     auto r = restore(path);
-    resumed.completedInputs = r.completed.dup;
+    resumed.completed.completedInputs = r.completed.dup;
     assert(resumed.run("hang", new NullEvents, true, "in-1") == cancelledResponse, "not asked again");
 }
 

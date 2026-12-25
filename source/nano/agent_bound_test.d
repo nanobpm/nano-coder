@@ -46,12 +46,12 @@ unittest
     enum cap = 4_096;
     auto big = (string c) => c.replicate(cap / 2 + 1);
     auto agent = agentFor(new MockClient([LLMResponse(big("a")), LLMResponse(big("b")), LLMResponse(big("c"))]));
-    agent.completedCap = cap;
+    agent.completed.completedCap = cap;
     agent.log = some(quickLog(dir));
     foreach (id; ["in-a", "in-b", "in-c"]) agent.run("go " ~ id, new NullEvents, true, id);
-    assert(agent.completedBytes <= cap && agent.completedInputs.length == 1, agent.completedBytes.to!string);
-    assert("in-c" in agent.completedInputs && agent.completedEvicted.mayContain("in-a")
-        && agent.completedEvicted.mayContain("in-b"));
+    assert(agent.completed.completedBytes <= cap && agent.completed.completedInputs.length == 1, agent.completed.completedBytes.to!string);
+    assert("in-c" in agent.completed.completedInputs && agent.completed.completedEvicted.mayContain("in-a")
+        && agent.completed.completedEvicted.mayContain("in-b"));
     // The script is spent: a re-run would fail, so this is the log's copy.
     assert(agent.run("go in-a", new NullEvents, true, "in-a") == big("a"));
     assert(agent.lastStop == StopReason.endTurn);
@@ -69,16 +69,16 @@ unittest
     }
     auto r = restore(path);
     auto resumed = agentFor(new MockClient([]));
-    resumed.completedCap = cap;
+    resumed.completed.completedCap = cap;
     auto reopened = new SessionLog(path);
     reopened.syncTurns = false;
     resumed.loadRestored(r, some(reopened));
-    assert(resumed.completedBytes <= cap && resumed.completedInputs.length < 30);
-    assert("bulk-999" in resumed.completedInputs && "bulk-0" !in resumed.completedInputs);
+    assert(resumed.completed.completedBytes <= cap && resumed.completed.completedInputs.length < 30);
+    assert("bulk-999" in resumed.completed.completedInputs && "bulk-0" !in resumed.completed.completedInputs);
     assert(resumed.run("q", new NullEvents, true, "bulk-0") == "r".replicate(200) ~ "0");
     assert(resumed.run("q", new NullEvents, true, "in-b") == big("b"));
     // The eviction record does not grow with the number of evicted turns.
-    assert(resumed.completedEvicted.byteSize <= 32 * 1024);
+    assert(resumed.completed.completedEvicted.byteSize <= 32 * 1024);
 
     // Restoring thousands of pinned requests keeps the stash bounded.
     Restored rp;
@@ -102,16 +102,16 @@ unittest
     LLMResponse[] script;
     foreach (i; 0 .. 200) script ~= LLMResponse("");
     auto agent = agentFor(new MockClient(script));
-    agent.completedCap = 2_048;
+    agent.completed.completedCap = 2_048;
     agent.log = some(quickLog(dir));
     foreach (i; 0 .. 200) agent.run("go", new NullEvents, true, "id-" ~ i.to!string);
-    assert(agent.completedBytes <= 2_048 && agent.completedInputs.length < 50);
+    assert(agent.completed.completedBytes <= 2_048 && agent.completed.completedInputs.length < 50);
 
     auto logless = agentFor(new MockClient([LLMResponse("x".replicate(3_000)), LLMResponse("y".replicate(3_000))]));
-    logless.completedCap = 2_048;
+    logless.completed.completedCap = 2_048;
     logless.run("go", new NullEvents, true, "a");
     logless.run("go", new NullEvents, true, "b");
-    assert("a" in logless.completedInputs && "b" in logless.completedInputs);
+    assert("a" in logless.completed.completedInputs && "b" in logless.completed.completedInputs);
     assert(logless.run("go", new NullEvents, true, "a") == "x".replicate(3_000));
 }
 
@@ -155,13 +155,13 @@ unittest
         if (dir.exists) rmdirRecurse(dir);
         scope (exit) if (dir.exists) rmdirRecurse(dir);
         auto agent = agentFor(new MockClient([LLMResponse("a".replicate(3_000)), LLMResponse("b".replicate(3_000))]));
-        agent.completedCap = 4_096;
+        agent.completed.completedCap = 4_096;
         auto l = quickLog(dir);
         l.warn = (string) {};
         agent.log = some(l);
         agent.run("go", new NullEvents, true, "in-a");
         agent.run("go", new NullEvents, true, "in-b");
-        assert("in-a" !in agent.completedInputs);
+        assert("in-a" !in agent.completed.completedInputs);
         auto path = l.path;
         if (replace) { rename(path, path ~ ".old"); write(path, "{}\n"); }
         else remove(path);
