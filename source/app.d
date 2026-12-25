@@ -2503,10 +2503,10 @@ void resetRuntimeSettings(Agent agent, const ref RuntimeDefaults d, long provide
     import nano.context : parseCompactionMode;
     agent.subagentsOn = d.subagents;
     parseCompactionMode(d.compactionMode).match!((m) { agent.compactionMode = m; }, () {});
-    agent.autoCompact = d.autoCompact;
-    agent.autoCompactThreshold = d.autoCompactThreshold;
+    agent.budget.autoCompact = d.autoCompact;
+    agent.budget.autoCompactThreshold = d.autoCompactThreshold;
     agent.control.mode = AgentMode.normal;
-    if (window) agent.setConfiguredWindow(d.window(providerWindow));
+    if (window) agent.budget.setConfiguredWindow(d.window(providerWindow));
 }
 
 unittest // an unsaved `/settings` edit of cfg does not leak into a `/resume` (issue #297)
@@ -2528,14 +2528,14 @@ unittest // an unsaved `/settings` edit of cfg does not leak into a `/resume` (i
     cfg.contextWindow = 64_000;
     auto agent = new Agent(new MockClient([]), new ToolRegistry, Policy.init, "sys");
     agent.compactionMode = CompactionMode.extract;
-    agent.autoCompact = false;
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompact = false;
+    agent.budget.autoCompactThreshold = 0.5;
     agent.subagentsOn = false;
-    agent.setConfiguredWindow(ConfiguredWindow(64_000, "context_window in config"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(64_000, "context_window in config"));
     resetRuntimeSettings(agent, defaults, 32_000, true);
     assert(agent.compactionMode == CompactionMode.smart);
-    assert(agent.autoCompact && agent.autoCompactThreshold == 0.8 && agent.subagentsOn);
-    assert(agent.configuredWindow == 32_000 && agent.configuredWindowSource == "provider context_window");
+    assert(agent.budget.autoCompact && agent.budget.autoCompactThreshold == 0.8 && agent.subagentsOn);
+    assert(agent.configuredWindow == 32_000 && agent.budget.configuredWindowSource == "provider context_window");
     resetRuntimeSettings(agent, defaults, 0, true);
     assert(agent.configuredWindow == 0);
 }
@@ -4317,9 +4317,9 @@ string contextReport(Agent agent)
     if (onDemand.length) out_ ~= "On-demand rules: " ~ onDemand.join(", ");
     out_ ~= format("Session:      %s input, %s output tokens", agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens);
     if (agent.meter.hasSessionAic) out_ ~= format("AI Credits:   %.2f used this session", agent.meter.sessionAic);
-    out_ ~= agent.autoCompact
-        ? format("Auto-compact: at %.0f%% (~%s tokens); compacted %s time(s)", agent.effectiveAutoCompactThreshold * 100,
-            imported!"std.conv".to!size_t(window * agent.effectiveAutoCompactThreshold), agent.compactions)
+    out_ ~= agent.budget.autoCompact
+        ? format("Auto-compact: at %.0f%% (~%s tokens); compacted %s time(s)", agent.budget.effectiveAutoCompactThreshold * 100,
+            imported!"std.conv".to!size_t(window * agent.budget.effectiveAutoCompactThreshold), agent.compactions)
         : "Auto-compact: off";
     out_ ~= format("Compaction:   %s mode (/compact --smart, --standard or --extract overrides once)", modeName(agent.compactionMode));
     return out_.join("\n");
@@ -4335,8 +4335,8 @@ unittest
     import nano.permissions : Policy;
     auto agent = new Agent(new MockClient([]), new ToolRegistry, Policy.init, "system");
     agent.configuredWindow = 100_000;
-    agent.autoCompact = true;
-    agent.autoCompactThreshold = -0.5;
+    agent.budget.autoCompact = true;
+    agent.budget.autoCompactThreshold = -0.5;
     auto report = contextReport(agent);
     assert(report.canFind("Auto-compact: at 10% (~10000 tokens)"), report);
 }
@@ -5161,13 +5161,13 @@ int runMain(string[] args)
     }
     agent.maxIterations = cfg.maxIterations;
     agent.maxTokens = cfg.maxTokens;
-    agent.setConfiguredWindow(configuredWindow);
-    agent.autoCompact = cfg.autoCompact;
+    agent.budget.setConfiguredWindow(configuredWindow);
+    agent.budget.autoCompact = cfg.autoCompact;
     agent.idleCompact = cfg.idleCompact;
     agent.verifyBeforeComplete = cfg.verifyBeforeComplete;
     agent.compactionPinRequests = cfg.compactionPinRequests;
     agent.compactionSummaryDag = cfg.compactionSummaryDag;
-    agent.autoCompactThreshold = cfg.autoCompactThreshold;
+    agent.budget.autoCompactThreshold = cfg.autoCompactThreshold;
     {
         import nano.context : parseCompactionMode;
         agent.compactionMode = parseCompactionMode(cfg.compactionMode).match!(m => m, () => dieOwned(
@@ -5819,8 +5819,8 @@ int runMain(string[] args)
         if (st.compactionMode.length)
             parseCompactionMode(st.compactionMode).match!((m) { agent.compactionMode = m; },
                 () { notes ~= `the saved compaction mode "` ~ st.compactionMode ~ `" is unknown; using the config's`; });
-        if (st.autoCompact >= 0) agent.autoCompact = st.autoCompact != 0;
-        if (!st.autoCompactThreshold.isNaN) agent.autoCompactThreshold = st.autoCompactThreshold;
+        if (st.autoCompact >= 0) agent.budget.autoCompact = st.autoCompact != 0;
+        if (!st.autoCompactThreshold.isNaN) agent.budget.autoCompactThreshold = st.autoCompactThreshold;
         // A window recorded with a model (a switch records the window it made
         // live) belongs to that model: it does not apply to a fallback or a
         // `-m` override.
@@ -5841,7 +5841,7 @@ int runMain(string[] args)
             {
                 const w = resumedLiveWindow(st.contextWindow, st.contextWindowFromProvider,
                     cfg.providers.get(client.providerName, ProviderConfig.init).windowFor(client.modelName));
-                if (w.source == "the session's settings") agent.setConfiguredWindow(w);
+                if (w.source == "the session's settings") agent.budget.setConfiguredWindow(w);
                 else agent.restoreConfiguredWindow(w);
             }
         }
@@ -5904,7 +5904,7 @@ int runMain(string[] args)
             import std.conv : to;
             explicitSettings.model = currentSpec();
             explicitSettings.contextWindow = agent.configuredWindow.to!long;
-            explicitSettings.contextWindowFromProvider = agent.configuredWindowSource == "provider context_window";
+            explicitSettings.contextWindowFromProvider = agent.budget.configuredWindowSource == "provider context_window";
         }
         if (o.plan) explicitSettings.mode = agent.control.mode.name;
         if (o.verbosity.length) explicitSettings.verbosity = nano.ui.name(verbosity);
@@ -6730,8 +6730,8 @@ int runMain(string[] args)
                         // a later flag-free resume restores them (issue #297).
                         bool hasRetained;
                         auto retained = retainedRestartSettings(runtimeDefaults, verbosity, agent.subagentsOn,
-                            agent.compactionMode, agent.autoCompact, agent.autoCompactThreshold,
-                            agent.configuredWindow, agent.configuredWindowSource, hasRetained);
+                            agent.compactionMode, agent.budget.autoCompact, agent.budget.autoCompactThreshold,
+                            agent.configuredWindow, agent.budget.configuredWindowSource, hasRetained);
                         // `/restart` keeps the messaging state too (issue #336).
                         // The recorded intent, not the live state: a failed
                         // listener does not turn an on record off.

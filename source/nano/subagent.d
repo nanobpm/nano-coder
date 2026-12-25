@@ -902,7 +902,7 @@ void applyBudget(imported!"nano.agent".Agent agent, const ChildBudget b)
 {
     import nano.agent : ConfiguredWindow;
     agent.maxTokens = b.maxTokens;
-    agent.setConfiguredWindow(ConfiguredWindow(b.window, b.windowSource));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(b.window, b.windowSource));
 }
 
 /// The sub-agent's thread: run `spec.task` to a report. Never throws; the

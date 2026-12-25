@@ -85,7 +85,7 @@ unittest
     auto agent = agentWith([LLMResponse("", "", [ToolCall.fromRaw("b1", "big", `{}`)]), LLMResponse("SUMMARY"),
         LLMResponse("done")]);
     agent.configuredWindow = 3_000;
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompactThreshold = 0.5;
     agent.run("go", new NullEvents);
     assert(users(agent.messages).canFind!(t => t.canFind("SUMMARY")), "the turn compacted");
     assert(users(agent.replayMessages).count("go") == 1, "the folded input is replayed once");

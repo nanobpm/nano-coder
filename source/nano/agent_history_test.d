@@ -301,7 +301,7 @@ unittest
     v.maxImages = 1;
     agent.capabilities.vision = v;
     agent.configuredWindow = 6_000;
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompactThreshold = 0.5;
     agent.compactionPinRequests = false;
     auto dir = agent.attachmentsDir;
     scope (exit) if (exists(dir)) rmdirRecurse(dir);

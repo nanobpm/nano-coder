@@ -34,7 +34,7 @@
 /// decline and reports the outcome back through the inbox.
 ///
 /// The loop guard (two agents must not ping-pong) lives with the sender: a
-/// turn started by a peer message marks the agent (`Agent.peerTurn`), its
+/// turn started by a peer message marks the agent (`PeerMessaging.peerTurn`, held by `Agent`), its
 /// sends carry `hop` (metadata `nano.hop`) one more than the message that
 /// started it, and beyond `session_messages_max_hops` they are refused; a
 /// per-pair hourly cap backs it up (issue #350). The target's confirm
@@ -1938,7 +1938,7 @@ unittest
     assert(socketPeerUid(conn.handle) == long(getuid()), "our own peer is recognized");
 }
 
-// The loop guard lives in the agent (peerTurn): covered by the agent-level
+// The loop guard lives in the agent's `PeerMessaging` (`peerTurn`): covered by the agent-level
 // test in agent_peers_test.d.
 
 // Review fixes: expired requests never run, every retained string counts

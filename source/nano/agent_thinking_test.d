@@ -127,7 +127,7 @@ unittest
     auto agent = agentFor(c);
     agent.configuredWindow = 18_000;
     agent.maxTokens = 16_384;
-    agent.autoCompact = false;
+    agent.budget.autoCompact = false;
     agent.sessionThinking = session("high");
     agent.push(Message.user("x".replicate(64_000)));
     assert(agent.run("go", new NullEvents) == "done");

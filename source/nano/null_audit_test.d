@@ -111,6 +111,7 @@ static import nano.turn;
 static import nano.usage;
 static import nano.completed;
 static import nano.peer_messaging;
+static import nano.window_budget;
 static import nano.tools.bash;
 static import nano.named_secrets;
 static import nano.tools.files;
@@ -229,6 +230,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.usage,
     nano.completed,
     nano.peer_messaging,
+    nano.window_budget,
     nano.toml_edit,
     nano.tools.bash,
     nano.named_secrets,

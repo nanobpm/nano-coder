@@ -163,7 +163,7 @@ unittest
 {
     auto agent = logged("model-write-fails", new MockClient([]));
     auto old = agent.client;
-    agent.setConfiguredWindow(ConfiguredWindow(40_000, "context_window in config"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(40_000, "context_window in config"));
     agent.log.unwrap("logged").failNextWrite = true;
     import std.exception : assertThrown;
     assertThrown(agent.useClient(new MockClient([]), ConfiguredWindow(32_000, "provider context_window")));
@@ -251,7 +251,7 @@ unittest
     assert(rs[1].canFind("from 0.5 to 0.95"), rs[1]);
     assert(rs[2].canFind("normal → quiet"), rs[2]);
     import std.math : isClose;
-    assert(agent.autoCompactThreshold.isClose(0.6) && verb == "quiet");
+    assert(agent.budget.autoCompactThreshold.isClose(0.6) && verb == "quiet");
     assert(records(agent).any!(r => r["type"].str == "settings" && ("auto_compact_threshold" in r["data"]) !is null));
     assert(records(agent).any!(r => r["type"].str == "setting" && r["data"]["key"].str == "verbosity"));
 }

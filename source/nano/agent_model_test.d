@@ -128,7 +128,7 @@ unittest
     reg.register(ToolDefinition("echo", "big", parseJSON(`{"type":"object"}`)), (JSONValue a) => "x".replicate(8_000));
     auto agent = new Agent(first, reg, Policy.init, "system");
     agent.configuredWindow = 3_000;
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompactThreshold = 0.5;
     agent.onModelRequest = (string spec) {
         // The new model summarizes, then answers.
         agent.useClient(new Interfering("summarizer", [LLMResponse("SUMMARY"), LLMResponse("done")]), ConfiguredWindow(3_000));
@@ -660,7 +660,7 @@ unittest
 {
     auto p = Probes.make(true);
     auto agent = agentFor(p.client("probed", null, 7_777));
-    agent.setConfiguredWindow(ConfiguredWindow(50_000, "context_window in config"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(50_000, "context_window in config"));
     agent.refreshCapabilities();
     assert(p.windowProbes.get == 0, "a configured window skips window detection");
     agent.restoreConfiguredWindow(ConfiguredWindow.init);

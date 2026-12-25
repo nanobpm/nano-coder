@@ -235,12 +235,8 @@ import nano.turn : TurnState, Limits, Event, CallDue, KeepGoing, Replied, CallFa
     ToolsRan, Next, AskKeepGoing, CallModel, Restarting, LimitOutput, CompactForOverflow, Rethrow, Cancel,
     ContinueCutOff, SyncContinuation, Notice, RunStopHook, StopBlocked, RunTools, FinishOutcome, Finish, step;
 
-/// A `context_window` from the configuration and which key set it.
-struct ConfiguredWindow
-{
-    size_t tokens;
-    string source;
-}
+/// The context-window budget (issue #651); `ConfiguredWindow` lives with it.
+public import nano.window_budget : ConfiguredWindow, WindowBudget;
 
 /// The replay stash with the content dropped for entries with a log
 /// (`Agent.replayStashLog`) read back from their log lines. An entry whose
@@ -354,20 +350,9 @@ class Agent
     private int stopBlocks;
 
     // ---- context accounting and compaction (context.rs, agent.rs) ----
-    /// Compact automatically past `autoCompactThreshold` of the window.
-    bool autoCompact = true;
-    double autoCompactThreshold = 0.8;
-
-    /// `autoCompactThreshold` clamped to the effective 0.1–0.99 range
-    /// (a NaN falls back to the 0.8 default). Every reader that reports or
-    /// acts on the threshold goes through this, so a configured out-of-range
-    /// value can never yield a negative or overflowing token count.
-    double effectiveAutoCompactThreshold() const pure nothrow @nogc @safe
-    {
-        auto t = autoCompactThreshold;
-        if (t != t) return 0.8;
-        return t < 0.1 ? 0.1 : t > 0.99 ? 0.99 : t;
-    }
+    /// The context-window budget (issue #651): the window, the compaction
+    /// threshold, the output budget, the usage anchor and the learned limits.
+    WindowBudget budget;
     ctx.CompactionMode compactionMode = ctx.CompactionMode.standard;
     /// Pin the user's requests verbatim after each compaction summary
     /// (`compaction_pin_requests`, issue #66).
@@ -489,16 +474,9 @@ class Agent
     /// Index of the restated in-flight input the latest compaction folded;
     /// a replay skips it, its original being in `replayStash`.
     Option!size_t replayRestated;
-    /// The configured `context_window` (0: none), and whether the top-level
-    /// key or the provider's set it (`contextWindow`'s source).
-    size_t configuredWindow;
-    string configuredWindowSource = "context_window in config";
-
-    void setConfiguredWindow(ConfiguredWindow w) pure
-    {
-        configuredWindow = w.tokens;
-        if (w.source.length) configuredWindowSource = w.source;
-    }
+    /// `budget.configuredWindow`, the configured `context_window` (0: none);
+    /// a forwarding property for tests that set it directly.
+    ref inout(size_t) configuredWindow() inout pure nothrow @nogc return { return budget.configuredWindow; }
 
     /// Apply a configured window restored from a session record (issue
     /// #297). Clearing a positive window re-probes the endpoint: the probe
@@ -506,23 +484,19 @@ class Agent
     /// session would fall back to a model-name estimate.
     void restoreConfiguredWindow(ConfiguredWindow w)
     {
-        const cleared = configuredWindow > 0 && w.tokens == 0;
-        setConfiguredWindow(w);
+        const cleared = budget.configuredWindow > 0 && w.tokens == 0;
+        budget.setConfiguredWindow(w);
         if (cleared) refreshCapabilities();
     }
-    /// Learned from a context-overflow error (0: none).
-    size_t learnedWindow;
+    /// `budget.learnedWindow`, learned from a context-overflow error (0:
+    /// none); a forwarding property for tests that set it directly.
+    ref inout(size_t) learnedWindow() inout pure nothrow @nogc return { return budget.learnedWindow; }
     /// Compactions this session.
     uint compactions;
     /// Longest tool result kept whole (characters); longer ones are cut and spilled.
     size_t toolOutputLimit = 40_000;
     /// Called after every compaction with its report (the UI prints it).
     void delegate(const ref CompactReport) onCompacted;
-    /// Usage-anchored estimate: messages[0 .. calibLen] cost `calibTokens`.
-    private size_t calibLen, calibTokens;
-    /// Tokens right after the last compaction: no auto-compaction until the
-    /// context has grown a tenth of the window past it (no compaction loops).
-    private size_t compactFloor;
 
     this(LLMClient client, ToolRegistry tools, Policy policy, string systemPrompt)
     {
@@ -1210,7 +1184,7 @@ class Agent
                         ev.responseRestarted();
                     },
                     (LimitOutput l) {
-                        learnedMaxOutput = l.cap;
+                        budget.learnOutputCap(l.cap);
                         stdErr.writefln("[agent] output-limit rejection (%s); retrying with max_tokens=%s", l.message, l.cap);
                     },
                     (CompactForOverflow c) {
@@ -1218,7 +1192,7 @@ class Agent
                         // compaction and the retry, not the model being left.
                         applyModelRequest();
                         auto learned = c.learned ? c.learned : estimateContextTokens() * 9 / 10;
-                        learnedWindow = learned > 1_000 ? learned : 1_000;
+                        budget.learnWindow(learned);
                         CompactReport rep;
                         const ok = compact(rep, CompactTrigger.overflow, null, null, some(ev));
                         next ~= Event(Compacted(ok, control.isCancelled));
@@ -1396,17 +1370,10 @@ class Agent
         countRetried(r.retried, ev);
         meter.lastUsage = r.usage;
         meter.recordUsage(r.usage);
-        if (r.usage.inputTokens > 0)
-        {
-            // Anchored at the assistant message about to be pushed. Convert
-            // the nonnegative operands separately and sum the sizes with
-            // saturating arithmetic: a malformed pair such as long.max + 1
-            // would overflow the signed addition before `toSize` runs, and a
-            // halt here would crash a completed turn over bookkeeping. The
-            // clamped anchor only makes later estimates read high.
-            calibLen = messages.length + 1;
-            calibTokens = saturatingAdd(toSize(max(0L, r.usage.inputTokens)), toSize(max(0L, r.usage.outputTokens)));
-        }
+        // Anchored at the assistant message about to be pushed; a halt over
+        // malformed usage would crash a completed turn over bookkeeping, so
+        // the budget saturates instead.
+        budget.anchorToUsage(messages.length + 1, r.usage.inputTokens, r.usage.outputTokens);
         ev.usage(r.usage);
         // A call that writes to a store outliving the turn is masked before
         // the reply is saved, so the session log, later requests and the
@@ -2048,21 +2015,13 @@ class Agent
     }
 
     /// The context window and where it came from.
-    size_t contextWindow() pure const { string _; return contextWindow(_); }
+    size_t contextWindow() pure const { return budget.contextWindow(capabilities, client.modelName); }
 
     size_t contextWindow(out string source) pure const
     {
-        size_t w;
-        if (configuredWindow) { w = configuredWindow; source = configuredWindowSource; }
-        else if (capabilities.window) { w = capabilities.window; source = "reported by the endpoint (" ~ capabilities.windowSource ~ ")"; }
-        else if ((w = ctx.windowForModel(client.modelName)) != 0) source = "known for the model name";
-        else { w = ctx.defaultContextWindow; source = "default"; }
-        if (learnedWindow && learnedWindow < w)
-        {
-            w = learnedWindow;
-            source = "learned from a context-overflow error";
-        }
-        return w;
+        const w = budget.contextWindowSource(capabilities, client.modelName);
+        source = w.source;
+        return w.tokens;
     }
 
     /// Estimated tokens the next request sends, and whether it is anchored
@@ -2074,16 +2033,16 @@ class Agent
         auto slots = imageSlots;
         auto avail = availability();
         auto part(size_t from, size_t to) { return avail is null ? null : avail[from .. to]; }
-        calibrated = calibLen && calibLen <= messages.length;
+        calibrated = budget.calibLen && budget.calibLen <= messages.length;
         if (calibrated)
         {
             // The anchor charged the prefix's newest images in full. A newer
             // image after it takes a slot and turns one of those into a
             // placeholder; keeping the anchor would charge both, so recompute.
-            auto prefix = ctx.availableCount(messages[0 .. calibLen], part(0, calibLen));
-            auto suffix = ctx.availableCount(messages[calibLen .. $], part(calibLen, messages.length));
+            auto prefix = ctx.availableCount(messages[0 .. budget.calibLen], part(0, budget.calibLen));
+            auto suffix = ctx.availableCount(messages[budget.calibLen .. $], part(budget.calibLen, messages.length));
             calibrated = min(prefix, slots) == min(prefix, saturatingSub(slots, suffix));
-            if (calibrated) return saturatingAdd(calibTokens, ctx.messagesTokens(messages[calibLen .. $], slots, part(calibLen, messages.length)));
+            if (calibrated) return saturatingAdd(budget.calibTokens, ctx.messagesTokens(messages[budget.calibLen .. $], slots, part(budget.calibLen, messages.length)));
         }
         size_t tools_;
         foreach (d; offeredTools())
@@ -2129,39 +2088,14 @@ class Agent
     /// `effectiveMaxTokens` for a configured `max_tokens` (0: unset).
     private long effectiveMaxTokensFor(long configured) pure const
     {
-        const base = baseMaxTokensFor(configured);
-        return learnedMaxOutput > 0 && learnedMaxOutput < base ? learnedMaxOutput : base;
+        return budget.effectiveMaxTokensFor(configured, capabilities, client.modelName);
     }
 
     /// A cap learned from a provider error is what lowers `effectiveMaxTokens`
     /// now (shown as the reason in `/settings`).
     bool learnedCapBinding()
     {
-        return learnedMaxOutput > 0 && learnedMaxOutput < baseMaxTokensFor(configuredMaxTokens().value);
-    }
-
-    /// `effectiveMaxTokensFor` before the learned cap.
-    private long baseMaxTokensFor(long configured) pure const
-    {
-        return configured > 0 ? configured
-            : capabilities.maxOutput ? clampToLong(capabilities.maxOutput)
-            : ctx.outputLimitForModel(client.modelName) ? clampToLong(ctx.outputLimitForModel(client.modelName))
-            : ctx.defaultMaxOutputTokens;
-    }
-
-    /// The endpoint's prompt-only cap is in force (Copilot `max_prompt_tokens`).
-    private bool promptCapped() pure const
-    {
-        return !configuredWindow && capabilities.promptCap && capabilities.window
-            && (!learnedWindow || learnedWindow >= capabilities.window);
-    }
-
-    /// The combined prompt + output window to enforce alongside a prompt cap (0 = none).
-    private size_t combinedWindow() pure const
-    {
-        auto a = capabilities.totalWindow;
-        if (a && learnedWindow) return a < learnedWindow ? a : learnedWindow;
-        return a ? a : learnedWindow;
+        return budget.learnedCapBinding(configuredMaxTokens().value, capabilities, client.modelName);
     }
 
     /// Past the auto-compaction threshold (or too close to the window for the
@@ -2181,14 +2115,14 @@ class Agent
     /// context is past the threshold (with the floor's hysteresis, and never
     /// below the configured fraction itself), and the gate is armed. The
     /// caller owns the *idle* half (prompt quiet, no fresh draft).
-    bool idleCompactDue() { return idleCompact && autoCompact && idleCompactDueAt(estimateContextTokens()); }
+    bool idleCompactDue() { return idleCompact && budget.autoCompact && idleCompactDueAt(estimateContextTokens()); }
 
     /// `idleCompactDue` for the prompt's periodic poll, memoized on what
     /// changes the estimate in memory; `runIdleCompaction` re-checks fresh.
     bool idleCompactDuePolled()
     {
-        if (!idleCompact || !autoCompact) return false;
-        auto key = IdleKey(messages.length, calibLen, calibTokens, imageSlots, control.mode, historyAvailable);
+        if (!idleCompact || !budget.autoCompact) return false;
+        auto key = IdleKey(messages.length, budget.calibLen, budget.calibTokens, imageSlots, control.mode, historyAvailable);
         if (!idleCached || key != idleKey)
         {
             idleTokens = estimateContextTokens();
@@ -2209,7 +2143,7 @@ class Agent
     {
         if (!idleCompact || !overThresholdAt(tokens)) return false;
         auto window = contextWindow();
-        auto threshold = effectiveAutoCompactThreshold;
+        auto threshold = budget.effectiveAutoCompactThreshold;
         if (tokens < window * threshold) return false;
         return idleGate.armed(tokens, window);
     }
@@ -2229,7 +2163,7 @@ class Agent
             return false;
         }
         auto before = estimateContextTokens();
-        if (!idleCompact || !autoCompact || !idleCompactDueAt(before)) return false;
+        if (!idleCompact || !budget.autoCompact || !idleCompactDueAt(before)) return false;
         auto window = contextWindow();
         CompactReport rep;
         bool done;
@@ -2246,20 +2180,14 @@ class Agent
     /// `overThresholdAt` with the output budget `outputBase` already resolved.
     private bool overThresholdWith(size_t tokens, size_t outputBase) pure
     {
-        if (!autoCompact) return false;
-        auto threshold = effectiveAutoCompactThreshold;
-        auto window = contextWindow();
-        auto reserved = saturatingAdd(outputBase < ctx.minOutputReserve ? outputBase : ctx.minOutputReserve, ctx.outputMargin(window));
-        double limit = window * threshold;
-        auto headroom = saturatingSub(window, reserved);
-        if (headroom && headroom < limit) limit = headroom;
-        return tokens > limit && tokens > saturatingAdd(compactFloor, window / 10);
+        return budget.overThresholdWith(tokens, outputBase, capabilities, client.modelName);
     }
 
     /// `max_tokens` for the next request: the configured value lowered so the
     /// prompt plus output fits the window. 0 (unset) stays unset.
-    /// An output cap learned from a provider error (0 = none); /model resets it.
-    long learnedMaxOutput;
+    /// `budget.learnedMaxOutput`, an output cap learned from a provider error
+    /// (0 = none); a forwarding property for tests that set it directly.
+    ref inout(long) learnedMaxOutput() inout pure nothrow @nogc return { return budget.learnedMaxOutput; }
 
     private const(ProviderConfig)* providerEntry()
     {
@@ -2645,22 +2573,11 @@ class Agent
 
     private long requestMaxTokens()
     {
-        auto maxTokens = effectiveMaxTokens();
-        if (maxTokens < 1) maxTokens = 1;
-        if (promptCapped)
-        {
-            auto combined = combinedWindow();
-            if (!combined) return maxTokens;
-            auto usedC = saturatingAdd(estimateContextTokens(), ctx.outputMargin(combined));
-            long roomC = clampToLong(saturatingSub(combined, usedC));
-            auto c = maxTokens < roomC ? maxTokens : roomC;
-            return c < 1 ? 1 : c;
-        }
-        auto window = contextWindow();
-        auto used = saturatingAdd(estimateContextTokens(), ctx.outputMargin(window));
-        long room = clampToLong(saturatingSub(window, used));
-        auto n = maxTokens < room ? maxTokens : room;
-        return n < 1 ? 1 : n;
+        // No window clamp applies to a prompt-capped endpoint without a
+        // combined window: skip the estimate (it scans and hashes attachments).
+        if (budget.promptCapped(capabilities) && !budget.combinedWindow(capabilities))
+            return budget.requestMaxTokens(effectiveMaxTokens(), 0, capabilities, client.modelName);
+        return budget.requestMaxTokens(effectiveMaxTokens(), estimateContextTokens(), capabilities, client.modelName);
     }
 
     /// Summarize older messages into one, keeping recent messages verbatim.
@@ -2934,7 +2851,7 @@ class Agent
         auto savedClippedLines = clippedLines.dup;
         auto savedReplayRestated = replayRestated;
         auto savedPending = pending;
-        auto savedCalibLen = calibLen;
+        auto savedCalibLen = this.budget.calibLen;
         // The rollback covers only the mutation-and-persistence transaction:
         // once `l.replace` has persisted the compacted conversation the log
         // holds the replacement, so a later failure (reporting, notification)
@@ -2950,7 +2867,7 @@ class Agent
                 clippedLines = savedClippedLines;
                 replayRestated = savedReplayRestated;
                 pending = savedPending;
-                calibLen = savedCalibLen;
+                this.budget.restoreAnchorLength(savedCalibLen);
             }
         // A full restatement (no base) after a restore dropped legacy entries.
         auto pinnedBase = pinStashRestate ? Option!size_t.init : some(pinStash.length + pinGap.count);
@@ -3002,7 +2919,7 @@ class Agent
                     }
         }
         messages = next;
-        calibLen = 0;
+        this.budget.foldAnchor();
         size_t stashBase = replayStash.length;
         // A copy: `folded` is persisted whole below.
         replayStash = extendsStash ? replayStash ~ folded : folded.dup;
@@ -3088,7 +3005,7 @@ class Agent
             fallback, truncated, m);
         // Nested instructions attached to folded tool results may be gone.
         instructions.ifSome((ProjectInstructions pi) { pi.forgetNested(); });
-        compactFloor = report.tokensAfter;
+        this.budget.recordCompaction(report.tokensAfter);
         idleGate.reset();
         compactions++;
         historyAvailable = historyHintPending = ctx.citesHistory(m);
@@ -5036,8 +4953,7 @@ class Agent
         adoptProcesses(r.processes);
         restoreRecall(r.recall);
         reminders = Reminders.init;
-        calibLen = calibTokens = 0;
-        compactFloor = 0;
+        budget.resetConversation();
         resetIdleCompaction();
         resetSessionCounters();
         // A fork's model is told, once, that it is a copy (issue #460):
@@ -5080,7 +4996,7 @@ class Agent
         bool plan = control.mode == AgentMode.plan;
         if (plan == promptPlan || !messages.length || messages[0].role != Role.system) return;
         messages[0].content = render(plan);
-        calibLen = calibTokens = 0; // the usage anchor counted the old prompt
+        budget.dropAnchor(); // the usage anchor counted the old prompt
         promptPlan = plan;
     }
 
@@ -5163,8 +5079,7 @@ class Agent
         pendingStartContext = null;
         resumed = false;
         stopBlocks = 0;
-        calibLen = calibTokens = 0;
-        compactFloor = 0;
+        budget.resetConversation();
         resetIdleCompaction();
         pinStash = null;
         pinGap = ctx.PinGap.init;
@@ -5223,7 +5138,7 @@ class Agent
         {
             messages[0].content = system;
             // The usage anchor counted the old system text.
-            calibLen = calibTokens = 0;
+            budget.dropAnchor();
         }
         indexShown = shown;
     }
@@ -5593,9 +5508,8 @@ class Agent
             logSettings(s);
         }
         client = c;
-        setConfiguredWindow(window);
-        learnedWindow = 0;
-        learnedMaxOutput = 0;
+        budget.setConfiguredWindow(window);
+        budget.resetModel();
         if (verifyingSwitch)
         {
             // Already probed above: publish that, superseding any background probe.
@@ -5847,8 +5761,8 @@ class Agent
                 JSONValue o = [
                     "model": JSONValue(client.providerName ~ "/" ~ client.modelName),
                     "compaction_mode": JSONValue(ctx.modeName(compactionMode)),
-                    "auto_compact": JSONValue(autoCompact),
-                    "auto_compact_threshold": JSONValue(effectiveAutoCompactThreshold()),
+                    "auto_compact": JSONValue(budget.autoCompact),
+                    "auto_compact_threshold": JSONValue(budget.effectiveAutoCompactThreshold()),
                     "context_tokens": JSONValue(used),
                     "context_window": JSONValue(window),
                     "history_tools": JSONValue(historyEnabled()),
@@ -5906,7 +5820,7 @@ class Agent
                 next = ctx.modeName(r.mode);
                 break;
             case SetKey.threshold:
-                old = format("%s", effectiveAutoCompactThreshold());
+                old = format("%s", budget.effectiveAutoCompactThreshold());
                 next = format("%s", r.threshold);
                 break;
             case SetKey.verbosity:
@@ -5976,7 +5890,7 @@ class Agent
                 s.compactionMode = next;
                 break;
             case SetKey.threshold:
-                autoCompactThreshold = r.threshold;
+                budget.autoCompactThreshold = r.threshold;
                 s.autoCompactThreshold = r.threshold;
                 break;
             case SetKey.verbosity:
@@ -7630,12 +7544,12 @@ unittest // a new system text drops the usage anchor, so estimates count it
     LLMResponse[] none;
     auto agent = new Agent(new MockClient(none), new ToolRegistry, Policy.init, "short");
     agent.push(Message.user("hi"));
-    agent.calibLen = agent.messages.length;
-    agent.calibTokens = 10;
+    agent.budget.calibLen = agent.messages.length;
+    agent.budget.calibTokens = 10;
     bool calibrated;
     assert(agent.estimateContextTokens(calibrated) == 10 && calibrated);
     agent.installSystem("short", null); // unchanged: kept
-    assert(agent.calibLen);
+    assert(agent.budget.calibLen);
     import std.array : replicate;
     agent.installSystem("long ".replicate(4000), null);
     auto estimate = agent.estimateContextTokens(calibrated);
@@ -7648,17 +7562,17 @@ unittest // extreme usage anchors clamp instead of halting the estimate
     LLMResponse[] none;
     auto agent = new Agent(new MockClient(none), new ToolRegistry, Policy.init, "sys");
     agent.push(Message.user("hi"));
-    agent.calibLen = agent.messages.length;
+    agent.budget.calibLen = agent.messages.length;
     bool calibrated;
     // A malformed provider report near 2^63 sums past size_t.max on 64-bit:
     // the anchor clamps there and the estimate stays calibrated (and huge).
-    agent.calibTokens = size_t.max;
+    agent.budget.calibTokens = size_t.max;
     assert(agent.estimateContextTokens(calibrated) == size_t.max && calibrated);
     // So does a saturated floor: the threshold check wraps to "due" on
     // nothing, it must read "not due" instead of halting or wrapping low.
-    agent.compactFloor = size_t.max;
+    agent.budget.compactFloor = size_t.max;
     assert(!agent.overThresholdAt(size_t.max));
-    agent.compactFloor = 0;
+    agent.budget.compactFloor = 0;
     // The report of a successful compaction formats clamped counts rather
     // than throwing, so the run never reads as failed over bookkeeping.
     auto rep = CompactReport(4, 2, size_t.max, size_t.max, 2, null, false, ctx.CompactionMode.standard);

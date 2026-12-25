@@ -42,11 +42,11 @@ Agent idleAboveThreshold(MockClient mock)
 {
     auto agent = new Agent(mock, new ToolRegistry, Policy.init, "sys");
     agent.configuredWindow = 3_000;
-    agent.autoCompact = false;
+    agent.budget.autoCompact = false;
     agent.compactionPinRequests = false;
     assert(agent.run("x ".replicate(4_000), new NullEvents) == "ok");
-    agent.autoCompact = true;
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompact = true;
+    agent.budget.autoCompactThreshold = 0.5;
     return agent;
 }
 
@@ -84,9 +84,9 @@ unittest
     agent.idleCompact = false;
     assert(!agent.idleCompactDue(), "idle_compact = false");
     agent.idleCompact = true;
-    agent.autoCompact = false;
+    agent.budget.autoCompact = false;
     assert(!agent.idleCompactDue(), "auto_compact = false turns it off too");
-    agent.autoCompact = true;
+    agent.budget.autoCompact = true;
     agent.configuredWindow = 100_000;
     assert(!agent.idleCompactDue(), "below the threshold: never compacts early");
 }
@@ -102,11 +102,11 @@ unittest
     // Just above the reserve (4096 + window/50), so it is subtracted.
     agent.configuredWindow = 4_300;
     assert(tokens > 300 && tokens < 4_000, "the setup's context fits the arithmetic");
-    agent.autoCompactThreshold = 0.99;
+    agent.budget.autoCompactThreshold = 0.99;
     assert(agent.overThreshold(), "the reservation trips the mid-turn rescue");
     assert(tokens < agent.contextWindow() * 0.99, "usage is under the configured threshold");
     assert(!agent.idleCompactDue(), "idle compaction waits for the configured threshold");
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompactThreshold = 0.5;
     assert(agent.idleCompactDue(), "past the configured threshold it is due");
 }
 
@@ -116,11 +116,11 @@ unittest
     auto agent = idleAboveThreshold(new MockClient([LLMResponse("ok")]));
     assert(agent.idleCompactDuePolled());
     // A cached "below threshold" estimate under a different mode is not served.
-    agent.autoCompactThreshold = 0.99;
+    agent.budget.autoCompactThreshold = 0.99;
     agent.configuredWindow = 1_000_000;
     assert(!agent.idleCompactDuePolled());
     agent.configuredWindow = 3_000;
-    agent.autoCompactThreshold = 0.5;
+    agent.budget.autoCompactThreshold = 0.5;
     auto other = agent.control.mode == AgentMode.plan ? AgentMode.normal : AgentMode.plan;
     agent.control.mode = other;
     assert(agent.idleCompactDuePolled(), "a mode switch re-estimates instead of serving a stale entry");
