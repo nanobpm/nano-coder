@@ -519,10 +519,10 @@ class Agent
     /// Called after every compaction with its report (the UI prints it).
     void delegate(const ref CompactReport) onCompacted;
     /// Usage-anchored estimate: messages[0 .. calibLen] cost `calibTokens`.
-    private size_t calibLen, calibTokens;
+    package size_t calibLen, calibTokens;
     /// Tokens right after the last compaction: no auto-compaction until the
     /// context has grown a tenth of the window past it (no compaction loops).
-    private size_t compactFloor;
+    package size_t compactFloor;
 
     this(LLMClient client, ToolRegistry tools, Policy policy, string systemPrompt)
     {
