@@ -2680,9 +2680,14 @@ unittest // browse mode reuses gutter-prefixed rows across renders (issue #633)
     auto b = t.render(80);
     immutable spent = GC.stats().allocatedInCurrentThread - before;
     assert(a == b);
-    assert(a[$ - 1] is b[$ - 1], "unchanged gutter rows are reused");
-    // Only the slice of row headers is new, not a copy of every row.
-    assert(spent < 2000 * 32 * 2, format("%s", spent));
+    // Every plain row is reused; only caret rows (folded items) are rebuilt.
+    size_t reused;
+    foreach (i; 0 .. a.length)
+        if (a[i] is b[i]) reused++;
+    assert(reused >= 2000, format("only %s of %s rows reused", reused, a.length));
+    // Only the slice of row headers is new, not a copy of every row: an
+    // uncached render spends ~97 KB here, a cached one ~33 KB.
+    assert(spent < 64_000, format("%s", spent));
     assert(t.browse(false));
     t.render(80);
     assert(t.gutterCache is null, "dropped outside browse mode");
