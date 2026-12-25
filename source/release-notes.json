@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.78.5", "date": "2026-12-25", "items": [
+      {"type":"perf","scope":"frame","title":"reuse gutter-prefixed transcript rows across renders in browse mode","pr":646}
+    ]},
     {"version": "1.78.4", "date": "2026-12-25", "items": [
       {"type":"fix","scope":"frame","title":"keep wrapped result style under browse highlight and coalesce queued moves","pr":642}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.35.1", "date": "2026-11-25", "items": [
       {"type":"fix","scope":"frame","title":"coalesce editor draws so key repeat doesn't queue up","pr":383}
-    ]},
-    {"version": "1.35.0", "date": "2026-11-25", "items": [
-      {"type":"feat","scope":"terminal","title":"report session state with the Program Status Protocol (OSC 7501)","pr":382}
     ]}
   ]
 }
