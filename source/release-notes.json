@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.78.4", "date": "2026-12-25", "items": [
+      {"type":"fix","scope":"frame","title":"keep wrapped result style under browse highlight and coalesce queued moves","pr":642}
+    ]},
     {"version": "1.78.3", "date": "2026-12-25", "items": [
       {"type":"fix","scope":"agent","title":"release truncated tool results early and run failure hooks for late image failures","pr":643}
     ]},
@@ -302,10 +305,6 @@
     ]},
     {"version": "1.35.0", "date": "2026-11-25", "items": [
       {"type":"feat","scope":"terminal","title":"report session state with the Program Status Protocol (OSC 7501)","pr":382}
-    ]},
-    {"version": "1.34.0", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"status","title":"count the session-title and memory-migrate LLM calls","pr":377},
-      {"type":"feat","scope":"compaction","title":"summary DAG hardening follow-ups","pr":372}
     ]}
   ]
 }
