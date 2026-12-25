@@ -60,7 +60,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.78.1";
+enum string packageVersion = "1.78.3";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -4315,8 +4315,8 @@ string contextReport(Agent agent)
         out_ ~= "Instructions: none (no AGENTS.md, CLAUDE.md or .github/copilot-instructions.md found)";
     else out_ ~= "Instructions: " ~ loaded.join(", ");
     if (onDemand.length) out_ ~= "On-demand rules: " ~ onDemand.join(", ");
-    out_ ~= format("Session:      %s input, %s output tokens", agent.sessionInputTokens, agent.sessionOutputTokens);
-    if (agent.hasSessionAic) out_ ~= format("AI Credits:   %.2f used this session", agent.sessionAic);
+    out_ ~= format("Session:      %s input, %s output tokens", agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens);
+    if (agent.meter.hasSessionAic) out_ ~= format("AI Credits:   %.2f used this session", agent.meter.sessionAic);
     out_ ~= agent.autoCompact
         ? format("Auto-compact: at %.0f%% (~%s tokens); compacted %s time(s)", agent.effectiveAutoCompactThreshold * 100,
             imported!"std.conv".to!size_t(window * agent.effectiveAutoCompactThreshold), agent.compactions)
@@ -5095,6 +5095,13 @@ int runMain(string[] args)
             import nano.copilot : loadCredentials, StoredCredentials;
             StoredCredentials sc;
             if (loadCredentials(sc)) agent.secretMask.addKnown("provider:github-copilot", sc.oauthToken);
+        }
+        // The egress proxy's per-session token (issue #629): a sandboxed command
+        // sees it in its proxy URL, so a printed copy must not reach the log.
+        if (policy.sandbox.proxyToken.length)
+        {
+            agent.secretMask.addKnown("egress-proxy-token", policy.sandbox.proxyToken);
+            agent.secretMask.addKnown("egress-proxy-token", "nano:" ~ policy.sandbox.proxyToken);
         }
         // Secret values in the credential files, read here (outside the
         // sandbox) and re-read when one changes (issue #467).

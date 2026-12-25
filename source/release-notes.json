@@ -1,5 +1,11 @@
 {
   "releases": [
+    {"version": "1.78.3", "date": "2026-12-25", "items": [
+      {"type":"fix","scope":"agent","title":"release truncated tool results early and run failure hooks for late image failures","pr":643}
+    ]},
+    {"version": "1.78.2", "date": "2026-12-25", "items": [
+      {"type":"fix","scope":"egress","title":"mask the proxy token and send a Basic challenge with 407","pr":641}
+    ]},
     {"version": "1.78.1", "date": "2026-12-24", "items": [
       {"type":"fix","scope":"process","title":"run the sandbox helper through the owner's exe link under the owner watch","pr":635}
     ]},
@@ -300,13 +306,6 @@
     {"version": "1.34.0", "date": "2026-11-24", "items": [
       {"type":"fix","scope":"status","title":"count the session-title and memory-migrate LLM calls","pr":377},
       {"type":"feat","scope":"compaction","title":"summary DAG hardening follow-ups","pr":372}
-    ]},
-    {"version": "1.33.6", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"session","title":"log finished sub-agents' usage in the parent session log","pr":376}
-    ]},
-    {"version": "1.33.5", "date": "2026-11-24", "items": [
-      {"type":"fix","scope":"status","title":"count running sub-agents' tokens and AIC in the status line","pr":344},
-      {"type":"fix","scope":"messages","title":"write the owner pid file before bind","pr":373}
     ]}
   ]
 }

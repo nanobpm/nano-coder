@@ -579,13 +579,13 @@ unittest
     assert(agent.sessionThinking.isNull, "a restart clears the override");
 
     agent.sessionThinking = Nullable!Thinking(Thinking.parse("high").unwrap("a valid level"));
-    agent.sessionInputTokens = 99;
-    agent.sessionOutputTokens = 77;
+    agent.meter.sessionInputTokens = 99;
+    agent.meter.sessionOutputTokens = 77;
     agent.compactions = 2;
     auto r = restore(log.path);
     agent.loadRestored(r, some(new SessionLog(log.path)));
     assert(agent.sessionThinking.isNull, "a load clears the override");
-    assert(agent.sessionInputTokens == 0 && agent.sessionOutputTokens == 0 && agent.compactions == 0);
+    assert(agent.meter.sessionInputTokens == 0 && agent.meter.sessionOutputTokens == 0 && agent.compactions == 0);
     assert(agent.messages.canFind!(m => m.content == "alpha question here"));
 }
 

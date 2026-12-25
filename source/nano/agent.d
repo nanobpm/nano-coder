@@ -41,6 +41,7 @@ import peers = nano.peers;
 import nano.instructions : ProjectInstructions;
 import nano.thinking : Thinking, ThinkingResolved = Resolved, resolveThinking = resolve, Request, cappedBudget, Reported, ThinkingSource = Source;
 import temp = nano.temperature;
+import nano.usage : UsageMeter;
 import nano.vision : Vision, resolveVision = resolve;
 import nano.llm : Attachment;
 import nano.tools.files : PatchSnapshot, PatchHandler;
@@ -380,7 +381,8 @@ class Agent
     }
     private ProviderConfig noProvider;
     Option!SessionLog log;
-    TokenUsage lastUsage;
+    /// Token, credit and request counters (nano.usage).
+    UsageMeter meter;
     /// Steer or cancel the running turn from another thread.
     NotNull!(shared TurnControl) control;
     /// Why the last `run` ended.
@@ -573,17 +575,6 @@ class Agent
     uint compactions;
     /// Longest tool result kept whole (characters); longer ones are cut and spilled.
     size_t toolOutputLimit = 40_000;
-    /// Session token totals.
-    ulong sessionInputTokens, sessionOutputTokens;
-    /// AI Credits used this session; `hasSessionAic` once a provider reported any.
-    bool hasSessionAic;
-    double sessionAic = 0;
-    /// How many model calls (sub-agents included) reported AI Credits this
-    /// session, so a turn reporting zero credits is told apart from one reporting none.
-    ulong aicReports;
-    /// Model requests interrupted (cancelled or a broken stream) before the
-    /// provider reported usage: left out of the totals, never estimated.
-    size_t uncountedRequests;
     /// Called after every compaction with its report (the UI prints it).
     void delegate(const ref CompactReport) onCompacted;
     /// Usage-anchored estimate: messages[0 .. calibLen] cost `calibTokens`.
@@ -1148,8 +1139,8 @@ class Agent
         while (titleSpend.tryTake(s))
         {
             any = true;
-            if (hasUsage(s.usage)) recordUsage(s.usage);
-            uncountedRequests += s.uncounted;
+            if (hasUsage(s.usage)) meter.recordUsage(s.usage);
+            meter.uncountedRequests += s.uncounted;
         }
         return any;
     }
@@ -1566,8 +1557,8 @@ class Agent
         }
         // Retried attempts add to the totals but not to the calibration below.
         countRetried(r.retried, ev);
-        lastUsage = r.usage;
-        recordUsage(r.usage);
+        meter.lastUsage = r.usage;
+        meter.recordUsage(r.usage);
         if (r.usage.inputTokens > 0)
         {
             // Anchored at the assistant message about to be pushed. Convert
@@ -1658,6 +1649,7 @@ class Agent
                 c.ran = true;
             }
             finishCall(call, c, ev, loopStop);
+            pendingImages = null;
         }
         runBatchHooks();
         return Event(ToolsRan(loopStop !is null, hasReported, reported.response, control.isCancelled));
@@ -1737,6 +1729,14 @@ class Agent
     {
         /// Test hook: called by a worker right after it reads `afterCancel`.
         static shared void function() @safe workerRecordedHook;
+        /// Test hook: called in a concurrent batch after each call is
+        /// finished, with what the batch still holds of its raw result
+        /// (both should be empty: issue #631).
+        static void function(string run, string job) @safe callFinishedHook;
+        /// Test hook: called when a PostToolBatch response is collected,
+        /// with the call's raw result and the kept response (the response
+        /// must not alias a longer raw result: issue #631).
+        static void function(string raw, string resp) @safe batchResponseHook;
     }
 
     /// What a worker hands back: the job's result, and whether the turn was
@@ -1881,9 +1881,10 @@ class Agent
             // an interrupted call reports the interrupted result even when an
             // earlier finished call tripped the loop detector.
             // A loop stop outranks a refusal, as in the sequential path.
-            if (skipped[k] || (admitted[k] && !finished[k])) c.result = cancelledToolResult;
-            else if (loopStop !is null) c.result = loopStoppedToolResult;
-            else if (!admitted[k]) c.ran = true;
+            // A discarded result is released too, on every path (issue #631).
+            if (skipped[k] || (admitted[k] && !finished[k])) { c.result = cancelledToolResult; results[k] = JobResult.init; }
+            else if (loopStop !is null) { c.result = loopStoppedToolResult; results[k] = JobResult.init; }
+            else if (!admitted[k]) { c.ran = true; results[k] = JobResult.init; }
             else
             {
                 auto res = results[k];
@@ -1892,9 +1893,14 @@ class Agent
                 c.ran = c.dispatched = true;
                 c.isError = res.error;
                 auto text = res.crashed ? format("%s failed: %s", call.name, res.text) : res.text;
+                // The raw result is released here: `c.result` now holds it
+                // (issue #631).
+                results[k] = JobResult.init;
                 c.result = afterTool(call, c.effectiveArgs, text, contexts[k], c.isError, null, hookFailures[k]);
             }
             finishCall(call, *c, ev, loopStop);
+            version (unittest)
+                if (callFinishedHook !is null) callFinishedHook(c.result, results[k].text);
         }
     }
 
@@ -1949,11 +1955,20 @@ class Agent
             // Bounded per call (the model's own limit) and per batch, so a
             // reply of huge raw outputs can't pile up in memory.
             auto resp = utf8Prefix(c.result, toolOutputLimit);
+            // A prefix slice would keep the whole raw result alive until
+            // the batch ends: copy it (issue #631).
+            if (resp.length < c.result.length) resp = resp.idup;
+            version (unittest)
+                if (batchResponseHook !is null) batchResponseHook(c.result, resp);
             batchBytes += resp.length;
             if (batchBytes > maxBatchHookBytes) resp = null;
             batchCalls ~= BatchCall(call.name, args, call.id, resp, c.isError);
         }
         string result = c.result;
+        // The batch no longer holds the raw result: once it is cut (and its
+        // spill file written) the original can be freed, rather than live
+        // until every call of the batch is finished (issue #631).
+        c.result = null;
         // A call that did not finish normally never reads its hint back.
         scope (exit) takeSetuidHint(call.id);
         bool isError = c.isError;
@@ -2050,7 +2065,14 @@ class Agent
             auto patched = call.name == "apply_patch" && dispatched ? patchTouches(effectiveArgs, isError) : null;
             if (!isError && (call.name == "write_file" || call.name == "edit_file" || patched.length)) editsSinceCheck = true;
             else if (dispatched && !isError && call.name == "bash") editsSinceCheck = false;
-            if (call.name == "read_file") result = imageResult(result, isError, attachments);
+            // The image was attached (or failed) in `afterTool`, before the
+            // post-tool hooks ran (issue #631).
+            if (auto a = call.id in pendingImages)
+            {
+                attachments = *a;
+                string id = call.id;
+                pendingImages.remove(id);
+            }
             // Deeper instruction files and scoped rules attach to the first
             // file-tool result that touches a matching path.
             if (!isError && (call.name == "read_file" || call.name == "write_file" || call.name == "edit_file"))
@@ -2944,7 +2966,7 @@ class Agent
                 summaryMs = since(swStart).total!"msecs";
                 countRetried(r.retried, ev);
                 summaryUsage = r.usage;
-                recordUsage(r.usage);
+                meter.recordUsage(r.usage);
                 persistUsage("compaction", r.usage, 0);
                 foreach (e; ev) e.usage(r.usage);
                 truncated = r.stopReason == "length" || r.stopReason == "max_tokens";
@@ -3244,14 +3266,14 @@ class Agent
     {
         if (hasUsage(u))
         {
-            recordUsage(u);
+            meter.recordUsage(u);
             static if (is(E : AgentEvents)) ev.usage(u);
             else foreach (e; ev) e.usage(u);
             persistUsage("interrupted", u, 0);
         }
         else
         {
-            uncountedRequests++;
+            meter.uncountedRequests++;
             persistUsage("interrupted", TokenUsage.init, 1);
         }
     }
@@ -3285,11 +3307,11 @@ class Agent
     {
         if (hasUsage(spent.usage))
         {
-            recordUsage(spent.usage);
+            meter.recordUsage(spent.usage);
             static if (is(E : AgentEvents)) ev.usage(spent.usage);
             else foreach (e; ev) e.usage(spent.usage);
         }
-        uncountedRequests += spent.uncounted;
+        meter.uncountedRequests += spent.uncounted;
         persistUsage("retried", hasUsage(spent.usage) ? spent.usage : TokenUsage.init, spent.uncounted);
     }
 
@@ -3344,7 +3366,7 @@ class Agent
             catch (StreamInterrupted e) { countAborted(e.usage, ev); throw e; }
             ms = since(swStart).total!"msecs";
             countRetried(r.retried, ev);
-            recordUsage(r.usage);
+            meter.recordUsage(r.usage);
             persistUsage("compaction", r.usage, 0);
             usage.inputTokens += r.usage.inputTokens;
             usage.outputTokens += r.usage.outputTokens;
@@ -3360,27 +3382,11 @@ class Agent
         return t.length ? t : dag.deterministicText(children, maxBytes);
     }
 
-    private void recordUsage(TokenUsage u) pure
-    {
-        sessionInputTokens += u.inputTokens;
-        sessionOutputTokens += u.outputTokens;
-        if (u.hasAic)
-        {
-            hasSessionAic = true;
-            sessionAic += u.aic;
-            aicReports++;
-        }
-    }
-
     /// Zero the per-session totals (tokens, credits, compactions), as a new
     /// or resumed session starts counting from scratch.
     void resetSessionCounters() pure
     {
-        sessionInputTokens = sessionOutputTokens = 0;
-        hasSessionAic = false;
-        sessionAic = 0;
-        aicReports = 0;
-        uncountedRequests = 0;
+        meter.resetSessionCounters();
         compactions = 0;
         // Title threads still running hold the old channel, so a late title
         // from the previous session is not charged to this one (issue #371).
@@ -4030,9 +4036,25 @@ class Agent
     }
 
     /// After a call ran: the PostToolUse hooks, and the hooks' context added.
+    /// Images `afterTool` attached, by call id, for `finishCall` to put on
+    /// the result message.
+    private Attachment[][string] pendingImages;
+
     private string afterTool(const ref ToolCall call, JSONValue args, string out_, string[] context,
-        bool isError = true, PatchEdit[] patchInputs = null, bool hookFailure = false)
+        ref bool isError, PatchEdit[] patchInputs = null, bool hookFailure = false)
     {
+        // An image is attached before the hooks run: a late failure to
+        // attach it makes the call a failure, which the hooks must see as
+        // one (issue #631).
+        // A read forwarded from a sub-agent (`childReadState` set) is left
+        // as text: the child attaches the image itself, with its own
+        // capabilities, since the relay carries no attachments.
+        if (call.name == "read_file" && childReadState.isNone)
+        {
+            Attachment[] attachments;
+            out_ = imageResult(out_, isError, attachments);
+            if (attachments.length) pendingImages[call.id] = attachments;
+        }
         // The bash tool's generated setuid hint (#492) is split off while it
         // is still the last paragraph, before hook context and later
         // annotations bury it; `finishCall` puts it back (or drops it).
@@ -4514,8 +4536,8 @@ class Agent
                 // A running child's usage counts as it is spent (issue
                 // #340): fold in what this snapshot adds to the last one.
                 size_t lost;
-                recordUsage(subSlots[i].fold.advance(m.spent, m.aicReports, m.uncounted, lost));
-                uncountedRequests += lost;
+                meter.recordUsage(subSlots[i].fold.advance(m.spent, m.aicReports, m.uncounted, lost));
+                meter.uncountedRequests += lost;
                 reportSubagents();
                 break;
             case SubKind.done:
@@ -4528,9 +4550,9 @@ class Agent
                 // Usage rolls up into this session's totals (status line, /cost).
                 // Only what the progress snapshots didn't already add.
                 size_t lost;
-                recordUsage(subSlots[i].fold.advance(subSlots[i].result.usage, subSlots[i].result.aicReports,
+                meter.recordUsage(subSlots[i].fold.advance(subSlots[i].result.usage, subSlots[i].result.aicReports,
                     subSlots[i].result.uncountedRequests, lost));
-                uncountedRequests += lost;
+                meter.uncountedRequests += lost;
                 // The parent log gets the sub-agent's whole usage once
                 // (issue #341), whatever ended it.
                 foreach (l; log)
@@ -5398,7 +5420,7 @@ class Agent
         recallState = mem.Recall.init;
         recallTurnNotes = 0;
         resetSessionCounters();
-        lastUsage = TokenUsage.init;
+        meter.lastUsage = TokenUsage.init;
         hasOutcome = hasReported = false;
     }
 
@@ -7301,13 +7323,13 @@ unittest
     auto agent = new Agent(mock, reg, Policy.init, "sys");
     auto ev = new NullEvents;
     agent.run("one", ev);
-    assert(agent.hasSessionAic && isClose(agent.sessionAic, 0.0216));
+    assert(agent.meter.hasSessionAic && isClose(agent.meter.sessionAic, 0.0216));
     agent.run("two", ev);
-    assert(isClose(agent.sessionAic, 0.0216));
+    assert(isClose(agent.meter.sessionAic, 0.0216));
     agent.run("three", ev);
-    assert(isClose(agent.sessionAic, 0.0432) && agent.sessionInputTokens == 30);
+    assert(isClose(agent.meter.sessionAic, 0.0432) && agent.meter.sessionInputTokens == 30);
     agent.resetSessionCounters();
-    assert(!agent.hasSessionAic && agent.sessionAic == 0 && agent.sessionInputTokens == 0);
+    assert(!agent.meter.hasSessionAic && agent.meter.sessionAic == 0 && agent.meter.sessionInputTokens == 0);
 }
 
 // Resuming over a system-message-only session must not keep the replaced
@@ -8133,16 +8155,16 @@ unittest
             return cast(LLMClient) new MockClient([r]);
         };
         agent.run("Fix the flaky deploy test in CI", new NullEvents);
-        immutable before = agent.sessionInputTokens, uncountedBefore = agent.uncountedRequests;
+        immutable before = agent.meter.sessionInputTokens, uncountedBefore = agent.meter.uncountedRequests;
         assert(agent.settleTitles(5.seconds));
         if (failing)
         {
-            assert(agent.sessionInputTokens == before + 7 && agent.uncountedRequests == uncountedBefore + 2,
+            assert(agent.meter.sessionInputTokens == before + 7 && agent.meter.uncountedRequests == uncountedBefore + 2,
                 "a failed title request still counts its retried attempts");
         }
         else
         {
-            assert(agent.sessionInputTokens == before + 140 && agent.uncountedRequests == uncountedBefore + 1,
+            assert(agent.meter.sessionInputTokens == before + 140 && agent.meter.uncountedRequests == uncountedBefore + 1,
                 "the title request and its retried attempt count");
         }
         rmdirRecurse(dir);
@@ -8175,9 +8197,9 @@ unittest
         foreach (t; agent.titleThreads)
             while (t.running) sleepFor(5.msecs);
         if (reset) agent.resetSessionCounters();
-        immutable before = agent.sessionInputTokens;
+        immutable before = agent.meter.sessionInputTokens;
         assert(agent.collectTitleSpend() == !reset);
-        assert(agent.sessionInputTokens == before + (reset ? 0 : 100));
+        assert(agent.meter.sessionInputTokens == before + (reset ? 0 : 100));
         assert(!agent.collectTitleSpend(), "nothing more arrived");
         rmdirRecurse(dir);
     }

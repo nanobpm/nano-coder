@@ -452,3 +452,65 @@ unittest
         assert(r[1] == `["b", "peek", "new", "false"]`, r.to!string);
     }
 }
+
+/// Raw results the concurrent batch still held after each call finished.
+string[] heldAfterFinish;
+
+void recordHeld(string run, string job) { heldAfterFinish ~= run ~ job; }
+
+// Issue #631: a truncated result's original is released as soon as its call
+// is finished, not kept until the whole batch ends.
+unittest
+{
+    import std.array : replicate;
+    heldAfterFinish = null;
+    Agent.callFinishedHook = &recordHeld;
+    scope (exit) Agent.callFinishedHook = null;
+    auto reg = new ToolRegistry;
+    reg.register(def("big"), (JSONValue a) => "x".replicate(50_000), Concurrency(true));
+    auto mock = new MockClient([reply([call("a", "big"), call("b", "big")]), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.toolOutputLimit = 1000;
+    assert(agent.run("go", new NullEvents) == "done");
+    assert(heldAfterFinish.length == 2 && heldAfterFinish[0] == "" && heldAfterFinish[1] == "",
+        heldAfterFinish.length.to!string);
+    foreach (ref m; agent.messages)
+        if (m.role == Role.tool) assert(m.content.length < 5000, "the model sees the cut result");
+}
+
+/// Whether each PostToolBatch response kept a slice of its longer raw result.
+bool[] batchAliased;
+
+void recordBatch(string raw, string resp)
+{
+    import std.array : sameHead;
+    batchAliased ~= resp.length < raw.length && resp.length > 0 && sameHead(resp, raw);
+}
+
+// Issue #631: with a PostToolBatch hook, the response kept for the hook is
+// a copy, so it doesn't pin the oversized raw result until the batch ends.
+unittest
+{
+    import std.array : replicate;
+    import nano.claude_hooks : Event, Hook, HookManager;
+    import nano.option : some;
+    import core.time : seconds;
+    auto dir = buildPath(tempDir, "nano-par-batch-prefix");
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    batchAliased = null;
+    Agent.batchResponseHook = &recordBatch;
+    scope (exit) Agent.batchResponseHook = null;
+    auto reg = new ToolRegistry;
+    reg.register(def("big"), (JSONValue a) => "x".replicate(50_000), Concurrency(true));
+    auto mock = new MockClient([reply([call("a", "big"), call("b", "big")]), LLMResponse("done")]);
+    auto agent = new Agent(mock, reg, Policy.init, "sys");
+    agent.toolOutputLimit = 1000;
+    Hook h;
+    h.event = Event.postToolBatch;
+    h.command = "cat > /dev/null";
+    h.timeout = 10.seconds;
+    agent.hooks = some(new HookManager([h], dir));
+    assert(agent.run("go", new NullEvents) == "done");
+    assert(batchAliased == [false, false], batchAliased.to!string);
+}
