@@ -3792,10 +3792,10 @@ class Agent
     bool subagentsOn = true;
     /// The current reply's sub-agents, the gate result of its `agent` calls
     /// by call id, and the child logs to reference.
-    private SubSlot[] subSlots;
+    package SubSlot[] subSlots;
     private SubGate[string] subGates;
     private string[string] subLogs;
-    private Chan!SubMsg subUp;
+    package Chan!SubMsg subUp;
     private size_t subRunning, subCallSeq;
     /// The last sub-agent number handed out (`sub-N`, `SubSpec.slot`).
     private size_t subSeq;
@@ -3811,7 +3811,7 @@ class Agent
     bool subagentsOffered() pure const { return subagentsEnabled && subagentsOn; }
 
     /// Clear the previous reply's sub-agent state before a reply's tools run.
-    private void resetSubagents(AgentEvents ev)
+    package void resetSubagents(AgentEvents ev)
     {
         // Background sub-agents (issue #266) outlive their reply; the
         // reply's blocking ones were collected by finishSubagents.
@@ -4011,7 +4011,7 @@ class Agent
     /// that begins at call `from` (the rest wait for a slot). Later
     /// stretches launch when the loop reaches them, after the mutations
     /// between.
-    private void launchSubagents(const ref LLMResponse r, size_t from)
+    package void launchSubagents(const ref LLMResponse r, size_t from)
     {
         import nano.subagent : parseArgs, systemPrompt, encodeDefinition, forwardable, choose;
         import std.file : getcwd;
@@ -4291,7 +4291,7 @@ class Agent
 
     /// After a reply's tools ran: stop and collect sub-agents still running
     /// (a cancel or a loop stop skipped their calls).
-    private void finishSubagents()
+    package void finishSubagents()
     {
         import std.algorithm : any;
         // Esc Esc stops background sub-agents too.
@@ -4455,7 +4455,7 @@ class Agent
     }
 
     /// Run `agent_status`, `agent_read`, `agent_cancel` or `agent_wait`.
-    private string runSubControl(string name, JSONValue args)
+    package string runSubControl(string name, JSONValue args)
     {
         import nano.subagent : statusTool, readTool, cancelTool, waitTool, readLogTail;
         import nano.tools : optString, requireString, optInt;
@@ -4510,7 +4510,7 @@ class Agent
 
     /// `agent_cancel`: ask the sub-agent for a final report, wait up to
     /// the grace period, then cut it off.
-    private string cancelSubagent(size_t i, string reason)
+    package string cancelSubagent(size_t i, string reason)
     {
         import nano.subagent : cancelGraceSecs;
         import core.time : seconds;
@@ -4551,7 +4551,7 @@ class Agent
     }
 
     /// `agent_wait`: block until the sub-agents finish or the timeout.
-    private string waitSubagents(JSONValue args)
+    package string waitSubagents(JSONValue args)
     {
         import nano.subagent : maxWaitSecs;
         import nano.tools : optInt;
