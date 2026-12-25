@@ -544,9 +544,9 @@ final class AcpServer : AgentEvents
         agent.verifyBeforeComplete = false;
         defaultSubagentsOn = agent.subagentsOn;
         defaultCompactionMode = agent.compactionMode;
-        defaultAutoCompact = agent.autoCompact;
-        defaultAutoCompactThreshold = agent.autoCompactThreshold;
-        defaultConfiguredWindow = ConfiguredWindow(agent.configuredWindow, agent.configuredWindowSource);
+        defaultAutoCompact = agent.budget.autoCompact;
+        defaultAutoCompactThreshold = agent.budget.autoCompactThreshold;
+        defaultConfiguredWindow = ConfiguredWindow(agent.configuredWindow, agent.budget.configuredWindowSource);
         this.host = host;
         outLock = new Mutex;
         router = AcpRouter.make(agent.control.nonNull);
@@ -1327,18 +1327,18 @@ final class AcpServer : AgentEvents
         agent.messaging.messagesOn = host.sessionMessages;
         peerRouter.confirm(host.sessionMessagesConfirm);
         agent.compactionMode = defaultCompactionMode;
-        agent.autoCompact = defaultAutoCompact;
-        agent.autoCompactThreshold = defaultAutoCompactThreshold;
+        agent.budget.autoCompact = defaultAutoCompact;
+        agent.budget.autoCompactThreshold = defaultAutoCompactThreshold;
         agent.control.mode = host.plan ? AgentMode.plan : AgentMode.normal;
         if (host.sessionWindowReset !is null) host.sessionWindowReset();
-        agent.setConfiguredWindow(defaultConfiguredWindow);
+        agent.budget.setConfiguredWindow(defaultConfiguredWindow);
         if (activeWindow && host.windowFor !is null)
         {
             // A provider since removed from config keeps the default.
             import std.exception : collectException;
             ConfiguredWindow w;
             if (collectException(w = host.windowFor(agent.client.providerName ~ "/" ~ agent.client.modelName)) is null)
-                agent.setConfiguredWindow(w);
+                agent.budget.setConfiguredWindow(w);
         }
     }
 
@@ -1397,7 +1397,7 @@ final class AcpServer : AgentEvents
             import std.exception : collectException;
             ConfiguredWindow w;
             if (collectException(w = host.windowFor(current)) is null)
-                agent.setConfiguredWindow(w);
+                agent.budget.setConfiguredWindow(w);
         }
         if (st.mode.length)
         {
@@ -1424,8 +1424,8 @@ final class AcpServer : AgentEvents
         if (st.messagesConfirm >= 0) peerRouter.confirm(st.messagesConfirm != 0);
         if (st.compactionMode.length)
             parseCompactionMode(st.compactionMode).match!((m) { agent.compactionMode = m; }, () {});
-        if (st.autoCompact >= 0) agent.autoCompact = st.autoCompact != 0;
-        if (!st.autoCompactThreshold.isNaN) agent.autoCompactThreshold = st.autoCompactThreshold;
+        if (st.autoCompact >= 0) agent.budget.autoCompact = st.autoCompact != 0;
+        if (!st.autoCompactThreshold.isNaN) agent.budget.autoCompactThreshold = st.autoCompactThreshold;
         // A window recorded with a model (a switch records the window it made
         // live) belongs to that model: it does not apply to a fallback.
         // One recorded without a model belongs to the header's model.
@@ -1440,7 +1440,7 @@ final class AcpServer : AgentEvents
             // Only a user override (marked, or a legacy record without a
             // model) is pinned; a provider-derived snapshot is re-read from
             // the live provider below, as interactive resume does (issue #315).
-            agent.setConfiguredWindow(ConfiguredWindow(toSize(st.contextWindow), "the session's settings"));
+            agent.budget.setConfiguredWindow(ConfiguredWindow(toSize(st.contextWindow), "the session's settings"));
         else if (st.contextWindow >= 0)
         {
             // 0 is "from provider/model": the provider's own window. A
@@ -1987,7 +1987,7 @@ unittest
 
     auto agent1 = new Agent(new MockClient([]), new ToolRegistry, Policy.init, null);
     agent1.subagentClients = new immutable NoClients;
-    agent1.setConfiguredWindow(ConfiguredWindow(7_777, "startup provider"));
+    agent1.budget.setConfiguredWindow(ConfiguredWindow(7_777, "startup provider"));
     agent1.learnedWindow = 4_000;
     agent1.learnedMaxOutput = 512;
     string[] lines1;
@@ -2034,8 +2034,8 @@ unittest
     // does when reloaded (issue #297).
     auto agentN = new Agent(new MockClient([]), new ToolRegistry, Policy.init, null);
     agentN.subagentClients = new immutable NoClients;
-    agentN.setConfiguredWindow(ConfiguredWindow(8_888, "startup provider"));
-    const startSub = agentN.subagentsOn, startMode = agentN.compactionMode, startAuto = agentN.autoCompact;
+    agentN.budget.setConfiguredWindow(ConfiguredWindow(8_888, "startup provider"));
+    const startSub = agentN.subagentsOn, startMode = agentN.compactionMode, startAuto = agentN.budget.autoCompact;
     Host hostN = host2;
     hostN.makeClient = (string spec) => new NamedMock("alt", "other");
     hostN.windowFor = (string spec) => ConfiguredWindow(6_666, "switched provider");
@@ -2046,7 +2046,7 @@ unittest
     srvN.close();
     assert(srvN.run());
     assert(agentN.subagentsOn == startSub && startSub, linesN.format!"%s");
-    assert(agentN.compactionMode == startMode && agentN.autoCompact == startAuto);
+    assert(agentN.compactionMode == startMode && agentN.budget.autoCompact == startAuto);
     assert(agentN.sessionThinking.isNull);
     assert(agentN.configuredWindow == 6_666, "the active provider's window, not the loaded one's");
     auto newSid = parseJSON(linesN[$ - 1])["result"]["sessionId"].str;
@@ -2111,7 +2111,7 @@ unittest
     // No rebuild (the fallback is already the active model): the window is
     // still resolved for the active provider, not left at the startup one.
     auto agent5 = new Agent(new NamedMock("cfg", "default"), new ToolRegistry, Policy.init, null);
-    agent5.setConfiguredWindow(ConfiguredWindow(99, "startup provider"));
+    agent5.budget.setConfiguredWindow(ConfiguredWindow(99, "startup provider"));
     built4 = null;
     auto srv5 = new AcpServer(agent5, host4, (string l) {});
     srv5.receive(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"` ~ sid ~ `"}}`);
@@ -2127,7 +2127,7 @@ unittest
     host6.savedModelKnown = (string spec) => true;
     host6.makeClient = (string spec) { throw new Exception("no such model"); return new NamedMock("x", "y"); };
     auto agent6 = new Agent(new NamedMock("cfg", "default"), new ToolRegistry, Policy.init, null);
-    agent6.setConfiguredWindow(ConfiguredWindow(99, "startup provider"));
+    agent6.budget.setConfiguredWindow(ConfiguredWindow(99, "startup provider"));
     auto srv6 = new AcpServer(agent6, host6, (string l) {});
     srv6.receive(`{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"` ~ sid ~ `"}}`);
     srv6.close();
@@ -2238,10 +2238,10 @@ unittest
         srvP.close();
         assert(srvP.run());
         if (fromProvider)
-            assert(agentP.configuredWindow == 32_000 && agentP.configuredWindowSource == "provider context_window",
+            assert(agentP.configuredWindow == 32_000 && agentP.budget.configuredWindowSource == "provider context_window",
                 "a provider snapshot restores the live provider window");
         else
-            assert(agentP.configuredWindow == 128_000 && agentP.configuredWindowSource == "the session's settings",
+            assert(agentP.configuredWindow == 128_000 && agentP.budget.configuredWindowSource == "the session's settings",
                 "a user-marked window restores as an override");
         assert(told == 128_000 && toldFromProvider == fromProvider, "the host (and sub-agent budgets) hear the restored window");
         assert(order == ["reset", "restored"], "the host drops a previous session's window before the load restores one");

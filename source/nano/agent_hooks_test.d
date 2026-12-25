@@ -320,7 +320,7 @@ unittest
     scope (exit) rmdirRecurse(dir);
     auto mock = new MockClient([LLMResponse("done")]);
     auto agent = new Agent(mock, echoTools, Policy.init, "sys");
-    agent.setConfiguredWindow(ConfiguredWindow(20_000, "test"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(20_000, "test"));
     import std.array : replicate;
     auto big = "word ".replicate(20_000);
     agent.messages ~= [Message.user(big), Message.assistant(big), Message.user("q"), Message.assistant("a")];

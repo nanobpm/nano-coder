@@ -59,7 +59,7 @@ unittest
         foreach (i, l; learned)
         {
             auto agent = agentFor(new NamedMock(b.model));
-            agent.setConfiguredWindow(ConfiguredWindow(b.configured, "provider context_window"));
+            agent.budget.setConfiguredWindow(ConfiguredWindow(b.configured, "provider context_window"));
             agent.capabilities.window = b.endpoint;
             agent.capabilities.windowSource = "max_model_len";
             agent.learnedWindow = l;
@@ -75,7 +75,7 @@ unittest
     // An empty source keeps the previous one.
     auto agent = agentFor(new MockClient([]));
     string source;
-    agent.setConfiguredWindow(ConfiguredWindow(1_000, ""));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(1_000, ""));
     assert(agent.contextWindow(source) == 1_000 && source == "context_window in config");
 }
 
@@ -92,7 +92,7 @@ private Agent thresholdAgent(size_t window, double threshold, long maxTokens, bo
         agent.capabilities.totalWindow = window + 20_000;
     }
     else agent.configuredWindow = window;
-    agent.autoCompactThreshold = threshold;
+    agent.budget.autoCompactThreshold = threshold;
     agent.maxTokens = maxTokens;
     return agent;
 }
@@ -129,7 +129,7 @@ unittest
         auto agent = thresholdAgent(r.window, r.threshold, r.output, r.promptCap);
         assert(!agent.overThresholdAt(r.limit), "at the limit");
         assert(agent.overThresholdAt(r.limit + 1), "one above");
-        agent.autoCompact = false;
+        agent.budget.autoCompact = false;
         assert(!agent.overThresholdAt(r.limit + 1) && !agent.overThresholdAt(size_t.max), "off");
     }
 }
@@ -141,21 +141,21 @@ unittest
     auto agent = agentFor(mock);
     agent.configuredWindow = 200_000;
     agent.maxTokens = 1_000;
-    agent.autoCompact = false;
+    agent.budget.autoCompact = false;
     agent.run("first", new NullEvents);
     agent.run("second", new NullEvents);
-    assert(agent.compactFloor == 0);
-    agent.autoCompact = true;
+    assert(agent.budget.compactFloor == 0);
+    agent.budget.autoCompact = true;
     assert(!agent.overThresholdAt(160_000) && agent.overThresholdAt(160_001));
 
     CompactReport rep;
     assert(agent.compact(rep));
-    assert(agent.compactFloor == rep.tokensAfter);
+    assert(agent.budget.compactFloor == rep.tokensAfter);
     // A moderate floor above the threshold: due only a tenth of the window past it.
-    agent.compactFloor = 150_000;
+    agent.budget.compactFloor = 150_000;
     assert(!agent.overThresholdAt(170_000) && agent.overThresholdAt(170_001));
     // A floor of `size_t.max` saturates: never due.
-    agent.compactFloor = size_t.max;
+    agent.budget.compactFloor = size_t.max;
     assert(!agent.overThresholdAt(size_t.max));
 }
 
@@ -191,7 +191,7 @@ unittest
 /// estimate of the prompt it went with.
 private long sentMaxTokens(Agent agent, MockClient mock, out size_t estimate)
 {
-    agent.autoCompact = false;
+    agent.budget.autoCompact = false;
     agent.run("go", new NullEvents);
     // The request carried the system prompt and "go", not the reply.
     auto all = agent.messages;
@@ -330,14 +330,14 @@ unittest
     auto mock = new MockClient([withUsage("a", 0, 50), withUsage("b", 300, 20), withUsage("c", long.max, long.max)]);
     auto agent = agentFor(mock);
     agent.run("one", new NullEvents);
-    assert(agent.calibLen == 0 && agent.calibTokens == 0, "no input tokens: no anchor");
+    assert(agent.budget.calibLen == 0 && agent.budget.calibTokens == 0, "no input tokens: no anchor");
     agent.run("two", new NullEvents);
-    assert(agent.calibLen == agent.messages.length && agent.calibTokens == 320);
+    assert(agent.budget.calibLen == agent.messages.length && agent.budget.calibTokens == 320);
     bool calibrated;
     agent.estimateContextTokens(calibrated);
     assert(calibrated);
     agent.run("three", new NullEvents);
-    assert(agent.calibLen == agent.messages.length && agent.calibTokens == size_t(long.max) * 2);
+    assert(agent.budget.calibLen == agent.messages.length && agent.budget.calibTokens == size_t(long.max) * 2);
 }
 
 /// An agent anchored to usage, with a floor, a learned window and a learned
@@ -351,7 +351,7 @@ private Agent primed()
     CompactReport rep;
     assert(agent.compact(rep));
     agent.run("two", new NullEvents);
-    assert(agent.calibLen && agent.calibTokens == 430 && agent.compactFloor == rep.tokensAfter);
+    assert(agent.budget.calibLen && agent.budget.calibTokens == 430 && agent.budget.compactFloor == rep.tokensAfter);
     agent.learnedWindow = 90_000;
     agent.learnedMaxOutput = 9_000;
     return agent;
@@ -363,20 +363,20 @@ unittest
     // A compaction clears the anchor's length only and sets the floor.
     {
         auto agent = primed();
-        const tokens = agent.calibTokens;
+        const tokens = agent.budget.calibTokens;
         CompactReport rep;
         agent.messages ~= Message.user("more");
         agent.messages ~= Message.assistant("reply");
         assert(agent.compact(rep));
-        assert(agent.calibLen == 0 && agent.calibTokens == tokens);
-        assert(agent.compactFloor == rep.tokensAfter);
+        assert(agent.budget.calibLen == 0 && agent.budget.calibTokens == tokens);
+        assert(agent.budget.compactFloor == rep.tokensAfter);
         assert(agent.learnedWindow == 90_000 && agent.learnedMaxOutput == 9_000);
     }
     // Starting a new session: anchor and floor cleared, learned kept.
     {
         auto agent = primed();
         agent.restart("system", Option!SessionLog.init);
-        assert(agent.calibLen == 0 && agent.calibTokens == 0 && agent.compactFloor == 0);
+        assert(agent.budget.calibLen == 0 && agent.budget.calibTokens == 0 && agent.budget.compactFloor == 0);
         assert(agent.learnedWindow == 90_000 && agent.learnedMaxOutput == 9_000);
     }
     // Resuming a session: the same.
@@ -384,41 +384,41 @@ unittest
         auto agent = primed();
         Restored r;
         agent.loadRestored(r, Option!SessionLog.init);
-        assert(agent.calibLen == 0 && agent.calibTokens == 0 && agent.compactFloor == 0);
+        assert(agent.budget.calibLen == 0 && agent.budget.calibTokens == 0 && agent.budget.compactFloor == 0);
         assert(agent.learnedWindow == 90_000 && agent.learnedMaxOutput == 9_000);
     }
     // A changed system prompt: anchor cleared, floor and learned kept.
     {
         auto agent = primed();
-        const floor = agent.compactFloor;
+        const floor = agent.budget.compactFloor;
         agent.installSystem("another system", null);
-        assert(agent.calibLen == 0 && agent.calibTokens == 0 && agent.compactFloor == floor);
+        assert(agent.budget.calibLen == 0 && agent.budget.calibTokens == 0 && agent.budget.compactFloor == floor);
         assert(agent.learnedWindow == 90_000 && agent.learnedMaxOutput == 9_000);
     }
     // The same system text changes nothing.
     {
         auto agent = primed();
-        const len = agent.calibLen;
+        const len = agent.budget.calibLen;
         agent.installSystem(agent.messages[0].content, null);
-        assert(agent.calibLen == len);
+        assert(agent.budget.calibLen == len);
     }
     // Switching plan mode: anchor cleared, floor and learned kept.
     {
         import nano.mode : AgentMode;
         auto agent = primed();
-        const floor = agent.compactFloor;
+        const floor = agent.budget.compactFloor;
         agent.control.mode = AgentMode.plan;
         agent.syncModePrompt((bool plan) => plan ? "plan system" : "system");
-        assert(agent.calibLen == 0 && agent.calibTokens == 0 && agent.compactFloor == floor);
+        assert(agent.budget.calibLen == 0 && agent.budget.calibTokens == 0 && agent.budget.compactFloor == floor);
         assert(agent.learnedWindow == 90_000 && agent.learnedMaxOutput == 9_000);
     }
     // Switching models: learned cleared, anchor and floor kept.
     {
         auto agent = primed();
-        const len = agent.calibLen, tokens = agent.calibTokens, floor = agent.compactFloor;
+        const len = agent.budget.calibLen, tokens = agent.budget.calibTokens, floor = agent.budget.compactFloor;
         agent.useClient(new MockClient([]), ConfiguredWindow(50_000, "provider context_window"), false);
         assert(agent.learnedWindow == 0 && agent.learnedMaxOutput == 0);
-        assert(agent.calibLen == len && agent.calibTokens == tokens && agent.compactFloor == floor);
+        assert(agent.budget.calibLen == len && agent.budget.calibTokens == tokens && agent.budget.compactFloor == floor);
         assert(agent.configuredWindow == 50_000);
     }
 }

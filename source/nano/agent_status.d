@@ -33,8 +33,8 @@ void statusFromAgent(ref Stats s, Agent agent, string cwdShown)
     s.sessionOutputTokens = agent.meter.sessionOutputTokens;
     s.hasAic = agent.meter.hasSessionAic;
     s.aic = agent.meter.sessionAic;
-    s.autoCompact = agent.autoCompact;
-    s.threshold = agent.effectiveAutoCompactThreshold;
+    s.autoCompact = agent.budget.autoCompact;
+    s.threshold = agent.budget.effectiveAutoCompactThreshold;
     s.smartCompact = citesHistory(agent.compactionMode);
     s.compactions = agent.compactions;
 }

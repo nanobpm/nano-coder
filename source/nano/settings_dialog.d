@@ -323,13 +323,13 @@ private bool editContext(SettingsUi ui, ref SettingsHost h)
     auto w = ui.input("Context window in tokens (0 = from provider/model)", format("%s", cfg.contextWindow));
     long window;
     if (w is null || !parseCount(w, window)) return false;
-    cfg.autoCompact = a.autoCompact = auto_;
-    cfg.autoCompactThreshold = a.autoCompactThreshold = threshold;
+    cfg.autoCompact = a.budget.autoCompact = auto_;
+    cfg.autoCompactThreshold = a.budget.autoCompactThreshold = threshold;
     cfg.compactionMode = m == 2 ? "extract" : m == 1 ? "smart" : "standard";
     a.compactionMode = m == 2 ? CompactionMode.extract : m == 1 ? CompactionMode.smart : CompactionMode.standard;
     cfg.contextWindow = window;
     auto pc = a.client.providerName in cfg.providers;
-    a.setConfiguredWindow(dialogWindow(window, pc is null ? 0 : pc.windowFor(a.client.modelName)));
+    a.budget.setConfiguredWindow(dialogWindow(window, pc is null ? 0 : pc.windowFor(a.client.modelName)));
     if (h.logSettings !is null)
     {
         // A resume restores the session's context settings (issue #297),

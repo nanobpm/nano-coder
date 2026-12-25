@@ -27,7 +27,7 @@ private Agent budgeted(MockClient mock, size_t window, size_t chars)
         (JSONValue) => "word ".replicate(chars / 5));
     auto agent = new Agent(mock, reg, Policy.init, "system");
     agent.configuredWindow = window;
-    agent.autoCompactThreshold = 0.99;
+    agent.budget.autoCompactThreshold = 0.99;
     agent.maxTokens = 16_384;
     return agent;
 }
@@ -77,7 +77,7 @@ unittest
     enum window = 12_000;
     auto mock = new MockClient([bigCall("b1"), LLMResponse("done")]);
     auto agent = budgeted(mock, window, 40_000);
-    agent.autoCompact = false;
+    agent.budget.autoCompact = false;
     agent.run("go", new NullEvents);
     auto tokens = agent.estimateContextTokens();
     assert(mock.seen.length == 2, "no compaction when disabled");
@@ -248,7 +248,7 @@ unittest
 {
     auto reports = new Reports;
     auto agent = new Agent(reports, new ToolRegistry, Policy.init, null);
-    agent.setConfiguredWindow(ConfiguredWindow(32_000, "context_window in config"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(32_000, "context_window in config"));
     agent.refreshCapabilities();
     assert(reports.probes == [false], "the discarded window half is not probed");
     assert(agent.capabilities.thinking.get.levels == ["off", "on"], "the thinking levels are still probed");
@@ -266,10 +266,10 @@ unittest
     assert(source == "known for the model name");
     agent.refreshCapabilities();
     assert(agent.contextWindow(source) == 65_536 && source == "reported by the endpoint (test)");
-    agent.setConfiguredWindow(ConfiguredWindow(32_000, "context_window in config"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(32_000, "context_window in config"));
     agent.refreshCapabilities();
     assert(agent.contextWindow(source) == 32_000 && source == "context_window in config");
-    agent.setConfiguredWindow(ConfiguredWindow(48_000, "provider context_window"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(48_000, "provider context_window"));
     assert(agent.contextWindow(source) == 48_000 && source == "provider context_window");
 }
 
@@ -373,7 +373,7 @@ unittest
 unittest
 {
     auto agent = new Agent(new MockClient(null), new ToolRegistry, Policy.init, null);
-    agent.setConfiguredWindow(ConfiguredWindow(200_000, "context_window in config"));
+    agent.budget.setConfiguredWindow(ConfiguredWindow(200_000, "context_window in config"));
     agent.capabilities.maxOutput = 16_000;
     string source;
     assert(agent.contextWindow(source) == 200_000 && source == "context_window in config");
@@ -388,9 +388,9 @@ unittest
     auto agent = budgeted(new MockClient([]), 100_000, 1_000);
     foreach (t, want; [-0.5: 0.1, 0.0: 0.1, 1.5: 0.99, 0.5: 0.5])
     {
-        agent.autoCompactThreshold = t;
-        assert(agent.effectiveAutoCompactThreshold == want);
+        agent.budget.autoCompactThreshold = t;
+        assert(agent.budget.effectiveAutoCompactThreshold == want);
     }
-    agent.autoCompactThreshold = double.nan;
-    assert(agent.effectiveAutoCompactThreshold == 0.8);
+    agent.budget.autoCompactThreshold = double.nan;
+    assert(agent.budget.effectiveAutoCompactThreshold == 0.8);
 }
