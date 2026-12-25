@@ -29,10 +29,10 @@ void statusFromAgent(ref Stats s, Agent agent, string cwdShown)
     s.mode = agent.control.mode;
     s.thinking = agent.shownThinking;
     s.name = agent.name;
-    s.sessionInputTokens = agent.sessionInputTokens;
-    s.sessionOutputTokens = agent.sessionOutputTokens;
-    s.hasAic = agent.hasSessionAic;
-    s.aic = agent.sessionAic;
+    s.sessionInputTokens = agent.meter.sessionInputTokens;
+    s.sessionOutputTokens = agent.meter.sessionOutputTokens;
+    s.hasAic = agent.meter.hasSessionAic;
+    s.aic = agent.meter.sessionAic;
     s.autoCompact = agent.autoCompact;
     s.threshold = agent.effectiveAutoCompactThreshold;
     s.smartCompact = citesHistory(agent.compactionMode);

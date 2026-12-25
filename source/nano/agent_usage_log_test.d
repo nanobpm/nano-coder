@@ -55,14 +55,14 @@ JSONValue[] usageRecords(Agent agent)
 void assertExactlyOnce(Agent agent)
 {
     auto t = traj.load(agent.log.unwrap("logged").path).totals;
-    assert(t.main.inputTokens == agent.sessionInputTokens,
-        t.main.inputTokens.to!string ~ " != " ~ agent.sessionInputTokens.to!string);
-    assert(t.main.outputTokens == agent.sessionOutputTokens,
-        t.main.outputTokens.to!string ~ " != " ~ agent.sessionOutputTokens.to!string);
+    assert(t.main.inputTokens == agent.meter.sessionInputTokens,
+        t.main.inputTokens.to!string ~ " != " ~ agent.meter.sessionInputTokens.to!string);
+    assert(t.main.outputTokens == agent.meter.sessionOutputTokens,
+        t.main.outputTokens.to!string ~ " != " ~ agent.meter.sessionOutputTokens.to!string);
     ulong uncounted;
     foreach (r; usageRecords(agent))
         if (auto u = "uncounted" in r) uncounted += u.integer;
-    assert(uncounted == agent.uncountedRequests, uncounted.to!string ~ " != " ~ agent.uncountedRequests.to!string);
+    assert(uncounted == agent.meter.uncountedRequests, uncounted.to!string ~ " != " ~ agent.meter.uncountedRequests.to!string);
 }
 
 LLMResponse used(LLMResponse r, long input, long output)

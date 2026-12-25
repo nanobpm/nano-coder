@@ -4315,8 +4315,8 @@ string contextReport(Agent agent)
         out_ ~= "Instructions: none (no AGENTS.md, CLAUDE.md or .github/copilot-instructions.md found)";
     else out_ ~= "Instructions: " ~ loaded.join(", ");
     if (onDemand.length) out_ ~= "On-demand rules: " ~ onDemand.join(", ");
-    out_ ~= format("Session:      %s input, %s output tokens", agent.sessionInputTokens, agent.sessionOutputTokens);
-    if (agent.hasSessionAic) out_ ~= format("AI Credits:   %.2f used this session", agent.sessionAic);
+    out_ ~= format("Session:      %s input, %s output tokens", agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens);
+    if (agent.meter.hasSessionAic) out_ ~= format("AI Credits:   %.2f used this session", agent.meter.sessionAic);
     out_ ~= agent.autoCompact
         ? format("Auto-compact: at %.0f%% (~%s tokens); compacted %s time(s)", agent.effectiveAutoCompactThreshold * 100,
             imported!"std.conv".to!size_t(window * agent.effectiveAutoCompactThreshold), agent.compactions)

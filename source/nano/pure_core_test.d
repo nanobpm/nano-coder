@@ -41,6 +41,7 @@ static import nano.toml;
 static import nano.toml_edit;
 static import nano.tools.webtext;
 static import nano.turn;
+static import nano.usage;
 static import nano.vision;
 
 alias pureCore = AliasSeq!(
@@ -71,6 +72,7 @@ alias pureCore = AliasSeq!(
     nano.egress,
     nano.toml,
     nano.turn,
+    nano.usage,
     nano.toml_edit,
     nano.tools.webtext,
     nano.vision,
