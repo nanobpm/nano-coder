@@ -2573,6 +2573,10 @@ class Agent
 
     private long requestMaxTokens()
     {
+        // No window clamp applies to a prompt-capped endpoint without a
+        // combined window: skip the estimate (it scans and hashes attachments).
+        if (budget.promptCapped(capabilities) && !budget.combinedWindow(capabilities))
+            return budget.requestMaxTokens(effectiveMaxTokens(), 0, capabilities, client.modelName);
         return budget.requestMaxTokens(effectiveMaxTokens(), estimateContextTokens(), capabilities, client.modelName);
     }
 
