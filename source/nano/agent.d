@@ -43,6 +43,7 @@ import nano.thinking : Thinking, ThinkingResolved = Resolved, resolveThinking = 
 import temp = nano.temperature;
 import nano.usage : UsageMeter;
 import nano.completed : CompletedCache;
+import nano.peer_messaging : PeerMessaging;
 import nano.vision : Vision, resolveVision = resolve;
 import nano.llm : Attachment;
 import nano.tools.files : PatchSnapshot, PatchHandler;
@@ -341,6 +342,9 @@ class Agent
     StopReason lastStop;
     /// Finished turns by input id, bounded in bytes (nano.completed).
     CompletedCache completed;
+    /// Session-to-session messaging: its switches, the turn's origin and the
+    /// send limits (nano.peer_messaging).
+    PeerMessaging messaging;
     /// Claude Code-compatible user hooks (null = none).
     Option!HookManager hooks;
     /// Whether this agent continues a restored session (`SessionStart` source).
@@ -775,14 +779,7 @@ class Agent
         collectTitleSpend();
         bool automatic = automaticInput;
         automaticInput = false;
-        // The loop guard (issues #272, #350): a peer-started turn's sends
-        // count hops along the thread; any other input starts at hop 1.
-        peerTurn = fromPeer;
-        inputSender = fromPeer ? peerSender : null;
-        // Issue #350: the hop and thread of the peer message that started
-        // this turn; a reply from it is one hop further along the thread.
-        inputHop = fromPeer ? (peerHop ? peerHop : 1) : 0;
-        inputThread = fromPeer ? peerThread : null;
+        messaging.startTurn(fromPeer, peerSender, peerHop, peerThread);
         if (questions) answersSeen = questions.answered;
         answerSeqSeen = 0;
         if (givenId.length)
@@ -832,14 +829,10 @@ class Agent
             foreach (i; pending.position .. messages.length)
                 if (messages[i].fromSession.length)
                 {
-                    peerTurn = true;
-                    // The hop isn't persisted: a resumed peer turn counts
-                    // as hop 1 (like a message from an older sender).
-                    if (!inputHop) inputHop = 1;
-                    if (!inputSender.length && i == pending.position) inputSender = messages[i].fromSession;
+                    messaging.resumePeerTurn(i == pending.position ? messages[i].fromSession : null);
                     break;
                 }
-        if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, inputSender); });
+        if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, messaging.inputSender); });
         turnHistoryCalls = 0;
         turnSerial++;
         outcomeSecrets = null;
@@ -901,48 +894,6 @@ class Agent
     /// `sessions_list` and honor the `session` argument of the history tools.
     /// Off, the history tools behave as before and no other log is opened.
     bool crossSessionHistory = true;
-    /// Send messages to other sessions (`session_messages`, issue #272):
-    /// offer the `session_send` tool. The listener side lives in the prompt
-    /// loop (app.d / acp.d); the agent only sends.
-    bool messagesOn;
-    /// The messaging state the session log records as wanted (issue #336):
-    /// differs from `messagesOn` when a listener failed to start. `/restart`
-    /// carries this intent over rather than the live state.
-    bool messagesWanted;
-    /// The current turn was started by a peer message (set by the prompt
-    /// loop via `run(..., fromPeer: true)`): the loop guard — its sends are
-    /// one hop further along the thread and stop at `maxHops`, so two agents
-    /// can't ping-pong forever. Cleared when the next turn starts.
-    bool peerTurn;
-    /// The hop count (issue #350) of the peer message that started this
-    /// turn (the furthest one it read); 0 when no peer message did. A send
-    /// from this turn is hop `inputHop + 1`.
-    uint inputHop;
-    /// The thread (originating contextId) of that peer message, or null.
-    string inputThread;
-    /// The most hops a message thread may take (`session_messages_max_hops`,
-    /// issue #350): a send beyond it is refused, so agents replying to each
-    /// other stop instead of running up token cost.
-    uint maxHops = 6;
-    /// The most messages this session may send one target per hour
-    /// (`session_messages_max_per_hour`, issue #350; 0: no cap): the
-    /// backstop for loops that start fresh threads.
-    uint maxSendsPerHour = 10;
-    /// Recent send times (stdTime) per target id, for `maxSendsPerHour`;
-    /// pruned to the last hour on every send, so it stays bounded.
-    package long[][string] recentSends; // package: tests seed earlier sends
-
-    /// How many send times are recorded for the rate cap; tests check that
-    /// an uncapped agent (`maxSendsPerHour == 0`) records none.
-    package size_t recordedSendCount() const pure nothrow
-    {
-        size_t n;
-        foreach (v; recentSends) n += v.length;
-        return n;
-    }
-    /// The full session id of the peer that started this turn (issue
-    /// #272), persisted with its input; empty for any other input.
-    string inputSender;
     /// While the loop echoes a peer's mid-turn steer to the events
     /// (`userMessage`), that peer's full session id; empty otherwise. Lets
     /// the ACP server mark peer input for its client (issue #347).
@@ -1159,7 +1110,7 @@ class Agent
                 hasPending = true;
                 pending = PendingInput(inputId, typed, messages.length);
                 auto bm = Message.user(input);
-                bm.fromSession = inputSender;
+                bm.fromSession = messaging.inputSender;
                 push(bm);
                 auto reason = o.blockReason.strip.length ? o.blockReason : "Your message was blocked by a UserPromptSubmit hook.";
                 push(Message.assistant(reason, null));
@@ -1183,7 +1134,7 @@ class Agent
             auto um = Message.user(input);
             um.pinText = pinText;
             um.autoInitiated = automatic;
-            um.fromSession = inputSender;
+            um.fromSession = messaging.inputSender;
             hasPending = true;
             pending = PendingInput(inputId, typed, messages.length);
             push(um);
@@ -1333,23 +1284,14 @@ class Agent
             echoSender = s.fromPeer ? s.sender : null;
             ev.userMessage(s.text);
             echoSender = null;
-            // A peer's steer makes the rest of this turn peer-driven: the
-            // loop guard must hold for whatever it asks for.
-            if (!s.fromPeer) userSpoke(); // issue #545: the user steered
+            if (!s.fromPeer) messaging.userSpoke(); // issue #545: the user steered
             else
             {
-                peerTurn = true;
-                // The furthest hop read this turn governs its replies.
-                auto h = s.hop ? s.hop : 1;
-                if (h > inputHop) { inputHop = h; inputThread = s.thread; }
-                else if (!inputThread.length) inputThread = s.thread;
-                // A legacy steer carries no thread: fall back to its sender,
-                // as an idle delivery does, so identity is timing-independent.
-                if (!inputThread.length) inputThread = s.sender;
+                messaging.absorbPeerSteer(s.sender, s.hop, s.thread);
                 // An answer already absorbed (by a `session_send` in the
                 // previous response) arrived after this steer: it still
                 // resets the steer's hops.
-                if (answerSeqSeen && s.seq < answerSeqSeen) userSpoke();
+                if (answerSeqSeen && s.seq < answerSeqSeen) messaging.userSpoke();
             }
             control.absorbed(s);
         }
@@ -3360,7 +3302,7 @@ class Agent
         bool isTimer = timerTools && isTimerTool(call.name);
         bool isAgent = subagentsOffered && call.name == subToolName;
         bool isSubCtl = subagentsOffered && isSubControlTool(call.name);
-        bool isSend = messagesOn && log.isSome && call.name == peers.sendTool;
+        bool isSend = messaging.messagesOn && log.isSome && call.name == peers.sendTool;
         bool isSettings = settingsTools && call.name == settings.toolName;
         // An `agent` call was checked when its reply's sub-agents launched.
         if (isAgent)
@@ -3470,7 +3412,7 @@ class Agent
             || (sessionsOffered && call.name == hist.sessionsTool);
         bool isTimer = timerTools && isTimerTool(call.name);
         bool isAgent = subagentsOffered && call.name == subToolName;
-        bool isSend = messagesOn && call.name == peers.sendTool;
+        bool isSend = messaging.messagesOn && call.name == peers.sendTool;
         string out_;
         // A tool that masks before cutting (web_fetch) or a sub-agent that
         // masked with its own mask reports what it masked through
@@ -3592,10 +3534,9 @@ class Agent
         // turn reads its text only at the next call. Peer steers still
         // waiting arrived later and don't govern this send yet.
         absorbAnswers();
-        if (control.hasUserSteer) userSpoke();
-        const continues = peerTurn && !newThread;
-        auto hop = sendHop(continues, inputHop);
-        if (auto why = hopRefusal(hop, maxHops))
+        if (control.hasUserSteer) messaging.userSpoke();
+        const hop = messaging.nextHop(newThread);
+        if (auto why = PeerMessaging.hopRefusal(hop, messaging.maxHops))
             throw new hist.HistoryError(why);
         auto cwd = getcwd();
         auto dir = sessionDirOf(ownLog);
@@ -3614,28 +3555,24 @@ class Agent
         // `session_send(...)` deny rule matches the call's JSON).
         if (auto denied = policy.checkIn(peers.sendTool, args, cwd))
             throw new hist.HistoryError(denied);
-        auto now = stdTimeNow;
-        if (auto why = rateRefusal(recentSends, ownLog.id, target.id, now, maxSendsPerHour))
+        const now = stdTimeNow;
+        if (auto why = messaging.rateRefusal(ownLog.id, target.id, now))
             throw new hist.HistoryError(why);
         peers.PeerMessage pm;
         pm.senderId = ownLog.id;
         pm.senderTitle = selfTitle(sessions, ownLog.id);
         pm.senderName = name;
         pm.text = text;
-        pm.messageId = format("msg-%s", ++sendCounter);
+        pm.messageId = messaging.nextMessageId();
         pm.confirm = confirm;
         pm.hop = hop;
-        // A reply continues its thread; a user-started send opens one.
-        pm.thread = continues && inputThread.length ? inputThread
-            : continues && inputSender.length ? inputSender : format("%s/%s", ownLog.id, pm.messageId);
+        pm.thread = messaging.nextThread(newThread, ownLog.id, pm.messageId);
         string note;
         auto status = peers.send(peers.peersDir(), target.id, pm, note);
-        if (maxSendsPerHour && status != peers.Status.notRunning && status != peers.Status.refused)
-            recentSends[sendKey(ownLog.id, target.id)] ~= now; // keyed per sender/target pair
+        messaging.recordSend(ownLog.id, target.id, now, status);
         return format("%s: %s", statusText(status), note.length ? note : defaultNote(status, target));
     }
 
-    private uint sendCounter;
     /// The question broker's answer count when last checked (issue #545).
     private ulong answersSeen;
     /// The arrival stamp of the last answer absorbed this turn (0: none),
@@ -3652,68 +3589,8 @@ class Agent
         {
             answersSeen = questions.answered;
             answerSeqSeen = questions.answeredSeq;
-            userSpoke();
+            messaging.userSpoke();
         }
-    }
-
-    /// The user said something mid-turn (issue #545): a prompt, a steer,
-    /// an answer or an approval. The turn's sends start a new thread at
-    /// hop 1, so a user-approved exchange isn't stopped by the loop guard.
-    void userSpoke() pure nothrow @nogc
-    {
-        peerTurn = false;
-        inputHop = 0;
-        inputThread = null;
-    }
-
-    /// The hop of a send (issue #350): 1 from a user-started turn, one more
-    /// than the message that started a peer turn.
-    static uint sendHop(bool peerTurn, uint inputHop) pure nothrow @nogc
-    {
-        if (!peerTurn) return 1;
-        const h = inputHop ? inputHop : 1;
-        return h == uint.max ? uint.max : h + 1; // saturate: a wrapped hop would reset the thread
-    }
-
-    /// Why a send at `hop` is refused under `maxHops`, or null.
-    static string hopRefusal(uint hop, uint maxHops) pure
-    {
-        if (hop <= maxHops) return null;
-        return format("thread hop limit reached (hop %s > session_messages_max_hops %s). If the exchange is "
-            ~ "still making progress toward the user's goal, resend with `new_thread: true` to start a new "
-            ~ "thread; otherwise stop.", hop, maxHops);
-    }
-
-    /// Why one more send to `target` at `now` (stdTime) breaks the per-pair
-    /// cap of `perHour` sends an hour (0: no cap), or null. Prunes the
-    /// target's entries older than an hour, so the map stays bounded.
-    static string rateRefusal(ref long[][string] sent, string sender, string target, long now, uint perHour) pure
-    {
-        const key = sendKey(sender, target);
-        enum long hourTicks = 3600L * 10_000_000L;
-        if (auto times = key in sent)
-        {
-            import std.algorithm : filter;
-            import std.array : array;
-            *times = (*times).filter!(t => t + hourTicks > now).array;
-            if (!times.length) sent.remove(key);
-        }
-        // Drop other targets' stale entries too: a long session talks to many.
-        string[] stale;
-        foreach (k, v; sent)
-            if (!v.length || v[$ - 1] + hourTicks <= now) stale ~= k;
-        foreach (k; stale) sent.remove(k);
-        if (!perHour) return null;
-        auto times = key in sent;
-        if (times is null || times.length < perHour) return null;
-        return format("rate limit reached: %s messages to session %s in the last hour "
-            ~ "(session_messages_max_per_hour); stop, or ask your user", times.length, target);
-    }
-
-    /// The `recentSends` key of a sender/target pair; never shown to the model.
-    static string sendKey(string sender, string target) pure nothrow
-    {
-        return sender ~ "\x00" ~ target;
     }
 
     private static string statusText(peers.Status s) pure
@@ -5024,7 +4901,7 @@ class Agent
     /// It follows `historyEnabled`, so an archived plan offers it too.
     bool sessionsOffered() pure const
     {
-        return crossSessionHistory && (historyEnabled || (log.isSome && messagesOn));
+        return crossSessionHistory && (historyEnabled || (log.isSome && messaging.messagesOn));
     }
 
     /// The messages a replay shows (Rust `replay_history`): the stashed
@@ -5602,7 +5479,7 @@ class Agent
     ToolDefinition[] offeredTools() pure
     {
         auto all = tools.definitions ~ agentToolDefinitions(planTools, outcomeTool, historyEnabled,
-            crossSessionHistory, sessionsOffered, messagesOn && log.isSome, timerTools, settingsTools,
+            crossSessionHistory, sessionsOffered, messaging.messagesOn && log.isSome, timerTools, settingsTools,
             subagentsOffered, subagentCandidates);
         if (control.mode != AgentMode.plan) return all;
         ToolDefinition[] kept;

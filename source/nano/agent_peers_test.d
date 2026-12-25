@@ -15,6 +15,7 @@ import nano.agent;
 import nano.control : TurnControl;
 import nano.llm;
 import nano.option : some, none;
+import nano.peer_messaging : PeerMessaging;
 import nano.peers;
 import nano.permissions : Policy;
 import nano.providers.mock : MockClient;
@@ -62,7 +63,7 @@ struct TwoSessions
         t.agent = new Agent(mock, reg, Policy.init, "sys");
         t.ownLog = new SessionLog(buildPath(t.root, "sessions"), "mock/m", t.root, "sess-sender");
         t.agent.log = some(t.ownLog);
-        t.agent.messagesOn = true;
+        t.agent.messaging.messagesOn = true;
         // The target session, listening.
         auto targetLog = new SessionLog(buildPath(t.root, "sessions"), "mock/m", t.root, "sess-target");
         targetLog.input("in-1", "the target session's first prompt");
@@ -114,7 +115,7 @@ unittest
     settle(inbound, true);
 
     // Setting off: no tool, and a direct call reports the setting.
-    t.agent.messagesOn = false;
+    t.agent.messaging.messagesOn = false;
     assert(!t.agent.offeredTools.any!(d => d.name == sendTool), "no session_send with the setting off");
 }
 
@@ -187,7 +188,7 @@ unittest
     auto t = TwoSessions.make("nd-ap-hops", mock);
     scope (exit) t.cleanup();
     t.targetRouter.confirm(false);
-    assert(t.agent.maxHops == 6, "the agent's default limit is 6");
+    assert(t.agent.messaging.maxHops == 6, "the agent's default limit is 6");
     t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
     auto result = lastToolResult(mock);
     assert(result.canFind("thread hop limit reached") && result.canFind("new_thread: true"), result);
@@ -201,36 +202,38 @@ unittest
 unittest
 {
     enum long minute = 60L * 10_000_000L;
-    long[][string] sent;
+    PeerMessaging sent;
     long now = 1_000_000 * minute;
     foreach (i; 0 .. 10)
     {
-        assert(Agent.rateRefusal(sent, "a", "b", now, 10) is null);
-        sent[Agent.sendKey("a", "b")] ~= now;
+        assert(sent.rateRefusal("a", "b", now) is null);
+        sent.recentSends[PeerMessaging.sendKey("a", "b")] ~= now;
         now += minute;
     }
-    auto why = Agent.rateRefusal(sent, "a", "b", now, 10);
+    auto why = sent.rateRefusal("a", "b", now);
     assert(why.canFind("rate limit reached") && why.canFind("10 messages"), why);
     // The message names only the target: no sender id, no NUL from the key.
     assert(why.canFind("session b ") && !why.canFind("\x00") && !why.canFind("a\x00"), why);
     // Another sender to the same target has its own cap.
-    assert(Agent.rateRefusal(sent, "x", "b", now, 10) is null);
+    assert(sent.rateRefusal("x", "b", now) is null);
     // Another target is capped separately; 0 means no cap.
-    assert(Agent.rateRefusal(sent, "a", "c", now, 10) is null);
-    assert(Agent.rateRefusal(sent, "a", "b", now, 0) is null);
+    assert(sent.rateRefusal("a", "c", now) is null);
+    sent.maxSendsPerHour = 0;
+    assert(sent.rateRefusal("a", "b", now) is null);
+    sent.maxSendsPerHour = 10;
     // An hour after the first send, its slot frees.
     now = 1_000_000 * minute + 60 * minute;
-    assert(Agent.rateRefusal(sent, "a", "b", now, 10) is null);
-    assert(sent[Agent.sendKey("a", "b")].length == 9);
+    assert(sent.rateRefusal("a", "b", now) is null);
+    assert(sent.recentSends[PeerMessaging.sendKey("a", "b")].length == 9);
     // Stale targets are pruned: the map stays bounded.
-    assert(Agent.rateRefusal(sent, "a", "z", now + 120 * minute, 10) is null);
-    assert(sent.length == 0);
+    assert(sent.rateRefusal("a", "z", now + 120 * minute) is null);
+    assert(sent.recentSends.length == 0);
     // Hops: user turns send hop 1; a peer turn one more than its input
     // (an older sender's message without a hop counts as hop 1).
-    assert(Agent.sendHop(false, 0) == 1 && Agent.sendHop(true, 1) == 2 && Agent.sendHop(true, 0) == 2);
+    assert(PeerMessaging.sendHop(false, 0) == 1 && PeerMessaging.sendHop(true, 1) == 2 && PeerMessaging.sendHop(true, 0) == 2);
     // A hop at uint.max saturates instead of wrapping to 0 (which would pass the limit).
-    assert(Agent.sendHop(true, uint.max) == uint.max && Agent.hopRefusal(Agent.sendHop(true, uint.max), 4) !is null);
-    assert(Agent.hopRefusal(4, 4) is null && Agent.hopRefusal(5, 4) !is null);
+    assert(PeerMessaging.sendHop(true, uint.max) == uint.max && PeerMessaging.hopRefusal(PeerMessaging.sendHop(true, uint.max), 4) !is null);
+    assert(PeerMessaging.hopRefusal(4, 4) is null && PeerMessaging.hopRefusal(5, 4) !is null);
 }
 
 // The rate cap in the tool: with a cap of 1 the second send to the same
@@ -244,7 +247,7 @@ unittest
     auto t = TwoSessions.make("nd-ap-rate", mock);
     scope (exit) t.cleanup();
     t.targetRouter.confirm(false);
-    t.agent.maxSendsPerHour = 1;
+    t.agent.messaging.maxSendsPerHour = 1;
     t.agent.run("send twice", new NullEvents);
     string[] toolTexts;
     foreach (m; mock.seen[$ - 1])
@@ -294,8 +297,8 @@ unittest
     t.agent.pending = PendingInput("in-peer", um.content, t.agent.messages.length - 1);
 
     t.agent.run(um.content, new NullEvents, true, "in-peer");
-    assert(t.agent.peerTurn, "the resumed peer turn keeps the loop guard");
-    assert(t.agent.inputSender == "abcd1234-full-id", t.agent.inputSender);
+    assert(t.agent.messaging.peerTurn, "the resumed peer turn keeps the loop guard");
+    assert(t.agent.messaging.inputSender == "abcd1234-full-id", t.agent.messaging.inputSender);
     auto result = lastToolResult(mock);
     assert(result.canFind("delivered") || result.canFind("awaiting confirmation"), result);
     Inbound inbound;
@@ -331,23 +334,23 @@ unittest
     auto t = TwoSessions.make("nd-ap-uc", mock);
     scope (exit) t.cleanup();
     t.targetRouter.confirm(false);
-    t.agent.maxSendsPerHour = 0;
+    t.agent.messaging.maxSendsPerHour = 0;
     t.agent.run("send twice", new NullEvents);
     Inbound a, b;
     assert(t.targetRouter.takeWaiting(a) && t.targetRouter.takeWaiting(b), "both sends arrived");
     settle(a, true);
     settle(b, true);
-    assert(t.agent.recordedSendCount == 0, "no timestamps recorded when uncapped");
+    assert(t.agent.messaging.recordedSendCount == 0, "no timestamps recorded when uncapped");
 
     // Capped: the same sends are recorded.
     auto mock2 = new MockClient([call("s3", sendTool, `{"to":"sess-target","text":"three"}`), LLMResponse("ok")]);
     t.agent.client = mock2;
-    t.agent.maxSendsPerHour = 10;
+    t.agent.messaging.maxSendsPerHour = 10;
     t.agent.run("send once", new NullEvents);
     Inbound c;
     assert(t.targetRouter.takeWaiting(c));
     settle(c, true);
-    assert(t.agent.recordedSendCount == 1);
+    assert(t.agent.messaging.recordedSendCount == 1);
 }
 
 // `new_thread: true` at the cap (issue #545): the same hop-6 turn sends at
@@ -559,8 +562,8 @@ unittest
     auto t = TwoSessions.make("nd-ap-newthread-rate", mock);
     scope (exit) t.cleanup();
     t.targetRouter.confirm(false);
-    t.agent.maxSendsPerHour = 10;
-    foreach (i; 0 .. 9) t.agent.recentSends[Agent.sendKey("sess-sender", "sess-target")] ~= stdTimeNow;
+    t.agent.messaging.maxSendsPerHour = 10;
+    foreach (i; 0 .. 9) t.agent.messaging.recentSends[PeerMessaging.sendKey("sess-sender", "sess-target")] ~= stdTimeNow;
     t.agent.run("[from session abcd1234] reply", new NullEvents, true, null, true, "abcd1234-full-id", 6, "th");
     string[] texts;
     foreach (m; mock.seen[$ - 1])

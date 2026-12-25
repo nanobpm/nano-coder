@@ -43,6 +43,7 @@ static import nano.tools.webtext;
 static import nano.turn;
 static import nano.usage;
 static import nano.completed;
+static import nano.peer_messaging;
 static import nano.vision;
 
 alias pureCore = AliasSeq!(
@@ -75,6 +76,7 @@ alias pureCore = AliasSeq!(
     nano.turn,
     nano.usage,
     nano.completed,
+    nano.peer_messaging,
     nano.toml_edit,
     nano.tools.webtext,
     nano.vision,

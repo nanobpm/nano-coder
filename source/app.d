@@ -1616,8 +1616,8 @@ string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter r
 
     string stateText()
     {
-        auto out_ = format("Messages %s: this session %s%s.", listening && agent.messagesOn ? "on" : "off",
-            listening && agent.messagesOn ? "listens for peer messages and offers session_send"
+        auto out_ = format("Messages %s: this session %s%s.", listening && agent.messaging.messagesOn ? "on" : "off",
+            listening && agent.messaging.messagesOn ? "listens for peer messages and offers session_send"
                 : "opens no socket and has no session_send",
             router.confirm ? "; incoming messages wait for you to accept" : "; incoming messages are queued at once");
         return out_;
@@ -1628,7 +1628,7 @@ string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter r
         Changes ch;
         ch.sessionMessages = true;
         ch.sessionMessagesConfirm = true;
-        cfg.sessionMessages = agent.messagesOn;
+        cfg.sessionMessages = agent.messaging.messagesOn;
         cfg.sessionMessagesConfirm = router.confirm;
         try
         {
@@ -1660,12 +1660,12 @@ string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter r
         s.messagesConfirm = confirm;
         string before, after;
         agent.log.ifSome((SessionLog l) { before = l.id; l.settings(s); after = l.id; });
-        if (on >= 0) agent.messagesWanted = on != 0;
+        if (on >= 0) agent.messaging.messagesWanted = on != 0;
         if (!bound || before == after) return null;
         stop();
         if (auto failed = start())
         {
-            agent.messagesOn = false;
+            agent.messaging.messagesOn = false;
             return failed;
         }
         return null;
@@ -1675,12 +1675,12 @@ string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter r
     {
         string failed;
         if (router.confirm != confirmValue)
-            failed = record(-1, confirmValue ? 1 : 0, listening && agent.messagesOn);
+            failed = record(-1, confirmValue ? 1 : 0, listening && agent.messaging.messagesOn);
         router.confirm(confirmValue);
         out_ = format("Incoming messages %s for this session", confirmValue ? "wait for you to accept" : "are queued at once");
         if (failed) out_ ~= "; the session ID changed and the listener could not rebind, so messages are off: " ~ failed;
     }
-    else if (on && agent.messagesOn && listening)
+    else if (on && agent.messaging.messagesOn && listening)
         out_ = stateText();
     else if (on)
     {
@@ -1696,7 +1696,7 @@ string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter r
         // is live-off but still has an on record that would come back.
         record(0, -1, false);
         if (listening) stop();
-        agent.messagesOn = false;
+        agent.messaging.messagesOn = false;
         out_ = "Messages off for this session (the socket is closed; session_send is gone from the next request)";
     }
     if (saveIt) out_ ~= "; " ~ persist();
@@ -1724,8 +1724,8 @@ unittest // `/messages off` after a failed resume-listen records off (issue #336
     auto agent = new Agent(new MockClient([]), new ToolRegistry, Policy.init, "sys");
     agent.log = some(log);
     // The resume restored the on record but the listener failed to start.
-    agent.messagesWanted = true;
-    agent.messagesOn = false;
+    agent.messaging.messagesWanted = true;
+    agent.messaging.messagesOn = false;
     Config cfg;
     auto router = PeerRouter.make(agent.control.nonNull);
     size_t stops;
@@ -1733,10 +1733,10 @@ unittest // `/messages off` after a failed resume-listen records off (issue #336
     void stop() { stops++; }
     messagesCommand(agent, cfg, "off", router, false, &failStart, &stop);
     assert(restore(log.path).settings.messages == 0);
-    assert(!agent.messagesWanted && !agent.messagesOn && stops == 0);
+    assert(!agent.messaging.messagesWanted && !agent.messaging.messagesOn && stops == 0);
     // An on that fails keeps the off record and the off intent.
     messagesCommand(agent, cfg, "on", router, false, &failStart, &stop);
-    assert(restore(log.path).settings.messages == 0 && !agent.messagesWanted);
+    assert(restore(log.path).settings.messages == 0 && !agent.messaging.messagesWanted);
 }
 
 unittest // a settings write that recovers the log under a new ID rebinds the listener (issue #336)
@@ -1761,7 +1761,7 @@ unittest // a settings write that recovers the log under a new ID rebinds the li
     {
         if (fail) return "no socket";
         bound ~= log.id;
-        agent.messagesOn = true;
+        agent.messaging.messagesOn = true;
         return null;
     }
     void stop() { stops++; }
@@ -1779,12 +1779,12 @@ unittest // a settings write that recovers the log under a new ID rebinds the li
     replace();
     auto out_ = messagesCommand(agent, cfg, "on", router, false, &start, &stop);
     assert(bound.length == 2 && bound[1] == log.id && bound[0] != log.id, out_);
-    assert(stops == 1 && agent.messagesOn, out_);
+    assert(stops == 1 && agent.messaging.messagesOn, out_);
     // A confirmation change while listening rebinds too; a failed rebind is messages off.
     replace();
     fail = true;
     out_ = messagesCommand(agent, cfg, router.confirm ? "confirm off" : "confirm on", router, true, &start, &stop);
-    assert(stops == 2 && !agent.messagesOn, out_);
+    assert(stops == 2 && !agent.messaging.messagesOn, out_);
     import std.algorithm : canFind;
     assert(out_.canFind("could not rebind"), out_);
     log.close();
@@ -5041,8 +5041,8 @@ int runMain(string[] args)
     agent.instructions = instructions;
     agent.sessionTitles = cfg.sessionTitles;
     agent.crossSessionHistory = cfg.crossSessionHistory;
-    agent.maxHops = cfg.sessionMessagesMaxHops;
-    agent.maxSendsPerHour = cfg.sessionMessagesMaxPerHour;
+    agent.messaging.maxHops = cfg.sessionMessagesMaxHops;
+    agent.messaging.maxSendsPerHour = cfg.sessionMessagesMaxPerHour;
     agent.titleModel = cfg.titleModel;
     agent.titleClient = (string spec) {
         auto rp = resolve(cfg, spec);
@@ -5487,7 +5487,7 @@ int runMain(string[] args)
         try
         {
             peerListener = [PeerListener.listen(dir, id, peerRouter.requests)];
-            agent.messagesOn = true;
+            agent.messaging.messagesOn = true;
             return null;
         }
         catch (ListenError e) return e.msg;
@@ -5518,13 +5518,13 @@ int runMain(string[] args)
         stopPeerListener();
         if (auto failed = startPeerListener())
         {
-            agent.messagesOn = false;
+            agent.messaging.messagesOn = false;
             stdErr.writeln(console.red("[messages: " ~ failed ~ "]"));
         }
     }
     peerRouter = PeerRouter.make(agent.control.nonNull);
     peerRouter.confirm(cfg.sessionMessagesConfirm);
-    agent.messagesWanted = cfg.sessionMessages;
+    agent.messaging.messagesWanted = cfg.sessionMessages;
     watchLogId();
     if (cfg.sessionMessages)
         if (auto failed = startPeerListener())
@@ -5852,12 +5852,12 @@ int runMain(string[] args)
             import nano.peers : applyMessagesTarget, restoredMessages;
             auto target = restoredMessages(st.messages, st.messagesConfirm, !explicitFlags,
                 runtimeDefaults.sessionMessages, runtimeDefaults.sessionMessagesConfirm);
-            bool on = agent.messagesOn;
+            bool on = agent.messaging.messagesOn;
             if (auto failed = applyMessagesTarget(target, peerRouter, peerListener.length != 0, on,
                     &startPeerListener, &stopPeerListener))
                 notes ~= failed;
-            agent.messagesOn = on;
-            if (target.listen >= 0) agent.messagesWanted = target.listen != 0;
+            agent.messaging.messagesOn = on;
+            if (target.listen >= 0) agent.messaging.messagesWanted = target.listen != 0;
         }
         // The warnings `/model` and `/thinking` show for the restored values.
         foreach (w; agent.restoreWarnings(switchedModel, st.thinking.length > 0)) notes ~= "warning: " ~ w;
@@ -5980,7 +5980,7 @@ int runMain(string[] args)
         h.reconfigureSubagents = () { configureSubagents(agent, cfg, false); };
         h.messagesCommand = (string arg) => messagesCommand(agent, cfg, arg, peerRouter, peerListener.length != 0,
             &startPeerListener, &stopPeerListener);
-        h.messagesOn = () => agent.messagesOn && peerListener.length != 0;
+        h.messagesOn = () => agent.messaging.messagesOn && peerListener.length != 0;
         h.messagesConfirm = () => peerRouter.confirm;
         return h;
     }
@@ -6735,9 +6735,9 @@ int runMain(string[] args)
                         // `/restart` keeps the messaging state too (issue #336).
                         // The recorded intent, not the live state: a failed
                         // listener does not turn an on record off.
-                        if (agent.messagesWanted != runtimeDefaults.sessionMessages)
+                        if (agent.messaging.messagesWanted != runtimeDefaults.sessionMessages)
                         {
-                            retained.messages = agent.messagesWanted ? 1 : 0;
+                            retained.messages = agent.messaging.messagesWanted ? 1 : 0;
                             hasRetained = true;
                         }
                         if (peerRouter.confirm != runtimeDefaults.sessionMessagesConfirm)
