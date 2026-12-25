@@ -955,6 +955,11 @@ struct Transcript
     private bool oscEsc;
     private string[][] cache;
     private size_t cacheWidth;
+    /// Browse mode's gutter-prefixed rows (`gutterBlank ~ row`), parallel
+    /// to `cache` and trimmed with it, so a redraw during a turn reuses them
+    /// instead of copying the transcript (issue #633). Empty outside browse
+    /// mode; only caret and selected rows are rebuilt per render.
+    private string[][] gutterCache;
     private Fold[] folds;
     /// Ids of folds pruned by the line cap: a refold for one re-adds it.
     private bool[string] prunedIds;
@@ -984,6 +989,7 @@ struct Transcript
         lines = null;
         cur = null;
         cache = null;
+        gutterCache = null;
         cr = false;
         skippingOsc = false;
         inFoldOsc = oscEsc = false;
@@ -1166,6 +1172,7 @@ struct Transcript
             // backing array (and their text) under a conservative GC.
             lines = lines[drop .. $].dup;
             cache = cache.length > drop ? cache[drop .. $].dup : null;
+            gutterCache = gutterCache.length > drop ? gutterCache[drop .. $].dup : null;
             // A discarded expanded fold's collapsed stash is dropped too:
             // it was counted in `heldBytes` (issue #248 review).
             pruneFolds(drop);
@@ -1268,6 +1275,7 @@ struct Transcript
             foreach (ref g; folds)
                 if (g.start > f.start) g.start = g.start - oldLength + shownNow.length;
             if (cache.length > f.start) cache = cache[0 .. f.start];
+            if (gutterCache.length > f.start) gutterCache = gutterCache[0 .. f.start];
             enforceByteCap();
             return;
         }
@@ -1512,6 +1520,7 @@ struct Transcript
         nextLines ~= lines[at .. $];
         lines = nextLines;
         cache = null;
+        gutterCache = null;
         return true;
     }
 
@@ -1597,6 +1606,7 @@ struct Transcript
                 // Copy so the pruned rows' backing array is released.
                 lines = lines[whole .. $].dup;
                 cache = cache.length > whole ? cache[whole .. $].dup : null;
+                gutterCache = gutterCache.length > whole ? gutterCache[whole .. $].dup : null;
                 pruneFolds(whole);
                 if (bytesHeld() <= byteCap) return;
             }
@@ -1716,6 +1726,7 @@ struct Transcript
         foreach (ref g; folds)
             if (g.start > at) g.start = g.start - oldLength + newLength;
         if (cache.length > at) cache = cache[0 .. at];
+        if (gutterCache.length > at) gutterCache = gutterCache[0 .. at];
         return true;
     }
 
@@ -1786,13 +1797,25 @@ struct Transcript
         immutable gutter = browsing && width > gutterWidth + 1;
         immutable wrap = gutter ? width - gutterWidth : width;
         width = wrap;
-        if (width != cacheWidth) { cache = null; cacheWidth = width; }
+        if (width != cacheWidth) { cache = null; gutterCache = null; cacheWidth = width; }
+        if (!gutter) gutterCache = null;
+        else if (gutterCache.length > cache.length) gutterCache = gutterCache[0 .. cache.length];
         // Reserve once: growing element by element from empty re-copies the
         // array a varying number of times (whether it extends in place
         // depends on what other threads hold in the shared GC heap), so the
         // first render's allocation varied between runs (#310's 2 MiB check).
         cache.reserve(lines.length);
         while (cache.length < lines.length) cache ~= wrapAnsi(lines[cache.length], width);
+        if (gutter)
+        {
+            gutterCache.reserve(cache.length);
+            while (gutterCache.length < cache.length)
+            {
+                auto g = new string[cache[gutterCache.length].length];
+                foreach (r, row; cache[gutterCache.length]) g[r] = gutterBlank ~ row;
+                gutterCache ~= g;
+            }
+        }
         size_t total;
         foreach (w; cache) total += w.length;
         string[] out_;
@@ -1824,13 +1847,18 @@ struct Transcript
                             ? softWrapMark ~ open ~ row[softWrapMark.length .. $] : open ~ row;
                     if (sel) open = openSgr(row);
                     string g = gutterBlank;
+                    bool caret;
                     if (gutter && r == 0 && m < marks.length && folds[marks[m].fold].start == i)
                     {
                         g = marks[m].open ? caretOpen : caretClosed;
                         carets ~= Caret(out_.length, marks[m].fold);
+                        caret = true;
                     }
                     if (!gutter) g = null;
-                    out_ ~= sel ? highlightRow(g ~ row) : g ~ row;
+                    // Plain rows reuse the cached gutter-prefixed copy (#633).
+                    if (sel) out_ ~= highlightRow(g ~ row);
+                    else if (gutter && !caret) out_ ~= gutterCache[i][r];
+                    else out_ ~= g ~ row;
                 }
             }
         }
@@ -2638,6 +2666,26 @@ unittest
     assert(d.ready(0));
     d.record(0);
     assert(!d.ready(10) && d.ready(40));
+}
+
+unittest // browse mode reuses gutter-prefixed rows across renders (issue #633)
+{
+    import core.memory : GC;
+    Transcript t;
+    t.feed(("● bash ls\n" ~ foldMark("call_1", 1, "● bash ls\n    {}\n")).representation);
+    foreach (i; 0 .. 2000) t.feed("plain line of transcript text\n".representation);
+    assert(t.browse(true));
+    auto a = t.render(80);
+    immutable before = GC.stats().allocatedInCurrentThread;
+    auto b = t.render(80);
+    immutable spent = GC.stats().allocatedInCurrentThread - before;
+    assert(a == b);
+    assert(a[$ - 1] is b[$ - 1], "unchanged gutter rows are reused");
+    // Only the slice of row headers is new, not a copy of every row.
+    assert(spent < 2000 * 32 * 2, format("%s", spent));
+    assert(t.browse(false));
+    t.render(80);
+    assert(t.gutterCache is null, "dropped outside browse mode");
 }
 
 unittest // browse mode draws ▸/▾ carets in a gutter; a click on one toggles that item (issue #624)
