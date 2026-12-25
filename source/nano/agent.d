@@ -42,6 +42,7 @@ import nano.instructions : ProjectInstructions;
 import nano.thinking : Thinking, ThinkingResolved = Resolved, resolveThinking = resolve, Request, cappedBudget, Reported, ThinkingSource = Source;
 import temp = nano.temperature;
 import nano.usage : UsageMeter;
+import nano.completed : CompletedCache;
 import nano.vision : Vision, resolveVision = resolve;
 import nano.llm : Attachment;
 import nano.tools.files : PatchSnapshot, PatchHandler;
@@ -68,9 +69,6 @@ import nano.subagent : SubClientFactory, SubLimits, SubSlot, SubGate, SubMsg, Su
 import nano.safeio : Chan;
 import std.typecons : Rebindable;
 
-/// Bytes of recent final responses an agent keeps for idempotent
-/// redelivery (issue #312); older ones are read back from the session log.
-enum size_t completedMaxBytes = 1024 * 1024;
 
 /// What the loop reports as it works (the CLI renders these).
 interface AgentEvents
@@ -301,52 +299,6 @@ private struct PatchEdit
     JSONValue args;
 }
 
-/// A fixed-size Bloom filter of evicted completed-input ids (issue #312):
-/// its memory is constant however many turns a session evicts. `mayContain`
-/// has no false negatives; a false positive is harmless (a log lookup).
-struct EvictedIds
-{
-    private enum words = 4_096; // 32 KiB, 262_144 bits
-    private ulong[] bits;
-
-    private static size_t[2] slots(string id) pure nothrow @nogc
-    {
-        immutable h = hashOf(id);
-        immutable g = hashOf(id, 0x9E37_79B9_7F4A_7C15UL) | 1;
-        return [h % (words * 64), (h + g) % (words * 64)];
-    }
-
-    /// Record `id` as evicted.
-    void add(string id) pure nothrow
-    {
-        if (bits.length == 0) bits = new ulong[words];
-        foreach (s; slots(id)) bits[s / 64] |= 1UL << (s % 64);
-    }
-
-    /// Whether `id` may have been evicted (never false for an added id).
-    bool mayContain(string id) const pure nothrow @nogc
-    {
-        if (bits.length == 0) return false;
-        foreach (s; slots(id)) if (!(bits[s / 64] & (1UL << (s % 64)))) return false;
-        return true;
-    }
-
-    /// The bytes the filter holds: constant once anything was added.
-    size_t byteSize() const pure nothrow @nogc => bits.length * ulong.sizeof;
-}
-
-unittest
-{
-    import std.conv : to;
-    EvictedIds e;
-    assert(!e.mayContain("x") && e.byteSize == 0);
-    foreach (i; 0 .. 20_000) e.add("in-" ~ i.to!string);
-    immutable size = e.byteSize;
-    foreach (i; 0 .. 20_000) assert(e.mayContain("in-" ~ i.to!string));
-    foreach (i; 20_000 .. 40_000) e.add("in-" ~ i.to!string);
-    assert(e.byteSize == size && size <= 32 * 1024);
-}
-
 class Agent
 {
     NotNull!LLMClient client;
@@ -387,23 +339,8 @@ class Agent
     NotNull!(shared TurnControl) control;
     /// Why the last `run` ended.
     StopReason lastStop;
-    /// Finished turns by input id (see `Restored.completed`): redelivering
-    /// one returns the recorded response without re-running the turn.
-    string[string] completedInputs;
-    string[string] completedStops;
-    JSONValue[string] completedOutcomes;
-    /// The ids in `completedInputs`, oldest first, and the bytes their
-    /// responses hold: past `completedMaxBytes` the oldest are evicted
-    /// (issue #312).
-    string[] completedOrder;
-    size_t completedBytes;
-    /// The byte cap on `completedInputs` (tests lower it).
-    size_t completedCap = completedMaxBytes;
-    /// Ids evicted from `completedInputs`, as a fixed-size Bloom filter so
-    /// it never grows with the session: redelivering one reads its response
-    /// back from the session log's `turn_end` record. A false positive only
-    /// costs a log scan that finds nothing; the turn then runs normally.
-    EvictedIds completedEvicted;
+    /// Finished turns by input id, bounded in bytes (nano.completed).
+    CompletedCache completed;
     /// Claude Code-compatible user hooks (null = none).
     Option!HookManager hooks;
     /// Whether this agent continues a restored session (`SessionStart` source).
@@ -850,20 +787,20 @@ class Agent
         answerSeqSeen = 0;
         if (givenId.length)
         {
-            if (auto done = givenId in completedInputs)
+            if (auto done = givenId in completed.completedInputs)
             {
                 import std.stdio : stderr;
                 stdErr.writefln("[agent] input %s already processed; returning recorded response", JSONValue(givenId).jsonText);
-                auto st = givenId in completedStops;
+                auto st = givenId in completed.completedStops;
                 lastStop = st is null ? StopReason.endTurn : stopReasonFrom(*st);
-                auto oc = givenId in completedOutcomes;
+                auto oc = givenId in completed.completedOutcomes;
                 // A recorded outcome that no longer parses is treated as none.
                 auto recorded = oc is null ? Option!Outcome.init : Outcome.fromArgs(*oc).toOption;
                 hasOutcome = recorded.isSome;
                 foreach (o; recorded) lastOutcome = o;
                 return *done;
             }
-            else if (completedEvicted.mayContain(givenId))
+            else if (completed.completedEvicted.mayContain(givenId))
             {
                 Option!CompletedTurn found;
                 // Recover a removed or replaced log first: the lookup reads by path.
@@ -930,12 +867,8 @@ class Agent
             indexTurn(l, from);
         });
         hasPending = false;
-        rememberCompleted(inputId, response);
-        if (lastStop != StopReason.endTurn) completedStops[inputId] = lastStop;
-        else completedStops.remove(inputId);
-        if (hasOutcome) completedOutcomes[inputId] = lastOutcome.toJSON;
-        else completedOutcomes.remove(inputId);
-        evictCompleted();
+        completed.record(inputId, response, lastStop != StopReason.endTurn ? some!string(lastStop) : Option!string.init,
+            hasOutcome ? some(lastOutcome.toJSON) : Option!JSONValue.init, log.isSome);
         // The turn's garbage (and indexing's transient read buffer) is dead
         // now: a quiet point to hand freed pools back to the OS (throttled
         // process-wide; see nano.heapreclaim).
@@ -955,44 +888,6 @@ class Agent
             pinStash = kept;
             pinGap = t.gap;
         }
-    }
-
-    /// Record `response` as input `id`'s, oldest-first for eviction.
-    private void rememberCompleted(string id, string response)
-    {
-        if (auto old = id in completedInputs) completedBytes = saturatingSub(completedBytes, completedCost(id, *old));
-        else completedOrder ~= id;
-        completedInputs[id] = response;
-        completedBytes += completedCost(id, response);
-    }
-
-    /// What one completed entry counts against `completedCap`: its response,
-    /// its id (held as a key and in `completedOrder`) and a fixed charge for
-    /// the map/order metadata, so even empty responses are bounded.
-    private static size_t completedCost(string id, string response) pure nothrow @nogc
-    {
-        return response.length + 2 * id.length + 64;
-    }
-
-    /// Drop the oldest completed responses past `completedCap` (the
-    /// newest is always kept); their ids stay redeliverable from the log.
-    private void evictCompleted()
-    {
-        // Without a session log an evicted response could not be read back,
-        // and a redelivered input would run (and repeat side effects) again.
-        if (log.isNone) return;
-        size_t drop;
-        while (completedBytes > completedCap && drop + 1 < completedOrder.length)
-        {
-            auto id = completedOrder[drop++];
-            if (auto r = id in completedInputs) completedBytes = saturatingSub(completedBytes, completedCost(id, *r));
-            completedInputs.remove(id);
-            completedStops.remove(id);
-            completedOutcomes.remove(id);
-            completedEvicted.add(id);
-        }
-        // A fresh array: a front slice would keep growing its old block.
-        if (drop) completedOrder = completedOrder[drop .. $].dup;
     }
 
     /// Ask for session titles (`session_titles`): `titleClient` builds a client
@@ -5209,15 +5104,9 @@ class Agent
         }
         control.mode = AgentMode.normal;
         sessionThinking.nullify();
-        completedInputs = r.completed;
-        completedStops = r.completedStops;
-        completedOutcomes = r.completedOutcomes;
-        completedEvicted = EvictedIds.init;
-        // A hand-built `Restored` may lack the order: any order will do.
-        completedOrder = r.completedOrder.length == r.completed.length ? r.completedOrder : r.completed.keys;
-        completedBytes = 0;
-        foreach (k, v; completedInputs) completedBytes += completedCost(k, v);
-        evictCompleted();
+        completed = CompletedCache(r.completed, r.completedStops, r.completedOutcomes, r.completedOrder, 0,
+            completed.completedCap);
+        completed.settleRestored(log.isSome);
         historyAvailable = r.historyAvailable;
         planArchived = r.planArchived;
         historyHintPending = r.historyAvailable && !r.historyHintConsumed;
@@ -5386,12 +5275,7 @@ class Agent
         if (messages.length) log.ifSome((SessionLog l) { l.append(messages[0]); });
         // A new session must not answer a prompt from the previous session's
         // idempotency cache (issue #248).
-        completedInputs = null;
-        completedStops = null;
-        completedOutcomes = null;
-        completedOrder = null;
-        completedBytes = 0;
-        completedEvicted = EvictedIds.init;
+        completed.clear();
         control.mode = AgentMode.normal;
         sessionThinking.nullify();
         plan = Plan.init;
@@ -7358,13 +7242,13 @@ unittest
 {
     import nano.providers.mock;
     auto agent = new Agent(new MockClient([]), new ToolRegistry, Policy.init, "sys");
-    agent.completedInputs["id1"] = "old";
-    agent.completedStops["id1"] = StopReason.cancelled;
-    agent.completedOutcomes["id1"] = JSONValue(1);
+    agent.completed.completedInputs["id1"] = "old";
+    agent.completed.completedStops["id1"] = StopReason.cancelled;
+    agent.completed.completedOutcomes["id1"] = JSONValue(1);
     agent.restart("", Option!SessionLog.init);
-    assert(agent.completedInputs.length == 0);
-    assert(agent.completedStops.length == 0);
-    assert(agent.completedOutcomes.length == 0);
+    assert(agent.completed.completedInputs.length == 0);
+    assert(agent.completed.completedStops.length == 0);
+    assert(agent.completed.completedOutcomes.length == 0);
     assert(agent.messages.length == 0);
     agent.restart("sys2", Option!SessionLog.init);
     assert(agent.messages.length == 1 && agent.messages[0].content == "sys2");
