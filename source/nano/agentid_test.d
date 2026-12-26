@@ -188,3 +188,33 @@ unittest // the id changing between two calls of a turn reaches the second call'
     assert(lines[0] == "id=[nano-coder:before] copy=[nano-coder:before]", lines[0]);
     assert(lines[1] == "id=[nano-coder:renamed] copy=[nano-coder:renamed]", lines[1]);
 }
+
+/// A mock that runs `during` inside its last scripted request.
+class RenamingClient : MockClient
+{
+    void delegate() @safe during;
+    this(LLMResponse[] script, void delegate() @safe during) { super(script); this.during = during; }
+    override LLMResponse chat(const ref ChatRequest req, StreamSink sink)
+    {
+        if (script.length == 1) during();
+        return super.chat(req, sink);
+    }
+}
+
+unittest // the id changing during the final request reaches the Stop hooks that end the turn
+{
+    auto dir = freshDir("stopdrift");
+    scope (exit) rmdirRecurse(dir);
+    setLauncherForTest(null);
+    auto agent = make();
+    agent.name = "before";
+    Hook stop;
+    stop.event = Event.stop;
+    stop.command = format("%s >> stop", show);
+    stop.timeout = 10.seconds;
+    agent.useHooks(new HookManager([stop], dir), false);
+    agent.client = new RenamingClient([LLMResponse("done")], () { agent.name = "renamed"; });
+    agent.run("go", new NullEvents);
+    immutable got = readText(buildPath(dir, "stop")).strip;
+    assert(got == "id=[nano-coder:renamed] copy=[nano-coder:renamed]", got);
+}

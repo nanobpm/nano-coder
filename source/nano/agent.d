@@ -1203,7 +1203,10 @@ class Agent
                     (SyncContinuation c) { syncPendingContinuation(c.continued, c.truncations); },
                     (Notice n) { ev.text(false, n.text); },
                     (RunStopHook h) {
-                        auto o = hooks.match!(m => m.runStop(h.again), () => HookOutcome.init);
+                        // The id can change mid-turn (log recovery during the final
+                        // request, a rename): Stop hooks must export the current one.
+                        auto o = hooks.match!((m) { syncHookSession(m); return m.runStop(h.again); },
+                            () => HookOutcome.init);
                         next ~= Event(StopHookRan(o.blocked, o.blockReason, control.isCancelled));
                     },
                     (StopBlocked b) {
