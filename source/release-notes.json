@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.79.0", "date": "2026-12-26", "items": [
+      {"type":"feat","scope":"","title":"give child processes a NANO_AGENT_ID naming the calling session","pr":661}
+    ]},
     {"version": "1.78.7", "date": "2026-12-26", "items": [
       {"type":"fix","scope":"skills","title":"report skills that can't be read instead of dropping them","pr":659}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.36.0", "date": "2026-11-25", "items": [
       {"type":"feat","scope":"tools","title":"web_search (Brave, SearXNG) and web_fetch, off in ACP unless --web","pr":387}
-    ]},
-    {"version": "1.35.3", "date": "2026-11-25", "items": [
-      {"type":"fix","scope":"update","title":"update the running binary's install prefix and explain an unwritable one","pr":385}
     ]}
   ]
 }
