@@ -162,3 +162,29 @@ unittest // another agent running between the call and its launch doesn't change
     check(parent, dir, "nano-coder:parent");
     assert(ran == 1);
 }
+
+unittest // the id changing between two calls of a turn reaches the second call's hooks
+{
+    auto dir = freshDir("drift");
+    scope (exit) rmdirRecurse(dir);
+    setLauncherForTest(null);
+    size_t calls;
+    Agent agent;
+    agent = make(() { if (calls++ == 0) agent.name = "renamed"; });
+    agent.name = "before";
+    Hook pre;
+    pre.event = Event.preToolUse;
+    pre.command = format("%s >> pre", show);
+    pre.timeout = 10.seconds;
+    agent.useHooks(new HookManager([pre], dir), false);
+    agent.client = new MockClient([
+        LLMResponse("", "", [ToolCall.fromRaw("b1", "bash", JSONValue(["command": show]).toString),
+            ToolCall.fromRaw("b2", "bash", JSONValue(["command": show]).toString)]),
+        LLMResponse("done")]);
+    agent.run("go", new NullEvents);
+    import std.string : splitLines;
+    auto lines = readText(buildPath(dir, "pre")).splitLines;
+    assert(lines.length == 2, readText(buildPath(dir, "pre")));
+    assert(lines[0] == "id=[nano-coder:before] copy=[nano-coder:before]", lines[0]);
+    assert(lines[1] == "id=[nano-coder:renamed] copy=[nano-coder:renamed]", lines[1]);
+}

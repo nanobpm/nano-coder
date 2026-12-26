@@ -1077,6 +1077,7 @@ class Agent
         }
         else foreach (h; hooks)
         {
+            syncHookSession(h);
             auto o = h.runUserPromptSubmit(input);
             if (o.blocked)
             {
@@ -3252,6 +3253,7 @@ class Agent
         args = call.arguments;
         foreach (h; hooks)
         {
+            syncHookSession(h);
             auto o = h.runPreToolUse(call.name, call.arguments, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
             string deny;
@@ -3281,6 +3283,7 @@ class Agent
                     foreach (h; hooks)
                     {
                         auto bashArgs = JSONValue(["command": JSONValue(cmd.str)]);
+                        syncHookSession(h);
                         auto o = h.runPreToolUse("bash", bashArgs, call.id);
                         if (auto ctx = o.contextBlock) context ~= ctx;
                         string deny;
@@ -3777,6 +3780,7 @@ class Agent
         foreach (h; hooks)
         {
             // A failed call goes to PostToolUseFailure instead (as in Claude Code).
+            syncHookSession(h);
             auto o = isError || hookFailure ? h.runPostToolUseFailure(call.name, args, out_, call.id, control.isCancelled)
                 : h.runPostToolUse(call.name, args, out_, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
@@ -3786,6 +3790,7 @@ class Agent
             foreach (edit; patchInputs)
                 foreach (h; hooks)
                 {
+                    syncHookSession(h);
                     auto o = h.runPostToolUse(edit.name, edit.args, out_, call.id);
                     if (auto ctx = o.contextBlock) context ~= ctx;
                     if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
@@ -4361,6 +4366,7 @@ class Agent
         foreach (edit; edits)
             foreach (h; hooks)
             {
+                syncHookSession(h);
                 auto o = h.runPreToolUse(edit.name, edit.args, call.id);
                 if (auto ctx = o.contextBlock) context ~= ctx;
                 auto path = edit.args["path"].str;
