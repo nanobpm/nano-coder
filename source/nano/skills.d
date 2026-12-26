@@ -333,7 +333,8 @@ final class Skills
             if (!readSkill(content, name, source, sk, err))
             {
                 if (!isProblem(err)) throw new Exception(format("no %s in the locked path", skillFile));
-                unreadable ~= Unread(checkout, sf);
+                // The logical path, so the retry follows a repointed symlink.
+                unreadable ~= Unread(checkout, buildPath(content, skillFile));
                 throw new Exception(format("can't read %s: %s", sf, errnoText(err)));
             }
             push(sk);
@@ -1454,6 +1455,46 @@ unittest
     s = Skills.discoverIn(dir, c, locs(dir));
     assert(s.names == names ~ "extra" && !s.warnings.length, found(s, names));
     assert(!s.stale(dir, c, locs(dir)));
+}
+
+unittest // a locked SKILL.md symlink repointed to a readable twin is retried (issue #658)
+{
+    import core.sys.posix.unistd : geteuid;
+    import std.conv : octal;
+    import std.file : getTimes, setTimes;
+    import std.datetime.systime : SysTime;
+    if (geteuid() == 0) return; // root reads files whatever their mode
+    auto dir = tmpRoot("lockrepoint");
+    auto src = buildPath(dir, "src");
+    put(buildPath(src, "skills/lint/a.md"), skillMd("lint", "Lint."));
+    put(buildPath(src, "skills/lint/b.md"), skillMd("lint", "Lint."));
+    symlink("a.md", buildPath(src, "skills/lint/SKILL.md"));
+    runGit(src, ["init", "-q"]);
+    runGit(src, ["add", "-A"]);
+    runGit(src, ["commit", "-qm", "init"]);
+    auto sha = runGit(src, ["rev-parse", "HEAD"]);
+    auto url = "file://" ~ src;
+    auto repo = buildPath(dir, "repo");
+    mkdirRecurse(buildPath(repo, ".git"));
+    JSONValue e = ["git": url, "reference": "branch:main", "commit": sha, "path": "skills/lint", "store": storeKey(url, sha)];
+    JSONValue lock = ["skills": JSONValue(["lint": e])];
+    put(buildPath(repo, "ai.lock"), lock.toString);
+    auto c = cfg();
+    assert(Skills.discoverIn(repo, c, locs(dir)).names == ["lint"]);
+    c.fetch = false;
+    const folder = buildPath(dir, "cache", storeKey(url, sha), "skills/lint");
+    const a = buildPath(folder, "a.md"), b = buildPath(folder, "b.md"), link = buildPath(folder, "SKILL.md");
+    SysTime at, mt;
+    getTimes(a, at, mt);
+    setTimes(b, at, mt);
+    setAttributes(a, 0);
+    scope (exit) setAttributes(a, octal!600);
+    auto s = Skills.discoverIn(repo, c, locs(dir));
+    assert(s.names == [] && s.unreadable.length == 1, found(s, []));
+    assert(!s.stale(repo, c, locs(dir)));
+    remove(link);
+    symlink("b.md", link);
+    assert(s.stale(repo, c, locs(dir)));
 }
 
 unittest // a path that can't be resolved is reported; a missing one is not (issue #658)
