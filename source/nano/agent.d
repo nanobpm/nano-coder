@@ -1015,8 +1015,6 @@ class Agent
         // Where the resumed turn's own messages end: a fork note logged after
         // them is context, not part of the turn, so recovery scans stop here.
         size_t turnEnd = messages.length;
-        // Hooks and tools of this turn see this session's NANO_AGENT_ID.
-        publishAgentId();
         foreach (h; hooks)
         {
             syncHookSession(h);
@@ -3169,7 +3167,6 @@ class Agent
         out JSONValue effectiveArgs)
     {
         isError = true;
-        publishAgentId();
         string[] context;
         string refused;
         if (!admit(call, stopReason, refused, effectiveArgs, context)) return refused;
@@ -3544,15 +3541,23 @@ class Agent
         }
     }
 
-    /// Give commands started from now on this session's `NANO_AGENT_ID`
-    /// (issue #660), from its handle or else its log's id. Called after a
-    /// rename, a resume and before each tool call (the log id can change).
-    void publishAgentId()
+    /// This session's `NANO_AGENT_ID` for the commands it starts (issue
+    /// #660): from its handle, else its log's id, else (a session that is not
+    /// saved) an id made on first use and kept until the session is left.
+    string agentId()
     {
-        string id;
-        log.ifSome((SessionLog l) { id = l.id; });
-        imported!"nano.agentid".publishAgentId(name, id);
+        import nano.agentid : deriveAgentId;
+        string id = log.match!((SessionLog l) => l.id, () => string.init);
+        if (!id.length)
+        {
+            if (!unsavedId.length) unsavedId = imported!"nano.session".newSessionId();
+            id = unsavedId;
+        }
+        return deriveAgentId(name, id);
     }
+
+    /// The id `agentId` uses without a log; empty until needed.
+    private string unsavedId;
 
     /// This session's user-chosen handle (issue #300), or null. Set with
     /// `setName`, restored from the log by `loadRestored`.
@@ -3579,7 +3584,6 @@ class Agent
             if (failed !is null) return failed;
             if (name.length) releaseName();
             name = null;
-            publishAgentId();
             return null;
         }
         if (auto why = invalidHandle(handle)) return why;
@@ -3634,7 +3638,6 @@ class Agent
         if (name.length && changed) releaseName();
         name = handle;
         log.ifSome((SessionLog l) { l.onIdChange = &moveNameClaim; });
-        publishAgentId();
         return null;
     }
 
@@ -4518,7 +4521,6 @@ class Agent
         {
             if (auto why = setName(r.name, false)) dropped ~= "the handle " ~ r.name ~ ": " ~ why;
         }
-        publishAgentId();
         control.mode = AgentMode.normal;
         sessionThinking.nullify();
         completed = CompletedCache(r.completed, r.completedStops, r.completedOutcomes, r.completedOrder, 0,
@@ -4658,6 +4660,7 @@ class Agent
         {
             summaryNodeSeeded = false;
             summaryNodeHigh = 0;
+            unsavedId = null; // a new session: a new id
         }
         old.ifSome((SessionLog o) {
             bool same;
@@ -5197,6 +5200,7 @@ class Agent
     {
         import std.file : getcwd;
         processes.logDir = processLogDir();
+        processes.agentId = agentId;
         processes.lastFields = JSONValue.init;
         scope (exit) processesChanged();
         return processes.execute(a, getcwd());
@@ -5859,10 +5863,10 @@ class Agent
         }
     }
 
-    private void syncHookSession(HookManager h) pure
+    private void syncHookSession(HookManager h)
     {
         h.setSession(log.match!(l => l.id, () => ""), log.match!(l => l.path, () => ""),
-            control.mode == AgentMode.plan ? "plan" : "default");
+            control.mode == AgentMode.plan ? "plan" : "default", agentId);
     }
 
     private string toolNames() pure

@@ -185,10 +185,12 @@ Commands nano-coder starts (the `bash` tool, background processes and hooks) get
 `NANO_AGENT_ID`, so a tool they call can say which session is calling:
 
 - `nano-coder:<handle>` when the session has a name (`/name`), otherwise
-  `nano-coder:<session id>`. After `/name` or `/resume`, commands started later get the new
-  value; processes already running keep theirs.
+  `nano-coder:<session id>`. A session that is not saved (`--no-session`) gets an id of its
+  own, kept until the session ends or `/restart`. After `/name` or `/resume`, commands started
+  later get the new value; processes already running keep theirs.
 - Characters outside `[A-Za-z0-9._:/@-]` become `-`, and the value is at most 128 characters.
   It holds no host name, user name or path.
+- A command a sub-agent asks for is run by its parent session and carries the parent's id.
 - A value already set when nano-coder starts (by a launcher or worker) is kept, sanitised the
   same way.
 - A value inherited from a parent nano-coder session is not kept: a nested session reports

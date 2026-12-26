@@ -4,7 +4,8 @@
 ///
 /// The id is `nano-coder:<handle>` when the session has a `/name`, else
 /// `nano-coder:<session id>`, sanitised to `[A-Za-z0-9._:/@-]` and at most
-/// 128 characters. A value a launcher set before nano-coder started is kept.
+/// 128 characters. A session that is not saved gets an id of its own too.
+/// A value a launcher set before nano-coder started is kept.
 /// One inherited from a parent nano-coder is not: nano-coder also exports
 /// `NANO_CODER_AGENT_ID`, a copy of the id it gave; at startup an
 /// `NANO_AGENT_ID` equal to that copy came from a parent session and is
@@ -57,51 +58,36 @@ string launcherAgentId(string envValue, string marker) pure nothrow
     return sanitizeAgentId(envValue);
 }
 
-private struct State
-{
-    string launcher; // kept as is when set
-    string current;  // the derived id, else null
-}
-
-private shared Locked!State state;
+// The only shared part: what a launcher set applies to the whole process.
+private shared Locked!string launcher;
 
 shared static this()
 {
     import std.process : environment;
-    state = new shared Locked!State(State(launcherAgentId(environment.get(agentIdVar, ""),
-        environment.get(inheritedMarkerVar, ""))));
-}
-
-/// Record this session's handle and id: commands started from now on get
-/// the id they derive (unless a launcher set one).
-void publishAgentId(string handle, string sessionId)
-{
-    immutable id = handle.length || sessionId.length ? deriveAgentId(handle, sessionId) : null;
-    atomicLoad(state).update((ref State s) { s.current = id; });
-}
-
-/// The id to give a child process, or null when there is none yet.
-string currentAgentId()
-{
-    auto s = atomicLoad(state).get();
-    return s.launcher.length ? s.launcher : s.current;
+    launcher = new shared Locked!string(launcherAgentId(environment.get(agentIdVar, ""),
+        environment.get(inheritedMarkerVar, "")));
 }
 
 /// Add `NANO_AGENT_ID` (and its marker copy) to `env`, a child's
-/// environment overrides. Overrides any inherited value.
-void addAgentIdEnv(ref string[string] env)
+/// environment overrides: the launcher's id when one was set, else
+/// `sessionAgentId`, the calling agent's own (`Agent.agentId`). Overrides any
+/// inherited value; adds nothing when there is neither.
+///
+/// The caller passes its id: sub-agents run beside their parent, so a
+/// process-wide "current" id could name the wrong one.
+void addAgentIdEnv(ref string[string] env, string sessionAgentId)
 {
-    if (auto id = currentAgentId())
-    {
-        env[agentIdVar] = id;
-        env[inheritedMarkerVar] = id;
-    }
+    auto set = atomicLoad(launcher).get();
+    auto id = set.length ? set : sessionAgentId;
+    if (!id.length) return;
+    env[agentIdVar] = id;
+    env[inheritedMarkerVar] = id;
 }
 
 /// Tests: replace the launcher id read at startup.
-package void setLauncherForTest(string launcher)
+package void setLauncherForTest(string id)
 {
-    atomicLoad(state).update((ref State s) { s.launcher = launcher; });
+    atomicLoad(launcher).update((ref string s) { s = id; });
 }
 
 unittest

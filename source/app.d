@@ -2260,8 +2260,10 @@ Verbosity verbosity() { return atomicLoad(gVerbosity); }
 /// `onSecret` holds the hooks a `bash` call tells each declared secret it
 /// resolves and the secrets its command received (issue #491), so the agent
 /// masks their values and records their names; its specs come from `cfg`.
+/// `agentId` gives a command its session's `NANO_AGENT_ID` (issue #660).
 void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState readState, DenyScan deny,
-    DenyRules denyRules = null, imported!"nano.tools.bash".SecretUse onSecret = imported!"nano.tools.bash".SecretUse.init)
+    DenyRules denyRules = null, imported!"nano.tools.bash".SecretUse onSecret = imported!"nano.tools.bash".SecretUse.init,
+    string delegate() @safe agentId = null)
 {
     import nano.named_secrets : discoveryNote;
     import nano.tools.bash : SecretUse;
@@ -2270,7 +2272,7 @@ void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState re
     SecretUse secrets = onSecret;
     secrets.specs = cfg.secretSpecs;
     tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
-        (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets));
+        (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets, agentId));
     registerFiles(tools, readState);
     registerSearch(tools, deny, denyRules);
 }
@@ -4738,7 +4740,7 @@ int runMain(string[] args)
             () => (const(imported!"nano.secretmask".KnownSecret)[]).init);
     }, cfg.secretsFragments,
         (string text) @safe => built.match!((Agent a) => a.learnSecretsFrom(text), () => (string[]).init),
-        cfg.secretsAllow));
+        cfg.secretsAllow), () @safe => built.match!((Agent a) => a.agentId, () => string.init));
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers
     // follows `[web] fetch_permission` (allow by default; ask or deny on
