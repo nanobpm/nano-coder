@@ -145,7 +145,7 @@ final class Skills
     string[] warnings;
     /// Files and folders discovery failed to read. Their stat may not change
     /// when they become readable, so `stale` tries them again (issue #658).
-    private string[] unreadable;
+    private Unread[] unreadable;
     private bool[string] seen;
     /// What `fingerprintIn` saw just before this set was discovered: compared
     /// with a fresh one at each turn boundary to tell whether to rediscover.
@@ -194,28 +194,42 @@ final class Skills
     {
         // Canonicalize the configured directory and keep discovery inside it, so
         // a symlinked `SKILL.md` or skill folder can't pull in an outside file.
-        auto root = canonical(dir);
-        if (root is null) return;
+        import nano.safeio : realPath;
+        int err;
+        auto root = realPath(dir, err);
+        if (root is null) { failed(null, dir, err); return; }
         if (confine !is null && (!startsWithPath(root, confine) || gitBelow(root, confine))) return;
         string[] found;
         scan(root, root, 0, found);
-        foreach (skillDir; found) addSkill(skillDir, source);
+        foreach (skillDir; found) addSkill(root, skillDir, source);
     }
 
     /// Add the skill in `dir`, or a warning when its `SKILL.md` can't be read.
-    private void addSkill(string dir, Source source)
+    private void addSkill(string root, string dir, Source source)
     {
         Skill sk;
-        string problem;
-        if (readSkill(dir, null, source, sk, problem)) push(sk);
-        else if (problem.length) skip(buildPath(dir, skillFile), problem);
+        int err;
+        if (readSkill(dir, null, source, sk, err)) push(sk);
+        else failed(root, buildPath(dir, skillFile), err);
     }
 
-    /// Record that `path` exists but can't be read, so the skills there are missing.
-    private void skip(string path, string problem)
+    /// If errno `err` means that `path` exists but can't be read, warn that the
+    /// skills there are missing and have `stale` try it again. `root` is the
+    /// folder `path` must stay in (null for a skills directory itself).
+    private bool failed(string root, string path, int err)
     {
-        warnings ~= format("skipped %s: %s", path, problem);
-        unreadable ~= path;
+        if (!isProblem(err)) return false;
+        warnings ~= format("skipped %s: %s", path, errnoText(err));
+        unreadable ~= Unread(root, path);
+        return true;
+    }
+
+    /// The stat check `test` of `path`. When the stat fails the answer is
+    /// false, with a warning unless the path has just vanished.
+    private bool check(string root, string path, scope bool delegate() @safe test, out bool problem)
+    {
+        try return test();
+        catch (FileException e) { problem = failed(root, path, e.errno); return false; }
     }
 
     /// Folders containing `SKILL.md` under `dir`; a skill's own subfolders
@@ -225,24 +239,24 @@ final class Skills
         int err;
         const file = buildPath(dir, skillFile);
         auto sf = within(root, file, err);
-        // The folder's other entries can't be reached either, or are the skill's own.
-        if (isProblem(err)) { skip(file, errnoText(err)); return; }
-        try if (sf !is null && sf.isFile) { out_ ~= dir; return; }
-        catch (FileException) {} // vanished mid-scan: not a skill now
-        if (depth >= maxScanDepth) return;
+        bool badFile = failed(root, file, err);
+        if (sf !is null && check(root, file, () => sf.isFile, badFile)) { out_ ~= dir; return; }
+        // One warning is enough for a folder that can't be entered. Otherwise
+        // only this `SKILL.md` is bad: the folders next to it are still searched.
+        if (depth >= maxScanDepth || (badFile && !canEnter(dir))) return;
         string[] dirs;
         try
             foreach (DirEntry e; listDir(dir, SpanMode.shallow))
             {
-                if (e.name.baseName.startsWith(".")) continue;
+                if (e.name.baseName.startsWith(".") || (badFile && e.name == file)) continue;
                 auto rp = within(root, e.name, err);
-                if (isProblem(err)) { skip(e.name, errnoText(err)); continue; }
-                try if (rp !is null && rp.isDir) dirs ~= rp;
-                catch (FileException) {} // vanished mid-scan: nothing to search
+                failed(root, e.name, err);
+                bool problem;
+                if (rp !is null && check(root, e.name, () => rp.isDir, problem)) dirs ~= rp;
             }
         catch (FileException e)
         {
-            if (isProblem(e.errno)) skip(dir, errnoText(e.errno));
+            failed(root, dir, e.errno);
             return;
         }
         dirs.sort();
@@ -315,12 +329,12 @@ final class Skills
             // The checkout's working tree may change without HEAD moving.
             if (sf != buildPath(logical, skillFile)) watch(LockWatch(FileWatch(sf)));
             Skill sk;
-            string problem;
-            if (!readSkill(content, name, source, sk, problem))
+            int err;
+            if (!readSkill(content, name, source, sk, err))
             {
-                if (!problem.length) throw new Exception(format("no %s in the locked path", skillFile));
-                unreadable ~= sf;
-                throw new Exception(format("can't read %s: %s", sf, problem));
+                if (!isProblem(err)) throw new Exception(format("no %s in the locked path", skillFile));
+                unreadable ~= Unread(checkout, sf);
+                throw new Exception(format("can't read %s: %s", sf, errnoText(err)));
             }
             push(sk);
             return;
@@ -335,12 +349,12 @@ final class Skills
         {
             int err;
             auto rp = within(checkout, d, err);
-            if (isProblem(err)) skip(d, errnoText(err));
+            failed(checkout, d, err);
             if (rp is null) continue;
             const file = buildPath(rp, skillFile);
             auto sf = within(checkout, file, err);
-            if (isProblem(err)) skip(file, errnoText(err));
-            if (sf !is null) addSkill(rp, source);
+            failed(checkout, file, err);
+            if (sf !is null) addSkill(checkout, rp, source);
         }
     }
 
@@ -353,7 +367,7 @@ final class Skills
         import std.array : appender;
         auto now = appender!string;
         foreach (w; lockWatch) now ~= watchLine(w);
-        return now[] != lockPrint || unreadable.any!isReadable;
+        return now[] != lockPrint || unreadable.any!retryWorks;
     }
 
     private void watch(LockWatch w)
@@ -637,30 +651,50 @@ private string errnoText(int err)
     return new ErrnoException("", err).msg.chompPrefix(" (").chomp(")");
 }
 
-/// Whether the file or folder `path` can be read now.
-private bool isReadable(string path)
+/// Whether `dir` itself can be entered (so its entries can be looked at).
+private bool canEnter(string dir)
 {
-    try
-    {
-        if (path.isDir) listDir(path, SpanMode.shallow);
-        else readBytes(path);
-        return true;
-    }
-    catch (FileException) return false; // still unreadable, or gone (which the fingerprint shows)
+    try return buildPath(dir, ".").isDir;
+    catch (FileException) return false; // no search permission, or gone
 }
 
-/// Read the skill in `dir`. False when it isn't one; `problem` then says why
-/// its `SKILL.md` couldn't be read, if that is the reason.
-private bool readSkill(string dir, string nameOverride, Source source, out Skill sk, out string problem)
+/// A path discovery failed to read, and the canonical folder it must stay in
+/// (null for a skills directory itself, which only has to resolve).
+private struct Unread { string root; string path; }
+
+/// Whether what made discovery skip `u` is over: it can be read, is gone, or
+/// is now something discovery ignores. It applies discovery's own containment
+/// and file-type checks, so it never opens a path discovery wouldn't (a FIFO
+/// would block, issue #658).
+private bool retryWorks(const Unread u)
+{
+    import nano.safeio : realPath;
+    int err;
+    if (u.root is null) { realPath(u.path, err); return !isProblem(err); }
+    auto rp = within(u.root, u.path, err);
+    if (rp is null) return !isProblem(err);
+    try
+    {
+        if (rp.isDir) listDir(rp, SpanMode.shallow);
+        else if (rp.isFile) readBytes(rp);
+        return true;
+    }
+    catch (FileException e) return !isProblem(e.errno);
+}
+
+/// Read the skill in `dir`. False when it isn't one; `err` is then the
+/// errno if its `SKILL.md` couldn't be read. Only a regular file is opened.
+private bool readSkill(string dir, string nameOverride, Source source, out Skill sk, out int err)
 {
     string text;
-    skillFileReads++;
-    try text = lossyUtf8(readBytes(buildPath(dir, skillFile)));
-    catch (FileException e)
+    const file = buildPath(dir, skillFile);
+    try
     {
-        if (isProblem(e.errno)) problem = errnoText(e.errno);
-        return false;
+        if (!file.isFile) return false;
+        skillFileReads++;
+        text = lossyUtf8(readBytes(file));
     }
+    catch (FileException e) { err = e.errno; return false; }
     string[2][] fields;
     auto body_ = frontMatter(text, fields);
     string field(string key)
@@ -1333,6 +1367,18 @@ unittest // locked_plugin_watches_are_stable_and_see_metadata_folders_and_missin
     assert(s.names.canFind("h") && !s.stale(repo, c, locs(dir)), s.names.join(","));
     put(buildPath(store, "p1/skills/.h/SKILL.md"), skillMd("h", "H, edited at length."));
     assert(s.stale(repo, c, locs(dir)));
+    // A SKILL.md that isn't a regular file is not a skill: not opened (a FIFO
+    // would block), and no reason to rediscover every turn (issue #658).
+    import std.process : execute;
+    mkdirRecurse(buildPath(store, "p1/skills/folder/SKILL.md"));
+    mkdirRecurse(buildPath(store, "p1/skills/pipe"));
+    assert(execute(["mkfifo", buildPath(store, "p1/skills/pipe/SKILL.md")]).status == 0);
+    remove(buildPath(store, "s/SKILL.md"));
+    mkdirRecurse(buildPath(store, "s/SKILL.md"));
+    s = Skills.discoverIn(repo, c, locs(dir));
+    assert(s.names == ["h", "a", "c"], found(s, ["h", "a", "c"]));
+    assert(s.warnings.length == 1 && s.warnings[0].canFind("no SKILL.md in the locked path"), s.warnings.join("; "));
+    assert(!s.stale(repo, c, locs(dir)));
 }
 
 unittest // fingerprints_a_directory_named_skill_md_and_ignores_skill_siblings
@@ -1423,6 +1469,79 @@ unittest // a path that can't be resolved is reported; a missing one is not (iss
     auto s = Skills.discoverIn(dir, c, locs(dir));
     assert(s.names == ["ok"] && s.warnings.length == 1, found(s, ["ok"]));
     assert(s.warnings[0].startsWith("skipped " ~ buildPath(skills, "loop/SKILL.md") ~ ": "), s.warnings[0]);
+}
+
+unittest // a bad SKILL.md doesn't hide the skills in the folders next to it (issue #658)
+{
+    auto dir = tmpRoot("badsibling");
+    auto skills = buildPath(dir, "home", ".agents/skills");
+    put(buildPath(skills, "ok/SKILL.md"), skillMd("ok", "Fine."));
+    put(buildPath(skills, "group/nested/SKILL.md"), skillMd("nested", "Nested."));
+    symlink("SKILL.md", buildPath(skills, "SKILL.md"));
+    symlink("SKILL.md", buildPath(skills, "group/SKILL.md"));
+    auto c = cfg();
+    auto s = Skills.discoverIn(dir, c, locs(dir));
+    assert(s.names == ["nested", "ok"] && s.warnings.length == 2, found(s, ["nested", "ok"]));
+    assert(!s.stale(dir, c, locs(dir)));
+    // Removing a bad link clears its warning.
+    remove(buildPath(skills, "SKILL.md"));
+    assert(s.stale(dir, c, locs(dir)));
+    s = Skills.discoverIn(dir, c, locs(dir));
+    assert(s.names == ["nested", "ok"] && s.warnings.length == 1, found(s, ["nested", "ok"]));
+}
+
+unittest // the retry never opens what discovery wouldn't: a FIFO would block it (issue #658)
+{
+    import std.process : execute;
+    auto dir = tmpRoot("retryfifo");
+    auto skills = buildPath(dir, "home", ".agents/skills");
+    mkdirRecurse(buildPath(skills, "a"));
+    const link = buildPath(skills, "a/SKILL.md");
+    auto c = cfg();
+    // Outside the skills directory, then inside it.
+    foreach (fifo; [buildPath(dir, "fifo"), buildPath(skills, "fifo")])
+    {
+        assert(execute(["mkfifo", fifo]).status == 0);
+        symlink("SKILL.md", link);
+        auto s = Skills.discoverIn(dir, c, locs(dir));
+        assert(s.warnings.length == 1 && !s.stale(dir, c, locs(dir)), found(s, []));
+        remove(link);
+        symlink(fifo, link);
+        assert(s.stale(dir, c, locs(dir)));
+        s = Skills.discoverIn(dir, c, locs(dir));
+        assert(s.empty && !s.warnings.length && !s.stale(dir, c, locs(dir)), found(s, []));
+        remove(link);
+    }
+}
+
+unittest // a failed stat is a warning and a retry, unless the path has vanished (issue #658)
+{
+    import core.stdc.errno : EIO, ENOENT;
+    auto dir = tmpRoot("statfail");
+    const file = buildPath(dir, "SKILL.md");
+    put(file, skillMd("a", "A skill."));
+    auto s = new Skills;
+    bool problem;
+    assert(!s.check(dir, file, () { if (true) throw new FileException(file, ENOENT); return true; }, problem));
+    assert(!problem && !s.warnings.length && !s.unreadable.length);
+    assert(!s.check(dir, file, () { if (true) throw new FileException(file, EIO); return true; }, problem));
+    assert(problem && s.warnings.length == 1 && s.warnings[0].startsWith("skipped " ~ file ~ ": "), s.warnings.join("; "));
+    assert(s.unreadable == [Unread(dir, file)] && retryWorks(s.unreadable[0]));
+}
+
+unittest // a skills directory that can't be resolved is reported, and tried again (issue #658)
+{
+    auto dir = tmpRoot("rootloop");
+    const skills = buildPath(dir, "home", ".agents/skills");
+    mkdirRecurse(skills.dirName);
+    symlink("skills", skills);
+    auto c = cfg();
+    auto s = Skills.discoverIn(dir, c, locs(dir));
+    assert(s.warnings.length == 1 && s.warnings[0].startsWith("skipped " ~ skills ~ ": "), found(s, []));
+    assert(!s.stale(dir, c, locs(dir)));
+    remove(skills);
+    put(buildPath(skills, "a/SKILL.md"), skillMd("a", "A skill."));
+    assert(s.stale(dir, c, locs(dir)));
 }
 
 // issue #374: a repository under another repository's `.git` (a worker's temp
