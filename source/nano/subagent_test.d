@@ -27,6 +27,8 @@ import nano.tools : ToolRegistry;
 private:
 
 shared int active, peak;
+/// How many `"ready"` greps the parent served (children of `mock/grep-hang`).
+shared int readyGreps;
 
 /// Counts how many children are inside a model call at once.
 final class Overlapping : MockClient
@@ -46,12 +48,20 @@ final class Overlapping : MockClient
     }
 }
 
-/// Waits in its model call until the turn is cancelled.
+/// Waits in its model call until the turn is cancelled, after first
+/// replaying `first` (one response per call).
 final class Hanging : MockClient
 {
-    this() { super([]); }
+    private LLMResponse[] first;
+    this(LLMResponse[] first = null) { super([]); this.first = first; }
     override LLMResponse chat(const ref ChatRequest req, StreamSink sink)
     {
+        if (first.length)
+        {
+            auto r = first[0];
+            first = first[1 .. $];
+            return r;
+        }
         atomicOp!"+="(active, 1);
         auto start = monoNow;
         while (!cancelRequested)
@@ -91,6 +101,8 @@ final class Scripts : SubClientFactory
                 return new Overlapping([report("parallel report")]);
             case "mock/hang":
                 return new Hanging;
+            case "mock/grep-hang":
+                return new Hanging([LLMResponse("", "", [ToolCall.fromRaw("g", "grep", `{"pattern":"ready"}`)])]);
             case "mock/denied":
                 return new MockClient([LLMResponse("", "", [ToolCall.fromRaw("b", "bash", `{"command":"forbidden-cmd now"}`)]),
                     report("could not run it")]);
@@ -136,6 +148,7 @@ final class Fixture
             grepped ~= a["pattern"].toString;
             order ~= "grep " ~ a["pattern"].str;
             if (a["pattern"].toString == `"trigger-cancel"`) agent.control.cancel();
+            if (a["pattern"].toString == `"ready"`) atomicOp!"+="(readyGreps, 1);
             return "src/p.d:12: parse()";
         });
         reg.register(ToolDefinition("bash", "run", parseJSON(`{"type":"object"}`)), (JSONValue a) {
@@ -201,17 +214,22 @@ unittest
 }
 
 // A cancel stops every running child and the parent's turn.
+// Each child first greps "ready": the parent serves child tool calls only
+// while it waits inside `h1`, so once both greps ran (and both children hang
+// in their next model call) the tool loop is past `h1`'s cancel check, and
+// `h1` deterministically gets the child's own cancelled report (issue #656).
 unittest
 {
     atomicStore(active, 0);
+    atomicStore(readyGreps, 0);
     static void cancelSoon(shared TurnControl c)
     {
-        while (atomicLoad(active) < 2) sleepFor(2.msecs);
+        while (atomicLoad(readyGreps) < 2 || atomicLoad(active) < 2) sleepFor(2.msecs);
         c.cancel();
     }
     import nano.safeio : spawn;
-    auto f = new Fixture([LLMResponse("", "", [ToolCall.fromRaw("h1", "agent", agentCall("a", "mock/hang")),
-        ToolCall.fromRaw("h2", "agent", agentCall("b", "mock/hang"))]), LLMResponse("never")]);
+    auto f = new Fixture([LLMResponse("", "", [ToolCall.fromRaw("h1", "agent", agentCall("a", "mock/grep-hang")),
+        ToolCall.fromRaw("h2", "agent", agentCall("b", "mock/grep-hang"))]), LLMResponse("never")]);
     f.agent.control.startTurn();
     auto h = spawn(&cancelSoon, new shared TurnControl);
     assert(f.agent.run("go", new NullEvents, false) == cancelledResponse);
