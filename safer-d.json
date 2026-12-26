@@ -16,7 +16,7 @@
     { "id": "P003", "kind": "ban", "pattern": "\\.accept\\(\\)",
       "except": ["source/nano/safeio.d"], "testFiles": true,
       "message": "don't call Socket.accept(): on macOS its GC finalizer can close another thread's reused fd; use nano.safeio.acceptFd" },
-    { "id": "P004", "kind": "floor", "pattern": "\\bpure\\b(?!:)", "floor": 1929,
+    { "id": "P004", "kind": "floor", "pattern": "\\bpure\\b(?!:)", "floor": 1930,
       "message": "`pure` attributes outside test files may only grow; removing one is a reviewed choice" },
     { "id": "P005", "kind": "floor", "pattern": "^pure:\\s*$", "floor": 36,
       "except": ["source/nano/pureaudit.d"],
@@ -27,7 +27,7 @@
   ],
   "budgets": {
     "cast": 90,
-    "catch": 233,
+    "catch": 232,
     "class": 33,
     "class-null": 0,
     "isolation": 7,
