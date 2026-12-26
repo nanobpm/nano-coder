@@ -9,6 +9,7 @@ module nano.null_audit_test;
 import nano.nullaudit;
 static import nano.acp;
 static import nano.agent;
+static import nano.agentid;
 static import nano.clock;
 static import nano.bgproc;
 static import nano.procreap;
@@ -130,6 +131,7 @@ static import nano.vision;
 private alias modules = imported!"std.meta".AliasSeq!(
     nano.acp,
     nano.agent,
+    nano.agentid,
     nano.agent_status,
     nano.clock,
     nano.procreap,

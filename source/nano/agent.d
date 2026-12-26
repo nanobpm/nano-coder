@@ -1077,6 +1077,7 @@ class Agent
         }
         else foreach (h; hooks)
         {
+            syncHookSession(h);
             auto o = h.runUserPromptSubmit(input);
             if (o.blocked)
             {
@@ -1202,7 +1203,10 @@ class Agent
                     (SyncContinuation c) { syncPendingContinuation(c.continued, c.truncations); },
                     (Notice n) { ev.text(false, n.text); },
                     (RunStopHook h) {
-                        auto o = hooks.match!(m => m.runStop(h.again), () => HookOutcome.init);
+                        // The id can change mid-turn (log recovery during the final
+                        // request, a rename): Stop hooks must export the current one.
+                        auto o = hooks.match!((m) { syncHookSession(m); return m.runStop(h.again); },
+                            () => HookOutcome.init);
                         next ~= Event(StopHookRan(o.blocked, o.blockReason, control.isCancelled));
                     },
                     (StopBlocked b) {
@@ -3252,6 +3256,7 @@ class Agent
         args = call.arguments;
         foreach (h; hooks)
         {
+            syncHookSession(h);
             auto o = h.runPreToolUse(call.name, call.arguments, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
             string deny;
@@ -3281,6 +3286,7 @@ class Agent
                     foreach (h; hooks)
                     {
                         auto bashArgs = JSONValue(["command": JSONValue(cmd.str)]);
+                        syncHookSession(h);
                         auto o = h.runPreToolUse("bash", bashArgs, call.id);
                         if (auto ctx = o.contextBlock) context ~= ctx;
                         string deny;
@@ -3541,6 +3547,24 @@ class Agent
         }
     }
 
+    /// This session's `NANO_AGENT_ID` for the commands it starts (issue
+    /// #660): from its handle, else its log's id, else (a session that is not
+    /// saved) an id made on first use and kept until the session is left.
+    string agentId()
+    {
+        import nano.agentid : deriveAgentId;
+        string id = log.match!((SessionLog l) => l.id, () => string.init);
+        if (!id.length)
+        {
+            if (!unsavedId.length) unsavedId = imported!"nano.session".newSessionId();
+            id = unsavedId;
+        }
+        return deriveAgentId(name, id);
+    }
+
+    /// The id `agentId` uses without a log; empty until needed.
+    private string unsavedId;
+
     /// This session's user-chosen handle (issue #300), or null. Set with
     /// `setName`, restored from the log by `loadRestored`.
     string name;
@@ -3759,6 +3783,7 @@ class Agent
         foreach (h; hooks)
         {
             // A failed call goes to PostToolUseFailure instead (as in Claude Code).
+            syncHookSession(h);
             auto o = isError || hookFailure ? h.runPostToolUseFailure(call.name, args, out_, call.id, control.isCancelled)
                 : h.runPostToolUse(call.name, args, out_, call.id);
             if (auto ctx = o.contextBlock) context ~= ctx;
@@ -3768,6 +3793,7 @@ class Agent
             foreach (edit; patchInputs)
                 foreach (h; hooks)
                 {
+                    syncHookSession(h);
                     auto o = h.runPostToolUse(edit.name, edit.args, out_, call.id);
                     if (auto ctx = o.contextBlock) context ~= ctx;
                     if (o.blocked && o.blockReason.strip.length) context ~= o.blockReason;
@@ -4343,6 +4369,7 @@ class Agent
         foreach (edit; edits)
             foreach (h; hooks)
             {
+                syncHookSession(h);
                 auto o = h.runPreToolUse(edit.name, edit.args, call.id);
                 if (auto ctx = o.contextBlock) context ~= ctx;
                 auto path = edit.args["path"].str;
@@ -4642,6 +4669,7 @@ class Agent
         {
             summaryNodeSeeded = false;
             summaryNodeHigh = 0;
+            unsavedId = null; // a new session: a new id
         }
         old.ifSome((SessionLog o) {
             bool same;
@@ -5181,6 +5209,7 @@ class Agent
     {
         import std.file : getcwd;
         processes.logDir = processLogDir();
+        processes.agentId = agentId;
         processes.lastFields = JSONValue.init;
         scope (exit) processesChanged();
         return processes.execute(a, getcwd());
@@ -5843,10 +5872,10 @@ class Agent
         }
     }
 
-    private void syncHookSession(HookManager h) pure
+    private void syncHookSession(HookManager h)
     {
         h.setSession(log.match!(l => l.id, () => ""), log.match!(l => l.path, () => ""),
-            control.mode == AgentMode.plan ? "plan" : "default");
+            control.mode == AgentMode.plan ? "plan" : "default", agentId);
     }
 
     private string toolNames() pure

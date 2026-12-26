@@ -299,6 +299,8 @@ class HookManager
     LoadedFile[] files;
     string projectDir;
     string sessionId;
+    /// The session's `NANO_AGENT_ID` for command hooks (issue #660).
+    string agentId;
     string transcriptPath;
     string permissionMode = "default";
     SandboxConfig sandbox;
@@ -518,8 +520,9 @@ class HookManager
         hooks = kept;
     }
 
-    void setSession(string id, string transcript, string mode) pure
+    void setSession(string id, string transcript, string mode, string agentId) pure
     {
+        this.agentId = agentId;
         sessionId = id;
         transcriptPath = transcript;
         permissionMode = mode;
@@ -733,8 +736,8 @@ class HookManager
             // A session's end runs after its turn, so a cancel left from that
             // turn must not abort the notification.
             const lifecycle = ignoreCancel || event == Event.sessionEnd;
-            if (h.async_) startAsync(h, json, projectDir, sb, lifecycle);
-            else o.absorb(interpret(event, h, execute(h, json, projectDir, sb, lifecycle)));
+            if (h.async_) startAsync(h, json, projectDir, sb, lifecycle, agentId);
+            else o.absorb(interpret(event, h, execute(h, json, projectDir, sb, lifecycle, agentId)));
         }
         return o;
     }
@@ -887,7 +890,8 @@ int runningAsyncHooks() nothrow @nogc
 /// Start `hook` on a daemon thread and return at once; its result is
 /// discarded. The sandbox is applied here, on the caller's thread, so the
 /// thread gets only the finished argv (plain immutable data).
-private void startAsync(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox, bool ignoreCancel = false)
+private void startAsync(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox,
+    bool ignoreCancel, string agentId)
 {
     import core.atomic : atomicOp;
     import nano.safeio : spawnDaemon;
@@ -910,10 +914,11 @@ private void startAsync(const ref Hook hook, string input, string projectDir, co
     auto argv = hookArgv(hook, projectDir, sandbox, error);
     if (error !is null) { atomicOp!"-="(asyncRunning, 1); return; }
     Duration timeout = hook.timeout, grace = hook.grace;
-    spawnDaemon(&asyncCommand, argv.idup, timeout, grace, input, projectDir);
+    spawnDaemon(&asyncCommand, argv.idup, timeout, grace, input, projectDir, agentId);
 }
 
-private void asyncCommand(immutable(string)[] argv, Duration timeout, Duration grace, string input, string projectDir)
+private void asyncCommand(immutable(string)[] argv, Duration timeout, Duration grace, string input, string projectDir,
+    string agentId)
 {
     import core.atomic : atomicOp;
     scope (exit) atomicOp!"-="(asyncRunning, 1);
@@ -924,7 +929,7 @@ private void asyncCommand(immutable(string)[] argv, Duration timeout, Duration g
     h.prepared = true;
     h.timeout = timeout;
     h.grace = grace;
-    execute(h, input, projectDir);
+    execute(h, input, projectDir, SandboxConfig.init, false, agentId);
 }
 
 private void asyncHttp(string url, immutable(Header)[] headers, immutable(string)[] allowed, Duration timeout, string input, bool ignoreCancel)
@@ -1122,11 +1127,12 @@ unittest
 /// terminal) and its own process group, bounded by its timeout. Output past
 /// `outputCap`, a descendant still holding a pipe past the deadline, or a read
 /// error each fail the run (closed) rather than parsing partial output.
+/// `agentId` is the calling session's `NANO_AGENT_ID` for a command hook.
 ProcessRun execute(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox = SandboxConfig.init,
-    bool ignoreCancel = false)
+    bool ignoreCancel = false, string agentId = null)
 {
     if (hook.handler == Handler.http) return executeHttp(hook, input, sandbox, ignoreCancel);
-    return executeCommand(hook, input, projectDir, sandbox);
+    return executeCommand(hook, input, projectDir, sandbox, agentId);
 }
 
 /// The argv a command hook runs: exec form with `${CLAUDE_PROJECT_DIR}`
@@ -1161,7 +1167,8 @@ private string[] hookArgv(const ref Hook hook, string projectDir, const SandboxC
     return argv;
 }
 
-private ProcessRun executeCommand(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox)
+private ProcessRun executeCommand(const ref Hook hook, string input, string projectDir, const SandboxConfig sandbox,
+    string agentId)
 {
     import std.process : spawnProcess, pipe, tryWait, wait, Config, Pid;
     import core.sys.posix.poll : pollfd, poll, POLLIN, POLLOUT, POLLHUP, POLLERR;
@@ -1195,6 +1202,8 @@ private ProcessRun executeCommand(const ref Hook hook, string input, string proj
     string[string] env = ["CLAUDE_PROJECT_DIR": projectDir, "NANO_CODER": "1"];
     // A sandboxed hook reaches the network through the egress proxy too (issue #334).
     if (sandbox.active) foreach (k, v; sandbox.egressEnv()) env[k] = v;
+    // Which session is calling (issue #660); a label, never a credential.
+    imported!"nano.agentid".addAgentIdEnv(env, agentId);
     try pid = spawnProcess(argv, inP.readEnd, outP.writeEnd, errP.writeEnd, env, cfg, projectDir);
     catch (Exception e)
     {

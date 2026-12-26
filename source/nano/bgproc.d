@@ -746,6 +746,9 @@ struct ProcessTable
     /// `env` secret sources, which a command sees only through `bash`'s
     /// `secrets` argument after its `allow` check (as `bash` strips them).
     string[] stripEnv;
+    /// The session starting processes, as their `NANO_AGENT_ID` (issue #660);
+    /// the agent sets it before each call.
+    string agentId;
     /// The process whose death stops the non-kept processes (issue #500):
     /// this nano-coder, or 0 for "this process". A test points it at a
     /// stand-in it can SIGKILL.
@@ -930,6 +933,8 @@ struct ProcessTable
             argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd,
                 cwd.length ? imported!"std.path".absolutePath(cwd) : null);
         }
+        // Which session is calling (issue #660); a label, never a credential.
+        imported!"nano.agentid".addAgentIdEnv(env, agentId);
         if (stripEnv.length)
         {
             import std.process : environment;

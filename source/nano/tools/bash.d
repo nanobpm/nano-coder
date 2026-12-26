@@ -298,7 +298,7 @@ unittest
 
 private RunStatus runToFiles(string command, Duration timeout, string outPath, string errPath,
     string cwd = null, const SandboxConfig sandbox = SandboxConfig.init, const string[string] extraEnv = null,
-    const string[] stripEnv = null)
+    const string[] stripEnv = null, string agentId = null)
 {
     createPrivate(outPath);
     createPrivate(errPath);
@@ -318,6 +318,8 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
         catch (Exception e) throw new ToolError(e.msg);
     }
+    // Which session is calling (issue #660); a label, never a credential.
+    imported!"nano.agentid".addAgentIdEnv(env, agentId);
     // Declared secrets go to this command's environment only (issue #491).
     foreach (k, v; extraEnv) env[k] = v;
     // The variables of `env` sources are not inherited: a command sees such
@@ -1046,8 +1048,10 @@ private imported!"nano.secretmask".KnownSecret[] maskValues(const Resolved[] res
     return r;
 }
 
+/// Run one `bash` call. `agentId` names the calling session, as the
+/// command's `NANO_AGENT_ID` (issue #660); asked per call, as it can change.
 string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const SandboxConfig sandbox = SandboxConfig.init,
-    const SecretUse secrets = SecretUse.init)
+    const SecretUse secrets = SecretUse.init, scope string delegate() @safe agentId = null)
 {
     if (args.type != JSONType.object) throw new ToolError("bash arguments must be a JSON object");
     auto command = requireString(args, "command", "bash");
@@ -1079,7 +1083,7 @@ string execute(JSONValue args, long defaultTimeout = defaultTimeoutSecs, const S
     // to the model with how to allow them (issue #334).
     immutable denialsBefore = sandbox.egressPort ? denialMark() : 0;
     auto r = runToFiles(command, secs.seconds, outPath, errPath, null, sandbox, extraEnv,
-        imported!"nano.named_secrets".envSourceVars(secrets.specs));
+        imported!"nano.named_secrets".envSourceVars(secrets.specs), agentId is null ? null : agentId());
     lastUsage = r.usage;
     // The command ran: mask its output before cutting it, then record which
     // secrets it received (a failure to resolve or start records none).
