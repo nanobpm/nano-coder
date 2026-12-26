@@ -1899,13 +1899,22 @@ int killGroup(int pgrp, int sig) @trusted
 }
 
 /// `realpath(3)`: the canonical absolute path, or null when it can't be resolved.
-string realPath(string path) @trusted
+string realPath(string path)
 {
+    int err;
+    return realPath(path, err);
+}
+
+/// `realPath`, with the errno of a failure in `err` (0 on success), so a
+/// caller can tell a missing path from one it can't reach.
+string realPath(string path, out int err) @trusted
+{
+    import core.stdc.errno : errno;
     import core.sys.posix.stdlib : realpath;
     import core.stdc.stdlib : free;
     import std.string : fromStringz, toStringz;
     auto p = realpath(path.toStringz, null);
-    if (p is null) return null;
+    if (p is null) { err = errno; return null; }
     scope (exit) free(p);
     return p.fromStringz.idup;
 }

@@ -121,6 +121,8 @@ and each `SKILL.md` (size and mtime; nothing is read unless something changed). 
 was added, removed or edited, it finds them again, rebuilds the skills index in the system
 prompt and shows one dim line such as `skills: updated web; added foo; removed bar`. An
 unchanged set leaves the system prompt byte-identical, so the provider's prompt cache holds.
-`/skills` lists the current set. Problems are listed at startup
+`/skills` lists the current set. A skill that exists but can't be read (its `SKILL.md` or a
+folder is not readable, say) is skipped with a warning naming the path and the reason, and is
+picked up on the next turn once it can be read. Problems are listed at startup
 and by `/skills` (and returned as `_meta.skillWarnings` over ACP); they never stop a session.
 To turn skills off, set `skills.enabled = false` or set `NANO_CODER_NO_SKILLS`.
