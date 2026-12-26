@@ -930,6 +930,8 @@ struct ProcessTable
             argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd,
                 cwd.length ? imported!"std.path".absolutePath(cwd) : null);
         }
+        // Which session is calling (issue #660); a label, never a credential.
+        imported!"nano.agentid".addAgentIdEnv(env);
         if (stripEnv.length)
         {
             import std.process : environment;

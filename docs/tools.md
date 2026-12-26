@@ -179,6 +179,25 @@ client closes stdin count as stopped (by `session_end`) in that record; one that
 with piped input and SIGTERM end nano-coder immediately: they kill the processes that are not
 kept, but write no `process_cleanup` record and print no kept-process notice (tracked in #531).
 
+### Which session is calling: `NANO_AGENT_ID`
+
+Commands nano-coder starts (the `bash` tool, background processes and hooks) get
+`NANO_AGENT_ID`, so a tool they call can say which session is calling:
+
+- `nano-coder:<handle>` when the session has a name (`/name`), otherwise
+  `nano-coder:<session id>`. After `/name` or `/resume`, commands started later get the new
+  value; processes already running keep theirs.
+- Characters outside `[A-Za-z0-9._:/@-]` become `-`, and the value is at most 128 characters.
+  It holds no host name, user name or path.
+- A value already set when nano-coder starts (by a launcher or worker) is kept, sanitised the
+  same way.
+- A value inherited from a parent nano-coder session is not kept: a nested session reports
+  its own id. nano-coder tells the two apart with `NANO_CODER_AGENT_ID`, a copy of the id it
+  gives its children; an `NANO_AGENT_ID` equal to that copy came from a parent session.
+
+It is a label, not a credential: nano-coder never uses it for permission decisions, and a
+receiving tool should not either.
+
 ### Web tools
 
 - `web_search(query, count?)` - Search the web through Brave Search or a SearXNG instance

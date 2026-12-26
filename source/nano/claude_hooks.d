@@ -1195,6 +1195,8 @@ private ProcessRun executeCommand(const ref Hook hook, string input, string proj
     string[string] env = ["CLAUDE_PROJECT_DIR": projectDir, "NANO_CODER": "1"];
     // A sandboxed hook reaches the network through the egress proxy too (issue #334).
     if (sandbox.active) foreach (k, v; sandbox.egressEnv()) env[k] = v;
+    // Which session is calling (issue #660); a label, never a credential.
+    imported!"nano.agentid".addAgentIdEnv(env);
     try pid = spawnProcess(argv, inP.readEnd, outP.writeEnd, errP.writeEnd, env, cfg, projectDir);
     catch (Exception e)
     {

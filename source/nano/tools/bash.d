@@ -318,6 +318,8 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
         try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
         catch (Exception e) throw new ToolError(e.msg);
     }
+    // Which session is calling (issue #660); a label, never a credential.
+    imported!"nano.agentid".addAgentIdEnv(env);
     // Declared secrets go to this command's environment only (issue #491).
     foreach (k, v; extraEnv) env[k] = v;
     // The variables of `env` sources are not inherited: a command sees such

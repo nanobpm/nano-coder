@@ -1015,6 +1015,8 @@ class Agent
         // Where the resumed turn's own messages end: a fork note logged after
         // them is context, not part of the turn, so recovery scans stop here.
         size_t turnEnd = messages.length;
+        // Hooks and tools of this turn see this session's NANO_AGENT_ID.
+        publishAgentId();
         foreach (h; hooks)
         {
             syncHookSession(h);
@@ -3167,6 +3169,7 @@ class Agent
         out JSONValue effectiveArgs)
     {
         isError = true;
+        publishAgentId();
         string[] context;
         string refused;
         if (!admit(call, stopReason, refused, effectiveArgs, context)) return refused;
@@ -3541,6 +3544,16 @@ class Agent
         }
     }
 
+    /// Give commands started from now on this session's `NANO_AGENT_ID`
+    /// (issue #660), from its handle or else its log's id. Called after a
+    /// rename, a resume and before each tool call (the log id can change).
+    void publishAgentId()
+    {
+        string id;
+        log.ifSome((SessionLog l) { id = l.id; });
+        imported!"nano.agentid".publishAgentId(name, id);
+    }
+
     /// This session's user-chosen handle (issue #300), or null. Set with
     /// `setName`, restored from the log by `loadRestored`.
     string name;
@@ -3566,6 +3579,7 @@ class Agent
             if (failed !is null) return failed;
             if (name.length) releaseName();
             name = null;
+            publishAgentId();
             return null;
         }
         if (auto why = invalidHandle(handle)) return why;
@@ -3620,6 +3634,7 @@ class Agent
         if (name.length && changed) releaseName();
         name = handle;
         log.ifSome((SessionLog l) { l.onIdChange = &moveNameClaim; });
+        publishAgentId();
         return null;
     }
 
@@ -4503,6 +4518,7 @@ class Agent
         {
             if (auto why = setName(r.name, false)) dropped ~= "the handle " ~ r.name ~ ": " ~ why;
         }
+        publishAgentId();
         control.mode = AgentMode.normal;
         sessionThinking.nullify();
         completed = CompletedCache(r.completed, r.completedStops, r.completedOutcomes, r.completedOrder, 0,
