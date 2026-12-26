@@ -64,10 +64,11 @@ import nano.permissions;
 import nano.session;
 import nano.control;
 import nano.claude_hooks : HookManager, Decision, HookOutcome = Outcome, applyUpdatedInput, maxStopBlocks, BatchCall;
-import nano.subagent : SubClientFactory, SubLimits, SubSlot, SubGate, SubMsg, SubKind, SubResult, SubProgress,
+import nano.subagent : SubClientFactory, SubLimits, SubSlot, SubGate, SubMsg, SubResult, SubProgress,
     ToolReply, SubAbort, SubSpec, subToolName = toolName, subDefinition = definition, SubCandidate,
     isSubControlTool = isControlTool, subControlDefinitions = controlDefinitions;
-import nano.safeio : Chan;
+import nano.subagent_pool : PoolHost, SubagentPool;
+import nano.safeio : Chan, Join;
 import std.typecons : Rebindable;
 
 
@@ -225,9 +226,7 @@ struct CompactReport
     }
 }
 
-/// The result for calls skipped after the loop detector's hard stop.
-enum string loopStoppedToolResult =
-    "Error: the turn is ending as blocked (repeated-call loop detected); this tool call was not run.";
+public import nano.control : loopStoppedToolResult;
 
 /// The turn loop's state machine; `StopReason` and the turn limits live there.
 public import nano.turn : StopReason, headlessSafetyCap, maxTruncatedContinuations, maxStreamRestarts;
@@ -1426,7 +1425,7 @@ class Agent
         auto calls = r.toolCalls;
         for (size_t i = 0; i < calls.length;)
         {
-            if (subagentsOffered && calls[i].name == subToolName && (calls[i].id in subGates) is null
+            if (subagentsOffered && calls[i].name == subToolName && (calls[i].id in subPool.gates) is null
                 && loopStop is null)
                 launchSubagents(r, i);
             size_t j = i;
@@ -1944,7 +1943,7 @@ class Agent
         }
         msg.declaredSecretMasked = declaredHits;
         msg.attachments = attachments;
-        if (auto sub = call.id in subLogs) msg.subLog = *sub;
+        if (auto sub = call.id in subPool.logs) msg.subLog = *sub;
         // `{"process": {action, id}}` on the result, for `stats tools` (issue #490).
         if (c.ran && call.name == imported!"nano.bgproc".toolName && processes.lastFields.type == JSONType.object)
         {
@@ -3223,7 +3222,7 @@ class Agent
         bool isSettings = settingsTools && call.name == settings.toolName;
         // An `agent` call was checked when its reply's sub-agents launched.
         if (isAgent)
-            if (auto gate = call.id in subGates)
+            if (auto gate = call.id in subPool.gates)
             {
                 if (gate.deny !is null) { refused = gate.deny; return false; }
                 args = gate.args;
@@ -3341,7 +3340,7 @@ class Agent
         try
         {
             if (isSend) out_ = runSessionSend(args);
-            else if (isAgent) out_ = runSubagent(call, call.id in subGates);
+            else if (isAgent) out_ = runSubagent(call, call.id in subPool.gates);
             else if (subagentsOffered && isSubControlTool(call.name)) out_ = runSubControl(call.name, args);
             else if (settingsTools && call.name == settings.toolName) out_ = runSessionSettings(args);
             else if (isOutcome)
@@ -3790,15 +3789,8 @@ class Agent
     /// The session's `/subagents on|off`: off leaves the `agent` tool out of
     /// the next request (sub-agents already running finish).
     bool subagentsOn = true;
-    /// The current reply's sub-agents, the gate result of its `agent` calls
-    /// by call id, and the child logs to reference.
-    private SubSlot[] subSlots;
-    private SubGate[string] subGates;
-    private string[string] subLogs;
-    private Chan!SubMsg subUp;
-    private size_t subRunning, subCallSeq;
-    /// The last sub-agent number handed out (`sub-N`, `SubSpec.slot`).
-    private size_t subSeq;
+    /// The sub-agents running, queued and finished (issue #654).
+    package SubagentPool subPool;
     private Option!AgentEvents subEvents;
     /// Set only while runTool runs a sub-agent's read_file: the child's own
     /// read registry, kept apart from the parent's.
@@ -3811,63 +3803,10 @@ class Agent
     bool subagentsOffered() pure const { return subagentsEnabled && subagentsOn; }
 
     /// Clear the previous reply's sub-agent state before a reply's tools run.
-    private void resetSubagents(AgentEvents ev)
+    package void resetSubagents(AgentEvents ev)
     {
-        // Background sub-agents (issue #266) outlive their reply; the
-        // reply's blocking ones were collected by finishSubagents.
-        dropSlots((ref const SubSlot s) => !s.background);
-        subGates = null;
-        subLogs = null;
-        if (!subUp) subUp = Chan!SubMsg.make;
+        subPool.beginReply();
         subEvents = some(ev);
-    }
-
-    /// Remove the slots `gone` picks (a slot holds an immutable spec, so
-    /// it is copied, not moved, into the new array).
-    private void dropSlots(scope bool delegate(ref const SubSlot) @safe gone)
-    {
-        SubSlot[] kept;
-        foreach (ref s; subSlots)
-        {
-            if (!gone(s)) kept ~= s;
-            else archiveSlot(s);
-        }
-        subSlots = kept;
-    }
-
-    /// Finished sub-agents no longer in `subSlots`, for `/subagents`
-    /// (issue #267): metadata only, at most `keepHistory`.
-    private imported!"nano.subagent".SubInfo[] subHistory;
-    /// Sub-agents dropped from `subHistory` past its cap.
-    private size_t subForgotten;
-
-    /// Remember a slot leaving `subSlots` (its metadata, not its result).
-    private void archiveSlot(ref const SubSlot s)
-    {
-        import nano.subagent : keepHistory;
-        subHistory ~= infoOf(s);
-        if (subHistory.length > keepHistory)
-        {
-            subForgotten += saturatingSub(subHistory.length, keepHistory);
-            subHistory = subHistory[$ - keepHistory .. $].dup;
-        }
-    }
-
-    private static imported!"nano.subagent".SubInfo infoOf(ref const SubSlot s)
-    {
-        import nano.subagent : SubInfo, firstLine;
-        SubInfo i;
-        i.id = s.id;
-        i.seq = s.spec.slot;
-        i.model = s.spec.model;
-        i.state = s.state;
-        i.task = firstLine(s.task);
-        i.turns = s.turns;
-        i.tokens = s.finished ? s.result.inputTokens + s.result.outputTokens : s.tokens;
-        i.elapsedSecs = s.started ? (s.finished ? s.result.durationMs / 1000 : since(s.start).total!"seconds") : 0;
-        i.background = s.background;
-        i.logPath = s.logPath.length ? s.logPath : s.result.logPath;
-        return i;
     }
 
     /// Every sub-agent of this session, oldest first, for `/subagents`;
@@ -3880,18 +3819,7 @@ class Agent
 
     /// `subagentList` without serving waiting messages first: safe to call
     /// from `onSubagentsChanged`, which runs while a message is handled.
-    imported!"nano.subagent".SubInfo[] subagentSnapshot(out size_t forgotten)
-    {
-        import std.algorithm : sort;
-        forgotten = subForgotten;
-        auto all = subHistory.dup;
-        foreach (ref s; subSlots) all ~= infoOf(s);
-        // Slots leave `subSlots` as they finish, not in launch order, so the
-        // archive alone is not oldest first: sort the combination on the
-        // launch sequence.
-        sort!((a, b) => a.seq < b.seq)(all);
-        return all;
-    }
+    imported!"nano.subagent".SubInfo[] subagentSnapshot(out size_t forgotten) { return subPool.snapshot(forgotten); }
 
     /// The log of sub-agent `id` (`/subagents show`), or why there is none.
     imported!"nano.result".Result!(string, string) subagentLog(string id)
@@ -3918,83 +3846,18 @@ class Agent
     /// model like any finished one. Returns what happened.
     string stopSubagentsByUser(string which)
     {
-        import nano.subagent : cancelGraceSecs;
-        import core.time : seconds;
         import std.array : join;
         enum reason = "stopped by the user";
         pollSubagents();
-        size_t[] seqs;
-        if (which == "all")
-        {
-            foreach (ref s; subSlots) if (!s.finished) seqs ~= s.spec.slot;
-            if (!seqs.length) return "No sub-agent is running.";
-        }
-        else
-        {
-            bool found;
-            foreach (ref s; subSlots)
-                if (s.id == which)
-                {
-                    found = true;
-                    if (s.finished) return format("%s already ended (%s); nothing to stop.", which, s.state);
-                    seqs ~= s.spec.slot;
-                }
-            if (!found)
-            {
-                foreach (ref h; subHistory)
-                    if (h.id == which) return format("%s already ended (%s); nothing to stop.", which, h.state);
-                return format("No sub-agent %s (/subagents lists them).", which);
-            }
-        }
-        foreach (q; seqs)
-        {
-            auto i = slotOf(q);
-            subSlots[i].cancelReason = reason;
-            if (!subSlots[i].started) cancelUnstarted(subSlots[i]);
-            else subSlots[i].abort.wrapUp();
-        }
-        bool done(size_t q) { return subSlots[slotOf(q)].finished; }
-        bool allDone()
-        {
-            foreach (q; seqs) if (!done(q)) return false;
-            return true;
-        }
-        auto deadline = monoNow + cancelGraceSecs.seconds;
-        bool[size_t] cut;
-        while (!allDone())
-        {
-            if (!cut.length && !pumpUntil(deadline))
-            {
-                foreach (q; seqs)
-                    if (!done(q))
-                    {
-                        cut[q] = true;
-                        subSlots[slotOf(q)].abort.abort();
-                    }
-            }
-            else if (cut.length) pumpSubagents();
-        }
-        string[] ids;
-        foreach (q; seqs)
-        {
-            auto i = slotOf(q);
-            if (q in cut)
-                subSlots[i].result.report = format("(no report: it did not report within %ss and was cut off)", cancelGraceSecs);
-            subSlots[i].result.cancelled = subSlots[i].result.truncated = true;
-            subSlots[i].result.truncatedReason = "cancelled by the user";
-            ids ~= subSlots[i].id;
-            foreach (l; log) l.subagent(subSlots[i].id, "cancelled", reason);
-        }
+        string why;
+        auto seqs = subPool.stoppable(which, why);
+        if (!seqs.length) return why;
+        auto host = poolHost;
+        auto ids = subPool.stopByUser(seqs, reason, host);
+        foreach (id; ids) foreach (l; log) l.subagent(id, "cancelled", reason);
         reportSubagents();
         return format("Stopped %s; %s reaches the agent as a cancelled result.", ids.join(", "),
             ids.length > 1 ? "each one's report" : "its report");
-    }
-
-    /// The position in `subSlots` of sub-agent number `seq`, or `size_t.max`.
-    private size_t slotOf(size_t seq) pure const nothrow
-    {
-        foreach (i, ref s; subSlots) if (s.spec.slot == seq) return i;
-        return size_t.max;
     }
 
     /// Where the barrier-free stretch of `calls` starting at `from` ends:
@@ -4011,7 +3874,7 @@ class Agent
     /// that begins at call `from` (the rest wait for a slot). Later
     /// stretches launch when the loop reaches them, after the mutations
     /// between.
-    private void launchSubagents(const ref LLMResponse r, size_t from)
+    package void launchSubagents(const ref LLMResponse r, size_t from)
     {
         import nano.subagent : parseArgs, systemPrompt, encodeDefinition, forwardable, choose;
         import std.file : getcwd;
@@ -4021,7 +3884,7 @@ class Agent
         immutable(string)[] defs;
         foreach (call; r.toolCalls[from .. subSegmentEnd(r.toolCalls, from)])
         {
-            if (call.name != subToolName || control.isCancelled || (call.id in subGates) !is null) continue;
+            if (call.name != subToolName || control.isCancelled || (call.id in subPool.gates) !is null) continue;
             // An invalid call is reported by runTool, as for any tool.
             if (call.rawArgumentsError(r.stopReason)) continue;
             SubGate g;
@@ -4040,7 +3903,7 @@ class Agent
                     auto picked = choose(a, subagentCandidates, subagentModel.length ? subagentModel
                         : client.providerName ~ "/" ~ client.modelName, subagentLimits);
                     auto limits = picked.limits, model = picked.model;
-                    auto seq = ++subSeq;
+                    auto seq = subPool.nextSeq;
                     // A following watch builds its paths on refresh: hand over the current ones.
                     refreshSecretSeeds();
                     immutable spec = SubSpec(seq, call.id, a.task, model,
@@ -4053,16 +3916,15 @@ class Agent
                             ~ "them between prompts); run it without background");
                     g.slot = seq;
                     g.launched = true;
-                    subSlots ~= SubSlot(call.id, a.task, spec);
-                    subSlots[$ - 1].background = a.background;
-                    subSlots[$ - 1].id = format("sub-%s", seq);
+                    subPool.add(call.id, a.task, spec, a.background);
                 }
                 catch (ToolError e) g.argError = e.msg;
             }
-            subGates[call.id] = g;
+            subPool.gates[call.id] = g;
         }
-        if (!subSlots.length) return;
-        if (startSubagents()) reportSubagents();
+        if (!subPool.slots.length) return;
+        auto host = poolHost;
+        if (subPool.startQueued(host)) reportSubagents();
         else subagentsChanged();
     }
 
@@ -4076,184 +3938,69 @@ class Agent
         if (onSubagentsChanged !is null) onSubagentsChanged();
     }
 
-    /// Start waiting sub-agents while there is room (none once cancelled).
-    /// True when one started (the caller reports it).
-    private bool startSubagents()
+    /// What the pool may ask of this agent during one call (it keeps none of it).
+    private PoolHost poolHost()
     {
-        bool any;
-        import nano.safeio : spawn;
-        import nano.subagent : runChild;
-        auto cap = subagentMaxConcurrency ? subagentMaxConcurrency : 1;
-        foreach (i; 0 .. subSlots.length)
-        {
-            if (subSlots[i].started || subSlots[i].finished) continue;
-            if (control.isCancelled)
-            {
-                subSlots[i].finished = true;
-                subSlots[i].result.report = "(cancelled before the sub-agent started)";
-                subSlots[i].result.truncated = subSlots[i].result.cancelled = true;
-                subSlots[i].result.truncatedReason = "cancelled";
-                continue;
-            }
-            if (subRunning >= cap) break;
-            subSlots[i].down = Chan!ToolReply.make;
-            subSlots[i].abort = SubAbort.make;
-            immutable spec = subSlots[i].spec;
-            subSlots[i].handle = spawn(&runChild, spec, subagentClients.get, subUp, subSlots[i].down, subSlots[i].abort);
-            subSlots[i].started = true;
-            subSlots[i].start = monoNow;
-            subRunning++;
-            any = true;
-        }
-        return any;
+        return PoolHost(subagentMaxConcurrency, &turnCancelled, &startChild, &runForwarded, &knownToChild,
+            &countChildUsage, &logChildUsage, &reportSubagents);
     }
 
-    /// Handle one message from a running sub-agent: run its tool call
-    /// (through this agent's policy and hooks), note its progress, or collect
-    /// its result.
-    private void pumpSubagents()
+    private bool turnCancelled() { return control.isCancelled(); }
+
+    /// Start a sub-agent's thread.
+    private Join!SubResult startChild(immutable SubSpec spec, Chan!SubMsg up, Chan!ToolReply down, SubAbort abort)
     {
-        SubMsg m;
-        // Every child sends `done` (even on failure) and nothing closes the
-        // channel, so a take ends only with a message.
-        if (!subUp.take(m)) assert(0, "the sub-agent channel closed");
-        handleSubMsg(m);
+        import nano.safeio : spawn;
+        import nano.subagent : runChild;
+        return spawn(&runChild, spec, subagentClients.get, up, down, abort);
+    }
+
+    /// Run a sub-agent's forwarded tool call through this agent's policy and
+    /// hooks. `reads`: the child's own read state (`read_file` only).
+    private void runForwarded(ref const SubMsg m, string callId, typeof(childReadState) reads, ref ToolReply rep)
+    {
+        auto call = ToolCall.fromRaw(callId, m.name, m.args);
+        childReadState = reads;
+        scope (exit) childReadState = typeof(childReadState).init;
+        bool dispatched;
+        JSONValue effectiveArgs;
+        // The child masks the reply with its own mask; refresh the parent's
+        // too, for its log (issue #467).
+        refreshSecretSeeds();
+        scope (exit) takeSetuidHint(call.id);
+        rep.text = runTool(call, "tool_use", rep.isError, dispatched, effectiveArgs);
+        // The child annotates and tags the hint itself.
+        rep.text ~= takeSetuidHint(call.id);
+        // Tell the child which path it actually read (after any hook
+        // rewrite); only a dispatched, successful read counts as one.
+        if (!rep.isError && dispatched && m.name == "read_file")
+            if (auto p = "path" in effectiveArgs)
+                if (p.type == JSONType.string) rep.effectivePath = p.str;
+    }
+
+    /// The secrets a sub-agent's tool reply carries (issue #491).
+    private typeof(ToolReply.parentKnown) knownToChild() { return retainedSecrets.idup; }
+
+    /// Add a sub-agent's not yet counted usage to this session's totals.
+    private void countChildUsage(TokenUsage added, size_t lost)
+    {
+        meter.recordUsage(added);
+        meter.uncountedRequests += lost;
+    }
+
+    /// The parent log gets the sub-agent's whole usage once (issue #341),
+    /// whatever ended it.
+    private void logChildUsage(ref const SubSlot s)
+    {
+        foreach (l; log) l.subagentUsage(s.id, s.logPath, s.spec.model, s.result.usage);
     }
 
     /// Serve the sub-agents' waiting messages without blocking: background
     /// ones run while this agent is between steps or idle (issue #266).
     void pollSubagents()
     {
-        SubMsg m;
-        while (subRunning && subUp && subUp.tryTake(m)) handleSubMsg(m);
-    }
-
-    /// Wait for a sub-agent message until `deadline`, polling (the clock
-    /// may be fake in tests). False when the deadline passed first.
-    private bool pumpUntil(MonoTime deadline)
-    {
-        import nano.clock : sleepFor;
-        import core.time : msecs;
-        SubMsg m;
-        // The deadline is checked before every take: a steady stream of
-        // sibling messages must not keep a wait running past it.
-        for (;;)
-        {
-            if (monoNow >= deadline) return false;
-            if (subUp.tryTake(m)) break;
-            sleepFor(5.msecs);
-        }
-        handleSubMsg(m);
-        return true;
-    }
-
-    private void handleSubMsg(SubMsg m)
-    {
-        import nano.subagent : forwardable, argSummary, recentCalls;
-        auto i = slotOf(m.slot);
-        assert(i != size_t.max, "a message from a forgotten sub-agent");
-        final switch (m.kind)
-        {
-            case SubKind.started:
-                subSlots[i].logPath = m.args;
-                break;
-            case SubKind.tool:
-                ToolReply rep;
-                rep.isError = true;
-                if (control.isCancelled) rep.text = cancelledToolResult;
-                else if (subSlots[i].abort.aborted) rep.text = loopStoppedToolResult;
-                else if (!forwardable(m.name)) rep.text = format("%s is not available to a read-only sub-agent", m.name);
-                else
-                {
-                    subSlots[i].recent ~= m.name ~ "(" ~ argSummary(m.args) ~ ")";
-                    if (subSlots[i].recent.length > recentCalls) subSlots[i].recent = subSlots[i].recent[1 .. $].dup;
-                    auto call = ToolCall.fromRaw(format("%s.%s", subSlots[i].callId, ++subCallSeq), m.name, m.args);
-                    // A child's read_file runs on its own ReadState: the
-                    // parent's registry would record the read, letting a
-                    // later parent write pass the read-before-write check on
-                    // a file the parent model never saw. It still goes
-                    // through runTool, so the parent's permission rules and
-                    // hooks apply as for every forwarded tool.
-                    if (m.name == "read_file" && subSlots[i].readState.isNone)
-                    {
-                        import nano.tools.files : ReadState;
-                        import nano.option : some;
-                        subSlots[i].readState = some(new ReadState);
-                    }
-                    childReadState = m.name == "read_file" ? subSlots[i].readState : typeof(childReadState).init;
-                    scope (exit) childReadState = typeof(childReadState).init;
-                    // A dispatch failure (a hook cannot start, the
-                    // registry throws) must still wake the child: close
-                    // its reply channel so its `down.take` ends instead
-                    // of blocking cleanup forever.
-                    try
-                    {
-                        bool dispatched;
-                        JSONValue effectiveArgs;
-                        // The child masks the reply with its own mask;
-                        // refresh the parent's too, for its log (issue #467).
-                        refreshSecretSeeds();
-                        scope (exit) takeSetuidHint(call.id);
-                        rep.text = runTool(call, "tool_use", rep.isError, dispatched, effectiveArgs);
-                        // The child annotates and tags the hint itself.
-                        rep.text ~= takeSetuidHint(call.id);
-                        // Tell the child which path it actually read (after
-                        // any hook rewrite); only a dispatched, successful
-                        // read counts as one.
-                        if (!rep.isError && dispatched && m.name == "read_file")
-                            if (auto p = "path" in effectiveArgs)
-                                if (p.type == JSONType.string) rep.effectivePath = p.str;
-                    }
-                    catch (Exception e)
-                    {
-                        subSlots[i].down.close();
-                        rep.text = format("%s failed: %s", m.name, e.msg);
-                    }
-                }
-                // The child masks the reply with the union of its mask
-                // and the parent's current one: a secret resolved since its
-                // launch must not reach its context unmasked (issue #491).
-                rep.parentKnown = retainedSecrets.idup;
-                // After a dispatch failure the channel is closed and the
-                // child already woke; the put is a harmless no-op then.
-                subSlots[i].down.put(rep);
-                break;
-            case SubKind.progress:
-                subSlots[i].toolCalls = m.toolCalls;
-                subSlots[i].turns = m.turns;
-                subSlots[i].tokens = m.tokens;
-                // A running child's usage counts as it is spent (issue
-                // #340): fold in what this snapshot adds to the last one.
-                size_t lost;
-                meter.recordUsage(subSlots[i].fold.advance(m.spent, m.aicReports, m.uncounted, lost));
-                meter.uncountedRequests += lost;
-                reportSubagents();
-                break;
-            case SubKind.done:
-                subSlots[i].result = subSlots[i].handle.join();
-                subSlots[i].finished = true;
-                subSlots[i].toolCalls = subSlots[i].result.toolCalls;
-                subSlots[i].turns = subSlots[i].result.turns;
-                if (subSlots[i].result.logPath.length) subSlots[i].logPath = subSlots[i].result.logPath;
-                subRunning--;
-                // Usage rolls up into this session's totals (status line, /cost).
-                // Only what the progress snapshots didn't already add.
-                size_t lost;
-                meter.recordUsage(subSlots[i].fold.advance(subSlots[i].result.usage, subSlots[i].result.aicReports,
-                    subSlots[i].result.uncountedRequests, lost));
-                meter.uncountedRequests += lost;
-                // The parent log gets the sub-agent's whole usage once
-                // (issue #341), whatever ended it.
-                foreach (l; log)
-                    l.subagentUsage(subSlots[i].id, subSlots[i].logPath, subSlots[i].spec.model,
-                        subSlots[i].result.usage);
-                // Start the replacements first, so the one report shows
-                // them running (a child sends no progress during its first
-                // model request).
-                startSubagents();
-                reportSubagents();
-                break;
-        }
+        auto host = poolHost;
+        subPool.poll(host);
     }
 
     /// The `agent` call's result: wait for its sub-agent, serving the others.
@@ -4262,12 +4009,13 @@ class Agent
         if (gate is null || !gate.launched)
             throw new ToolError(gate !is null && gate.argError.length ? gate.argError : "agent: the sub-agent did not start");
         auto seq = gate.slot;
-        auto i = slotOf(seq);
-        if (subSlots[i].background)
+        auto host = poolHost;
+        auto i = subPool.slotOf(seq);
+        if (subPool.slots[i].background)
         {
-            if (!subSlots[i].started && startSubagents()) reportSubagents();
-            i = slotOf(seq);
-            auto sl = subSlots[i];
+            if (!subPool.slots[i].started && subPool.startQueued(host)) reportSubagents();
+            i = subPool.slotOf(seq);
+            auto sl = subPool.slots[i];
             auto l = sl.spec.limits;
             return format("Started %s in the background%s on %s (limits: %s turns, %ss, %s tokens). It keeps running "
                 ~ "while you work; its result arrives as a reminder on a later step (or from agent_wait). "
@@ -4275,15 +4023,8 @@ class Agent
                 sl.started ? "" : " (queued: the sub-agent concurrency cap is reached)", sl.spec.model, l.turns,
                 l.timeoutSecs, l.tokens);
         }
-        for (;;)
-        {
-            i = slotOf(seq);
-            if (subSlots[i].finished) break;
-            if (!subSlots[i].started && startSubagents()) reportSubagents();
-            if (!subSlots[slotOf(seq)].finished && subRunning) pumpSubagents();
-        }
-        auto res = subSlots[i].result;
-        if (res.logPath.length) subLogs[call.id] = res.logPath;
+        auto res = subPool.slots[subPool.awaitEnd(seq, host)].result;
+        if (res.logPath.length) subPool.logs[call.id] = res.logPath;
         // Secrets the child masked with its own mask (issue #463).
         notePreRedactions(res.redactions, res.learned);
         return res.toolText;
@@ -4291,28 +4032,13 @@ class Agent
 
     /// After a reply's tools ran: stop and collect sub-agents still running
     /// (a cancel or a loop stop skipped their calls).
-    private void finishSubagents()
+    package void finishSubagents()
     {
-        import std.algorithm : any;
-        // Esc Esc stops background sub-agents too.
-        bool all = control.isCancelled;
-        foreach (ref s; subSlots)
-            if ((all || !s.background) && s.started && !s.finished) s.abort.abort();
-        foreach (ref s; subSlots) if ((all || !s.background) && !s.started) cancelUnstarted(s);
-        while (subSlots.any!(s => !s.background && !s.finished) || (all && subRunning)) pumpSubagents();
-        dropSlots((ref const SubSlot s) => !s.background);
-        subGates = null;
+        auto host = poolHost;
+        subPool.endReply(host);
         // Background children still running keep the observer: idle polling
         // delivers their progress and the completion that ends their row.
         if (!subagentsActive) subEvents = none;
-    }
-
-    private static void cancelUnstarted(ref SubSlot s)
-    {
-        s.finished = true;
-        s.result.report = "(cancelled before the sub-agent started)";
-        s.result.truncated = s.result.cancelled = true;
-        s.result.truncatedReason = "cancelled";
     }
 
     /// Stop every sub-agent, background ones included, and wait for them
@@ -4320,29 +4046,19 @@ class Agent
     /// yet delivered are logged as a note.
     void stopSubagents()
     {
-        foreach (ref s; subSlots)
-        {
-            if (s.started && !s.finished) s.abort.abort();
-            else if (!s.started) cancelUnstarted(s);
-        }
-        while (subRunning) pumpSubagents();
-        foreach (ref s; subSlots)
-            if (s.background && !s.delivered)
-            {
-                s.delivered = true;
-                // Mask like the live delivery path: this report reaches the
-                // parent log unseen otherwise (issue #463).
-                import nano.secretmask : maskSecrets, redactionNote;
-                auto masked = maskSecrets(s.result.toolText, secretMask);
-                secretMask.learn(s.result.learned);
-                secretMask.learn(masked.learned);
-                masked.redactions = s.result.redactions.dup ~ masked.redactions;
-                const text = masked.redactions.length
-                    ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
-                foreach (l; log) l.subagent(s.id, "stopped", text);
-            }
-        foreach (ref s; subSlots) archiveSlot(s);
-        subSlots = null;
+        auto host = poolHost;
+        subPool.stopAll(host, (ref const SubSlot s) {
+            // Mask like the live delivery path: this report reaches the
+            // parent log unseen otherwise (issue #463).
+            import nano.secretmask : maskSecrets, redactionNote;
+            auto masked = maskSecrets(s.result.toolText, secretMask);
+            secretMask.learn(s.result.learned);
+            secretMask.learn(masked.learned);
+            masked.redactions = s.result.redactions.dup ~ masked.redactions;
+            const text = masked.redactions.length
+                ? masked.text ~ redactionNote(masked.redactions) : s.result.toolText;
+            foreach (l; log) l.subagent(s.id, "stopped", text);
+        });
         subEvents = none;
     }
 
@@ -4352,24 +4068,18 @@ class Agent
     void leaveSessionSubagents()
     {
         stopSubagents();
-        subHistory = null;
-        subForgotten = 0;
+        subPool.forgetHistory();
     }
 
     /// Whether a sub-agent is running or queued (the UI shows activity).
-    bool subagentsActive() pure const nothrow
-    {
-        foreach (ref s; subSlots) if (!s.finished) return true;
-        return false;
-    }
+    bool subagentsActive() pure const nothrow { return subPool.active; }
 
     /// Whether a background sub-agent finished and its result waits for
     /// delivery (serves waiting sub-agents first).
     bool backgroundResultsReady()
     {
         pollSubagents();
-        foreach (ref s; subSlots) if (s.background && s.finished && !s.delivered) return true;
-        return false;
+        return subPool.resultsReady;
     }
 
     /// The text of the finished, undelivered background results, marking
@@ -4379,16 +4089,13 @@ class Agent
         string text;
         string[] ids;
         imported!"nano.secretmask".Redaction[] childRedactions;
-        foreach (ref s; subSlots)
-            if (s.background && s.finished && !s.delivered)
-            {
-                s.delivered = true;
-                ids ~= s.id;
-                text ~= (text.length ? "\n\n" : "") ~ resultText(s);
-                childRedactions ~= s.result.redactions;
-                secretMask.learn(s.result.learned);
-            }
-        pruneSubagents();
+        subPool.deliverFinished((ref const SubSlot s) {
+            ids ~= s.id;
+            text ~= (text.length ? "\n\n" : "") ~ SubagentPool.resultText(s);
+            childRedactions ~= s.result.redactions;
+            secretMask.learn(s.result.learned);
+        });
+        subPool.prune();
         if (!ids.length) return null;
         import std.array : join;
         notice = format("[background sub-agent%s %s finished]", ids.length > 1 ? "s" : "", ids.join(", "));
@@ -4402,43 +4109,11 @@ class Agent
         return masked.redactions.length ? masked.text ~ redactionNote(masked.redactions) : text;
     }
 
-    private static string resultText(const ref SubSlot s)
-    {
-        import std.string : lineSplitter;
-        import std.range : front, empty;
-        auto first = s.task.lineSplitter;
-        return format("Background sub-agent %s (%s) %s:\n%s", s.id, first.empty ? "" : first.front,
-            s.state == "done" ? "finished" : "ended: " ~ s.state, s.result.toolText);
-    }
-
-    /// Forget delivered background sub-agents beyond the most recent few.
-    private void pruneSubagents()
-    {
-        import nano.subagent : keepDelivered;
-        import std.algorithm : count;
-        // A delivered result lives on in the conversation and the log:
-        // keep only the status metadata here.
-        foreach (ref s; subSlots)
-            if (s.background && s.delivered)
-            {
-                s.result.report = null;
-                s.recent = null;
-                s.readState = none;
-            }
-        auto n = subSlots.count!(s => s.background && s.delivered);
-        if (n <= keepDelivered) return;
-        auto drop = saturatingSub(n, keepDelivered);
-        dropSlots((ref const SubSlot s) {
-            if (drop && s.background && s.delivered) { drop--; return true; }
-            return false;
-        });
-    }
-
     /// Before a model call: serve background sub-agents, stop them on a
     /// cancel, and deliver finished results as one reminder (issue #266).
     private void deliverBackground(AgentEvents ev)
     {
-        if (!subSlots.length) return;
+        if (!subPool.slots.length) return;
         if (control.isCancelled)
         {
             finishSubagents();
@@ -4455,25 +4130,25 @@ class Agent
     }
 
     /// Run `agent_status`, `agent_read`, `agent_cancel` or `agent_wait`.
-    private string runSubControl(string name, JSONValue args)
+    package string runSubControl(string name, JSONValue args)
     {
         import nano.subagent : statusTool, readTool, cancelTool, waitTool, readLogTail;
         import nano.tools : optString, requireString, optInt;
         pollSubagents();
         size_t find(string id)
         {
-            foreach (i, ref s; subSlots) if (s.id == id) return i;
+            foreach (i, ref s; subPool.slots) if (s.id == id) return i;
             string known;
-            foreach (ref s; subSlots) known ~= (known.length ? ", " : "") ~ s.id;
+            foreach (ref s; subPool.slots) known ~= (known.length ? ", " : "") ~ s.id;
             throw new ToolError(format("%s: no sub-agent %s (known: %s)", name, id, known.length ? known : "none"));
         }
         if (name == statusTool)
         {
             auto id = optString(args, "id");
-            if (id.length) return statusLine(subSlots[find(id)]);
-            if (!subSlots.length) return "No sub-agents in this session.";
+            if (id.length) return SubagentPool.statusLine(subPool.slots[find(id)]);
+            if (!subPool.slots.length) return "No sub-agents in this session.";
             string o;
-            foreach (ref s; subSlots) o ~= (o.length ? "\n" : "") ~ statusLine(s);
+            foreach (ref s; subPool.slots) o ~= (o.length ? "\n" : "") ~ SubagentPool.statusLine(s);
             return o;
         }
         if (name == readTool)
@@ -4481,11 +4156,11 @@ class Agent
             auto i = find(requireString(args, "id", name));
             auto since = optInt(args, "since", 0);
             if (since < 0) throw new ToolError("agent_read: since must be 0 or more");
-            if (!subSlots[i].logPath.length)
-                return subSlots[i].started ? "(its log is not open yet; try again shortly)"
+            if (!subPool.slots[i].logPath.length)
+                return subPool.slots[i].started ? "(its log is not open yet; try again shortly)"
                     : "(no log: it has not started" ~ (log.isNone ? ", or this session keeps no logs" : "") ~ ")";
             import nano.arith : toSize;
-            return readLogTail(subSlots[i].logPath, toSize(since));
+            return readLogTail(subPool.slots[i].logPath, toSize(since));
         }
         if (name == cancelTool)
         {
@@ -4497,65 +4172,28 @@ class Agent
         return waitSubagents(args);
     }
 
-    private string statusLine(const ref SubSlot s)
-    {
-        import std.array : join;
-        auto tokens = s.finished ? s.result.inputTokens + s.result.outputTokens : s.tokens;
-        auto el = s.started ? (s.finished ? s.result.durationMs / 1000 : since(s.start).total!"seconds") : 0;
-        auto o = format("%s [%s%s] %s: %s turns, %s tool calls, %s tokens, %ss", s.id, s.state,
-            s.background ? (s.delivered ? ", delivered" : "") : ", blocking", s.spec.model, s.turns, s.toolCalls, tokens, el);
-        if (s.recent.length) o ~= "; last: " ~ s.recent.join("; ");
-        return o;
-    }
-
     /// `agent_cancel`: ask the sub-agent for a final report, wait up to
     /// the grace period, then cut it off.
-    private string cancelSubagent(size_t i, string reason)
+    package string cancelSubagent(size_t i, string reason)
     {
-        import nano.subagent : cancelGraceSecs;
-        import core.time : seconds;
         scope (exit) subagentsChanged();
-        auto seq = subSlots[i].spec.slot;
-        auto id = subSlots[i].id;
-        if (subSlots[i].finished) return format("%s already ended (%s); nothing to cancel.", id, subSlots[i].state);
-        subSlots[i].cancelReason = reason;
-        if (!subSlots[i].started) cancelUnstarted(subSlots[i]);
-        else
-        {
-            subSlots[i].abort.wrapUp();
-            auto deadline = monoNow + cancelGraceSecs.seconds;
-            bool cut;
-            while (!subSlots[slotOf(seq)].finished)
-            {
-                if (!cut && !pumpUntil(deadline))
-                {
-                    cut = true;
-                    subSlots[slotOf(seq)].abort.abort();
-                }
-                else if (cut) pumpSubagents();
-            }
-            i = slotOf(seq);
-            if (cut)
-            {
-                subSlots[i].result.report = format("(no report: it did not report within %ss and was cut off)", cancelGraceSecs);
-            }
-            subSlots[i].result.cancelled = subSlots[i].result.truncated = true;
-            subSlots[i].result.truncatedReason = "cancelled by the parent: " ~ reason;
-        }
-        subSlots[i].delivered = true;
+        auto seq = subPool.slots[i].spec.slot;
+        auto id = subPool.slots[i].id;
+        if (subPool.slots[i].finished) return format("%s already ended (%s); nothing to cancel.", id, subPool.slots[i].state);
+        auto host = poolHost;
+        subPool.cancel(seq, reason, host);
+        i = subPool.slotOf(seq);
         foreach (l; log) l.subagent(id, "cancelled", reason);
-        notePreRedactions(subSlots[i].result.redactions, subSlots[i].result.learned);
-        auto text = resultText(subSlots[i]);
-        pruneSubagents(); // cancelled slots count against the kept few too
+        notePreRedactions(subPool.slots[i].result.redactions, subPool.slots[i].result.learned);
+        auto text = SubagentPool.resultText(subPool.slots[i]);
+        subPool.prune(); // cancelled slots count against the kept few too
         return text;
     }
 
     /// `agent_wait`: block until the sub-agents finish or the timeout.
-    private string waitSubagents(JSONValue args)
+    package string waitSubagents(JSONValue args)
     {
-        import nano.subagent : maxWaitSecs;
         import nano.tools : optInt;
-        import core.time : seconds;
         auto ids = "ids" in args;
         if (ids is null || ids.type != JSONType.array || !ids.arrayNoRef.length)
             throw new ToolError("agent_wait: ids must be a non-empty list of sub-agent handles");
@@ -4566,32 +4204,17 @@ class Agent
         {
             if (v.type != JSONType.string) throw new ToolError("agent_wait: ids must be strings such as sub-3");
             bool found;
-            foreach (ref s; subSlots) if (s.id == v.str) { seqs ~= s.spec.slot; found = true; }
+            foreach (ref s; subPool.slots) if (s.id == v.str) { seqs ~= s.spec.slot; found = true; }
             if (!found) throw new ToolError(format("agent_wait: no sub-agent %s", v.str));
         }
-        auto deadline = monoNow + min(t, maxWaitSecs).seconds;
-        bool allDone()
-        {
-            foreach (q; seqs) if (!subSlots[slotOf(q)].finished) return false;
-            return true;
-        }
-        while (!allDone() && !control.isCancelled && pumpUntil(deadline)) {}
+        auto host = poolHost;
+        subPool.awaitAll(seqs, t, host);
         string o;
         foreach (q; seqs)
-        {
-            auto i = slotOf(q);
-            string part;
-            if (!subSlots[i].finished) part = "still running: " ~ statusLine(subSlots[i]);
-            else if (subSlots[i].delivered) part = subSlots[i].id ~ ": its result was already delivered. " ~ statusLine(subSlots[i]);
-            else
-            {
-                subSlots[i].delivered = true;
-                notePreRedactions(subSlots[i].result.redactions, subSlots[i].result.learned);
-                part = resultText(subSlots[i]);
-            }
-            o ~= (o.length ? "\n\n" : "") ~ part;
-        }
-        pruneSubagents();
+            o ~= (o.length ? "\n\n" : "") ~ subPool.claim(q, (ref const SubSlot s) {
+                notePreRedactions(s.result.redactions, s.result.learned);
+            });
+        subPool.prune();
         return o;
     }
 
@@ -4599,23 +4222,7 @@ class Agent
     private void reportSubagents()
     {
         scope (exit) subagentsChanged();
-        SubProgress[] all;
-        foreach (i, ref s; subSlots)
-        {
-            if (!s.started || s.reportedDone) continue;
-            SubProgress p;
-            p.callId = s.callId;
-            p.handle = s.id;
-            p.task = s.task;
-            p.index = i;
-            p.toolCalls = s.toolCalls;
-            p.tokens = s.finished ? s.result.inputTokens + s.result.outputTokens : s.tokens;
-            p.elapsed = since(s.start);
-            p.done = s.finished;
-            p.truncated = s.result.truncated;
-            if (s.finished) s.reportedDone = true;
-            all ~= p;
-        }
+        auto all = subPool.progressRows;
         if (all.length)
             foreach (e; subEvents)
                 e.subagents(all);
