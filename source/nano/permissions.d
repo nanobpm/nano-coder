@@ -26,7 +26,7 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
 import std.sumtype : SumType, match;
-import nano.shell : parse, Simple, Word;
+import nano.shell : anyVariable, parse, Simple, Word;
 import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.guard;
@@ -627,7 +627,8 @@ struct Policy
             auto assigned = assignments(e.guardSource);
             foreach (name, _; loopBound) assigned[name] = Known(false, null);
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
-                sandbox.active, rebindsVariables(e.guardSource ~ e.commands), e.loopRebinds);
+                sandbox.active, rebindsVariables(e.guardSource ~ e.commands),
+                e.loopRebinds || (anyVariable in loopBound) !is null);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target.text);

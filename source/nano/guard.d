@@ -122,8 +122,9 @@ struct Guard
     /// assignment the dataflow sees (`read TMPDIR`): the inherited
     /// environment is then no evidence of a value (issue #617).
     bool envUntrusted;
-    /// Whether a loop on the line runs a binding builtin or a nested script:
-    /// every variable is then unknown to the guard (issue #617).
+    /// Whether a loop on the line runs a binding builtin or a nested script,
+    /// or an expansion assigns a variable it computes (`${!ref:=/}`): every
+    /// variable is then unknown to the guard (issue #617).
     bool varsUnknown;
 
     void check(string raw, const Simple[] commands)
@@ -413,9 +414,9 @@ struct Guard
                     ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
             if (word.dynamic && varsUnknown && word.text.canFind('$'))
-                throw new Blocked(format("`%s %s` depends on a variable, and a loop or child-process script on "
-                    ~ "this line may rebind variables, so nano-coder can't determine the path", action,
-                    word.text), "Use a literal path, or move the loop to its own command");
+                throw new Blocked(format("`%s %s` depends on a variable, and a loop, child-process script or "
+                    ~ "`${...}` expansion on this line may rebind variables, so nano-coder can't determine the path", action,
+                    word.text), "Use a literal path, or move the loop or expansion to its own command");
             if (word.dynamic && envUntrusted && referencesInherited(word.text))
                 throw new Blocked(format("`%s %s` depends on a variable the line may rebind with a builtin "
                     ~ "(`read`, `printf -v`, ...), so nano-coder can't determine the path", action, word.text),

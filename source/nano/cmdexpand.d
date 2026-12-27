@@ -847,6 +847,7 @@ Word copyWord(const Word w) pure
     r.quoted = w.quoted;
     r.splits = w.splits;
     r.assigns = w.assigns;
+    r.assignedVars = w.assignedVars;
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
     r.expansionSpans = w.expansionSpans;
@@ -2157,7 +2158,44 @@ struct Known
     string value;
 }
 
-/// Script texts nested inside `simple` that the shell runs (deliberately
+/// The variables that expansions in `cmd` may assign while the shell sets it
+/// up: in its words, redirect targets and expanding here-document bodies.
+immutable(string)[] expansionAssigned(const Simple cmd) pure
+{
+    immutable(string)[] names;
+    foreach (w; cmd.words) names ~= w.assignedVars;
+    foreach (r; cmd.redirects) names ~= r.target.assignedVars;
+    foreach (h; cmd.heredocs)
+        if (h.expand) names ~= heredocAssignedVars(h.body);
+    return names;
+}
+
+/// The commands nested inside `simple` that run when it does: those of its
+/// `nestedScripts`, and those of its here-document bodies. A body is a script
+/// only when a shell may read it; otherwise only its substitutions run, and
+/// `d=x` in it is text. What can't be parsed contributes nothing.
+Simple[][] nestedCommands(const Simple simple, size_t depth, bool childProcesses = true) pure
+{
+    Simple[][] out_;
+    immutable fed = simple.words.any!(w => scriptReaders.canFind(basename(w.text)));
+    foreach (h; simple.heredocs)
+    {
+        bool parsed;
+        if (fed)
+            foreach (inner; parseNested(h.body, depth).toOption) { out_ ~= inner; parsed = true; }
+        if (!parsed && h.expand)
+            foreach (inner; heredocSubstitutions(h.body, depth).toOption) out_ ~= inner;
+    }
+    foreach (script; nestedScripts(simple, childProcesses))
+        foreach (inner; parseNested(script, depth).toOption) out_ ~= inner;
+    return out_;
+}
+
+private immutable string[] shells = ["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"];
+/// Commands that may run their standard input as a script.
+private immutable string[] scriptReaders = shells ~ ["source", "."];
+
+/// Script texts in the words of `simple` that the shell runs (deliberately
 /// permissive; used only to collect assignments).
 ///
 /// `childProcesses` also includes scripts run in another process (`watch`,
@@ -2168,7 +2206,6 @@ string[] nestedScripts(const Simple simple, bool childProcesses = true) pure
 {
     auto words = simple.words;
     string[] scripts;
-    foreach (h; simple.heredocs) scripts ~= h.body;
     size_t i = 0;
     while (i < words.length)
     {
@@ -2214,7 +2251,7 @@ string[] nestedScripts(const Simple simple, bool childProcesses = true) pure
                 if (script.length) { scripts ~= script; break; }
             }
         }
-        if (["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"].canFind(b))
+        if (shells.canFind(b))
         {
             auto j = i + 1;
             while (j < words.length)
@@ -2271,12 +2308,7 @@ void collectAssignments(const Simple[] commands, size_t depth, ref Known[string]
     {
         collectCommandAssignments(cmd, out_);
         if (depth >= maxExpandDepth) continue;
-        foreach (script; nestedScripts(cmd, false))
-        {
-            // An unparsable nested script contributes no assignments.
-            foreach (inner; parseNested(script, depth).toOption)
-                collectAssignments(inner, depth + 1, out_);
-        }
+        foreach (inner; nestedCommands(cmd, depth, false)) collectAssignments(inner, depth + 1, out_);
     }
 }
 
@@ -2285,12 +2317,7 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
     auto offset = loopCommandOffset(cmd.words);
     auto words = cmd.words[offset .. $];
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
-    foreach (w; cmd.words)
-        if (w.assigns)
-        {
-            auto name = expansionAssignedName(w.text);
-            if (name !is null) out_[name] = Known(false, null);
-        }
+    foreach (name; expansionAssigned(cmd)) out_[name] = Known(false, null);
     foreach (w; words)
     {
         if (!isAssignment(w.text))
@@ -2324,6 +2351,8 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosin
     size_t loopDepth = enclosingLoops;
     foreach (cmd; commands)
     {
+        // Nor can the value an expansion assigns, in or out of a loop.
+        foreach (name; expansionAssigned(cmd)) out_[name] = true;
         auto offset = loopCommandOffset(cmd.words);
         string head = offset < cmd.words.length && isLoopKeyword(cmd.words[offset]) ? cmd.words[offset].text : null;
         bool startsLoop = head !is null && ["for", "select", "while", "until"].canFind(head);
@@ -2346,28 +2375,15 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosin
             // A condition's nested script (`while eval 'read d'`) runs every
             // iteration: its writes are loop-bound too.
             if (depth < maxExpandDepth)
-                foreach (script; nestedScripts(cmd))
-                    foreach (inner; parseNested(script, depth).toOption)
-                        collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
+                foreach (inner; nestedCommands(cmd, depth)) collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
             continue;
         }
         if (closesLoop) { --loopDepth; continue; }
         if (loopDepth > 0) collectLoopBodyWrites(cmd.words[offset .. $], out_);
-        foreach (w; cmd.words)
-            if (w.assigns)
-            {
-                auto name = expansionAssignedName(w.text);
-                if (name !is null && isShellIdentifier(name)) out_[name] = true;
-            }
         // A loop inside a nested script rebinds its variable for the
         // script's later commands.
         if (depth < maxExpandDepth)
-            foreach (script; nestedScripts(cmd))
-            {
-                // An unparsable nested script binds no loop variables.
-                foreach (inner; parseNested(script, depth).toOption)
-                    collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
-            }
+            foreach (inner; nestedCommands(cmd, depth)) collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
     }
 }
 
@@ -2386,16 +2402,11 @@ private void insertReferenced(const Word w, ref bool[string] out_)
 
 /// Record every variable a loop-body command writes: assignments (including a
 /// declaration builtin's arguments), nested loop headers, `read`/`printf -v`/
-/// `mapfile`/`unset`/`getopts`/`env` destinations, implicit `PWD` writes, and
-/// assigning expansions, seeing through `builtin`/`command` wrappers.
+/// `mapfile`/`unset`/`getopts`/`env` destinations and implicit `PWD` writes,
+/// seeing through `builtin`/`command` wrappers (`expansionAssigned` has the
+/// assigning expansions).
 void collectLoopBodyWrites(const Word[] words, ref bool[string] out_)
 {
-    foreach (w; words)
-        if (w.assigns)
-        {
-            auto name = expansionAssignedName(w.text);
-            if (name !is null) insertVarName(name, out_);
-        }
     size_t i = 0;
     if (i < words.length && isLoopKeyword(words[i]) && (words[i].text == "for" || words[i].text == "select"))
     {
@@ -2572,25 +2583,6 @@ void insertVarName(string text, ref bool[string] out_) pure
 {
     auto b = text.indexOf('[') >= 0 ? text[0 .. text.indexOf('[')] : text;
     if (isShellIdentifier(b)) out_[b] = true;
-}
-
-/// The variable name an assignment-capable expansion writes (first only).
-string expansionAssignedName(string text) pure
-{
-    static string ident(string body) pure
-    {
-        size_t n = 0;
-        while (n < body.length && (body[n] == '_' || (body[n] >= 'a' && body[n] <= 'z') || (body[n] >= 'A' && body[n] <= 'Z')
-                || (body[n] >= '0' && body[n] <= '9')))
-            ++n;
-        auto name = body[0 .. n];
-        return isShellIdentifier(name) ? name : null;
-    }
-    auto s = text.indexOf("$((");
-    if (s >= 0) return ident(text[s + 3 .. $].stripLeft);
-    s = text.indexOf("${");
-    if (s >= 0) return ident(text[s + 2 .. $]);
-    return null;
 }
 
 /// Every variable name `text` expands (`$d`, `${d}`, `${d:-x}`), used to

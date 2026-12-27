@@ -53,7 +53,14 @@ struct Word
     /// `[start, end)` byte spans of every bare `$name` expansion, so the real
     /// parameter name survives quote flattening (`"$d"etc` expands `$d`).
     immutable(size_t[2])[] expansionSpans;
+    /// The variables its expansions may assign (see `assigns`), at any level:
+    /// `"${x:-${d:=/}}"` assigns `d`. `anyVariable` stands for all of them.
+    immutable(string)[] assignedVars;
 }
+
+/// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be
+/// any variable.
+enum string anyVariable = "*";
 
 struct Redirect
 {
@@ -196,6 +203,42 @@ private bool paramExpansionAssigns(string body) pure
     return nestedExpansionAssigns(body);
 }
 
+/// The variable that the operator of a `${ ... }` body assigns, not looking at
+/// expansions nested in it: `d` in `d:=/`, `anyVariable` in `!ref:=/`, or null.
+private string operatorAssigns(const dchar[] body) pure
+{
+    immutable indirect = body.startsWith("!"d);
+    immutable start = indirect ? 1 : 0;
+    immutable end = skipName(body, start);
+    if (end == start) return null;
+    static bool assigning(const dchar[] rest) pure
+    {
+        return ["="d, ":="d, "+="d, "::="d].any!(op => rest.startsWith(op));
+    }
+    bool found = assigning(body[end .. $]);
+    // A subscript may itself contain a `]`: any of them may close it.
+    if (end < body.length && body[end] == '[')
+        foreach (i; end .. body.length)
+            if (body[i] == ']' && assigning(body[i + 1 .. $])) { found = true; break; }
+    if (!found) return null;
+    return indirect ? anyVariable : body[start .. end].to!string;
+}
+
+/// Every identifier in an arithmetic text that assigns: which of them it
+/// assigns is not worked out.
+private immutable(string)[] identifiers(string text) pure
+{
+    auto c = text.to!(dchar[]);
+    immutable(string)[] names;
+    for (size_t i = 0; i < c.length;)
+    {
+        immutable end = skipName(c, i);
+        if (end > i && isIdentStart(c[i])) names ~= c[i .. end].to!string;
+        i = end > i ? end : i + 1;
+    }
+    return names;
+}
+
 /// Index of the brace/paren closing the one opened at `start` (or length).
 private size_t matchClose(const dchar[] c, size_t start, dchar open, dchar close) pure nothrow
 {
@@ -312,6 +355,17 @@ bool heredocBodyAssigns(string body) pure
     catch (ShellParseError) return true; // malformed: assume the worst
 }
 
+/// The variables the expansions in an expanding here-document body may assign,
+/// as in `Word.assignedVars`: any at all when it is malformed.
+immutable(string)[] heredocAssignedVars(string body) pure
+{
+    if (!body.canFind('$')) return null;
+    auto p = Parser(body.to!(dchar[]), 0, 0);
+    try p.heredocExpansions();
+    catch (ShellParseError) return [anyVariable];
+    return p.assigned;
+}
+
 /// The commands the shell runs while it expands a here-document body whose
 /// delimiter was unquoted: those in its `$(...)` and backtick substitutions.
 /// All other text is data, so an apostrophe or a double quote in it never
@@ -384,6 +438,9 @@ private struct Parser
     /// hides a substitution, at any level.
     bool doubt;
     size_t braceDepth; /// `${` nested in each other around `pos`
+    /// The variables that the expansions parsed so far may assign, without
+    /// those in a command substitution (a subshell).
+    immutable(string)[] assigned;
 
     this(dchar[] chars, size_t pos, size_t depth) pure nothrow
     {
@@ -797,6 +854,7 @@ private struct Parser
                 if (--level > 0) continue;
                 auto body = chars[start .. pos - 1].to!string;
                 eat(')');
+                if (!matching && arithmeticAssigns(body)) assigned ~= identifiers(body);
                 return body;
             }
             else ++pos;
@@ -844,6 +902,9 @@ private struct Parser
         body.doubt = doubt;
         body.braceBody(quoted, within);
         out_ ~= body.out_;
+        assigned ~= body.assigned;
+        auto name = operatorAssigns(chars[start .. pos - 1]);
+        if (name !is null) assigned ~= name;
         return chars[start .. pos - 1].to!string;
     }
 
@@ -1002,6 +1063,13 @@ private struct Parser
         ++pos;
         auto c = peek();
         immutable at = word.text.length;
+        immutable before = assigned.length;
+        scope (success)
+            if (assigned.length > before)
+            {
+                word.assigns = true;
+                word.assignedVars ~= assigned[before .. $];
+            }
         if (c != none && (c == '(' || c == '{' || c == '_' || isAlnum(c) || "@*#?$!-".canFind(c)))
             word.expansionDollars ~= at;
         if (c == '(' && peekAt(1) == '(')
@@ -1030,7 +1098,12 @@ private struct Parser
             word.dynamic = true;
             if (!quoted || topLevelList(body)) word.splits = true;
             if (quoted && nestedListExpansion(body)) word.splits = true;
-            if (paramExpansionAssigns(body)) word.assigns = true;
+            if (paramExpansionAssigns(body))
+            {
+                word.assigns = true;
+                // In a subscript or an offset: `${text:d=0:1}`.
+                if (assigned.length == before) assigned ~= identifiers(body);
+            }
         }
         else if (c != none && (isAlnum(c) || c == '_'))
         {
@@ -1601,4 +1674,20 @@ unittest // an unterminated construct is reported where it opens
     assert(error("a\necho `ls 'x`") == "in the backtick command opened at line:col 2:6: "
         ~ "unterminated single quote opened at line:col 1:4");
     assert(isQuoteError(error("echo 'b")) && !isQuoteError(error("echo $(ls")));
+}
+
+unittest // the variables an expansion may assign, at any level
+{
+    static immutable(string)[] vars(string e)
+    {
+        // The commands of its substitutions come first.
+        auto names = parse("echo \"" ~ e ~ "\"").unwrap("a valid test command")[$ - 1].words[1].assignedVars;
+        assert(heredocAssignedVars("it's " ~ e ~ "\n") == names, e);
+        return names;
+    }
+    assert(vars("${d:=/} ${e=x} ${x:-$(echo '(')${f:=${g[$i]:=/}}}") == ["d", "e", "g", "f"]);
+    assert(vars("${!ref:=/}") == [anyVariable]);
+    assert(vars("$((d = 1))") == ["d"] && vars("${text:d=0:1}") == ["text", "d"]);
+    assert(vars("${x:-default} ${x#a=b} ${!ref} $((a == b)) $(: ${d:=/})") == []);
+    assert(heredocAssignedVars("${d:=/} ${x") == [anyVariable]);
 }

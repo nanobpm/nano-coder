@@ -2817,3 +2817,33 @@ unittest
         assert(m.canFind(where) && m.canFind("Close or escape the quote") && !m.canFind("simpler commands"), m);
     }
 }
+
+// Issue #666: a variable the shell assigns while it expands a here-document
+// body, or any other part of a command, has no known value afterwards.
+unittest
+{
+    foreach (e; ["${d:=/}", "${d:=/}\n$(true)", "${x:-a}${d:=/}", "${x:-${d:=/}}", "${x:-\"${d:=/}\"}", "${!x:=/}",
+            "${x:-$(echo '(')${d:=/}}", "${d[1]=/}", "$((${d:=/}))", "${x "])
+    {
+        blocked("d=; : <<EOF\nit's " ~ e ~ "\nEOF\nrm -rf \"$d\"");
+        blocked("d=; while false; do :; done <<EOF\nit's " ~ e ~ "\nEOF\nrm -rf \"$d\"");
+    }
+    foreach (e; ["${d:=/}", "${x:-${d:=/}}", "${!x:=/}"])
+        foreach (command; [": \"" ~ e ~ "\"", ": <<<\"" ~ e ~ "\"", "x=\"" ~ e ~ "\""])
+            blocked("d=; " ~ command ~ "; rm -rf \"$d\"");
+    // Other variables keep their value, and text that expands to nothing new
+    // assigns none.
+    allowed("d=build; : <<EOF\nit's ${e:=/}\nEOF\nrm -rf \"$d\"");
+    allowed("d=build; : <<EOF\nit's \\${d:=/}\nEOF\nrm -rf \"$d\"");
+    allowed("d=build; : <<'EOF'\nit's ${d:=/}\nEOF\nrm -rf \"$d\"");
+    // Assignments and loops inside a body's substitutions count, those in its
+    // text don't, unless a shell reads the body.
+    foreach (script; ["d=/; rm -rf \"$d\"", "for d in /; do :; done; rm -rf \"$d\""])
+    {
+        blocked("cat <<EOF\nit's $(" ~ script ~ ")\nEOF");
+        blocked("bash <<EOF\n$(" ~ script ~ ")\nEOF");
+        blocked("bash <<'EOF'\n" ~ script ~ "\nEOF");
+    }
+    foreach (tag; ["EOF", "'EOF'"])
+        blocked("d=/; cat <<" ~ tag ~ "\nd=x\nEOF\nrm -rf \"$d\"");
+}
