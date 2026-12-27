@@ -380,6 +380,9 @@ private struct Parser
     /// Only looking for where a `${` ends: what is parsed gets discarded, so
     /// expansions are not inspected (they are when the body is walked).
     bool matching;
+    /// Shells disagree on the quotes around this `${...}` body, so none in it
+    /// hides a substitution, at any level.
+    bool doubt;
     size_t braceDepth; /// `${` nested in each other around `pos`
 
     this(dchar[] chars, size_t pos, size_t depth) pure nothrow
@@ -838,6 +841,7 @@ private struct Parser
         pos = finder.pos;
         auto body = Parser(chars[0 .. pos - 1], start, depth);
         body.braceDepth = braceDepth;
+        body.doubt = doubt;
         body.braceBody(quoted, within);
         out_ ~= body.out_;
         return chars[start .. pos - 1].to!string;
@@ -923,21 +927,25 @@ private struct Parser
         bool hides = pattern || (!quoted && op != none && "-=?+"d.canFind(op));
         bool inPattern = replaces;
         if (pattern) ++pos;
-        if (replaces) eat('/'); // `${x//pattern/replacement}`
+        if (replaces)
+        {
+            eat('/'); // `${x//pattern/replacement}`
+            eat('/'); // bash 3.2 takes a `/` here as part of the pattern
+        }
         bool doubleQuoted;
         while (!atEnd)
         {
             auto c = peek();
-            immutable bare = hides && !doubleQuoted;
+            immutable bare = hides && !doubleQuoted && !doubt;
             if (c == '\\') pos += 2;
             else if (c == '"') { ++pos; doubleQuoted = !doubleQuoted; }
-            else if (bare && within && atAnsiC()) hides = inPattern = false; // see skipSingleQuotes
+            else if (bare && within && atAnsiC()) doubt = true; // see skipSingleQuotes
             else if (bare && (c == '\'' || atAnsiC()))
             {
                 immutable from = pos;
                 if (c == '\'') skipSingleQuotes(false, within);
                 else skipAnsiC(within);
-                if (inPattern && chars[from .. pos].canFind('/')) { pos = from + 1; hides = inPattern = false; }
+                if (inPattern && chars[from .. pos].canFind('/')) { pos = from + 1; doubt = true; }
             }
             else if (c == '`' || c == '$') nestedExpansion(!bare, within || doubleQuoted);
             else if ((c == '<' || c == '>') && peekAt(1) == '(' && !doubleQuoted && (!quoted || pattern))
@@ -951,7 +959,7 @@ private struct Parser
                 // and ends the pattern even at a quoted `/`.
                 ++pos;
                 inPattern = false;
-                hides = !quoted && !doubleQuoted;
+                if (quoted || doubleQuoted) doubt = true;
             }
             else ++pos;
         }
@@ -1522,7 +1530,8 @@ unittest // which quotes in a `${...}` hide a substitution, in each context (che
             `${y:'$(cmd)':1}`, `${y['$(cmd)']}`, `${y[']#']:'$(cmd)'}`, `${u:-'\'}$(cmd)`, `${y#\'$(cmd)\'}`,
             `${u:-{}$(cmd)`, `${u:-'}'$(cmd)}`, `${y#'{'}$(cmd)`, `${y#<(cmd)}`, `$(( ${u:-(1)} + $(cmd) ))`,
             `$(( ${u:-1} + '$(cmd)' ))`, `${$(cmd)}`, `${y/a/"${u:-'$(cmd)'}"}`, `${y:${u:-'$(cmd)'}}`,
-            `${y/"/"'$(cmd)'/z}`, `${y/'/$(cmd)'/z}`])
+            `${y/"/"'$(cmd)'/z}`, `${y/'/$(cmd)'/z}`,
+            `${y/"/"${y#'$(cmd)'}/z}`])
         all(e, true, true);
     // Words: single quotes are literal inside double quotes or a here-document.
     foreach (e; [`${u:-'$(cmd)'}`, `${u-'$(cmd)'}`, `${y:+'$(cmd)'}`, `${y[1]:='$(cmd)'}`, `${u:-${u:-'$(cmd)'}}`,
@@ -1536,6 +1545,9 @@ unittest // which quotes in a `${...}` hide a substitution, in each context (che
         all(e, false, false);
     all(`${y#$'$(cmd)'}`, true, false); // bash 3.2 runs it inside double quotes
     all(`${u:-<(cmd)}`, false, true);
+    // Inside a quoted replacement or `$'...'` no nested pattern hides it either.
+    foreach (e; [`${y/a/'${y#'$(cmd)'}'}`, `${y#$'${y#'$(cmd)'}'}`])
+        all(e, true, true);
     check(`echo ${u:-$'\''$(cmd)''}` ~ "\nlast", "ansi", true);
 }
 
@@ -1549,7 +1561,7 @@ unittest // where a `${...}` ends decides what is a command
     assert(!runs("echo \"${u:-'}; cmd; '}\""));
     assert(words("printf '%s\\n' \"${x:-'{'}\" b")[0] == ["printf", "%s\\n", "${x:-'{'}", "b"]);
     // The shell rejects these, or shells disagree about them.
-    foreach (source; ["echo \"${x:-it's}\"", "echo ${x:-a\"b}", "echo \"${x:-$'a\\'}\" '}\"; cmd '", "echo ${x:-$$'a\\'}",
+    foreach (source; ["echo \"${x:-it's}\"", "echo ${x:-a\"b}", "echo \"${x:-$'a\\'}\" '}\"; cmd '", "echo ${y///{'${y/a/$(cmd)'} '}'", "echo ${x:-$$'a\\'}",
             "echo \"${x#$'\\x24(cmd)'}\"", "echo ${x:-{",
             "echo \"${y:-'${y#'}\"; cmd; echo \"'}\""])
         assert(parse(source).isErr, source);
