@@ -1031,14 +1031,29 @@ private struct Parser
     /// `none` when there is none or the parameter is not a plain one.
     dchar braceOperator() pure
     {
-        if (peek() == '!' && (isIdent(peekAt(1)) || "@*"d.canFind(peekAt(1)))) ++pos;
+        if (peek() == '#' && isIdent(peekAt(1))) ++pos; // a length: `${#a[i]}`
+        else if (peek() == '!' && (isIdent(peekAt(1)) || "@*"d.canFind(peekAt(1)))) ++pos;
         immutable end = skipName(chars, pos);
         if (end > pos) pos = end;
         else if ("@*#?!-"d.canFind(peek()) || (peek() == '$' && !"({'\""d.canFind(peekAt(1)))) ++pos;
         else return none;
-        if (eat('[') && !subscript()) return none;
+        immutable open = pos;
+        if (eat('['))
+        {
+            immutable certain = subscript();
+            arithmeticText(chars[open .. certain ? pos : $]);
+            if (!certain) return none;
+        }
         if (peek() == ':' && "-=?+"d.canFind(peekAt(1))) ++pos;
+        else if (peek() == ':') arithmeticText(chars[pos .. $]); // `${text:offset:length}`
         return peek();
+    }
+
+    /// Record the variables that `text`, evaluated as arithmetic, may assign.
+    void arithmeticText(const dchar[] text) pure
+    {
+        auto body = text.to!string;
+        if (arithmeticAssigns(body)) assigned ~= identifiers(body);
     }
 
     /// Parse the commands in a subscript up to its `]`. False when it is not
@@ -1101,7 +1116,7 @@ private struct Parser
             if (paramExpansionAssigns(body))
             {
                 word.assigns = true;
-                // In a subscript or an offset: `${text:d=0:1}`.
+                // Not told apart above: any name in it may be the one.
                 if (assigned.length == before) assigned ~= identifiers(body);
             }
         }
@@ -1687,7 +1702,12 @@ unittest // the variables an expansion may assign, at any level
     }
     assert(vars("${d:=/} ${e=x} ${x:-$(echo '(')${f:=${g[$i]:=/}}}") == ["d", "e", "g", "f"]);
     assert(vars("${!ref:=/}") == [anyVariable]);
-    assert(vars("$((d = 1))") == ["d"] && vars("${text:d=0:1}") == ["text", "d"]);
+    assert(vars("$((d = 1))") == ["d"] && vars("${text:d=0:1}") == ["d"]);
+    // Arithmetic counts whatever else in the expansion assigns.
+    assert(vars("${text:d=0+${e:=0}:1}") == ["d", "e", "e"] && vars("${text:${e:=0}:d=1}") == ["e", "d", "e"]);
+    assert(vars("${a[d=0]:=${e:=0}}") == ["d", "e", "a"] && vars("${a[b[0]+(d=0)]:-${e:=0}}") == ["b", "d", "e"]);
+    assert(vars("${x:-${text:d=0+${e:=0}:1}}") == ["d", "e", "e"] && vars("${#a[d=0]}${e:=0}") == ["d", "e"]);
+    foreach (e; ["${a['0']:d=0+${e:=0}:1}", "${@:d=0+${e:=0}:1}", "${a[${e:=0}]:d=0:1}"]) assert(vars(e).canFind("d"), e);
     assert(vars("${x:-default} ${x#a=b} ${!ref} $((a == b)) $(: ${d:=/})") == []);
     assert(heredocAssignedVars("${d:=/} ${x") == [anyVariable]);
 }

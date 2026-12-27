@@ -2845,5 +2845,27 @@ unittest
         blocked("bash <<'EOF'\n" ~ script ~ "\nEOF");
     }
     foreach (tag; ["EOF", "'EOF'"])
-        blocked("d=/; cat <<" ~ tag ~ "\nd=x\nEOF\nrm -rf \"$d\"");
+        foreach (reader; ["cat", "echo bash", "cat bash", "echo source /dev/stdin", "sudo -u bash cat", "bash x.sh", "bash -c :",
+                "source x.sh", "command -v bash", "xargs bash -c :", "env A=bash cat", "timeout 5 echo sh"])
+            blocked("d=/; " ~ reader ~ " <<" ~ tag ~ "\nd=x\nEOF\nrm -rf \"$d\"");
+    // Whatever way a shell gets to read the body, its script is checked.
+    foreach (reader; ["bash", "sudo -u me bash", "env -u X A=1 bash", "timeout -k 1 5 sh -e", "if ! nohup bash", "bash -s x",
+            "bash -o pipefail -s", "bash /dev/stdin", "source /dev/stdin x", ". /dev/fd/0"])
+        foreach (script; ["rm -rf /", "d=/; rm -rf \"$d\""])
+        {
+            blocked(reader ~ " <<'EOF'\n" ~ script ~ "\nEOF");
+            blocked(reader ~ " <<<'" ~ script ~ "'");
+        }
+    // So is one in its arguments, and only then does it assign anything.
+    foreach (shell; ["bash -o pipefail -c", "eval", "sudo -u me bash -c", "timeout 5 sh -ec", "env A=1 bash -c", "xargs bash -c",
+            "find . -exec bash -c", "docker exec c bash -c", "X=sudo; $X bash -c", "if A=1 nohup sh -c"])
+        blocked(shell ~ " 'd=/; rm -rf \"$d\"'");
+    foreach (text; ["echo bash -c", "echo eval", "sudo -u bash echo -c", "A=/bin/bash echo -c", "command -v bash -c", "bash x.sh -c"])
+        blocked("d=/; " ~ text ~ " 'd=x'; rm -rf \"$d\"");
+    // Arithmetic in an expansion assigns too, whatever is nested in it.
+    foreach (e; ["${s:d=0+${e:=0}:1}", "${s:0:d=1+${e:=0}}", "${a[d=0]:-${e:=0}}", "${x:-${s:d=0+${e:=0}:1}}"])
+    {
+        blocked("d=; s=abc; : \"" ~ e ~ "\"; rm -rf \"${d:+/}\"");
+        blocked("d=; s=abc; : <<EOF\nit's " ~ e ~ "\nEOF\nrm -rf \"${d:+/}\"");
+    }
 }
