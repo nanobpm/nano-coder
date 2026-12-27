@@ -1002,28 +1002,47 @@ private string sessionDirPath(string dir, string id)
     return pidPath(dir, id).setExtension("dir");
 }
 
+/// `sessionDirPath` with the registry's own path resolved, as the no-follow
+/// calls need: only what is planted inside the registry is distrusted.
+private string resolvedSessionDirPath(string dir, string id)
+{
+    import nano.safeio : realPath;
+    import std.path : baseName, buildPath;
+    return buildPath(realPath(dir), sessionDirPath(dir, id).baseName);
+}
+
+/// Record `sessionDir`. The old entry is replaced, never written through: a
+/// sandboxed command that can write the registry may have planted a link.
 private void writeSessionDir(string dir, string id, string sessionDir)
 {
-    import std.file : FileException, write;
+    import nano.safeio : replaceOwnFileNoFollow;
     import std.path : absolutePath;
-    immutable path = sessionDirPath(dir, id);
-    if (!sessionDir.length) return removeIfThere(path);
-    try write(path, absolutePath(sessionDir) ~ "\n");
-    catch (FileException) removeIfThere(path); // unrecorded: found only in the reader's own directory
+    import std.string : representation;
+    if (!sessionDir.length
+        || replaceOwnFileNoFollow(resolvedSessionDirPath(dir, id), (absolutePath(sessionDir) ~ "\n").representation) != 0)
+        removeIfThere(sessionDirPath(dir, id)); // unrecorded: found only in the reader's own directory
 }
 
 /// Where the log of the session listening as `id` is, as it recorded it;
-/// null when it didn't (an older build).
+/// null when it didn't (an older build). Only a plain file of this user is
+/// read, and only so much: a planted link or FIFO counts as no record.
 string listenerSessionDir(string dir, string id)
 {
-    import std.file : FileException, readText;
+    import nano.safeio : closeFd, openOwnRegularNoFollow, readFd;
     import std.path : isAbsolute;
-    import std.string : chomp;
-    import std.utf : UTFException;
-    string text;
-    try text = readText(sessionDirPath(dir, id)).chomp("\n");
-    catch (FileException) return null; // none recorded
+    import std.string : assumeUTF, chomp;
+    import std.utf : UTFException, validate;
+    ulong size;
+    immutable fd = openOwnRegularNoFollow(resolvedSessionDirPath(dir, id), size);
+    if (fd < 0) return null; // none recorded
+    scope (exit) closeFd(fd);
+    ubyte[8192] buf; // more than the longest path
+    immutable n = readFd(fd, buf[]);
+    if (n <= 0 || n == buf.length) return null;
+    string text = buf[0 .. n].idup.assumeUTF;
+    try validate(text);
     catch (UTFException) return null; // garbage: none
+    text = text.chomp("\n");
     return text.isAbsolute ? text : null;
 }
 
@@ -2610,10 +2629,10 @@ unittest // a send whose asker has gone doesn't wait for an answer (issue #663)
     import core.time : seconds;
     import nano.clock : monoNow, since;
     import std.conv : to;
-    import std.file : exists, mkdirRecurse, rmdirRecurse;
+    import std.file : exists, rmdirRecurse;
     import std.process : thisProcessID;
     immutable dir = "/tmp/np663-" ~ thisProcessID.to!string;
-    mkdirRecurse(dir);
+    assert(ensureDir(dir));
     scope (exit) rmdirRecurse(dir);
     // Nobody takes the requests, as when the session is suspended.
     auto listener = PeerListener.listen(dir, "sess-stuck", Chan!PeerRequest.make, "/some/where");
@@ -2634,4 +2653,39 @@ unittest // a send whose asker has gone doesn't wait for an answer (issue #663)
     assert(since(start) < 30.seconds);
     listener.close();
     assert(!sessionDirPath(dir, "sess-stuck").exists, "close removes what it recorded");
+}
+
+@("a link planted as a session's directory record is replaced, not followed")
+unittest
+{
+    import std.conv : to;
+    import std.file : exists, isSymlink, mkdirRecurse, readText, rmdirRecurse, symlink, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    immutable root = "/tmp/np665-" ~ thisProcessID.to!string;
+    scope (exit) rmdirRecurse(root);
+    immutable dir = buildPath(root, "peers"), alias_ = buildPath(root, "alias"), outside = buildPath(root, "outside");
+    assert(ensureDir(dir));
+    symlink(dir, alias_);
+    write(outside, "/precious\n");
+    immutable record = sessionDirPath(dir, "sess-1");
+    // The registry itself may be reached through the user's own symlink.
+    foreach (registry; [dir, alias_])
+    {
+        symlink(outside, record);
+        assert(listenerSessionDir(registry, "sess-1") is null, "a link is no record");
+        writeSessionDir(registry, "sess-1", "/some/where");
+        assert(readText(outside) == "/precious\n", "what the link names is untouched");
+        assert(!record.isSymlink && listenerSessionDir(registry, "sess-1") == "/some/where");
+        writeSessionDir(registry, "sess-1", null);
+        assert(!record.exists);
+    }
+    // One that can't be recorded leaves the link's target alone too.
+    symlink(outside, record);
+    writeSessionDir(dir, "sess-1", null);
+    assert(!record.exists && readText(outside) == "/precious\n");
+    // Something that can't be replaced: no record, and no failure.
+    mkdirRecurse(buildPath(record, "child"));
+    writeSessionDir(dir, "sess-1", "/some/where");
+    assert(listenerSessionDir(dir, "sess-1") is null);
 }
