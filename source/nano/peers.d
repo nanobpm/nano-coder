@@ -1012,6 +1012,28 @@ private string inResolved(string dir, string path)
 /// `readOwnSmall`.
 string readRegistryFile(string dir, string path) => readOwnSmall(inResolved(dir, path));
 
+/// Replace the registry file `path`, a direct child of `dir`; whether that
+/// worked. See `replaceOwnSmall`.
+bool replaceRegistryFile(string dir, string path, string text) => replaceOwnSmall(inResolved(dir, path), text);
+
+/// Lock the registry file `path`, a direct child of `dir`, waiting for it. A
+/// link or anything else planted there is not followed: the lock is not held.
+imported!"nano.safeio".ExclusiveLock lockRegistryFile(string dir, string path)
+{
+    import nano.safeio : lockExclusive;
+    return lockExclusive(inResolved(dir, path), true, true);
+}
+
+/// Replace the file `path`, whose directory is already resolved, with a
+/// private one holding `text`, in one step; whether that worked. Neither a
+/// link planted at `path` nor one in place of its directory is followed.
+bool replaceOwnSmall(string path, string text)
+{
+    import nano.safeio : Replace, replaceOwnFileNoFollow;
+    import std.string : representation;
+    return replaceOwnFileNoFollow(path, text.representation, Replace.atomic) == 0;
+}
+
 /// The text of the small file `path`, whose directory is already resolved;
 /// null when there is none. A sandboxed command may be able to write the
 /// registry, so only a plain file of this user is read, and only so much: a
@@ -1039,11 +1061,8 @@ string readOwnSmall(string path)
 /// sandboxed command that can write the registry may have planted a link.
 private void writeSessionDir(string dir, string id, string sessionDir)
 {
-    import nano.safeio : replaceOwnFileNoFollow;
     import std.path : absolutePath;
-    import std.string : representation;
-    if (!sessionDir.length
-        || replaceOwnFileNoFollow(inResolved(dir, sessionDirPath(dir, id)), (absolutePath(sessionDir) ~ "\n").representation) != 0)
+    if (!sessionDir.length || !replaceRegistryFile(dir, sessionDirPath(dir, id), absolutePath(sessionDir) ~ "\n"))
         removeIfThere(sessionDirPath(dir, id)); // unrecorded: found only in the reader's own directory
 }
 

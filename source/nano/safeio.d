@@ -150,6 +150,7 @@ int openPath(string path, int flags, uint mode = 0) @trusted nothrow
 }
 
 extern (C) private int unlinkat(int dirfd, scope const(char)* path, int flags) @system nothrow @nogc;
+extern (C) private int renameat(int fromFd, scope const(char)* from, int toFd, scope const(char)* to) @system nothrow @nogc;
 
 /// The descriptor of the directory `dir` (absolute), reached one component
 /// at a time from `/` with `O_NOFOLLOW` (issue #490): a symlink a sandboxed
@@ -296,7 +297,7 @@ private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
 /// with errno set (ENOENT when it is already gone).
 int unlinkLogNoFollow(string path) nothrow
 {
-    return replaceOwnFileNoFollow(path, null, true);
+    return replaceOwnFileNoFollow(path, null, Replace.removeOnly);
 }
 
 /// Make the log directory `dir` (absolute) a private directory of this user,
@@ -397,30 +398,57 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
     return fd;
 }
 
+/// When `replaceOwnFileNoFollow` drops the old entry.
+enum Replace
+{
+    unlinkFirst, /// before the new one is written, which so may use its space
+    /// By renaming the new one, synced to disk, over it: a reader sees the old
+    /// content or the new, and a failed write leaves the old.
+    atomic,
+    removeOnly, /// nothing is written (`unlinkLogNoFollow`)
+}
+
 /// Replace `path` with a new 0600 file holding `data`, for a log writer that
 /// runs outside the sandbox (issue #490). Relative to its directory's fd
 /// (`parentFdNoFollow`), the old entry is unlinked (which never follows a
 /// link) and the new one made with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a
 /// symlink or hard link a sandboxed command planted there, or in place of
-/// the directory, is never written through or chmodded. With `removeOnly`
-/// the entry is only unlinked (`unlinkLogNoFollow`). Returns 0, or -1 with
-/// errno set.
-int replaceOwnFileNoFollow(string path, const(ubyte)[] data, bool removeOnly = false) @trusted nothrow
+/// the directory, is never written through or chmodded. `how` says when the
+/// old entry goes. Returns 0, or -1 with errno set.
+int replaceOwnFileNoFollow(string path, const(ubyte)[] data, Replace how = Replace.unlinkFirst) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
-    import core.sys.posix.unistd : close, write;
+    import core.sys.posix.unistd : close, fsync, getpid, write;
     import core.sys.posix.sys.stat : fchmod;
     import core.stdc.errno : errno, ENOENT, EINTR;
+    import std.conv : to;
+    import std.exception : assumeWontThrow;
+    import std.random : uniform;
     import std.string : toStringz;
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf);
     if (dfd < 0) return -1;
     scope (exit) close(dfd);
-    auto z = leaf.toStringz;
-    if (removeOnly) return unlinkat(dfd, z, 0);
-    if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
+    auto z = leaf.toStringz, target = z;
+    final switch (how)
+    {
+        case Replace.removeOnly: return unlinkat(dfd, z, 0);
+        case Replace.unlinkFirst:
+            if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
+            break;
+        case Replace.atomic:
+            z = assumeWontThrow(leaf ~ ".tmp-" ~ getpid().to!string ~ "-" ~ uniform!ulong.to!string).toStringz;
+            break;
+    }
     immutable fd = openat(dfd, z, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal600);
     if (fd < 0) return -1;
+    bool done;
+    scope (exit) if (!done && how == Replace.atomic)
+    {
+        immutable why = errno;
+        unlinkat(dfd, z, 0);
+        errno = why;
+    }
     setCloexec(fd);
     scope (exit) close(fd);
     if (fchmod(fd, octal600) != 0) return -1;
@@ -431,7 +459,40 @@ int replaceOwnFileNoFollow(string path, const(ubyte)[] data, bool removeOnly = f
         if (n < 0) { if (errno == EINTR) continue; return -1; }
         off += n;
     }
+    if (how == Replace.atomic)
+    {
+        fsync(fd); // best effort: some file systems can't
+        if (renameat(dfd, z, dfd, target) != 0) return -1;
+    }
+    done = true;
     return 0;
+}
+
+unittest // an atomic replacement follows no link, and leaves the old file and no other when it fails
+{
+    import std.array : array;
+    import std.file : dirEntries, isSymlink, mkdirRecurse, readText, rmdirRecurse, SpanMode, symlink, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    import std.string : representation;
+    immutable root = buildPath(realPath(tempDir), "nano-replace-" ~ thisProcessID.to!string), dir = buildPath(root, "d");
+    scope (exit) rmdirRecurse(root);
+    assert(makeLogDirNoFollow(dir) == 0);
+    immutable outside = buildPath(root, "outside"), f = buildPath(dir, "f");
+    int put(string path, string text) => replaceOwnFileNoFollow(path, text.representation, Replace.atomic);
+    write(outside, "precious");
+    symlink(outside, f);
+    assert(put(f, "one") == 0 && !f.isSymlink && f.readText == "one");
+    assert(put(f, "two") == 0 && f.readText == "two");
+    // Through a link in place of the directory: refused.
+    symlink(dir, buildPath(root, "link"));
+    assert(put(buildPath(root, "link", "f"), "three") != 0 && f.readText == "two");
+    // What can't be replaced: a directory.
+    mkdirRecurse(buildPath(dir, "sub"));
+    assert(put(buildPath(dir, "sub"), "x") != 0);
+    assert(outside.readText == "precious");
+    assert(dirEntries(dir, SpanMode.shallow).array.length == 2, "no temporary file is left");
 }
 
 /// Truncate the log at `path` to empty in place (the child keeps appending to

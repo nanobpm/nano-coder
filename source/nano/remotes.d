@@ -34,11 +34,11 @@ import std.string : indexOf, representation, strip;
 
 import nano.clock : monoNow, since, sleepFor;
 import nano.option : Option, none, orElse, some, unwrap;
-import nano.peers : Status, ensureDir, maxMessageBytes, readOwnSmall;
+import nano.peers : Status, ensureDir, maxMessageBytes, readOwnSmall, replaceOwnSmall;
 import nano.remote_proto : Hello, Remote, RemoteSession, backoffMs, clean, exitCause, frameLine, helloLine, intField,
     maxLineBytes, parseFrame, parseHello, parseSessions, parseStatus, protocolVersion, sessionsJson, sshCommand, stampInbound,
     textField, unverifiedName, machineName;
-import nano.result : unwrap, unwrapErr;
+import nano.result : Result, unwrap, unwrapErr;
 import nano.safeio : Chan, ExclusiveLock, JoinHandle, LockResult, Shared, closeFd, jsonText,
     lockExclusive, pollFds, readFd, setCloexec, setNonBlocking, spawnDaemon, tryLockFile, writeNoSigpipe;
 
@@ -81,6 +81,16 @@ struct Site
         import std.path : buildPath;
         immutable real_ = realPath(peersDir);
         return buildPath(real_.length ? real_ : peersDir, "remotes");
+    }
+
+    /// Remove the link socket of machine `name`, if any; whether it is gone.
+    /// False also when a link was planted in place of the directory.
+    private bool dropSocket(string name) const
+    {
+        import core.stdc.errno : ENOENT, errno;
+        import nano.safeio : unlinkLogNoFollow;
+        import std.path : baseName, buildPath;
+        return unlinkLogNoFollow(buildPath(resolvedDir, socket(name).baseName)) == 0 || errno == ENOENT;
     }
 
     /// The link socket of machine `name`: hashed and not resolved, as a
@@ -140,14 +150,10 @@ private string readSmall(string path) => readOwnSmall(path).strip;
 /// a sandboxed command may have planted there; the lock is then not held.
 private ExclusiveLock lockSmall(string path, bool wait = false) => lockExclusive(path, wait, true);
 
-/// Replace the file's content; whether that worked.
-private bool writeSmall(string path, string text)
-{
-    import nano.copilot : writePrivateAtomic;
-    try writePrivateAtomic(path, text);
-    catch (Exception) return false; // bookkeeping: a full disk must not end the link
-    return true;
-}
+/// Replace the content of a `Site.file`; whether that worked. Like `readSmall`
+/// it follows no link. Most callers ignore a failure: this is bookkeeping, and
+/// a full disk must not end the link.
+private bool writeSmall(string path, string text) => replaceOwnSmall(path, text);
 
 /// Claim a machine's link by writing `token` to `path`; what the file holds
 /// from now on until a newer link claims it. When it can't be written that is
@@ -179,16 +185,20 @@ unittest // a claim that can't be written over an older one expects the older on
     assert(claim(good, "mine") == "mine" && readSmall(good) == "mine");
 }
 
-/// The secret this machine shows when it dials `name`, made on first use.
-private string ownKey(const ref Site site, string name)
+/// The secret this machine shows when it dials `name`, made on first use; or
+/// why there is none. Without the lock none is made: two processes could each
+/// make one, and the machine would learn the one that is then replaced.
+private Result!(string, string) ownKey(const ref Site site, string name)
 {
-    import nano.copilot : writePrivateAtomic;
-    auto guard = lockSmall(site.file("keys", ".guard"), true);
-    auto key = readSmall(site.file(name, ".key"));
-    if (key.length == 64) return key;
+    alias R = typeof(return);
+    immutable path = site.file(name, ".key"), lock = site.file("keys", ".guard");
+    auto guard = lockSmall(lock, true);
+    auto key = readSmall(path);
+    if (key.length == 64) return R.ok(key);
+    if (!guard.held) return R.err("can't lock " ~ lock ~ " to make this machine's key");
     key = randomHex();
-    writePrivateAtomic(site.file(name, ".key"), key);
-    return key;
+    if (!writeSmall(path, key)) return R.err("can't write this machine's key to " ~ path);
+    return R.ok(key);
 }
 
 /// What the holder of a machine's link last recorded.
@@ -415,27 +425,21 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
     import core.sys.posix.unistd : getuid;
     import nano.peers : unixSocket;
     import nano.safeio : acceptFd, socketPeerUid;
-    import std.file : FileException, exists, remove;
     import std.socket : SocketException, UnixAddress;
 
     // The caller holds `<name>.bind`, so a socket still there is stale.
     immutable path = site.socket(machine);
     auto listener = unixSocket();
     scope (exit) listener.close();
+    if (!site.dropSocket(machine)) return "cannot replace " ~ path;
     try
     {
-        if (path.exists) remove(path);
         listener.bind(new UnixAddress(path));
         listener.listen(64);
         listener.blocking = false;
     }
     catch (SocketException e) return "cannot listen on " ~ path ~ ": " ~ e.msg;
-    catch (FileException e) return "cannot replace " ~ path ~ ": " ~ e.msg;
-    scope (exit)
-    {
-        import std.exception : collectException;
-        collectException(remove(path));
-    }
+    scope (exit) site.dropSocket(machine);
 
     up();
 
@@ -695,7 +699,13 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
     mine.version_ = site.version_;
     // Our own secret's hash, for the machine to know us by when we dial it.
     immutable own = known.isSome ? known.unwrap("checked isSome").name : hello.name;
-    foreach (r; site.remote(own)) if (r.ssh.length) mine.peer = sha256(ownKey(site, own));
+    foreach (r; site.remote(own))
+        if (r.ssh.length)
+        {
+            auto key = ownKey(site, own);
+            if (key.isErr) return fail(key.unwrapErr("checked isErr"));
+            mine.peer = sha256(key.unwrap("checked isErr"));
+        }
     w.put(helloLine(mine));
 
     // When both machines dial at once each learns the other's hash from the
@@ -889,7 +899,8 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     import nano.safeio : exitedUnreaped;
     import std.process : Config, pipe, spawnProcess, wait;
     setState(site, name, LinkState("connecting", "out"));
-    immutable key = ownKey(site, name);
+    auto key = ownKey(site, name);
+    if (key.isErr) return key.unwrapErr("checked isErr");
     auto inP = pipe(), outP = pipe(), errP = pipe();
     Config cfg;
     // Its own session: Ctrl-C in the terminal must not reach it, ssh can't
@@ -938,7 +949,7 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     mine.v = protocolVersion;
     mine.name = site.self;
     mine.version_ = site.version_;
-    mine.key = key;
+    mine.key = key.unwrap("checked isErr");
     w.put(helloLine(mine));
     string line;
     bool greeted;

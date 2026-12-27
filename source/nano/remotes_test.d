@@ -344,6 +344,72 @@ unittest // a FIFO or link planted as any of a link's files is never waited on n
     assert(links.notices.tryTake(told) && told.canFind("private directory"), told);
 }
 
+unittest // a `remotes` directory swapped for a link while a link is up redirects no write, and no key
+{
+    import std.array : array;
+    import std.file : dirEntries, remove, rename, SpanMode, symlink, write;
+    auto root = scratch("swapped");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true)]);
+    immutable dir = buildPath(site.peersDir, "remotes"), kept = buildPath(root, "kept"), elsewhere = buildPath(root, "elsewhere");
+    assert(ensureDir(elsewhere)); // private and ours, as a directory worth attacking is
+    string[] names;
+    auto c = Caller.dial(site, "there");
+    c.say(hello);
+    c.hear;
+    assert(c.hear["ready"].integer == 1);
+    foreach (e; dirEntries(dir, SpanMode.shallow)) names ~= e.name[dir.length + 1 .. $];
+    assert(names.canFind("there.state") && names.canFind!(n => n.endsWith(".s")), names.to!string);
+    foreach (n; names) write(buildPath(elsewhere, n), "PRECIOUS");
+    rename(dir, kept);
+    symlink(elsewhere, dir);
+    // Ending, it records its state and removes its socket.
+    c.hangUp();
+    void untouched()
+    {
+        assert(dirEntries(elsewhere, SpanMode.shallow).array.length == names.length);
+        foreach (n; names) assert(readText(buildPath(elsewhere, n)) == "PRECIOUS", n);
+    }
+    untouched();
+    // Nor does a session that was already dialling write there.
+    remove(dir);
+    rename(kept, dir);
+    auto links = Remotes.start(site, ["false"].idup);
+    rename(dir, kept);
+    symlink(elsewhere, dir);
+    sleepFor(50.msecs);
+    links.close();
+    untouched();
+}
+
+unittest // no key is made without the lock that keeps two processes from each making one
+{
+    import std.file : write;
+    auto root = scratch("nolock");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true)]);
+    immutable dir = buildPath(site.peersDir, "remotes"), guard = buildPath(dir, "keys.guard");
+    assert(ensureDir(site.peersDir) && ensureDir(dir));
+    mkdirRecurse(guard); // can't be locked, for root either
+    auto c = Caller.dial(site, "there");
+    c.say(hello);
+    immutable why = c.hear["fatal"].str;
+    assert(why.canFind("can't lock"), why);
+    c.hangUp();
+    auto links = Remotes.start(site, ["cat"].idup);
+    string told;
+    for (auto start = monoNow; !links.notices.tryTake(told) && since(start) < 5.seconds; ) sleepFor(5.msecs);
+    links.close();
+    assert(told.canFind("can't lock"), told);
+    assert(!exists(buildPath(dir, "there.key")));
+    // A key that exists needs no lock.
+    write(buildPath(dir, "there.key"), key1);
+    auto d = Caller.dial(site, "there");
+    d.say(hello);
+    assert(d.hear["peer"].str.length == 64);
+    d.hangUp();
+}
+
 private bool isLink(string path)
 {
     import std.file : FileException, isSymlink;
