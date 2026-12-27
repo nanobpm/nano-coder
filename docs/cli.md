@@ -48,6 +48,8 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--markdown` |  |  | With `--trajectory`: print Markdown |
 | `--trajectory` |  | `SESSION_ID` | Print a session's turn-by-turn trajectory |
 | `--stats` |  | `reminders\|tools` | `reminders`: print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output. `tools`: print how agents use each tool, its errors, refusals and result bytes, tool-specific outcomes and friction signals (`nano-coder stats reminders\|tools` does the same) |
+| `--peers` |  | `bridge` | `bridge`: answer another machine's session-message link on stdin/stdout; run by that machine over ssh as `nano-coder peers bridge` |
+| `--from` |  | `NAME` | With `--peers bridge`: the caller is the `[[session_remotes]]` machine NAME (for a forced command in `authorized_keys`) |
 | `--since` |  | `DATE` | With `--stats tools`: only sessions created on or after DATE (`YYYY-MM-DD` or an RFC 3339 time) |
 | `--sessions` |  | `DIR` | With `--stats tools`: read the session logs in DIR instead of the configured session directory (repeatable; several directories may follow one flag) |
 | `--list-models` |  | `PROVIDER[/model]` | List a provider's models |

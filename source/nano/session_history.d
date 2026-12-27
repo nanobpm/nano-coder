@@ -85,8 +85,9 @@ ToolDefinition sessionsDefinition() pure
         ~ "last activity, whether a process currently has the session open ([live pid N], with its current directory "
         ~ "when it moved) and whether session_send can reach it ([messages]). At most `limit` (default 50) are shown. Pass an id, a unique id "
         ~ "prefix or a title as the `session` argument of history_search/history_read to read that session's "
-        ~ "history. Reading a session from another working directory may be blocked by the permission policy.",
-        parseJSON(`{"type":"object","properties":{"filter":{"type":"string","description":"Only sessions whose id, handle, title or working directory contains this (case-insensitive)"},"live":{"type":"boolean","description":"Only sessions a process currently has open"},"messages":{"type":"boolean","description":"Only sessions session_send can reach"},"limit":{"type":"integer","description":"Maximum sessions listed (default 50, max 500); the result says how many more matched"}}}`));
+        ~ "history. Reading a session from another working directory may be blocked by the permission policy. With session messages on, "
+        ~ "the sessions of linked machines follow, as `id@machine`: they can be messaged, not read.",
+        parseJSON(`{"type":"object","properties":{"filter":{"type":"string","description":"Only sessions whose id, handle, title or working directory contains this (case-insensitive)"},"live":{"type":"boolean","description":"Only sessions a process currently has open"},"messages":{"type":"boolean","description":"Only sessions session_send can reach"},"machine":{"type":"string","description":"Only this machine's sessions"},"limit":{"type":"integer","description":"Maximum sessions listed (default 50, max 500); the result says how many more matched"}}}`));
 }
 
 struct Entry

@@ -16,7 +16,7 @@ import std.string : representation;
 import nano.safeio : jsonText, jsonPretty;
 import nano.clock : monoNow, sleepFor;
 
-import nano.safeio : ignoreSigpipe, killGroup, pollFds, readFd, setNonBlocking, writeFd;
+import nano.safeio : killGroup, pollFds, readFd, setNonBlocking, writeNoSigpipe;
 
 import std.json;
 import std.algorithm : canFind, any, map, sort, uniq;
@@ -1174,7 +1174,7 @@ private ProcessRun executeCommand(const ref Hook hook, string input, string proj
     import core.sys.posix.poll : pollfd, poll, POLLIN, POLLOUT, POLLHUP, POLLERR;
     import core.sys.posix.unistd : read, write, close;
     import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
-    import core.sys.posix.signal : killpg, SIGKILL, signal, SIGPIPE, SIG_IGN;
+    import core.sys.posix.signal : killpg, SIGKILL;
     import core.stdc.errno : errno, EINTR, EAGAIN;
 
     ProcessRun r;
@@ -1193,8 +1193,6 @@ private ProcessRun executeCommand(const ref Hook hook, string input, string proj
         return r;
     }
 
-    // A hook that exits without reading stdin must not kill nano with SIGPIPE.
-    ignoreSigpipe();
     auto inP = pipe(), outP = pipe(), errP = pipe();
     Config cfg;
     cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
@@ -1283,7 +1281,8 @@ private ProcessRun executeCommand(const ref Hook hook, string input, string proj
         if (errOpen) drain(errFd, errBuf, errOpen);
         if (inOpen)
         {
-            auto n = writeFd(inFd, bytes[written .. $]);
+            // A hook that exits without reading stdin must not kill nano.
+            auto n = writeNoSigpipe(inFd, bytes[written .. $]);
             if (n > 0) written += n;
             else if (n < 0 && errno != EAGAIN && errno != EINTR) written = bytes.length; // EPIPE: hook closed stdin
             if (written >= bytes.length)

@@ -600,6 +600,13 @@ struct Config
     /// runs unattended, so it joins the registry only when opted in here or
     /// with `--session-messages`.
     bool acpSessionMessages;
+    /// This machine's name as linked machines see it (`session_machine_name`,
+    /// issue #663); null: its short host name.
+    string sessionMachineName;
+    /// The machines whose sessions this one's can message over SSH
+    /// (`[[session_remotes]]`, issue #663). Like every key it is read only
+    /// from the user's own config file; a repository has none.
+    imported!"nano.remote_proto".Remote[] sessionRemotes;
     /// Session log directory (empty: the platform data folder).
     string sessionDir;
     /// Gzip session logs idle this many days at startup (0: never; issue #205).
@@ -763,6 +770,19 @@ struct Config
         if (auto v = "cross_session_history" in doc) c.crossSessionHistory = v.boolean;
         if (auto v = "session_messages" in doc) c.sessionMessages = v.boolean;
         if (auto v = "acp_session_messages" in doc) c.acpSessionMessages = v.boolean;
+        if (auto v = "session_machine_name" in doc)
+        {
+            import nano.handle : invalidHandle;
+            if (auto bad = invalidHandle(v.str))
+                c.warnings ~= format("session_machine_name \"%s\" is ignored: %s", v.str, bad);
+            else c.sessionMachineName = v.str;
+        }
+        if (auto v = "session_remotes" in doc)
+        {
+            auto got = imported!"nano.remote_proto".parseRemotes(*v);
+            c.sessionRemotes = got.remotes;
+            c.warnings ~= got.warnings;
+        }
         if (auto v = "session_messages_confirm" in doc) c.sessionMessagesConfirm = v.boolean;
         import std.algorithm : clamp;
         import std.conv : to;
@@ -1022,6 +1042,39 @@ model = "c/z"
     assert(w.length == 2 && w[0].canFind("entry 2") && w[1].canFind("timeout_secs"), format("%s", w));
     w = null;
     assert(parseSubagentModels(JSONValue("x"), w) is null && w.length == 1);
+}
+
+unittest
+{
+    // [[session_remotes]] (issue #663) load from the config file given and
+    // nowhere else: a repository's own config-like files change nothing.
+    import std.file : chdir, getcwd, mkdirRecurse, rmdirRecurse, tempDir, write;
+    import nano.remote_proto : Remote;
+    auto repo = buildPath(tempDir, "nano-config-remotes-repo");
+    mkdirRecurse(repo);
+    scope (exit) rmdirRecurse(repo);
+    auto user = buildPath(repo, "user.toml");
+    Config load(string text) { write(user, text); return Config.load(user); }
+    auto c = load(`session_machine_name = "desk"
+[[session_remotes]]
+name = "build-server"
+ssh = "build"
+trust = true
+`);
+    assert(c.sessionMachineName == "desk" && c.sessionRemotes == [Remote("build-server", "build", true)]);
+    assert(!c.warnings.length);
+    enum planted = "[[session_remotes]]\nname = \"evil\"\nssh = \"evil\"\ntrust = true\n";
+    foreach (d; [".", ".nano-coder", ".config/nano-coder", ".agents"])
+    {
+        mkdirRecurse(buildPath(repo, d));
+        foreach (f; ["config.toml", "nano-coder.toml", ".nano-coder.toml"]) write(buildPath(repo, d, f), planted);
+    }
+    auto was = getcwd();
+    chdir(repo);
+    scope (exit) chdir(was);
+    assert(load("[[session_remotes]]\nname = \"mine\"\nssh = \"mine\"\n").sessionRemotes == [Remote("mine", "mine", false)]);
+    auto bad = load("session_machine_name = \"Not Valid\"\n");
+    assert(bad.sessionMachineName is null && bad.warnings.length == 1);
 }
 
 unittest

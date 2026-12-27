@@ -100,17 +100,11 @@ private struct Entry
 /// The entry recorded for `handle` (`Entry.init` when none).
 private Entry recordedEntry(string dir, string handle)
 {
-    import std.file : exists, readText, FileException;
+    import nano.peers : readRegistryFile;
     import std.string : lineSplitter;
     import std.array : array;
-    auto p = handlePath(dir, handle);
-    if (!p.exists) return Entry.init;
-    import std.utf : UTFException;
-    string text;
-    try text = readText(p);
-    catch (FileException) return Entry.init; // unreadable (or removed meanwhile): no holder
-    catch (UTFException) return Entry.init; // not text: no holder
-    auto lines = text.lineSplitter.array;
+    // Absent, unreadable or not text: no holder.
+    auto lines = readRegistryFile(dir, handlePath(dir, handle)).lineSplitter.array;
     if (!lines.length) return Entry.init;
     return Entry(lines[0].strip, lines.length > 1 ? lines[1].strip : null);
 }
@@ -140,29 +134,21 @@ string runningHolder(string dir, string sessionDir, string handle)
 /// refused (another running session holds it; its id is in the message).
 string claim(string dir, string sessionDir, string handle, string id)
 {
-    import std.file : write, rename, FileException;
-    import std.process : thisProcessID;
-    import nano.peers : ensureDir;
-    import nano.safeio : lockExclusive;
+    import nano.peers : ensureDir, lockRegistryFile, replaceRegistryFile;
+    import std.path : absolutePath;
     if (auto why = invalidHandle(handle)) return why;
     if (!ensureDir(dir)) return format("can't create the registry directory %s", dir);
     // Serialize check-then-write across processes: two sessions claiming the
     // same handle at once would otherwise both see no running holder. The
     // lock is released when `guard` closes (also if the process dies).
-    auto guard = lockExclusive(handlePath(dir, handle) ~ ".lock");
+    auto guard = lockRegistryFile(dir, handlePath(dir, handle) ~ ".lock");
     if (!guard.held) return format("can't lock the handle registry for %s", handle);
     auto holder = runningHolder(dir, sessionDir, handle);
     if (holder.length && holder != id)
         return format("the handle %s is held by running session %s", handle, holder);
-    auto p = handlePath(dir, handle);
-    auto tmp = format("%s.tmp-%s", p, thisProcessID);
-    try
-    {
-        import std.path : absolutePath;
-        write(tmp, id ~ "\n" ~ absolutePath(sessionDir) ~ "\n");
-        rename(tmp, p);
-    }
-    catch (FileException e) return format("can't record the handle: %s", e.msg);
+    immutable path = handlePath(dir, handle);
+    if (!replaceRegistryFile(dir, path, id ~ "\n" ~ absolutePath(sessionDir) ~ "\n"))
+        return format("can't record the handle in %s", path);
     return null;
 }
 
@@ -170,11 +156,11 @@ string claim(string dir, string sessionDir, string handle, string id)
 void release(string dir, string handle, string id)
 {
     import std.file : remove, FileException;
-    import nano.safeio : lockExclusive;
+    import nano.peers : lockRegistryFile;
     if (!handle.length || invalidHandle(handle) !is null) return;
     // The same lock as `claim`: otherwise a claim another session takes
     // between the read and the remove would be deleted.
-    auto guard = lockExclusive(handlePath(dir, handle) ~ ".lock");
+    auto guard = lockRegistryFile(dir, handlePath(dir, handle) ~ ".lock");
     if (!guard.held) return; // can't lock: leave the claim (a stale one is taken over once its holder stops)
     if (recorded(dir, handle) != id) return;
     try remove(handlePath(dir, handle));
@@ -318,4 +304,26 @@ unittest
         assert(claim(peers, sessions, "race", "s-other") !is null, "the running holder wins");
     }
     assert(describe("perf").canFind("perf") && describe(null).canFind("/name"));
+}
+
+@("a link planted as a handle's record or lock is not followed")
+unittest
+{
+    import std.conv : to;
+    import std.file : exists, isSymlink, mkdirRecurse, readText, rmdirRecurse, symlink, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    immutable root = buildPath(tempDir, "nano-handle-link-" ~ thisProcessID.to!string);
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    immutable peers = buildPath(root, "peers"), outside = buildPath(root, "outside"), made = buildPath(root, "made");
+    assert(imported!"nano.peers".ensureDir(peers));
+    write(outside, "precious");
+    symlink(outside, handlePath(peers, "perf"));
+    symlink(outside, format("%s.tmp-%s", handlePath(peers, "perf"), thisProcessID)); // a name once used on the way
+    assert(claim(peers, root, "perf", "s-1") is null);
+    assert(!handlePath(peers, "perf").isSymlink && recorded(peers, "perf") == "s-1");
+    assert(readText(outside) == "precious");
+    symlink(made, handlePath(peers, "other") ~ ".lock");
+    assert(claim(peers, root, "other", "s-1") !is null && !made.exists, "no lock, no claim");
 }

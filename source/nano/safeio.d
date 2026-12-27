@@ -150,6 +150,7 @@ int openPath(string path, int flags, uint mode = 0) @trusted nothrow
 }
 
 extern (C) private int unlinkat(int dirfd, scope const(char)* path, int flags) @system nothrow @nogc;
+extern (C) private int renameat(int fromFd, scope const(char)* from, int toFd, scope const(char)* to) @system nothrow @nogc;
 
 /// The descriptor of the directory `dir` (absolute), reached one component
 /// at a time from `/` with `O_NOFOLLOW` (issue #490): a symlink a sandboxed
@@ -296,7 +297,7 @@ private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
 /// with errno set (ENOENT when it is already gone).
 int unlinkLogNoFollow(string path) nothrow
 {
-    return replaceOwnFileNoFollow(path, null, true);
+    return replaceOwnFileNoFollow(path, null, Replace.removeOnly);
 }
 
 /// Make the log directory `dir` (absolute) a private directory of this user,
@@ -397,30 +398,57 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
     return fd;
 }
 
+/// When `replaceOwnFileNoFollow` drops the old entry.
+enum Replace
+{
+    unlinkFirst, /// before the new one is written, which so may use its space
+    /// By renaming the new one, synced to disk, over it: a reader sees the old
+    /// content or the new, and a failed write leaves the old.
+    atomic,
+    removeOnly, /// nothing is written (`unlinkLogNoFollow`)
+}
+
 /// Replace `path` with a new 0600 file holding `data`, for a log writer that
 /// runs outside the sandbox (issue #490). Relative to its directory's fd
 /// (`parentFdNoFollow`), the old entry is unlinked (which never follows a
 /// link) and the new one made with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a
 /// symlink or hard link a sandboxed command planted there, or in place of
-/// the directory, is never written through or chmodded. With `removeOnly`
-/// the entry is only unlinked (`unlinkLogNoFollow`). Returns 0, or -1 with
-/// errno set.
-int replaceOwnFileNoFollow(string path, const(ubyte)[] data, bool removeOnly = false) @trusted nothrow
+/// the directory, is never written through or chmodded. `how` says when the
+/// old entry goes. Returns 0, or -1 with errno set.
+int replaceOwnFileNoFollow(string path, const(ubyte)[] data, Replace how = Replace.unlinkFirst) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW;
-    import core.sys.posix.unistd : close, write;
+    import core.sys.posix.unistd : close, fsync, getpid, write;
     import core.sys.posix.sys.stat : fchmod;
     import core.stdc.errno : errno, ENOENT, EINTR;
+    import std.conv : to;
+    import std.exception : assumeWontThrow;
+    import std.random : uniform;
     import std.string : toStringz;
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf);
     if (dfd < 0) return -1;
     scope (exit) close(dfd);
-    auto z = leaf.toStringz;
-    if (removeOnly) return unlinkat(dfd, z, 0);
-    if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
+    auto z = leaf.toStringz, target = z;
+    final switch (how)
+    {
+        case Replace.removeOnly: return unlinkat(dfd, z, 0);
+        case Replace.unlinkFirst:
+            if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
+            break;
+        case Replace.atomic:
+            z = assumeWontThrow(leaf ~ ".tmp-" ~ getpid().to!string ~ "-" ~ uniform!ulong.to!string).toStringz;
+            break;
+    }
     immutable fd = openat(dfd, z, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, octal600);
     if (fd < 0) return -1;
+    bool done;
+    scope (exit) if (!done && how == Replace.atomic)
+    {
+        immutable why = errno;
+        unlinkat(dfd, z, 0);
+        errno = why;
+    }
     setCloexec(fd);
     scope (exit) close(fd);
     if (fchmod(fd, octal600) != 0) return -1;
@@ -431,7 +459,40 @@ int replaceOwnFileNoFollow(string path, const(ubyte)[] data, bool removeOnly = f
         if (n < 0) { if (errno == EINTR) continue; return -1; }
         off += n;
     }
+    if (how == Replace.atomic)
+    {
+        fsync(fd); // best effort: some file systems can't
+        if (renameat(dfd, z, dfd, target) != 0) return -1;
+    }
+    done = true;
     return 0;
+}
+
+unittest // an atomic replacement follows no link, and leaves the old file and no other when it fails
+{
+    import std.array : array;
+    import std.file : dirEntries, isSymlink, mkdirRecurse, readText, rmdirRecurse, SpanMode, symlink, tempDir, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    import std.conv : to;
+    import std.string : representation;
+    immutable root = buildPath(realPath(tempDir), "nano-replace-" ~ thisProcessID.to!string), dir = buildPath(root, "d");
+    scope (exit) rmdirRecurse(root);
+    assert(makeLogDirNoFollow(dir) == 0);
+    immutable outside = buildPath(root, "outside"), f = buildPath(dir, "f");
+    int put(string path, string text) => replaceOwnFileNoFollow(path, text.representation, Replace.atomic);
+    write(outside, "precious");
+    symlink(outside, f);
+    assert(put(f, "one") == 0 && !f.isSymlink && f.readText == "one");
+    assert(put(f, "two") == 0 && f.readText == "two");
+    // Through a link in place of the directory: refused.
+    symlink(dir, buildPath(root, "link"));
+    assert(put(buildPath(root, "link", "f"), "three") != 0 && f.readText == "two");
+    // What can't be replaced: a directory.
+    mkdirRecurse(buildPath(dir, "sub"));
+    assert(put(buildPath(dir, "sub"), "x") != 0);
+    assert(outside.readText == "precious");
+    assert(dirEntries(dir, SpanMode.shallow).array.length == 2, "no temporary file is left");
 }
 
 /// Truncate the log at `path` to empty in place (the child keeps appending to
@@ -1214,14 +1275,16 @@ enum LockResult { acquired, contended, unsupported }
 /// EINTR is retried: an interrupted attempt says nothing about the lock.
 /// With `noFollow` (issue #533: a lock beside a log a sandboxed command can
 /// write) it is opened as `openLockNoFollow` does, so a symlinked directory,
-/// a FIFO or a planted file is `unsupported` instead of followed or blocked on.
+/// a FIFO or a planted file is `unsupported` instead of followed. The open
+/// never waits either way: a FIFO without a writer would block it for good.
 LockResult tryLockFile(string path, bool noFollow = false) @trusted nothrow
 {
-    import core.sys.posix.fcntl : O_RDONLY;
+    import core.sys.posix.fcntl : O_NONBLOCK, O_RDONLY;
     import core.sys.posix.unistd : close;
     import core.stdc.errno : errno, EWOULDBLOCK, EAGAIN, EINTR;
-    auto fd = noFollow ? openLockNoFollow(path, false) : openPath(path, O_RDONLY);
+    auto fd = noFollow ? openLockNoFollow(path, false) : openPath(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return LockResult.unsupported;
+    setCloexec(fd);
     scope (exit) close(fd);
     for (;;)
     {
@@ -1261,6 +1324,7 @@ unittest
     auto fifo = buildPath(dir, "f.lock");
     assert(execute(["mkfifo", fifo]).status == 0);
     assert(tryLockFile(fifo, true) == LockResult.unsupported);
+    assert(tryLockFile(fifo) != LockResult.contended, "nor by a probe that follows links");
     assert(!lockExclusive(fifo, false, true).held);
     // A lock through a symlinked directory is refused, and none is created there.
     auto real_ = buildPath(dir, "real");
@@ -1277,6 +1341,9 @@ unittest
     auto held = lockExclusive(ok, false, true);
     assert(held.held);
     assert(tryLockFile(ok, true) == LockResult.contended);
+    // No lock survives an exec (a `/relaunch`), however it was opened.
+    auto plain = lockExclusive(buildPath(dir, "plain.lock"));
+    assert(plain.held && hasCloexec(plain.fd) && hasCloexec(held.fd));
 }
 
 /// An exclusive flock held on a file until `release` (or process exit):
@@ -1310,7 +1377,9 @@ struct ExclusiveLock
 /// Create (mode 0600) or open `path` and block until an exclusive flock is
 /// held on it; `held` is false if the file can't be opened or locked.
 /// EINTR is retried. With `wait` false it gives up at once when another
-/// holds the lock; with `noFollow` a symlink at `path` is refused.
+/// holds the lock; with `noFollow` a symlink at `path` is refused. The fd is
+/// close-on-exec: a `/relaunch` would otherwise keep every lock held with
+/// nobody left to release it.
 ExclusiveLock lockExclusive(string path, bool wait = true, bool noFollow = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : O_RDWR, O_CREAT;
@@ -1322,6 +1391,7 @@ ExclusiveLock lockExclusive(string path, bool wait = true, bool noFollow = false
     // owned, single link, never blocking on a planted FIFO.
     auto fd = noFollow ? openLockNoFollow(path, true) : openPath(path, O_RDWR | O_CREAT, octal!600);
     if (fd < 0) return l;
+    setCloexec(fd);
     l.fd = fd;
     while (flockFd(fd, flockEx | (wait ? 0 : flockNb)) != 0)
         if (errno != EINTR) { l.release(); break; }
@@ -1949,12 +2019,47 @@ void setNonBlocking(int fd)
     addFdFlag(fd, F_GETFL, F_SETFL, O_NONBLOCK);
 }
 
-/// Ignore SIGPIPE, so a child that closes its stdin can't kill the process.
-void ignoreSigpipe() @trusted
+/// `write(2)` of (a prefix of) `data` to a pipe or socket whose reader may be
+/// gone: that is -1 with `errno` EPIPE and never raises SIGPIPE. The
+/// process's own handling of SIGPIPE (the reaping handler) is left alone.
+ptrdiff_t writeNoSigpipe(int fd, scope const(ubyte)[] data) @trusted nothrow @nogc
 {
-    import core.stdc.signal : signal, SIG_IGN;
-    import core.sys.posix.signal : SIGPIPE;
-    signal(SIGPIPE, SIG_IGN);
+    import core.stdc.errno : EINTR, EPIPE, errno;
+    import core.sys.posix.unistd : write;
+    // `write` reads only the live slice `data`; the signal calls read and
+    // write only the locals here, and the caller's mask is put back.
+    version (OSX)
+    {
+        // macOS sends a pipe's SIGPIPE to the process, not to the writing
+        // thread, so a thread's mask can't hold it back; the fd's flag can.
+        enum F_SETNOSIGPIPE = 73;
+        fcntlInt(fd, F_SETNOSIGPIPE, 1);
+        return write(fd, data.ptr, data.length);
+    }
+    else
+    {
+        import core.sys.posix.signal : pthread_sigmask, sigaddset, sigemptyset, sigismember, sigpending,
+            sigset_t, sigtimedwait, SIG_BLOCK, SIG_SETMASK, SIGPIPE;
+        import core.sys.posix.time : timespec;
+        sigset_t pipe, old, waiting;
+        sigemptyset(&pipe);
+        sigaddset(&pipe, SIGPIPE);
+        sigemptyset(&waiting);
+        sigpending(&waiting);
+        // One already pending is somebody else's: it stays.
+        immutable before = sigismember(&waiting, SIGPIPE) == 1;
+        pthread_sigmask(SIG_BLOCK, &pipe, &old);
+        immutable n = write(fd, data.ptr, data.length);
+        immutable err = errno;
+        if (n < 0 && err == EPIPE && !before)
+        {
+            timespec now;
+            while (sigtimedwait(&pipe, null, &now) < 0 && errno == EINTR) {}
+        }
+        pthread_sigmask(SIG_SETMASK, &old, null);
+        errno = err;
+        return n;
+    }
 }
 
 import core.sys.posix.poll : pollfd;

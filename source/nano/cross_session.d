@@ -193,12 +193,47 @@ SessionInfo[] listSessions(ref Policy policy, string dir, string cwd, string fil
     return out_;
 }
 
+/// Every session listening in the registry `peers`, whichever `session_dir`
+/// its log is in (issue #663): each is looked up where it recorded its log,
+/// or in `sessionDir` if it didn't.
+SessionInfo[] listeningSessions(string peers, string sessionDir) @safe
+{
+    import nano.peers : listenerSessionDir;
+    import std.file : FileException, SpanMode, dirEntries, exists;
+    import std.path : absolutePath, baseName, buildNormalizedPath, stripExtension;
+    string normal(string d) => buildNormalizedPath(absolutePath(d));
+    string[string] dirOf; // by session id
+    if (!peers.exists) return null;
+    try
+        foreach (e; dirEntries(peers, "*.sock", SpanMode.shallow))
+        {
+            immutable id = e.name.baseName.stripExtension;
+            if (!imported!"nano.handle".plausibleId(id)) continue;
+            immutable recorded = listenerSessionDir(peers, id);
+            dirOf[id] = normal(recorded.length ? recorded : sessionDir);
+        }
+    catch (FileException) return null; // an unreadable registry: nobody to report
+    SessionInfo[] out_;
+    bool[string] seen;
+    Policy none_;
+    foreach (dir; dirOf.byValue)
+    {
+        if (dir in seen) continue;
+        seen[dir] = true;
+        try
+            foreach (i; listSessions(none_, dir, dir))
+                if (i.messages && dirOf.get(i.id, null) == dir) out_ ~= i; // not a copy of its log elsewhere
+        catch (FileException) {} // one unreadable directory must not hide the others
+    }
+    return selectSessions(out_, false, false);
+}
+
 /// Live sessions with a peer socket and a log in `dir` that `known` doesn't
 /// already list (the index skips sessions without prompts).
 private SessionInfo[] listeningWithoutPrompts(string dir, const SessionInfo[] known,
     scope bool delegate(string path) @safe denied) @safe
 {
-    import std.file : dirEntries, SpanMode, exists, FileException;
+    import std.file : dirEntries, SpanMode, exists, FileException, isFile;
     import std.path : baseName, buildPath, extension, stripExtension;
     import nano.peers : peersDir;
     import nano.session : logHeaderCwd;
@@ -214,7 +249,10 @@ private SessionInfo[] listeningWithoutPrompts(string dir, const SessionInfo[] kn
         auto id = sock.baseName.stripExtension;
         if (!id.length || known.canFind!((k, x) => k.id == x)(id)) continue;
         auto path = buildPath(dir, id ~ ".jsonl");
-        if (!path.exists || denied(path) || !isLive(path) || !acceptsMessages(id)) continue;
+        // Not a FIFO: a planted one would block the first read of it.
+        try if (!path.isFile) continue;
+        catch (FileException) continue; // no such log
+        if (denied(path) || !isLive(path) || !acceptsMessages(id)) continue;
         SessionInfo i;
         i.id = id;
         i.path = path;
@@ -424,10 +462,15 @@ private string lineOf(const ref SessionInfo i) @safe
 /// keep only open / `session_send`-reachable sessions; `limit` (default
 /// `defaultListLimit`) caps the lines and says how many more matched. The
 /// text is also capped in bytes like other tool output.
-string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @safe
+///
+/// With `site` (messages on, issue #663) the linked machines' reachable
+/// sessions follow the local ones, `machine` keeps one machine's, and a
+/// machine that can't be reached gets a line saying why.
+string listResult(ref Policy policy, string dir, string cwd, JSONValue args,
+    imported!"nano.option".Option!(imported!"nano.remotes".Site) site = imported!"nano.option".none) @safe
 {
     import nano.tools : truncateOutputBytes, defaultMaxOutput;
-    string filter;
+    string filter, machine;
     bool onlyLive, onlyMessages;
     long limit = defaultListLimit;
     if (args.type == JSONType.object)
@@ -435,6 +478,8 @@ string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @sa
         auto o = args.objectNoRef;
         if (auto f = "filter" in o)
             if (f.type == JSONType.string) filter = f.str;
+        if (auto f = "machine" in o)
+            if (f.type == JSONType.string) machine = f.str.strip;
         if (auto f = "live" in o) onlyLive = f.type == JSONType.true_;
         if (auto f = "messages" in o) onlyMessages = f.type == JSONType.true_;
         if (auto f = "limit" in o)
@@ -445,7 +490,67 @@ string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @sa
     }
     if (limit < 1) limit = 1;
     if (limit > maxListLimit) limit = maxListLimit;
+    import nano.remotes : listRemotes;
+    foreach (s; site)
+        if (machine.length && machine != s.self)
+            return truncateOutputBytes(remoteLines(listRemotes(s, machine), true, filter, limit), defaultMaxOutput, "sessions-list");
+    if (machine.length && site.isNone) return "Other machines are reachable only with session messages on.";
     auto sessions = selectSessions(listSessions(policy, dir, cwd, filter), onlyLive, onlyMessages);
+    auto local = localLines(sessions, filter, onlyLive, onlyMessages, limit);
+    // One limit for all: the other machines get what this one left.
+    string remote;
+    foreach (s; site)
+        if (!machine.length) remote = remoteLines(listRemotes(s), false, filter, imported!"nano.arith".saturatingSub(limit, long(sessions.length)));
+    return truncateOutputBytes(remote.length ? local ~ "\n" ~ remote : local, defaultMaxOutput, "sessions-list");
+}
+
+/// The linked machines' part of a listing: at most `limit` sessions over all
+/// of them, and how many more matched. With `only` one machine was asked for.
+private string remoteLines(const imported!"nano.remotes".Listing[] listings, bool only, string filter, long limit) @safe
+{
+    string[] lines;
+    size_t shown, more;
+    foreach (l; listings)
+    {
+        if (l.why.length) { lines ~= l.problem; continue; }
+        foreach (s; l.sessions)
+        {
+            SessionInfo i;
+            i.id = s.id;
+            i.name = s.name;
+            i.title = s.title;
+            if (filter.length && !sessionMatches(i, filter.toLower)) continue;
+            if (shown >= limit) { more++; continue; }
+            shown++;
+            lines ~= format("%s@%s  %s  [machine: %s]  [live]  [messages]%s", s.id, l.machine,
+                s.title.length ? shortTitle(s.title) : "(no title)", l.machine, s.name.length ? "  [name: " ~ s.name ~ "]" : "");
+        }
+        if (!shown && only) lines ~= format("No %ssessions listening for messages on %s.", filter.length ? "matching " : "", l.machine);
+    }
+    if (more) lines ~= format("(%s more on other machines not shown; raise limit or narrow with filter/machine)", more);
+    return lines.join("\n");
+}
+
+unittest // machines share one limit; what is left out is counted; a dead one still gets its line
+{
+    import nano.remote_proto : RemoteSession;
+    import nano.remotes : Listing;
+    import std.algorithm : count;
+    const all = [Listing("a", [RemoteSession("s1", "perf"), RemoteSession("s2")]), Listing("b", null, "no route"),
+        Listing("c", [RemoteSession("s3", "perf")])];
+    auto two = remoteLines(all, false, null, 2);
+    assert(two.count("[messages]") == 2 && two.canFind("s2@a") && !two.canFind("s3@c") && two.canFind("(1 more"), two);
+    auto none_ = remoteLines(all, false, null, 0);
+    assert(!none_.canFind("[messages]") && none_.canFind("(3 more") && none_.canFind("b: unreachable (no route)"), none_);
+    const busy = [Listing("d", null, "busy", true)];
+    assert(remoteLines(busy, true, null, 5) == "d: linked, but didn't list its sessions (busy)");
+    assert(remoteLines(all, false, "PERF", 1).canFind("(1 more"));
+    assert(remoteLines(all[0 .. 1], true, "zzz", 5) == "No matching sessions listening for messages on a.");
+}
+
+/// The local part of a listing.
+private string localLines(SessionInfo[] sessions, string filter, bool onlyLive, bool onlyMessages, long limit) @safe
+{
     if (!sessions.length)
     {
         string what = onlyMessages ? "reachable " : onlyLive ? "live " : "";
@@ -453,7 +558,7 @@ string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @sa
             ? format("No %ssessions match %s.", what, JSONValue(filter).jsonText)
             : what.length ? format("No %ssessions.", what) : "No saved sessions.";
     }
-    return truncateOutputBytes(limitedLines(sessions, limit), defaultMaxOutput, "sessions-list");
+    return limitedLines(sessions, limit);
 }
 
 /// The first `limit` (clamped to 1..`maxListLimit`) of `sessions` as lines,

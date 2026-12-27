@@ -535,6 +535,10 @@ final class AcpServer : AgentEvents
     /// listener, and the listener itself (zero or one).
     private peers.PeerRouter peerRouter;
     private peers.PeerListener[] peerListener;
+    /// Dials the configured machines while messages are on (issue #663).
+    /// Kept over session changes: a link belongs to the machine.
+    private imported!"nano.remotes".Remotes links;
+    private bool linked;
 
     /// `writeLine` gets one JSON message per call (defaults to stdout).
     this(Agent agent, Host host, void delegate(string) @safe writeLine = null)
@@ -730,6 +734,7 @@ final class AcpServer : AgentEvents
     /// Run until input ends. Returns whether any valid JSON-RPC request arrived.
     bool run()
     {
+        scope (exit) links.close();
         scope (exit) stopPeerListener();
         // Close peer listeners inherited across exec (issue #349).
         peers.closeOrphanedPeerFds(peers.peersDir());
@@ -747,7 +752,7 @@ final class AcpServer : AgentEvents
                 if (inbound.needsConfirm)
                 {
                     peers.settle(inbound, false,
-                        "the ACP session can't ask its user to confirm; it accepts only sends without confirm, and only if its own session_messages_confirm is off");
+                        "the ACP session can't ask its user to confirm; it accepts only sends without confirm, and only if its own session_messages_confirm is off (and, from another machine, that machine is trusted)");
                     continue;
                 }
                 peerUserMessage(inbound.labelled, inbound.pm.senderId);
@@ -1125,6 +1130,8 @@ final class AcpServer : AgentEvents
     private void startPeerListener()
     {
         stopPeerListener();
+        // The links stay over a change of session, but not without messages.
+        scope (exit) if (!peerListener.length) { links.close(); linked = false; }
         // Follow a log recovery to its new id (issue #338), as the CLI does.
         agent.log.ifSome((SessionLog l) { l.onIdChangeListener = &peerIdChanged; });
         if (!agent.messaging.messagesOn || host.sessionDir is null || agent.log.isNone) return;
@@ -1142,7 +1149,7 @@ final class AcpServer : AgentEvents
             stdErr.writeln("nano-coder: ACP: messages are off: ", dirFailed);
             return;
         }
-        try peerListener = [peers.PeerListener.listen(dir, agent.log.unwrap("checked isSome").id, peerRouter.requests)];
+        try peerListener = [peers.PeerListener.listen(dir, agent.log.unwrap("checked isSome").id, peerRouter.requests, host.sessionDir)];
         catch (peers.ListenError e)
         {
             // A listener is best effort: the session runs without one, with
@@ -1151,8 +1158,14 @@ final class AcpServer : AgentEvents
             stdErr.writeln("nano-coder: ACP: messages are off: could not listen for peer messages (", e.msg, ")");
             return;
         }
+        if (!linked)
+            foreach (s; agent.site)
+            {
+                links = imported!"nano.remotes".Remotes.start(s);
+                linked = true;
+            }
         auto halt = Shared!bool.make(false);
-        peerPump = [PeerPump(halt, spawnDaemon(&pumpPeers, peerRouter, peerQueue, router, halt))];
+        peerPump = [PeerPump(halt, spawnDaemon(&pumpPeers, peerRouter, peerQueue, router, links.notices, halt))];
     }
 
     /// A recovery moved the log to `newId` (issue #338): move the socket
@@ -1198,7 +1211,7 @@ final class AcpServer : AgentEvents
     /// running turn) and wake the main loop's `pop` when an idle delivery
     /// waits, so it doesn't sit until unrelated client traffic arrives.
     private static void pumpPeers(peers.PeerRouter peerRouter, MessageQueue queue, AcpRouter router,
-        Shared!bool halt)
+        imported!"nano.safeio".Chan!string notices, Shared!bool halt)
     {
         import core.time : msecs;
         import nano.clock : sleepFor;
@@ -1206,6 +1219,8 @@ final class AcpServer : AgentEvents
         {
             peerRouter.routePending(queue);
             if (peerRouter.hasWaiting) router.wake();
+            string notice;
+            if (notices && notices.tryTake(notice)) stdErr.writeln("nano-coder: ACP: messages: ", notice);
             sleepFor(20.msecs);
         }
     }
@@ -2487,10 +2502,22 @@ unittest
                 listening = dirEntries(peersDir, "*.sock", SpanMode.shallow).any!(e => true);
             }
         });
+        // No ssh destination, so nothing is dialled.
+        import nano.remotes : Site;
+        agent.site = some(Site(peersDir, buildPath(root, "sessions"), "here", "test"));
         srv.receive(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}`);
         srv.close();
         srv.run();
         assert(replied && agent.messaging.messagesOn == flag && listening == flag, format!"%s %s %s %s"(flag, replied, agent.messaging.messagesOn, listening));
+        // A session without messages stops the links of the one before it.
+        if (flag)
+        {
+            srv.startPeerListener();
+            assert(srv.linked);
+            agent.messaging.messagesOn = false;
+            srv.startPeerListener();
+            assert(!srv.linked && !srv.peerListener.length);
+        }
         agent.log.ifSome((SessionLog l) { l.close(); });
     }
 }

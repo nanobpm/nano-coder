@@ -272,6 +272,8 @@ enum Status : string
     awaiting = "awaiting confirmation",
     refused = "refused",
     notRunning = "not running",
+    /// The target's machine can't be reached (issue #663).
+    unreachable = "unreachable",
 }
 
 /// The response line for one request.
@@ -367,6 +369,7 @@ struct PeerListener
         string path;
         /// The registry directory and session id (for the pid file).
         string dir, id;
+        string sessionDir; /// see `listen`
         /// Set at listen() and never nulled (close() is idempotent via
         /// `closed`); a bare reference because the impl is filled by field.
         @nullable("set at listen(), never nulled")
@@ -383,8 +386,10 @@ struct PeerListener
     /// Listen on `<dir>/<id>.sock` (the directory must exist); accepted
     /// messages go to `requests`, whose consumer must answer each promptly
     /// (the sender blocks on the reply). Throws when the socket can't be
-    /// bound (another live session of the same id).
-    static PeerListener listen(string dir, string id, Chan!PeerRequest requests)
+    /// bound (another live session of the same id). `sessionDir`, where the
+    /// session's log is, is recorded in the registry for other processes
+    /// that look for it (`listenerSessionDir`).
+    static PeerListener listen(string dir, string id, Chan!PeerRequest requests, string sessionDir = null)
     {
         import std.socket : Socket, UnixAddress, SocketException, AddressFamily, SocketType;
         import std.file : exists, remove, FileException;
@@ -450,6 +455,10 @@ struct PeerListener
                 claimed = !already;
             }
             socket.bind(new UnixAddress(path));
+            // Only now is the id surely ours: a failed bind must leave a live
+            // owner's record alone. Before listen, so whoever finds the
+            // session accepting finds the record too.
+            writeSessionDir(dir, id, sessionDir);
             socket.listen(listenBacklog);
         }
         catch (SocketException e)
@@ -470,6 +479,7 @@ struct PeerListener
         impl.path = path;
         impl.dir = dir;
         impl.id = id;
+        impl.sessionDir = sessionDir;
         impl.listener = socket;
         impl.stop = Shared!bool.make;
         // Duplicate the fd for the listener thread so `serve` owns its own
@@ -760,9 +770,9 @@ string socketPath(string dir, string id)
 }
 
 /// Read one newline-terminated line (bounded), or null on a clean close.
-private string readLine(imported!"std.socket".Socket conn, Duration total = 30.seconds)
+private string readLine(imported!"std.socket".Socket conn, Duration total = 30.seconds, Shared!bool cancel = Shared!bool.init)
 {
-    import core.stdc.errno : errno, EINTR;
+    import core.stdc.errno : EAGAIN, errno, EINTR;
     import nano.clock : monoNow, since;
     auto buf = appender!(char[]);
     ubyte[1] b;
@@ -779,6 +789,8 @@ private string readLine(imported!"std.socket".Socket conn, Duration total = 30.s
             // A GC stop-the-world signal (SIGUSR1/SIGUSR2) or SIGCHLD can
             // interrupt blocking recv() with EINTR while the peer is fine.
             if (errno == EINTR) continue;
+            // With `cancel` a receive times out often, only to look at it.
+            if (cancel && errno == EAGAIN && !cancel.get) continue;
             return null; // timed out or errored: treat as closed
         }
         if (b[0] == '\n') return buf.data.idup;
@@ -892,15 +904,11 @@ unittest
 /// Who owns `<dir>/<id>.sock`, per its pid file; `pid` is the recorded pid.
 Owner ownerOf(string dir, string id, out int pid)
 {
-    import std.file : readText, FileException;
     import std.process : thisProcessID;
     import nano.safeio : processExists, processStartTime;
-    string text;
-    try text = readText(pidPath(dir, id));
-    catch (FileException) return Owner.unknown; // none: an older listener
-    catch (imported!"std.utf".UTFException) return Owner.unknown; // garbage: no owner
     long start;
-    if (!parseOwner(text, pid, start)) return Owner.unknown;
+    // None (an older listener) or garbage: no owner.
+    if (!parseOwner(readRegistryFile(dir, pidPath(dir, id)), pid, start)) return Owner.unknown;
     if (!processExists(pid)) return Owner.gone;
     immutable now = processStartTime(pid);
     // A different start time means the pid was reused by another process.
@@ -976,7 +984,96 @@ private bool claimOwner(string dir, string id, out int other, out string error)
 private void removeOwner(string dir, string id)
 {
     int pid;
-    if (ownerOf(dir, id, pid) == Owner.self) removeIfThere(pidPath(dir, id));
+    if (ownerOf(dir, id, pid) != Owner.self) return;
+    removeIfThere(sessionDirPath(dir, id));
+    removeIfThere(pidPath(dir, id));
+}
+
+/// `<dir>/<id>.dir`: the directory of the listening session's log. Sessions
+/// with different `session_dir`s share the registry, so whoever lists it
+/// can't know where to look (issue #663).
+private string sessionDirPath(string dir, string id)
+{
+    import std.path : setExtension;
+    return pidPath(dir, id).setExtension("dir");
+}
+
+/// `path`, a file in the registry `dir`, with the registry's own path
+/// resolved, as the no-follow calls need: only what is planted inside the
+/// registry is distrusted.
+private string inResolved(string dir, string path)
+{
+    import nano.safeio : realPath;
+    import std.path : baseName, buildPath;
+    return buildPath(realPath(dir), path.baseName);
+}
+
+/// The text of the registry file `path`, a direct child of `dir`; see
+/// `readOwnSmall`.
+string readRegistryFile(string dir, string path) => readOwnSmall(inResolved(dir, path));
+
+/// Replace the registry file `path`, a direct child of `dir`; whether that
+/// worked. See `replaceOwnSmall`.
+bool replaceRegistryFile(string dir, string path, string text) => replaceOwnSmall(inResolved(dir, path), text);
+
+/// Lock the registry file `path`, a direct child of `dir`, waiting for it. A
+/// link or anything else planted there is not followed: the lock is not held.
+imported!"nano.safeio".ExclusiveLock lockRegistryFile(string dir, string path)
+{
+    import nano.safeio : lockExclusive;
+    return lockExclusive(inResolved(dir, path), true, true);
+}
+
+/// Replace the file `path`, whose directory is already resolved, with a
+/// private one holding `text`, in one step; whether that worked. Neither a
+/// link planted at `path` nor one in place of its directory is followed.
+bool replaceOwnSmall(string path, string text)
+{
+    import nano.safeio : Replace, replaceOwnFileNoFollow;
+    import std.string : representation;
+    return replaceOwnFileNoFollow(path, text.representation, Replace.atomic) == 0;
+}
+
+/// The text of the small file `path`, whose directory is already resolved;
+/// null when there is none. A sandboxed command may be able to write the
+/// registry, so only a plain file of this user is read, and only so much: a
+/// planted link, FIFO, endless file or non-text counts as no file, and none
+/// of them is waited on (issue #663).
+string readOwnSmall(string path)
+{
+    import nano.safeio : closeFd, openOwnRegularNoFollow, readFd;
+    import std.string : assumeUTF;
+    import std.utf : UTFException, validate;
+    ulong size;
+    immutable fd = openOwnRegularNoFollow(path, size);
+    if (fd < 0) return null;
+    scope (exit) closeFd(fd);
+    ubyte[8192] buf; // more than the longest path
+    immutable n = readFd(fd, buf[]);
+    if (n <= 0 || n == buf.length) return null;
+    string text = buf[0 .. n].idup.assumeUTF;
+    try validate(text);
+    catch (UTFException) return null; // garbage: none
+    return text;
+}
+
+/// Record `sessionDir`. The old entry is replaced, never written through: a
+/// sandboxed command that can write the registry may have planted a link.
+private void writeSessionDir(string dir, string id, string sessionDir)
+{
+    import std.path : absolutePath;
+    if (!sessionDir.length || !replaceRegistryFile(dir, sessionDirPath(dir, id), absolutePath(sessionDir) ~ "\n"))
+        removeIfThere(sessionDirPath(dir, id)); // unrecorded: found only in the reader's own directory
+}
+
+/// Where the log of the session listening as `id` is, as it recorded it;
+/// null when it didn't (an older build).
+string listenerSessionDir(string dir, string id)
+{
+    import std.path : isAbsolute;
+    import std.string : chomp;
+    immutable text = readRegistryFile(dir, sessionDirPath(dir, id)).chomp("\n");
+    return text.isAbsolute ? text : null;
 }
 
 /// Whether session `id` accepts messages: its socket answers a probe and its
@@ -1087,8 +1184,9 @@ unittest
 /// with the receiver's note in `note`. A stale socket (connection refused
 /// and its owner process gone, per `<to>.pid`) is removed, so a dead session
 /// reports `not running` and its file is gone; a refusing socket whose owner
-/// still runs is kept and reported busy (issue #349).
-Status send(string dir, string to, PeerMessage pm, out string note)
+/// still runs is kept and reported busy (issue #349). Setting `cancel` ends
+/// the wait for the receiver's answer.
+Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool cancel = Shared!bool.init)
 {
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
     import std.file : exists, remove;
@@ -1101,12 +1199,12 @@ Status send(string dir, string to, PeerMessage pm, out string note)
     auto s = unixSocket();
     scope (exit) s.close();
     import std.socket : SocketException, SocketOSException, SocketOption, SocketOptionLevel, wouldHaveBlocked;
-    import core.time : seconds;
+    import core.time : msecs, seconds;
     // Bound the whole exchange: a full backlog would block connect, and a
     // suspended receiver the reply read, pinning this tool call. The read
     // outlasts the receiver's own 120 s answer deadline.
     s.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, 10.seconds);
-    s.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 130.seconds);
+    s.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, cancel ? 100.msecs : 130.seconds);
     bool failed;
     int code;
     try s.connect(new UnixAddress(path));
@@ -1136,6 +1234,7 @@ Status send(string dir, string to, PeerMessage pm, out string note)
                 note = format("session %s is busy or unreachable (its process %s is running); try again", to, pid);
                 return Status.refused;
             case Owner.gone:
+                removeIfThere(sessionDirPath(dir, to));
                 removeIfThere(pidPath(dir, to));
                 break;
             case Owner.unknown:
@@ -1158,7 +1257,7 @@ Status send(string dir, string to, PeerMessage pm, out string note)
             note = "delivery failed: could not send request";
             return Status.refused;
         }
-        line = readLine(s, 140.seconds);
+        line = readLine(s, cancel ? 130.seconds : 140.seconds, cancel);
     }
     catch (SocketException e)
     {
@@ -1194,6 +1293,7 @@ Status send(string dir, string to, PeerMessage pm, out string note)
                     case "queued": return Status.queued;
                     case "awaiting confirmation": return Status.awaiting;
                     case "refused": return Status.refused;
+                    case "unreachable": return Status.unreachable;
                     default: return Status.notRunning;
                 }
         note = note.length ? note : "a malformed response from the receiver";
@@ -1503,15 +1603,16 @@ imported!"nano.llm".ToolDefinition sendDefinition() pure
     return ToolDefinition(sendTool,
         "Send a message to another running nano-coder session on this machine (one that turned "
         ~ "`session_messages` on; sessions_list marks it [messages]). `to` is a handle (a name the user set with /name), an id, a unique "
-        ~ "id prefix or a title, resolved like the history tools' `session` argument. The message joins the target's input "
+        ~ "id prefix or a title, resolved like the history tools' `session` argument; add `@machine` (perf@build-server) for a session on "
+        ~ "a linked machine. The message joins the target's input "
         ~ "labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, "
         ~ "queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target "
-        ~ "has messages off or declined), not running. Whether the target's user confirms is the target's setting "
+        ~ "has messages off or declined), not running, unreachable (its machine is not linked). Whether the target's user confirms is the target's setting "
         ~ "(or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past "
         ~ "session_messages_max_hops the send is refused: if the exchange still makes progress, resend with "
         ~ "new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads "
         ~ "included) it is refused: then stop or ask your user.",
-        parseJSON(`{"type":"object","properties":{"to":{"type":"string","description":"The target session: a handle, an id, a unique id prefix, or a title from sessions_list"},"text":{"type":"string","description":"The message text"},"confirm":{"type":"boolean","description":"Ask the target's user to accept even when their confirm setting is off (default false)"},"new_thread":{"type":"boolean","description":"Start a new thread at hop 1 instead of continuing the one this turn is on (default false)"}},"required":["to","text"]}`));
+        parseJSON(`{"type":"object","properties":{"to":{"type":"string","description":"The target session: a handle, an id, a unique id prefix, or a title from sessions_list; @machine appended for one on a linked machine"},"text":{"type":"string","description":"The message text"},"confirm":{"type":"boolean","description":"Ask the target's user to accept even when their confirm setting is off (default false)"},"new_thread":{"type":"boolean","description":"Start a new thread at hop 1 instead of continuing the one this turn is on (default false)"}},"required":["to","text"]}`));
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,7 +1660,7 @@ string moveListener(ref PeerListener[] listener, string dir, string newId, Chan!
     if (!listener.length) return null;
     import std.exception : collectException;
     PeerListener[] next;
-    if (auto e = collectException(next = [PeerListener.listen(dir, newId, requests)]))
+    if (auto e = collectException(next = [PeerListener.listen(dir, newId, requests, listener[0].impl.sessionDir)]))
         return "messages still go to the old id: " ~ e.msg;
     // A failed close leaves only a stale socket: the new listener is what counts.
     foreach (ref l; listener)
@@ -2138,7 +2239,7 @@ unittest
 @("issue #349: a refused socket is kept while its owner runs, removed once it's gone")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, write;
+    import std.file : rmdirRecurse, tempDir, exists, write;
     import std.path : buildPath;
     import std.process : spawnProcess, wait, thisProcessID;
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
@@ -2146,7 +2247,7 @@ unittest
     import nano.safeio : processStartTime;
     auto dir = buildPath(tempDir, format("np349a%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     void refusing(string id)
     {
@@ -2189,14 +2290,14 @@ unittest
 @("issue #370: a refusing socket whose pid file names a live process is kept")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, write;
+    import std.file : rmdirRecurse, tempDir, exists, write;
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
     import nano.safeio : processStartTime;
     auto dir = buildPath(tempDir, format("np370%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     auto path = socketPath(dir, "sess-mid");
     // A listener caught between bind and listen: the socket exists and
@@ -2213,12 +2314,12 @@ unittest
 @("issue #370: listen records the owner and a racing listener keeps it")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, write;
+    import std.file : rmdirRecurse, tempDir, exists, write;
     import std.path : buildPath;
     import std.process : thisProcessID;
     auto dir = buildPath(tempDir, format("np370b%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     int pid;
     string error;
@@ -2262,7 +2363,7 @@ version (unittest)
 @("issue #349: listen closes this process's orphaned listener and rebinds")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, readText;
+    import std.file : rmdirRecurse, tempDir, exists, readText;
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
@@ -2271,7 +2372,7 @@ unittest
     import core.atomic : atomicLoad;
     auto dir = buildPath(tempDir, format("np349b%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     auto path = socketPath(dir, "sess-self");
     // An orphan like one inherited across exec: listening, not close-on-exec,
@@ -2455,14 +2556,14 @@ unittest
 @("issue #370: a repeated listen for a live id keeps the owner's pid file")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists;
+    import std.file : rmdirRecurse, tempDir, exists;
     import std.path : buildPath;
     import std.process : thisProcessID;
     import nano.control : TurnControl;
     import core.atomic : atomicLoad;
     auto dir = buildPath(tempDir, format("np370c%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
     router.confirm(false);
@@ -2480,12 +2581,12 @@ unittest
 @("issue #370: listen/close leaves no per-id lock file, only the shared claim lock")
 unittest
 {
-    import std.file : exists, dirEntries, SpanMode, mkdirRecurse, rmdirRecurse, tempDir;
+    import std.file : exists, dirEntries, SpanMode, rmdirRecurse, tempDir;
     import std.path : buildPath, baseName;
     import std.process : thisProcessID;
     import std.conv : to;
     auto dir = buildPath(tempDir, "nano-peers-lock-" ~ thisProcessID.to!string);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     foreach (i; 0 .. 3)
     {
@@ -2551,4 +2652,70 @@ unittest
     scope (exit) s.close();
     GC.collect();
     assert(hasCloexec(cast(int) s.handle), "a collection closed a live socket's fd");
+}
+
+unittest // a send whose asker has gone doesn't wait for an answer (issue #663)
+{
+    import core.time : seconds;
+    import nano.clock : monoNow, since;
+    import std.conv : to;
+    import std.file : exists, rmdirRecurse;
+    import std.process : thisProcessID;
+    immutable dir = "/tmp/np663-" ~ thisProcessID.to!string;
+    assert(ensureDir(dir));
+    scope (exit) rmdirRecurse(dir);
+    // Nobody takes the requests, as when the session is suspended.
+    auto listener = PeerListener.listen(dir, "sess-stuck", Chan!PeerRequest.make, "/some/where");
+    scope (exit) listener.close();
+    assert(listenerSessionDir(dir, "sess-stuck") == "/some/where" && listenerSessionDir(dir, "sess-other") is null);
+    // A listen that fails leaves the live session's record alone.
+    foreach (other; ["/else/where", null])
+    {
+        bool refused;
+        try PeerListener.listen(dir, "sess-stuck", Chan!PeerRequest.make, other);
+        catch (ListenError) refused = true;
+        assert(refused && listenerSessionDir(dir, "sess-stuck") == "/some/where");
+    }
+    auto cancel = Shared!bool.make(true);
+    string note;
+    auto start = monoNow;
+    assert(send(dir, "sess-stuck", PeerMessage("sess-sender", null, "hello", "m", false), note, cancel) == Status.refused);
+    assert(since(start) < 30.seconds);
+    listener.close();
+    assert(!sessionDirPath(dir, "sess-stuck").exists, "close removes what it recorded");
+}
+
+@("a link planted as a session's directory record is replaced, not followed")
+unittest
+{
+    import std.conv : to;
+    import std.file : exists, isSymlink, mkdirRecurse, readText, rmdirRecurse, symlink, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    immutable root = "/tmp/np665-" ~ thisProcessID.to!string;
+    scope (exit) rmdirRecurse(root);
+    immutable dir = buildPath(root, "peers"), alias_ = buildPath(root, "alias"), outside = buildPath(root, "outside");
+    assert(ensureDir(dir));
+    symlink(dir, alias_);
+    write(outside, "/precious\n");
+    immutable record = sessionDirPath(dir, "sess-1");
+    // The registry itself may be reached through the user's own symlink.
+    foreach (registry; [dir, alias_])
+    {
+        symlink(outside, record);
+        assert(listenerSessionDir(registry, "sess-1") is null, "a link is no record");
+        writeSessionDir(registry, "sess-1", "/some/where");
+        assert(readText(outside) == "/precious\n", "what the link names is untouched");
+        assert(!record.isSymlink && listenerSessionDir(registry, "sess-1") == "/some/where");
+        writeSessionDir(registry, "sess-1", null);
+        assert(!record.exists);
+    }
+    // One that can't be recorded leaves the link's target alone too.
+    symlink(outside, record);
+    writeSessionDir(dir, "sess-1", null);
+    assert(!record.exists && readText(outside) == "/precious\n");
+    // Something that can't be replaced: no record, and no failure.
+    mkdirRecurse(buildPath(record, "child"));
+    writeSessionDir(dir, "sess-1", "/some/where");
+    assert(listenerSessionDir(dir, "sess-1") is null);
 }

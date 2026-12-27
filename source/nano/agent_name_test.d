@@ -368,3 +368,22 @@ unittest
     closeLog(a);
     assert(restore(path).name is null, "the clearing record wins on resume");
 }
+
+unittest // a FIFO planted in the registry, or as a session's log, holds up no listing (issue #663)
+{
+    import nano.handle : runningHandles;
+    import nano.peers : Owner, ensureDir, ownerOf;
+    import std.file : write;
+    import std.process : execute;
+    auto d = Dirs.make("nano-planted-fifo");
+    scope (exit) d.cleanup();
+    assert(ensureDir(d.peers));
+    write(buildPath(d.peers, "sess-1.sock"), "");
+    foreach (path; [buildPath(d.peers, "sess-1.pid"), buildPath(d.peers, "sess-1.dir"), buildPath(d.peers, "perf.name"),
+        buildPath(d.sessions, "sess-1.jsonl")])
+        assert(execute(["mkfifo", path]).status == 0);
+    int pid;
+    assert(ownerOf(d.peers, "sess-1", pid) == Owner.unknown);
+    assert(!runningHandles(d.peers, d.sessions).length);
+    assert(!cross.listeningSessions(d.peers, d.sessions).length);
+}

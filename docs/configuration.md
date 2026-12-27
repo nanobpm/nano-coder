@@ -151,6 +151,10 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `session_messages_max_hops` | integer | `6` | Loop guard: refuse sends beyond this many hops in a message thread |
 | `session_messages_max_per_hour` | integer | `10` | Loop guard: most messages to one session per hour (0 = no cap) |
 | `acp_session_messages` | boolean | `false` | Let `--acp` sessions send and receive messages |
+| `session_machine_name` | string |  | This machine's name to linked machines (default: its short host name) |
+| `session_remotes[].name` | string |  | A machine to exchange session messages with; used in addresses (`perf@build-server`) |
+| `session_remotes[].ssh` | string |  | Its ssh destination or Host alias (left out: the machine only dials in) |
+| `session_remotes[].trust` | boolean | `false` | Its messages follow session_messages_confirm instead of always asking |
 | `session_settings_headless_model` | boolean | `false` | Let the agent switch models with session_settings in a headless run (only to one no dearer) |
 | `subagents` | boolean | `true` | Offer the `agent` tool: read-only sub-agents with their own context |
 | `subagent_model` | string |  | Model for sub-agents (default: the session's; a call may name one) |

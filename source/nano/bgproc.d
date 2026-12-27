@@ -1332,9 +1332,9 @@ struct ProcessTable
                 // The leader (e.g. a shell wrapper) may exit at once while its
                 // server child is still shutting down: give the session the
                 // whole grace period before the sweep in `finish` kills it.
-                bool membersLeft = !killed && monoNow < deadline && exitedUnreaped(p.pid)
-                    && sessionHasMembers(p.pid);
-                if (!membersLeft && reapIfExited(p, ProcState.stopped, by)) return killed;
+                immutable done = stopDone(() => exitedUnreaped(p.pid),
+                    () => !killed && monoNow < deadline && sessionHasMembers(p.pid));
+                if (done && reapIfExited(p, ProcState.stopped, by)) return killed;
             }
             else
             {
@@ -1518,6 +1518,27 @@ struct ProcessTable
         }
         return alive;
     }
+}
+
+/// Whether a stopped child may be reaped and its session swept: its leader has
+/// exited and no member is still owed its grace period. The leader is asked
+/// once: were it to exit between two looks, the members would never be checked
+/// and the sweep would kill a child that is still shutting down.
+private bool stopDone(scope bool delegate() @safe leaderExited, scope bool delegate() @safe membersOwedGrace)
+{
+    return leaderExited() && !membersOwedGrace();
+}
+
+unittest // a leader that exits just after the look isn't reaped before its members were checked
+{
+    int looks;
+    bool members = true;
+    bool exits() => looks++ > 0; // still running at the first look only
+    assert(!stopDone(&exits, () => members), "not seen to exit: nothing to reap yet");
+    assert(looks == 1, "one look decides");
+    assert(!stopDone(&exits, () => members), "exited, but a member is still shutting down");
+    members = false;
+    assert(stopDone(&exits, () => members));
 }
 
 /// A process noted by pid and start time, signalled only while both match.
