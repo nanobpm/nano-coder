@@ -9,7 +9,7 @@ import core.time : msecs, seconds;
 import std.algorithm : canFind, endsWith, startsWith;
 import std.array : replicate;
 import std.conv : to;
-import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir;
+import std.file : exists, mkdirRecurse, readText, rmdirRecurse;
 import std.json;
 import std.path : buildPath;
 import std.process : Pipe, pipe, thisProcessID;
@@ -28,7 +28,9 @@ private Site siteAt(string root, immutable(Remote)[] remotes = null)
     return Site(buildPath(root, "peers"), buildPath(root, "sessions"), "here", "nano-coder test", remotes);
 }
 
-private string scratch(string name) => buildPath(tempDir, "nrt-" ~ name ~ "-" ~ thisProcessID.to!string);
+// Not in `tempDir`: a macOS one leaves no room for a socket path (at most 104
+// bytes), so no link could listen.
+private string scratch(string name) => buildPath("/tmp", "nrt-" ~ name ~ "-" ~ thisProcessID.to!string);
 
 /// A raw caller of `runBridge`.
 private struct Caller
@@ -93,6 +95,26 @@ unittest // a caller may list and send, nothing else, and never as a configured 
     d.hangUp();
     c.hangUp();
     assert(linkState(site, "there-unverified").phase == "down");
+}
+
+unittest // an unknown caller never gets a configured name nor ours, whatever it claims
+{
+    auto root = scratch("names");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true), Remote("there-unverified", "other", true), Remote("here", "x", true)]);
+    auto c = Caller.dial(site);
+    c.say(hello);
+    c.hear;
+    assert(c.hear["ready"].integer == 1);
+    assert(linkState(site, "there-unverified-2").phase == "live");
+    assert(!linkState(site, "there-unverified").phase.length && !linkState(site, "there").phase.length);
+    c.hangUp();
+    // Nor may the user's own config hand our name out.
+    auto d = Caller.dial(site, "here");
+    d.say(hello);
+    d.hear;
+    assert(d.hear["fatal"].str.canFind("session_machine_name"));
+    d.hangUp();
 }
 
 unittest // a version mismatch names both sides; an endless line ends the link

@@ -198,7 +198,13 @@ private struct Wire
         unsent ~= line;
     }
 
+    /// Write nothing more. Called before `outFd` is closed: its number may
+    /// at once be another thread's connection.
+    void dropOutput() { outFd = -1; unsent = null; }
+
     /// Wait up to `ms` for the link or `more`, then move what is ready.
+    /// What has arrived and not been read with `next` is capped here, so a
+    /// caller that only waits can't let the other side fill the memory.
     void pump(int ms, pollfd[] more = null)
     {
         import core.stdc.errno : EAGAIN, EINTR, errno;
@@ -225,13 +231,22 @@ private struct Wire
             if (sent > 0) unsent = sent == unsent.length ? null : unsent[sent .. $];
             else if (sent < 0 && errno != EAGAIN && errno != EINTR) { ended = true; unsent = null; }
         }
-        // A full input buffer holds a line longer than any frame.
         if (fds[0].revents)
         {
             immutable got = readFd(inFd, buf[]);
             if (got > 0) { input ~= text(buf[0 .. got]); heard = monoNow; }
             else if (got == 0 || errno != EAGAIN) ended = true;
+            // `next` leaves at most `maxLineBytes`, and this read added to it.
+            if (input.length > maxLineBytes + buf.length) overflow("it sent more than was asked for");
         }
+    }
+
+    private void overflow(string why)
+    {
+        ended = true;
+        fault = why;
+        input = null;
+        scanned = 0;
     }
 
     /// The next whole line, if one has arrived. A line longer than
@@ -241,15 +256,12 @@ private struct Wire
         immutable at = input[scanned .. $].indexOf('\n');
         if ((at < 0 ? input.length : scanned + at) > maxLineBytes)
         {
-            ended = true;
-            fault = "it sent an over-long line";
-            input = null;
-            scanned = 0;
+            overflow("it sent an over-long line");
             return false;
         }
         if (at < 0) { scanned = input.length; return false; }
         line = input[0 .. scanned + at].idup;
-        input = input[scanned + at + 1 .. $].dup;
+        input = input[scanned + at + 1 .. $]; // no copy: many short lines stay cheap
         scanned = 0;
         return true;
     }
@@ -319,9 +331,11 @@ private JSONValue lostAnswer(string why)
 /// Serve the link on `w` to `machine` until it ends; why it did (null when
 /// `stop` was set). `up` announces the link, once local sessions can use it:
 /// one that sees it live must be able to connect. `check` runs once a second and may end it with a reason;
-/// it is told whether the link is idle.
+/// it is told whether the link is idle. `busy` counts the requests being
+/// served for this machine; it outlives the link, so reconnecting doesn't get
+/// the other machine more of them.
 private string serveLink(const ref Site site, string machine, bool trusted, ref Wire w, Shared!bool stop,
-    Beat beat, scope void delegate() @safe up, scope string delegate(bool idle) @safe check)
+    Beat beat, Shared!size_t busy, scope void delegate() @safe up, scope string delegate(bool idle) @safe check)
 {
     import core.sys.posix.poll : POLLIN;
     import core.sys.posix.unistd : getuid;
@@ -355,6 +369,9 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
     long lastId;
     size_t workers;
     auto answers = Chan!string.make;
+    // Nobody waits for an answer once the link is gone: its workers give up.
+    auto over = Shared!bool.make(false);
+    scope (exit) over.update((ref bool b) { b = true; });
     void answer(ref Client c, const JSONValue j)
     {
         writeBoundedFd(c.fd, frameLine(j), 1000);
@@ -383,6 +400,7 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
             else if (fd >= 0)
             {
                 setNonBlocking(fd);
+                setCloexec(fd);
                 clients ~= Client(fd, null, 0, monoNow);
             }
         }
@@ -401,14 +419,15 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
                 else if (textField(j, "op").length)
                 {
                     immutable id = intField(j, "id", 0);
-                    if (workers >= maxWorkers)
+                    if (!busy.update!bool((ref size_t n) { if (n >= maxWorkers) return false; n++; return true; }))
                         w.put(frameLine(JSONValue(["re": JSONValue(id), "status": JSONValue("refused"),
                             "note": JSONValue("the target machine is busy; try again")])));
                     else
                     {
-                        workers++;
                         Site mine = site;
-                        spawnDaemon(&work, mine, machine, trusted, line, answers);
+                        scope (failure) busy.update((ref size_t n) { n--; });
+                        spawnDaemon(&work, mine, machine, trusted, line, answers, busy, over);
+                        workers++;
                     }
                 }
             }
@@ -458,12 +477,15 @@ private void readClient(ref Client c, ref Wire w, ref long lastId)
 // What the other machine may ask for: listing and sending, nothing else.
 // ---------------------------------------------------------------------------
 
-/// A worker: run one request and queue its answer.
-private void work(Site site, string machine, bool trusted, string line, Chan!string answers)
+/// A worker: run one request and queue its answer, then free its place in
+/// `busy`. It gives up waiting once `over`.
+private void work(Site site, string machine, bool trusted, string line, Chan!string answers, Shared!size_t busy,
+    Shared!bool over)
 {
+    scope (exit) busy.update((ref size_t n) { n--; });
     string reply;
     // Whatever goes wrong, the asker gets an answer and the slot is freed.
-    try reply = serveOp(site, machine, trusted, line);
+    try reply = serveOp(site, machine, trusted, line, over);
     catch (Exception e)
         reply = frameLine(JSONValue(["re": JSONValue(intField(parseFrame(line).orElse(JSONValue(null)), "id", 0)),
             "status": JSONValue("refused"), "note": JSONValue("failed on the target machine: " ~ e.msg)]));
@@ -472,7 +494,7 @@ private void work(Site site, string machine, bool trusted, string line, Chan!str
 
 /// The answer to one request from `machine`. An unknown `op` is refused;
 /// a target is always a session of this machine, so nothing is relayed.
-private string serveOp(const ref Site site, string machine, bool trusted, string line)
+private string serveOp(const ref Site site, string machine, bool trusted, string line, Shared!bool over)
 {
     import nano.cross_session : resolve;
     import nano.handle : plausibleId;
@@ -511,7 +533,7 @@ private string serveOp(const ref Site site, string machine, bool trusted, string
             auto pm = stampInbound(*params, machine, trusted);
             if (pm.isErr) { refuse(Status.refused, pm.unwrapErr("checked isErr")); break; }
             string note;
-            immutable status = imported!"nano.peers".send(site.peersDir, to, pm.unwrap("checked isErr"), note);
+            immutable status = imported!"nano.peers".send(site.peersDir, to, pm.unwrap("checked isErr"), note, over);
             refuse(status, note);
             break;
         default:
@@ -523,12 +545,9 @@ private string serveOp(const ref Site site, string machine, bool trusted, string
 /// The sessions here that accept messages.
 private RemoteSession[] listening(const ref Site site)
 {
-    import nano.cross_session : listSessions;
-    import nano.permissions : Policy;
-    Policy none_;
+    import nano.cross_session : listeningSessions;
     RemoteSession[] r;
-    foreach (i; listSessions(none_, site.sessionDir, site.sessionDir))
-        if (i.messages) r ~= RemoteSession(i.id, i.name, i.title);
+    foreach (i; listeningSessions(site.peersDir, site.sessionDir)) r ~= RemoteSession(i.id, i.name, i.title);
     return r;
 }
 
@@ -550,6 +569,13 @@ private imported!"nano.cross_session".SessionInfo[] asInfos(const RemoteSession[
 // ---------------------------------------------------------------------------
 // The answering end: `nano-coder peers bridge`.
 // ---------------------------------------------------------------------------
+
+/// Why no other machine may go by this machine's own name: an answer to
+/// `x@<it>` would stay here.
+private string ownName(string self)
+{
+    return format("\"%s\" is the name of the machine it was given on; use another in [[session_remotes]] or --from, or set session_machine_name", self);
+}
 
 /// The configured remote whose learned key hash is that of `key`.
 private Option!Remote identify(const ref Site site, string key)
@@ -612,7 +638,10 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
             known = identify(site, hello.key);
 
     immutable identified = known.isSome;
-    auto remote = known.orElse(Remote(unverifiedName(hello.name, claimed.isSome)));
+    string[] taken = [site.self];
+    foreach (r; site.remotes) taken ~= r.name;
+    auto remote = known.orElse(Remote(unverifiedName(hello.name, taken)));
+    if (remote.name == site.self) return fail(ownName(site.self));
     immutable name = remote.name, hash = sha256(hello.key);
     immutable token = randomHex();
     auto bind = lockExclusive(site.file(name, ".bind"), false);
@@ -640,7 +669,7 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
         bind = lockExclusive(site.file(name, ".bind"), false);
     }
     if (!asked) writeSmall(site.file(name, ".in"), token);
-    auto why = serveLink(site, name, identified && remote.trust, w, stop, beat, () {
+    auto why = serveLink(site, name, identified && remote.trust, w, stop, beat, Shared!size_t.make(0), () {
         setState(site, name, LinkState("live", "in", null, hash));
         w.put("{\"ready\":1}\n");
     }, (bool idle) {
@@ -680,7 +709,8 @@ struct Remotes
             return r;
         }
         foreach (m; site.remotes)
-            if (m.ssh.length)
+            if (m.name == site.self) r.notices.put(ownName(site.self));
+            else if (m.ssh.length)
                 r.threads ~= spawnDaemon(&dial, site, m.name, command.length ? command : sshCommand(m.ssh).idup, beat, r.stop, r.notices);
         return r;
     }
@@ -720,6 +750,7 @@ private void dial(Site site, string name, immutable(string)[] command, Beat beat
         if (stop.get) return;
     }
     uint failures;
+    auto busy = Shared!size_t.make(0);
     while (!stop.get)
     {
         bool live, duplicate;
@@ -727,7 +758,7 @@ private void dial(Site site, string name, immutable(string)[] command, Beat beat
         {
             auto bind = lockExclusive(bindPath, false);
             if (!bind.held) { observe(); continue; }
-            try why = dialOnce(site, name, command, beat, stop, live, duplicate);
+            try why = dialOnce(site, name, command, beat, stop, busy, live, duplicate);
             catch (Exception e) why = e.msg; // reported below like any failure to connect
             if (stop.get) why = null;
             setState(site, name, LinkState("down", "out", why));
@@ -745,7 +776,7 @@ private void dial(Site site, string name, immutable(string)[] command, Beat beat
 /// Dial once and serve the link until it ends; why it did. `live` says
 /// whether it came up, `duplicate` that the machines already have a link.
 private string dialOnce(const ref Site site, string name, immutable(string)[] command, Beat beat,
-    Shared!bool stop, out bool live, out bool duplicate)
+    Shared!bool stop, Shared!size_t busy, out bool live, out bool duplicate)
 {
     import nano.procreap : sweepSession, track, untrack;
     import std.process : Config, pipe, spawnProcess, tryWait, wait;
@@ -771,6 +802,7 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     /// End the command (at once unless it is ending by itself); its status.
     Option!int hangUp()
     {
+        w.dropOutput();
         inP.writeEnd.close();
         untrack(sid);
         auto start = monoNow;
@@ -831,7 +863,7 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
             if (intField(j, "ready", 0))
             {
                 immutable trusted = site.remote(name).orElse(Remote.init).trust;
-                return serveLink(site, name, trusted, w, stop, beat, () {
+                return serveLink(site, name, trusted, w, stop, beat, busy, () {
                     live = true;
                     setState(site, name, LinkState("live", "out"));
                 }, (bool idle) => string.init);
@@ -943,7 +975,7 @@ string[] machines(const ref Site site)
     import std.file : FileException, SpanMode, dirEntries, exists;
     import std.path : baseName, buildPath;
     string[] names, inbound;
-    foreach (r; site.remotes) names ~= r.name;
+    foreach (r; site.remotes) if (r.name != site.self) names ~= r.name;
     immutable dir = buildPath(site.peersDir, "remotes");
     try
         if (dir.exists)
@@ -1032,4 +1064,83 @@ Status sendRemote(const ref Site site, string id, string machine, imported!"nano
     if (got.status == Status.unreachable)
         if (auto u = "uncertain" in a.reply.objectNoRef) uncertain = u.type == JSONType.true_;
     return got.status;
+}
+
+// ---------------------------------------------------------------------------
+
+version (unittest) private bool readable(int fd)
+{
+    import core.sys.posix.poll : POLLIN;
+    pollfd[] p = [pollfd(fd, POLLIN)];
+    return pollFds(p, 0) > 0;
+}
+
+unittest // a link that is hung up writes nothing more: its descriptor may be another's by then
+{
+    import std.process : pipe;
+    auto p = pipe();
+    auto w = Wire(-1, p.writeEnd.fileno);
+    w.put("stale\n");
+    w.dropOutput();
+    w.pump(0);
+    assert(!readable(p.readEnd.fileno));
+    w.outFd = p.writeEnd.fileno;
+    w.put("x\n");
+    w.pump(0);
+    assert(readable(p.readEnd.fileno), "the check sees a write");
+}
+
+version (unittest) private int serveFds(Site site, int inFd, int outFd, Shared!bool stop, Shared!size_t busy)
+{
+    auto w = Wire(inFd, outFd);
+    serveLink(site, "there", false, w, stop, Beat.init, busy, () {}, (bool idle) => string.init);
+    return 0;
+}
+
+unittest // a new link gets no more workers than are left from the ones before
+{
+    import std.conv : to;
+    import std.file : mkdirRecurse, rmdirRecurse;
+    import std.path : buildPath;
+    import std.process : pipe, thisProcessID;
+    // Not in the temp dir: a macOS one leaves no room for a socket path.
+    auto root = buildPath("/tmp", "nr-busy-" ~ thisProcessID.to!string);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(root);
+    auto site = Site(buildPath(root, "p"), root, "here", "test");
+    assert(site.prepare);
+    string answered(size_t before)
+    {
+        auto up = pipe(), down = pipe();
+        auto busy = Shared!size_t.make(before);
+        auto stop = Shared!bool.make(false);
+        up.writeEnd.write("{\"op\":\"nonsense\",\"id\":1}\n");
+        up.writeEnd.flush();
+        auto serving = imported!"nano.safeio".spawn(&serveFds, site, up.readEnd.fileno, down.writeEnd.fileno, stop, busy);
+        auto line = down.readEnd.readln;
+        stop.update((ref bool b) { b = true; });
+        serving.join();
+        for (auto start = monoNow; busy.get != before; sleepFor(1.msecs)) assert(since(start) < 10.seconds, "its place is freed");
+        return line;
+    }
+    import std.algorithm : canFind;
+    assert(answered(maxWorkers).canFind("busy"));
+    assert(answered(maxWorkers - 1).canFind("not something"));
+}
+
+unittest // a caller that is only waited on can't fill the memory
+{
+    import std.process : pipe;
+    auto p = pipe();
+    setNonBlocking(p.writeEnd.fileno);
+    auto w = Wire(p.readEnd.fileno, -1);
+    auto flood = new char[](16_384);
+    flood[] = '\n';
+    foreach (_; 0 .. 2 * maxLineBytes / flood.length + 4)
+    {
+        writeFd(p.writeEnd.fileno, flood.representation);
+        w.pump(0);
+        assert(w.input.length <= maxLineBytes + 16_384);
+    }
+    assert(w.ended && w.fault.length);
 }

@@ -139,8 +139,8 @@ class World:
             for r, trust in remotes.items():
                 f.write(f'[[session_remotes]]\nname = "{r}"\nssh = "{r}"\ntrust = {str(trust).lower()}\n')
 
-    def session(self, machine, name):
-        s = Session(self, machine, name)
+    def session(self, machine, name, **env):
+        s = Session(self, machine, name, env)
         self.sessions.append(s)
         return s
 
@@ -181,12 +181,13 @@ class World:
 
 
 class Session:
-    def __init__(self, world, machine, name):
+    def __init__(self, world, machine, name, more):
         self.lines, self.next = [], 1
         home = f"{world.root}/{machine}"
         env = {**os.environ}
         with open(f"{home}/env") as f:
             env.update(re.findall(r"export (\w+)='(.*)'", f.read()))
+        env.update(more)
         self.err = open(f"{home}/{name}.stderr", "w+")
         self.proc = subprocess.Popen(
             [world.binary, "--acp", "--session-messages", "--name", name, "--model", "fake/fake", "--sandbox", "off",
@@ -264,6 +265,14 @@ def both_ways(w):
     assert a.id not in only and b.id in only, only
     assert b.id not in a.call("sessions_list", machine="laptop")
     has(b.call("sessions_list"), f"{a.id}@laptop", f"{a2.id}@laptop")
+    # One limit over all machines, this one first.
+    has(a.call("sessions_list", limit=2), a.id, a2.id, "(1 more on other machines")
+    assert b.id not in a.call("sessions_list", limit=2)
+    # A session that keeps its log elsewhere is found through the registry.
+    c = w.session("server", "elsewhere", NANO_CODER_SESSIONS=f"{w.root}/server/other-logs")
+    has(a.call("sessions_list", machine="server"), b.id, f"{c.id}@server")
+    has(a.send(f"{c.id}@server", "x"), "refused", "confirm")
+    has(a.send("elsewhere@server", "y"), "refused", "confirm")
     # No fall-through, and the local rules on the other side.
     assert "server" not in a.send("engine", "x").split("sessions")[0], "a bare name never leaves the machine"
     has(a.send("nobody@server", "x"), "not running")

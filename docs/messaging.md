@@ -68,7 +68,8 @@ gets a fourth cross-session tool:
   running), or `not running` (no live socket; a stale socket file from a dead session is
   removed by the sender that finds it). Each listener records its process next to its
   socket (`<session-id>.pid`: pid and start time), so a socket is only removed once that
-  process is gone. A session closes any peer listener it inherited across a `/relaunch`
+  process is gone, and the directory of its log (`<session-id>.dir`), so linked machines
+  find it whatever its `session_dir`. A session closes any peer listener it inherited across a `/relaunch`
   before listening, so `/messages on` can rebind. The send goes through the sender's
   permission policy as a `session_send(...)` rule.
 
@@ -165,6 +166,7 @@ if they don't, the error names both nano-coder versions.
 - `sessions_list` adds the linked machines' reachable sessions as `id@machine`, marked
   `[machine: build-server]`; its `machine` argument keeps one machine's. All machines are
   asked at once, for at most 3 seconds; one that doesn't answer gets a line saying why.
+  `limit` counts the sessions of all machines together, this one's first.
   `/messages` shows each machine's state.
 - A received message is labelled `[from perf@laptop · title]`, a reply to that address
   works, and the session log records the sender as `<session id>@laptop`.
@@ -200,7 +202,8 @@ tells callers apart like this:
    has learned the hash of the secret `laptop` shows, and recognizes it on later calls. This
    needs an entry with `ssh` on both sides and one successful dial from yours.
 3. **Otherwise** the caller is unknown and never trusted. It goes by the name it claims; if
-   that is a name in your config, it becomes `laptop-unverified`.
+   that is a name in your config or your machine's own, it becomes `laptop-unverified`
+   (`laptop-unverified-2` if that is taken too).
 
 Anyone who can already log in to your account can read those files, so this protects against
 mix-ups between machines and against a machine posing as another, not against someone who

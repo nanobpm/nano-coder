@@ -128,15 +128,21 @@ string machineName(string host)
     return invalidHandle(s) is null ? s : "machine";
 }
 
-/// The name an inbound link whose machine we can't identify goes by when its
-/// claim `claimed` is the name of a configured remote (`reserved`): it must
-/// not pass for that machine.
-string unverifiedName(string claimed, bool reserved)
+/// The name an inbound link whose machine we can't identify goes by: its
+/// claim, unless that is one of `taken` (the configured remotes and this
+/// machine), which it must not pass for. Never one of `taken`.
+string unverifiedName(string claimed, const string[] taken)
 {
-    enum suffix = "-unverified";
-    if (!reserved) return claimed;
-    return (claimed.length > maxHandleLength - suffix.length ? claimed[0 .. maxHandleLength - suffix.length] : claimed)
-        ~ suffix;
+    import std.algorithm : canFind;
+    string name = claimed;
+    // At most one more try than there are names to run into.
+    for (size_t n = 1; taken.canFind(name); n++)
+    {
+        immutable suffix = n == 1 ? "-unverified" : format("-unverified-%s", n);
+        immutable keep = maxHandleLength - suffix.length;
+        name = (claimed.length > keep ? claimed[0 .. keep] : claimed) ~ suffix;
+    }
+    return name;
 }
 
 /// An address split at its machine.
@@ -399,8 +405,12 @@ unittest // machine names follow the handle rules
     assert(machineName("my_box") == "my-box" && machineName("--x--") == "x");
     assert(machineName("") == "machine" && machineName("last") == "machine");
     assert(invalidHandle(machineName("abcdefghijklmnopqrstuvwxyz0123456789")) is null);
-    assert(unverifiedName("laptop", false) == "laptop" && unverifiedName("laptop", true) == "laptop-unverified");
-    assert(invalidHandle(unverifiedName("abcdefghijklmnopqrstuvwxyz012345", true)) is null);
+    assert(unverifiedName("laptop", ["desk"]) == "laptop" && unverifiedName("laptop", ["desk", "laptop"]) == "laptop-unverified");
+    assert(unverifiedName("laptop", ["laptop-unverified", "laptop"]) == "laptop-unverified-2");
+    assert(unverifiedName("laptop", ["laptop-unverified", "laptop", "laptop-unverified-2"]) == "laptop-unverified-3");
+    enum longest = "abcdefghijklmnopqrstuvwxyz012345";
+    auto cut = unverifiedName(longest, [longest]);
+    assert(invalidHandle(cut) is null && invalidHandle(unverifiedName(longest, [longest, cut])) is null);
 }
 
 unittest // addresses: the machine is what follows the last @, if it can be one

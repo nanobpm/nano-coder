@@ -369,6 +369,7 @@ struct PeerListener
         string path;
         /// The registry directory and session id (for the pid file).
         string dir, id;
+        string sessionDir; /// see `listen`
         /// Set at listen() and never nulled (close() is idempotent via
         /// `closed`); a bare reference because the impl is filled by field.
         @nullable("set at listen(), never nulled")
@@ -385,8 +386,10 @@ struct PeerListener
     /// Listen on `<dir>/<id>.sock` (the directory must exist); accepted
     /// messages go to `requests`, whose consumer must answer each promptly
     /// (the sender blocks on the reply). Throws when the socket can't be
-    /// bound (another live session of the same id).
-    static PeerListener listen(string dir, string id, Chan!PeerRequest requests)
+    /// bound (another live session of the same id). `sessionDir`, where the
+    /// session's log is, is recorded in the registry for other processes
+    /// that look for it (`listenerSessionDir`).
+    static PeerListener listen(string dir, string id, Chan!PeerRequest requests, string sessionDir = null)
     {
         import std.socket : Socket, UnixAddress, SocketException, AddressFamily, SocketType;
         import std.file : exists, remove, FileException;
@@ -451,6 +454,7 @@ struct PeerListener
                 }
                 claimed = !already;
             }
+            writeSessionDir(dir, id, sessionDir);
             socket.bind(new UnixAddress(path));
             socket.listen(listenBacklog);
         }
@@ -472,6 +476,7 @@ struct PeerListener
         impl.path = path;
         impl.dir = dir;
         impl.id = id;
+        impl.sessionDir = sessionDir;
         impl.listener = socket;
         impl.stop = Shared!bool.make;
         // Duplicate the fd for the listener thread so `serve` owns its own
@@ -762,9 +767,9 @@ string socketPath(string dir, string id)
 }
 
 /// Read one newline-terminated line (bounded), or null on a clean close.
-private string readLine(imported!"std.socket".Socket conn, Duration total = 30.seconds)
+private string readLine(imported!"std.socket".Socket conn, Duration total = 30.seconds, Shared!bool cancel = Shared!bool.init)
 {
-    import core.stdc.errno : errno, EINTR;
+    import core.stdc.errno : EAGAIN, errno, EINTR;
     import nano.clock : monoNow, since;
     auto buf = appender!(char[]);
     ubyte[1] b;
@@ -781,6 +786,8 @@ private string readLine(imported!"std.socket".Socket conn, Duration total = 30.s
             // A GC stop-the-world signal (SIGUSR1/SIGUSR2) or SIGCHLD can
             // interrupt blocking recv() with EINTR while the peer is fine.
             if (errno == EINTR) continue;
+            // With `cancel` a receive times out often, only to look at it.
+            if (cancel && errno == EAGAIN && !cancel.get) continue;
             return null; // timed out or errored: treat as closed
         }
         if (b[0] == '\n') return buf.data.idup;
@@ -978,7 +985,43 @@ private bool claimOwner(string dir, string id, out int other, out string error)
 private void removeOwner(string dir, string id)
 {
     int pid;
-    if (ownerOf(dir, id, pid) == Owner.self) removeIfThere(pidPath(dir, id));
+    if (ownerOf(dir, id, pid) != Owner.self) return;
+    removeIfThere(sessionDirPath(dir, id));
+    removeIfThere(pidPath(dir, id));
+}
+
+/// `<dir>/<id>.dir`: the directory of the listening session's log. Sessions
+/// with different `session_dir`s share the registry, so whoever lists it
+/// can't know where to look (issue #663).
+private string sessionDirPath(string dir, string id)
+{
+    import std.path : setExtension;
+    return pidPath(dir, id).setExtension("dir");
+}
+
+private void writeSessionDir(string dir, string id, string sessionDir)
+{
+    import std.file : FileException, write;
+    import std.path : absolutePath;
+    immutable path = sessionDirPath(dir, id);
+    if (!sessionDir.length) return removeIfThere(path);
+    try write(path, absolutePath(sessionDir) ~ "\n");
+    catch (FileException) removeIfThere(path); // unrecorded: found only in the reader's own directory
+}
+
+/// Where the log of the session listening as `id` is, as it recorded it;
+/// null when it didn't (an older build).
+string listenerSessionDir(string dir, string id)
+{
+    import std.file : FileException, readText;
+    import std.path : isAbsolute;
+    import std.string : chomp;
+    import std.utf : UTFException;
+    string text;
+    try text = readText(sessionDirPath(dir, id)).chomp("\n");
+    catch (FileException) return null; // none recorded
+    catch (UTFException) return null; // garbage: none
+    return text.isAbsolute ? text : null;
 }
 
 /// Whether session `id` accepts messages: its socket answers a probe and its
@@ -1089,8 +1132,9 @@ unittest
 /// with the receiver's note in `note`. A stale socket (connection refused
 /// and its owner process gone, per `<to>.pid`) is removed, so a dead session
 /// reports `not running` and its file is gone; a refusing socket whose owner
-/// still runs is kept and reported busy (issue #349).
-Status send(string dir, string to, PeerMessage pm, out string note)
+/// still runs is kept and reported busy (issue #349). Setting `cancel` ends
+/// the wait for the receiver's answer.
+Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool cancel = Shared!bool.init)
 {
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
     import std.file : exists, remove;
@@ -1103,12 +1147,12 @@ Status send(string dir, string to, PeerMessage pm, out string note)
     auto s = unixSocket();
     scope (exit) s.close();
     import std.socket : SocketException, SocketOSException, SocketOption, SocketOptionLevel, wouldHaveBlocked;
-    import core.time : seconds;
+    import core.time : msecs, seconds;
     // Bound the whole exchange: a full backlog would block connect, and a
     // suspended receiver the reply read, pinning this tool call. The read
     // outlasts the receiver's own 120 s answer deadline.
     s.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, 10.seconds);
-    s.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, 130.seconds);
+    s.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, cancel ? 100.msecs : 130.seconds);
     bool failed;
     int code;
     try s.connect(new UnixAddress(path));
@@ -1138,6 +1182,7 @@ Status send(string dir, string to, PeerMessage pm, out string note)
                 note = format("session %s is busy or unreachable (its process %s is running); try again", to, pid);
                 return Status.refused;
             case Owner.gone:
+                removeIfThere(sessionDirPath(dir, to));
                 removeIfThere(pidPath(dir, to));
                 break;
             case Owner.unknown:
@@ -1160,7 +1205,7 @@ Status send(string dir, string to, PeerMessage pm, out string note)
             note = "delivery failed: could not send request";
             return Status.refused;
         }
-        line = readLine(s, 140.seconds);
+        line = readLine(s, cancel ? 130.seconds : 140.seconds, cancel);
     }
     catch (SocketException e)
     {
@@ -1563,7 +1608,7 @@ string moveListener(ref PeerListener[] listener, string dir, string newId, Chan!
     if (!listener.length) return null;
     import std.exception : collectException;
     PeerListener[] next;
-    if (auto e = collectException(next = [PeerListener.listen(dir, newId, requests)]))
+    if (auto e = collectException(next = [PeerListener.listen(dir, newId, requests, listener[0].impl.sessionDir)]))
         return "messages still go to the old id: " ~ e.msg;
     // A failed close leaves only a stale socket: the new listener is what counts.
     foreach (ref l; listener)
@@ -2555,4 +2600,27 @@ unittest
     scope (exit) s.close();
     GC.collect();
     assert(hasCloexec(cast(int) s.handle), "a collection closed a live socket's fd");
+}
+
+unittest // a send whose asker has gone doesn't wait for an answer (issue #663)
+{
+    import core.time : seconds;
+    import nano.clock : monoNow, since;
+    import std.conv : to;
+    import std.file : exists, mkdirRecurse, rmdirRecurse;
+    import std.process : thisProcessID;
+    immutable dir = "/tmp/np663-" ~ thisProcessID.to!string;
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    // Nobody takes the requests, as when the session is suspended.
+    auto listener = PeerListener.listen(dir, "sess-stuck", Chan!PeerRequest.make, "/some/where");
+    scope (exit) listener.close();
+    assert(listenerSessionDir(dir, "sess-stuck") == "/some/where" && listenerSessionDir(dir, "sess-other") is null);
+    auto cancel = Shared!bool.make(true);
+    string note;
+    auto start = monoNow;
+    assert(send(dir, "sess-stuck", PeerMessage("sess-sender", null, "hello", "m", false), note, cancel) == Status.refused);
+    assert(since(start) < 30.seconds);
+    listener.close();
+    assert(!sessionDirPath(dir, "sess-stuck").exists, "close removes what it recorded");
 }

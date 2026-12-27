@@ -1222,6 +1222,7 @@ LockResult tryLockFile(string path, bool noFollow = false) @trusted nothrow
     import core.stdc.errno : errno, EWOULDBLOCK, EAGAIN, EINTR;
     auto fd = noFollow ? openLockNoFollow(path, false) : openPath(path, O_RDONLY);
     if (fd < 0) return LockResult.unsupported;
+    setCloexec(fd);
     scope (exit) close(fd);
     for (;;)
     {
@@ -1277,6 +1278,9 @@ unittest
     auto held = lockExclusive(ok, false, true);
     assert(held.held);
     assert(tryLockFile(ok, true) == LockResult.contended);
+    // No lock survives an exec (a `/relaunch`), however it was opened.
+    auto plain = lockExclusive(buildPath(dir, "plain.lock"));
+    assert(plain.held && hasCloexec(plain.fd) && hasCloexec(held.fd));
 }
 
 /// An exclusive flock held on a file until `release` (or process exit):
@@ -1310,7 +1314,9 @@ struct ExclusiveLock
 /// Create (mode 0600) or open `path` and block until an exclusive flock is
 /// held on it; `held` is false if the file can't be opened or locked.
 /// EINTR is retried. With `wait` false it gives up at once when another
-/// holds the lock; with `noFollow` a symlink at `path` is refused.
+/// holds the lock; with `noFollow` a symlink at `path` is refused. The fd is
+/// close-on-exec: a `/relaunch` would otherwise keep every lock held with
+/// nobody left to release it.
 ExclusiveLock lockExclusive(string path, bool wait = true, bool noFollow = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : O_RDWR, O_CREAT;
@@ -1322,6 +1328,7 @@ ExclusiveLock lockExclusive(string path, bool wait = true, bool noFollow = false
     // owned, single link, never blocking on a planted FIFO.
     auto fd = noFollow ? openLockNoFollow(path, true) : openPath(path, O_RDWR | O_CREAT, octal!600);
     if (fd < 0) return l;
+    setCloexec(fd);
     l.fd = fd;
     while (flockFd(fd, flockEx | (wait ? 0 : flockNb)) != 0)
         if (errno != EINTR) { l.release(); break; }

@@ -5524,7 +5524,7 @@ int runMain(string[] args)
         auto id = agent.log.unwrap("checked above").id;
         try
         {
-            peerListener = [PeerListener.listen(dir, id, peerRouter.requests)];
+            peerListener = [PeerListener.listen(dir, id, peerRouter.requests, sessionDir)];
             agent.messaging.messagesOn = true;
             syncLinks();
             return null;

@@ -1130,6 +1130,8 @@ final class AcpServer : AgentEvents
     private void startPeerListener()
     {
         stopPeerListener();
+        // The links stay over a change of session, but not without messages.
+        scope (exit) if (!peerListener.length) { links.close(); linked = false; }
         // Follow a log recovery to its new id (issue #338), as the CLI does.
         agent.log.ifSome((SessionLog l) { l.onIdChangeListener = &peerIdChanged; });
         if (!agent.messaging.messagesOn || host.sessionDir is null || agent.log.isNone) return;
@@ -1147,7 +1149,7 @@ final class AcpServer : AgentEvents
             stdErr.writeln("nano-coder: ACP: messages are off: ", dirFailed);
             return;
         }
-        try peerListener = [peers.PeerListener.listen(dir, agent.log.unwrap("checked isSome").id, peerRouter.requests)];
+        try peerListener = [peers.PeerListener.listen(dir, agent.log.unwrap("checked isSome").id, peerRouter.requests, host.sessionDir)];
         catch (peers.ListenError e)
         {
             // A listener is best effort: the session runs without one, with
@@ -2500,10 +2502,22 @@ unittest
                 listening = dirEntries(peersDir, "*.sock", SpanMode.shallow).any!(e => true);
             }
         });
+        // No ssh destination, so nothing is dialled.
+        import nano.remotes : Site;
+        agent.site = some(Site(peersDir, buildPath(root, "sessions"), "here", "test"));
         srv.receive(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}`);
         srv.close();
         srv.run();
         assert(replied && agent.messaging.messagesOn == flag && listening == flag, format!"%s %s %s %s"(flag, replied, agent.messaging.messagesOn, listening));
+        // A session without messages stops the links of the one before it.
+        if (flag)
+        {
+            srv.startPeerListener();
+            assert(srv.linked);
+            agent.messaging.messagesOn = false;
+            srv.startPeerListener();
+            assert(!srv.linked && !srv.peerListener.length);
+        }
         agent.log.ifSome((SessionLog l) { l.close(); });
     }
 }
