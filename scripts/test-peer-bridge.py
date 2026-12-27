@@ -426,7 +426,8 @@ def main():
         if names and case.__name__ not in names:
             continue
         del SEEN[:], REFUSED[:]
-        root = tempfile.mkdtemp(prefix="npb.")
+        # Not in TMPDIR: a macOS one leaves no room for a socket path (at most 104 bytes).
+        root = tempfile.mkdtemp(prefix="npb.", dir="/tmp")
         w = World(binary, f"http://127.0.0.1:{server.server_address[1]}/v1", root)
         start = time.monotonic()
         try:
