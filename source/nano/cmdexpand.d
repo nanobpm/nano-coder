@@ -50,6 +50,13 @@ enum string loopHint = "Write the loop out as explicit commands, one per item, c
 /// The rewrite for a command that is too complex or malformed to inspect.
 enum string simplifyHint = "Split it into simpler commands with literal arguments, one per call";
 
+/// The rewrite for a command with a quote that is never closed.
+enum string quoteHint = "Close or escape the quote at that position (inside single quotes write an apostrophe as "
+    ~ "`'\\''`), or pass the text in a here-document with a quoted delimiter (`<<'EOF'`)";
+
+/// The rewrite for a command that failed to parse with `error`.
+string parseHint(string error) pure { return isQuoteError(error) ? quoteHint : simplifyHint; }
+
 /// The rewrite for a command a configured deny rule matches.
 enum string denyHint = "A deny rule in the permissions config forbids it; don't rephrase the command to slip past "
     ~ "the rule";
@@ -380,10 +387,30 @@ string basename(string text) pure
     return i < 0 ? text : text[i + 1 .. $];
 }
 
-bool isAssignment(string text)
+/// Whether `text` starts with `NAME=`, `NAME+=`, `NAME[...]=` or `NAME[...]+=`.
+bool isAssignment(string text) pure
 {
-    static re = ctRegex!(`^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=`);
-    return !matchFirst(text, re).empty;
+    immutable eq = text.indexOf('=');
+    if (eq < 0) return false;
+    // A subscript may hold a `=` itself.
+    immutable open = text[0 .. eq].indexOf('[');
+    if (open >= 0)
+    {
+        if (!isShellIdentifier(text[0 .. open])) return false;
+        immutable close = text.indexOf(']');
+        if (close < open) return false;
+        auto rest = text[close + 1 .. $];
+        return rest.startsWith("=") || rest.startsWith("+=");
+    }
+    auto name = text[0 .. eq];
+    return isShellIdentifier(name.endsWith("+") ? name[0 .. $ - 1] : name);
+}
+
+unittest
+{
+    foreach (t; ["a=", "_a1=b=c", "a+=b", "a[0]=b", "a[i=1]+=b", "a[]=", "a=[", "a=b]"]) assert(isAssignment(t), t);
+    foreach (t; ["", "a", "=b", "1a=b", "a++=b", "a-b=c", "a[0=b", "a[0]b=c", "[0]=b", "a]=b", "a[b[0]]=c", "+=b", "--a=b"])
+        assert(!isAssignment(t), t);
 }
 
 bool isShellIdentifier(string text) pure
@@ -625,9 +652,16 @@ bool bindsVariable(const Simple cmd)
 void parseInner(string script, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
+    // The position in the error counts from the start of the nested script.
+    expandInner(parseNested(script, depth)
+        .orThrow!(e => new Blocked("in a nested shell script: " ~ e, parseHint(e))), depth, out_, ctx);
+}
+
+/// Expand the commands parsed from a script or here-document body nested in
+/// a command at `depth`.
+private void expandInner(const Simple[] parsed, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
+{
     if (ctx.loopDepth) ctx.nestedInLoop = true;
-    Simple[] parsed;
-    parsed = parseNested(script, depth).orThrow!(e => new Blocked(e, simplifyHint));
     // The nested script's loops share the caller's context: their commands
     // stay marked as run-time dependent and their write redirects reach the
     // caller's confinement (the OS sandbox, or the target checks), issue #617.
@@ -833,6 +867,7 @@ Word copyWord(const Word w) pure
     r.quoted = w.quoted;
     r.splits = w.splits;
     r.assigns = w.assigns;
+    r.assignedVars = w.assignedVars;
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
     r.expansionSpans = w.expansionSpans;
@@ -1935,72 +1970,29 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
         if (isAssignment(text)) { ++i; continue; }
         switch (basename(text))
         {
-        case "!", "if", "then", "else", "elif", "do", "while", "until", "{", "}", "fi", "done", "esac", "coproc",
-            "nohup", "builtin", "unbuffer", "busybox":
-            ++i;
-            break;
         case "[[":
             push(i);
             return;
         case "for", "select":
             throw loopBlocked(format("cannot analyze `%s` loop variables safely", text));
-        case "function": i += 2; break;
-        case "time": i = skipOptions(words, i + 1, "", []); break;
         case "command":
-            if (i + 1 < words.length && (words[i + 1].text == "-v" || words[i + 1].text == "-V")) return;
-            i = skipOptions(words, i + 1, "", []);
-            break;
-        case "exec": i = skipOptions(words, i + 1, "a", []); break;
-        case "sudo", "doas": i = skipOptions(words, i + 1, "ugCDhprtUTR", sudoLongWithValue); break;
-        case "nice": i = skipOptions(words, i + 1, "n", []); break;
-        case "ionice": i = skipOptions(words, i + 1, "cnpt", []); break;
-        case "stdbuf": i = skipOptions(words, i + 1, "ioe", []); break;
-        case "setsid": i = skipOptions(words, i + 1, "", []); break;
-        case "caffeinate": i = skipOptions(words, i + 1, "tw", []); break;
-        case "xargs": i = skipOptions(words, i + 1, "InPLdEsa", xargsLongWithValue); break;
-        case "chrt":
-            i = skipOptions(words, i + 1, "", []);
-            if (i < words.length && allDigits(words[i].text)) ++i;
-            break;
-        case "timeout":
-            i = skipOptions(words, i + 1, "sk", timeoutLongWithValue);
-            ++i; // duration
+            if (onlyLooksUp(words, i)) return;
+            i = skipWrapper(words, i);
             break;
         case "env":
-            auto j = i + 1;
-            envLoop: while (j < words.length)
-            {
-                auto t = words[j].text;
-                switch (t)
-                {
-                case "--": ++j; break envLoop;
-                case "-u", "-C", "--unset", "--chdir": j += 2; break;
-                case "-S", "--split-string":
-                    ctx.childScript = true;
-                    parseInner(scriptText(rest(j + 1)), depth, out_, ctx);
-                    return;
-                default:
-                    // An attached or `=`-joined split-string carries its
-                    // script in this same word.
-                    if (t.startsWith("-S") && t.length > 2)
-                    {
-                        ctx.childScript = true;
-                        parseInner(t[2 .. $], depth, out_, ctx);
-                        return;
-                    }
-                    if (t.startsWith("--split-string="))
-                    {
-                        ctx.childScript = true;
-                        parseInner(t["--split-string=".length .. $], depth, out_, ctx);
-                        return;
-                    }
-                    if (t.startsWith("-") || isAssignment(t)) ++j;
-                    else break envLoop;
-                }
-            }
-            i = j;
+            i = skipEnvOptions(words, i);
             underEnv = true;
-            break;
+            if (i >= words.length) break;
+            // A split-string's script may be attached or `=`-joined.
+            auto t = words[i].text;
+            string attached;
+            if (t == "-S" || t == "--split-string") attached = scriptText(rest(i + 1));
+            else if (t.startsWith("-S")) attached = t[2 .. $];
+            else if (t.startsWith("--split-string=")) attached = t["--split-string=".length .. $];
+            else break;
+            ctx.childScript = true;
+            parseInner(attached, depth, out_, ctx);
+            return;
         case "watch":
             auto j = skipOptions(words, i + 1, "nq", []);
             if (!rest(j).length) return;
@@ -2020,6 +2012,10 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
         case "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish":
             if (underEnv) ctx.childScript = true;
             expandShell(simple, i, depth, out_, ctx);
+            return;
+        case "source", ".":
+            push(i);
+            if (sourcesStdin(words, i)) expandStdin(simple, depth, out_, ctx);
             return;
         case "docker", "podman":
             push(i);
@@ -2057,22 +2053,81 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
             }
             return;
         default:
+            immutable next = skipWrapper(words, i);
+            if (next > i) { i = next; break; }
             push(i);
             return;
         }
     }
 }
 
-/// `bash [options] [-c SCRIPT | FILE | <<HEREDOC]`
-void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
+/// The word after the keyword or wrapper command (`do`, `sudo`, `timeout 5`)
+/// at `i` and its options, or `i` when there is none. `env` and
+/// `command -v` need more: see `skipEnvOptions` and `onlyLooksUp`.
+private size_t skipWrapper(const Word[] words, size_t i) pure
 {
-    auto words = simple.words;
-    out_ ~= withWords(simple, words[at .. $]);
+    switch (basename(words[i].text))
+    {
+    case "!", "if", "then", "else", "elif", "do", "while", "until", "{", "}", "fi", "done", "esac", "coproc",
+        "nohup", "builtin", "unbuffer", "busybox":
+        return i + 1;
+    case "function": return i + 2;
+    case "time", "command", "setsid": return skipOptions(words, i + 1, "", []);
+    case "exec": return skipOptions(words, i + 1, "a", []);
+    case "sudo", "doas": return skipOptions(words, i + 1, "ugCDhprtUTR", sudoLongWithValue);
+    case "nice": return skipOptions(words, i + 1, "n", []);
+    case "ionice": return skipOptions(words, i + 1, "cnpt", []);
+    case "stdbuf": return skipOptions(words, i + 1, "ioe", []);
+    case "caffeinate": return skipOptions(words, i + 1, "tw", []);
+    case "xargs": return skipOptions(words, i + 1, "InPLdEsa", xargsLongWithValue);
+    case "chrt":
+        i = skipOptions(words, i + 1, "", []);
+        return i < words.length && allDigits(words[i].text) ? i + 1 : i;
+    case "timeout": return skipOptions(words, i + 1, "sk", timeoutLongWithValue) + 1; // the duration
+    default: return i;
+    }
+}
+
+/// Whether the `command` at `i` is a `command -v NAME`, which runs nothing.
+private bool onlyLooksUp(const Word[] words, size_t i) pure
+{
+    return i + 1 < words.length && (words[i + 1].text == "-v" || words[i + 1].text == "-V");
+}
+
+/// The first word after the `env` at `i`, its options and its assignments:
+/// the program, or the option of a split-string (`-S SCRIPT`).
+private size_t skipEnvOptions(const Word[] words, size_t i) pure
+{
+    ++i;
+    while (i < words.length)
+    {
+        auto t = words[i].text;
+        if (t == "--") return i + 1;
+        if (t.startsWith("-S") || t == "--split-string" || t.startsWith("--split-string=")) break;
+        if (["-u", "-C", "--unset", "--chdir"].canFind(t)) i += 2;
+        else if (t.startsWith("-") || isAssignment(t)) ++i;
+        else break;
+    }
+    return i;
+}
+
+/// Where a shell command line (`bash [options] [-c SCRIPT | FILE]`) gets its
+/// script from.
+private struct ShellScript
+{
+    const(Word)[] inline; /// the `-c` script, if any
+    bool stdin;           /// standard input
+    bool operand;         /// a script file or arguments are given
+}
+
+/// ditto, for the shell at `words[at]`.
+private ShellScript shellScript(const Word[] words, size_t at) pure
+{
+    ShellScript found;
     auto j = at + 1;
     while (j < words.length)
     {
-        auto word = words[j];
-        auto text = word.text;
+        auto text = words[j].text;
         if (text == "--" || text == "-") { ++j; break; }
         if (!(text.startsWith("-") || text.startsWith("+"))) break;
         if (text.startsWith("--"))
@@ -2083,50 +2138,107 @@ void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_
         auto pos = text[1 .. $].indexOf('c');
         if (pos >= 0)
         {
+            found.stdin = false;
             auto attached = text[1 + pos + 1 .. $];
-            if (!attached.length)
-            {
-                if (j + 1 < words.length) parseInner(scriptText(words[j + 1 .. j + 2]), depth, out_, ctx);
-            }
-            else
+            if (attached.length)
             {
                 Word script;
                 script.text = attached;
-                script.dynamic = word.dynamic;
-                parseInner(scriptText([script]), depth, out_, ctx);
+                script.dynamic = words[j].dynamic;
+                found.inline = [script];
             }
-            return;
+            else if (j + 1 < words.length) found.inline = words[j + 1 .. j + 2];
+            return found;
         }
+        if (text.startsWith("-") && text.canFind('s')) found.stdin = true;
         j += (text.endsWith("o") || text.endsWith("O")) ? 2 : 1;
     }
-    if (j >= words.length)
+    found.operand = j < words.length;
+    if (!found.operand || isStdinFile(words[j].text)) found.stdin = true;
+    return found;
+}
+
+private bool isStdinFile(string path) pure
+{
+    return ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"].canFind(path);
+}
+
+/// Whether the `source` or `.` at `words[at]` reads standard input.
+private bool sourcesStdin(const Word[] words, size_t at) pure
+{
+    immutable file = skipOptions(words, at + 1, "", []);
+    return file < words.length && isStdinFile(words[file].text);
+}
+
+/// Whether a shell runs the standard input of the command `words` as a
+/// script. Only the program that runs counts, found as `expandCommand` does:
+/// `echo bash` reads nothing.
+private bool runsStdin(const Word[] words) pure
+{
+    size_t i = 0;
+    while (i < words.length)
     {
-        bool inspectedStdin = false;
-        foreach (h; simple.heredocs)
-        {
-            parseInner(h.body, depth, out_, ctx);
-            inspectedStdin = true;
-        }
-        foreach (r; simple.redirects)
-            if (r.op == "<<<")
-            {
-                parseInner(scriptText([r.target]), depth, out_, ctx);
-                inspectedStdin = true;
-            }
-        bool fromFile = simple.redirects.any!(r => r.op == "<" || r.op == "0<");
-        if (fromFile || !inspectedStdin)
-            throw new Blocked(format("`%s` reads its script from standard input (a pipe or file redirect) that cannot be "
-                ~ "inspected", words[at].text), "Pass the script via `-c` or a here-document so it can be checked");
+        auto text = words[i].text;
+        if (isAssignment(text)) { ++i; continue; }
+        auto program = basename(text);
+        if (shells.canFind(program)) return shellScript(words, i).stdin;
+        if (program == "source" || program == ".") return sourcesStdin(words, i);
+        // `xargs` reads its input itself.
+        if (program == "xargs" || (program == "command" && onlyLooksUp(words, i))) return false;
+        immutable next = program == "env" ? skipEnvOptions(words, i) : skipWrapper(words, i);
+        if (next == i) return false;
+        i = next;
     }
+    return false;
+}
+
+/// Look inside the script of the shell at `simple.words[at]`.
+void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
+{
+    auto words = simple.words;
+    out_ ~= withWords(simple, words[at .. $]);
+    auto script = shellScript(words, at);
+    if (script.inline.length) parseInner(scriptText(script.inline), depth, out_, ctx);
+    if (!script.stdin) return;
+    immutable inspected = expandStdin(simple, depth, out_, ctx);
+    if (script.operand) return;
+    bool fromFile = simple.redirects.any!(r => r.op == "<" || r.op == "0<");
+    if (fromFile || !inspected)
+        throw new Blocked(format("`%s` reads its script from standard input (a pipe or file redirect) that cannot be "
+            ~ "inspected", words[at].text), "Pass the script via `-c` or a here-document so it can be checked");
+}
+
+/// Look inside the here-documents and here-strings of `simple`, which a shell
+/// runs as a script. Returns whether it has any.
+private bool expandStdin(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
+{
+    bool found;
+    foreach (h; simple.heredocs)
+    {
+        parseInner(h.body, depth, out_, ctx);
+        found = true;
+    }
+    foreach (r; simple.redirects)
+        if (r.op == "<<<")
+        {
+            parseInner(scriptText([r.target]), depth, out_, ctx);
+            found = true;
+        }
+    return found;
 }
 
 /// Inspect expanding here-document bodies for command substitutions the
-/// parent shell runs before the command starts.
+/// parent shell runs before the command starts. The rest of a body is text,
+/// not shell words (issue #666).
 void inspectHeredocs(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     foreach (h; simple.heredocs)
-        if (h.expand && (h.body.canFind("$(") || h.body.canFind('`')))
-            parseInner(h.body, depth, out_, ctx);
+    {
+        if (!h.expand || !(h.body.canFind("$(") || h.body.canFind('`'))) continue;
+        if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
+        expandInner(heredocSubstitutions(h.body, depth)
+            .orThrow!(e => new Blocked("in a here-document body: " ~ e, parseHint(e))), depth, out_, ctx);
+    }
 }
 
 // ---- assignment / loop-binding collection (used by the guard) -------------------
@@ -2138,7 +2250,50 @@ struct Known
     string value;
 }
 
-/// Script texts nested inside `simple` that the shell runs (deliberately
+/// The variables that expansions in `cmd` may assign while the shell sets it
+/// up: in its words, redirect targets and expanding here-document bodies.
+immutable(string)[] expansionAssigned(const Simple cmd) pure
+{
+    immutable(string)[] names;
+    foreach (w; cmd.words) names ~= w.assignedVars;
+    foreach (r; cmd.redirects) names ~= r.target.assignedVars;
+    foreach (h; cmd.heredocs)
+        if (h.expand) names ~= heredocAssignedVars(h.body);
+    return names;
+}
+
+/// The commands nested inside `simple` that run when it does: those of its
+/// `nestedScripts`, and those of its here-document bodies. A body is a script
+/// only when a shell reads it; otherwise only its substitutions run, and
+/// `d=x` in it is text. What can't be parsed contributes nothing.
+Simple[][] nestedCommands(const Simple simple, size_t depth, bool childProcesses = true) pure
+{
+    Simple[][] out_;
+    immutable fed = runsStdin(simple.words);
+    foreach (h; simple.heredocs)
+    {
+        bool parsed;
+        if (fed)
+            foreach (inner; parseNested(h.body, depth).toOption) { out_ ~= inner; parsed = true; }
+        if (!parsed && h.expand)
+            foreach (inner; heredocSubstitutions(h.body, depth).toOption) out_ ~= inner;
+    }
+    auto scripts = nestedScripts(simple, childProcesses);
+    if (fed)
+        foreach (r; simple.redirects)
+            if (r.op == "<<<")
+            {
+                try scripts ~= scriptText([r.target]);
+                catch (Blocked) {}
+            }
+    foreach (script; scripts)
+        foreach (inner; parseNested(script, depth).toOption) out_ ~= inner;
+    return out_;
+}
+
+private immutable string[] shells = ["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"];
+
+/// Script texts in the words of `simple` that the shell runs (deliberately
 /// permissive; used only to collect assignments).
 ///
 /// `childProcesses` also includes scripts run in another process (`watch`,
@@ -2149,10 +2304,11 @@ string[] nestedScripts(const Simple simple, bool childProcesses = true) pure
 {
     auto words = simple.words;
     string[] scripts;
-    foreach (h; simple.heredocs) scripts ~= h.body;
+    bool anywhere;
     size_t i = 0;
     while (i < words.length)
     {
+        if (isAssignment(words[i].text)) { ++i; continue; }
         auto b = basename(words[i].text);
         if (b == "eval")
         {
@@ -2195,41 +2351,24 @@ string[] nestedScripts(const Simple simple, bool childProcesses = true) pure
                 if (script.length) { scripts ~= script; break; }
             }
         }
-        if (["bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "fish"].canFind(b))
+        if (shells.canFind(b))
         {
-            auto j = i + 1;
-            while (j < words.length)
+            auto script = shellScript(words, i).inline;
+            if (script.length)
             {
-                auto t = words[j].text;
-                if (!(t.startsWith("-") || t.startsWith("+")) || t == "--" || t == "-") break;
-                auto pos = t[1 .. $].indexOf('c');
-                if (pos >= 0)
-                {
-                    auto attached = t[1 + pos + 1 .. $];
-                    Word script;
-                    bool have = true;
-                    if (!attached.length)
-                    {
-                        if (j + 1 < words.length) script = words[j + 1];
-                        else have = false;
-                    }
-                    else
-                    {
-                        script.text = attached;
-                        script.dynamic = words[j].dynamic;
-                    }
-                    if (have)
-                    {
-                        try scripts ~= scriptText([script]);
-                        catch (Blocked) {}
-                    }
-                    break;
-                }
-                ++j;
+                try scripts ~= scriptText(script);
+                catch (Blocked) {}
             }
             break;
         }
-        ++i;
+        // These take the command line of a shell as arguments, and a computed
+        // program may be a wrapper: look at every later word.
+        if (words[i].dynamic || words[i].glob || ["find", "docker", "podman"].canFind(b)) anywhere = true;
+        if (anywhere) { ++i; continue; }
+        if (b == "command" && onlyLooksUp(words, i)) break;
+        immutable next = b == "env" ? skipEnvOptions(words, i) : skipWrapper(words, i);
+        if (next == i) break; // `echo bash -c 'd=x'` runs no shell
+        i = next;
     }
     return scripts;
 }
@@ -2252,12 +2391,7 @@ void collectAssignments(const Simple[] commands, size_t depth, ref Known[string]
     {
         collectCommandAssignments(cmd, out_);
         if (depth >= maxExpandDepth) continue;
-        foreach (script; nestedScripts(cmd, false))
-        {
-            // An unparsable nested script contributes no assignments.
-            foreach (inner; parseNested(script, depth).toOption)
-                collectAssignments(inner, depth + 1, out_);
-        }
+        foreach (inner; nestedCommands(cmd, depth, false)) collectAssignments(inner, depth + 1, out_);
     }
 }
 
@@ -2266,12 +2400,7 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
     auto offset = loopCommandOffset(cmd.words);
     auto words = cmd.words[offset .. $];
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
-    foreach (w; cmd.words)
-        if (w.assigns)
-        {
-            auto name = expansionAssignedName(w.text);
-            if (name !is null) out_[name] = Known(false, null);
-        }
+    foreach (name; expansionAssigned(cmd)) out_[name] = Known(false, null);
     foreach (w; words)
     {
         if (!isAssignment(w.text))
@@ -2305,6 +2434,8 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosin
     size_t loopDepth = enclosingLoops;
     foreach (cmd; commands)
     {
+        // Nor can the value an expansion assigns, in or out of a loop.
+        foreach (name; expansionAssigned(cmd)) out_[name] = true;
         auto offset = loopCommandOffset(cmd.words);
         string head = offset < cmd.words.length && isLoopKeyword(cmd.words[offset]) ? cmd.words[offset].text : null;
         bool startsLoop = head !is null && ["for", "select", "while", "until"].canFind(head);
@@ -2327,28 +2458,15 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosin
             // A condition's nested script (`while eval 'read d'`) runs every
             // iteration: its writes are loop-bound too.
             if (depth < maxExpandDepth)
-                foreach (script; nestedScripts(cmd))
-                    foreach (inner; parseNested(script, depth).toOption)
-                        collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
+                foreach (inner; nestedCommands(cmd, depth)) collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
             continue;
         }
         if (closesLoop) { --loopDepth; continue; }
         if (loopDepth > 0) collectLoopBodyWrites(cmd.words[offset .. $], out_);
-        foreach (w; cmd.words)
-            if (w.assigns)
-            {
-                auto name = expansionAssignedName(w.text);
-                if (name !is null && isShellIdentifier(name)) out_[name] = true;
-            }
         // A loop inside a nested script rebinds its variable for the
         // script's later commands.
         if (depth < maxExpandDepth)
-            foreach (script; nestedScripts(cmd))
-            {
-                // An unparsable nested script binds no loop variables.
-                foreach (inner; parseNested(script, depth).toOption)
-                    collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
-            }
+            foreach (inner; nestedCommands(cmd, depth)) collectLoopBoundVars(inner, depth + 1, loopDepth, out_);
     }
 }
 
@@ -2367,16 +2485,11 @@ private void insertReferenced(const Word w, ref bool[string] out_)
 
 /// Record every variable a loop-body command writes: assignments (including a
 /// declaration builtin's arguments), nested loop headers, `read`/`printf -v`/
-/// `mapfile`/`unset`/`getopts`/`env` destinations, implicit `PWD` writes, and
-/// assigning expansions, seeing through `builtin`/`command` wrappers.
+/// `mapfile`/`unset`/`getopts`/`env` destinations and implicit `PWD` writes,
+/// seeing through `builtin`/`command` wrappers (`expansionAssigned` has the
+/// assigning expansions).
 void collectLoopBodyWrites(const Word[] words, ref bool[string] out_)
 {
-    foreach (w; words)
-        if (w.assigns)
-        {
-            auto name = expansionAssignedName(w.text);
-            if (name !is null) insertVarName(name, out_);
-        }
     size_t i = 0;
     if (i < words.length && isLoopKeyword(words[i]) && (words[i].text == "for" || words[i].text == "select"))
     {
@@ -2553,25 +2666,6 @@ void insertVarName(string text, ref bool[string] out_) pure
 {
     auto b = text.indexOf('[') >= 0 ? text[0 .. text.indexOf('[')] : text;
     if (isShellIdentifier(b)) out_[b] = true;
-}
-
-/// The variable name an assignment-capable expansion writes (first only).
-string expansionAssignedName(string text) pure
-{
-    static string ident(string body) pure
-    {
-        size_t n = 0;
-        while (n < body.length && (body[n] == '_' || (body[n] >= 'a' && body[n] <= 'z') || (body[n] >= 'A' && body[n] <= 'Z')
-                || (body[n] >= '0' && body[n] <= '9')))
-            ++n;
-        auto name = body[0 .. n];
-        return isShellIdentifier(name) ? name : null;
-    }
-    auto s = text.indexOf("$((");
-    if (s >= 0) return ident(text[s + 3 .. $].stripLeft);
-    s = text.indexOf("${");
-    if (s >= 0) return ident(text[s + 2 .. $]);
-    return null;
 }
 
 /// Every variable name `text` expands (`$d`, `${d}`, `${d:-x}`), used to
