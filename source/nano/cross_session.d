@@ -233,7 +233,7 @@ SessionInfo[] listeningSessions(string peers, string sessionDir) @safe
 private SessionInfo[] listeningWithoutPrompts(string dir, const SessionInfo[] known,
     scope bool delegate(string path) @safe denied) @safe
 {
-    import std.file : dirEntries, SpanMode, exists, FileException;
+    import std.file : dirEntries, SpanMode, exists, FileException, isFile;
     import std.path : baseName, buildPath, extension, stripExtension;
     import nano.peers : peersDir;
     import nano.session : logHeaderCwd;
@@ -249,7 +249,10 @@ private SessionInfo[] listeningWithoutPrompts(string dir, const SessionInfo[] kn
         auto id = sock.baseName.stripExtension;
         if (!id.length || known.canFind!((k, x) => k.id == x)(id)) continue;
         auto path = buildPath(dir, id ~ ".jsonl");
-        if (!path.exists || denied(path) || !isLive(path) || !acceptsMessages(id)) continue;
+        // Not a FIFO: a planted one would block the first read of it.
+        try if (!path.isFile) continue;
+        catch (FileException) continue; // no such log
+        if (denied(path) || !isLive(path) || !acceptsMessages(id)) continue;
         SessionInfo i;
         i.id = id;
         i.path = path;

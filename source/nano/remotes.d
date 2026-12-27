@@ -34,7 +34,7 @@ import std.string : indexOf, representation, strip;
 
 import nano.clock : monoNow, since, sleepFor;
 import nano.option : Option, none, orElse, some, unwrap;
-import nano.peers : Status, ensureDir, maxMessageBytes;
+import nano.peers : Status, ensureDir, maxMessageBytes, readOwnSmall;
 import nano.remote_proto : Hello, Remote, RemoteSession, backoffMs, clean, exitCause, frameLine, helloLine, intField,
     maxLineBytes, parseFrame, parseHello, parseSessions, parseStatus, protocolVersion, sessionsJson, sshCommand, stampInbound,
     textField, unverifiedName, machineName;
@@ -69,18 +69,34 @@ struct Site
     {
         import nano.handle : invalidHandle;
         import std.path : buildPath;
-        return buildPath(peersDir, "remotes", (invalidHandle(name) is null ? name : sha256(name)) ~ ext);
+        return buildPath(resolvedDir, (invalidHandle(name) is null ? name : sha256(name)) ~ ext);
     }
 
-    /// The link socket of machine `name`: hashed, as a socket path is short.
-    private string socket(string name) const => file(sha256(name)[0 .. 12], ".s");
+    /// The `remotes` directory with the registry's own path resolved, as the
+    /// calls that follow no link need: the user may reach the registry
+    /// through one, but what is planted inside it is distrusted.
+    private string resolvedDir() const
+    {
+        import nano.safeio : realPath;
+        import std.path : buildPath;
+        immutable real_ = realPath(peersDir);
+        return buildPath(real_.length ? real_ : peersDir, "remotes");
+    }
+
+    /// The link socket of machine `name`: hashed and not resolved, as a
+    /// socket path is short.
+    private string socket(string name) const
+    {
+        import std.path : buildPath;
+        return buildPath(peersDir, "remotes", sha256(name)[0 .. 12] ~ ".s");
+    }
 
     /// Create the `remotes` directory; false when it can't be private.
     private bool prepare() const
     {
+        import nano.safeio : makeLogDirNoFollow;
         import std.file : FileException;
-        import std.path : buildPath;
-        try return ensureDir(peersDir) && ensureDir(buildPath(peersDir, "remotes"));
+        try return ensureDir(peersDir) && makeLogDirNoFollow(resolvedDir) == 0;
         catch (FileException) return false; // the caller reports it
     }
 }
@@ -117,14 +133,12 @@ private string randomHex()
     return toHexString!(LetterCase.lower)(buf).idup;
 }
 
-private string readSmall(string path)
-{
-    import std.exception : ErrnoException;
-    import std.stdio : File;
-    char[4096] buf;
-    try return File(path, "rb").rawRead(buf[]).idup.strip;
-    catch (ErrnoException) return null; // absent: the caller has a default
-}
+/// The content of a `Site.file`; null when absent or not a plain file of ours.
+private string readSmall(string path) => readOwnSmall(path).strip;
+
+/// Lock a `Site.file`. Like `readSmall` it neither follows nor waits on what
+/// a sandboxed command may have planted there; the lock is then not held.
+private ExclusiveLock lockSmall(string path, bool wait = false) => lockExclusive(path, wait, true);
 
 /// Replace the file's content; whether that worked.
 private bool writeSmall(string path, string text)
@@ -147,12 +161,13 @@ private string claim(string path, string token)
 unittest // a claim that can't be written over an older one expects the older one
 {
     import std.array : replicate;
-    import std.file : mkdirRecurse, rmdirRecurse, write;
+    import nano.safeio : realPath;
+    import std.file : rmdirRecurse, write;
     import std.path : buildPath;
     import std.process : thisProcessID;
-    auto dir = buildPath("/tmp", format("nr-claim-%s", thisProcessID));
+    auto dir = buildPath(realPath("/tmp"), format("nr-claim-%s", thisProcessID));
     scope (exit) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir));
     // No room in the name for the temporary file's suffix: fails for root too.
     immutable stuck = buildPath(dir, "x".replicate(250)), good = buildPath(dir, "in");
     write(stuck, "older");
@@ -168,7 +183,7 @@ unittest // a claim that can't be written over an older one expects the older on
 private string ownKey(const ref Site site, string name)
 {
     import nano.copilot : writePrivateAtomic;
-    auto guard = lockExclusive(site.file("keys", ".guard"));
+    auto guard = lockSmall(site.file("keys", ".guard"), true);
     auto key = readSmall(site.file(name, ".key"));
     if (key.length == 64) return key;
     key = randomHex();
@@ -688,7 +703,7 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
     bool dialling()
     {
         foreach (r; claimed)
-            return r.ssh.length && tryLockFile(site.file(r.name, ".lock")) == LockResult.contended;
+            return r.ssh.length && tryLockFile(site.file(r.name, ".lock"), true) == LockResult.contended;
         return false;
     }
     if (known.isNone && dialling)
@@ -702,7 +717,7 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
     if (remote.name == site.self) return fail(ownName(site.self));
     immutable name = remote.name, hash = sha256(hello.key);
     immutable token = randomHex();
-    auto bind = lockExclusive(site.file(name, ".bind"), false);
+    auto bind = lockSmall(site.file(name, ".bind"));
     string expected; // what our claim left in the file
     bool asked;
     for (auto start = monoNow; !bind.held; )
@@ -725,7 +740,7 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
         if (since(start) > 20.seconds) return fail("the machines' other link did not end in time");
         if (w.ended || stop.get) return 0;
         w.pump(50);
-        bind = lockExclusive(site.file(name, ".bind"), false);
+        bind = lockSmall(site.file(name, ".bind"));
     }
     if (!asked) expected = claim(site.file(name, ".in"), token);
     auto why = serveLink(site, name, identified && remote.trust, w, stop, beat, Shared!size_t.make(0), () {
@@ -835,8 +850,8 @@ private void dial(Site site, string name, immutable(string)[] command, Beat beat
         nap(1.seconds, stop);
     }
     auto lockPath = site.file(name, ".lock"), bindPath = site.file(name, ".bind");
-    auto owner = lockExclusive(lockPath, false);
-    for (; !owner.held; owner = lockExclusive(lockPath, false))
+    auto owner = lockSmall(lockPath);
+    for (; !owner.held; owner = lockSmall(lockPath))
     {
         observe();
         if (stop.get) return;
@@ -848,7 +863,7 @@ private void dial(Site site, string name, immutable(string)[] command, Beat beat
         bool live, duplicate;
         string why;
         {
-            auto bind = lockExclusive(bindPath, false);
+            auto bind = lockSmall(bindPath);
             if (!bind.held) { observe(); continue; }
             try why = dialOnce(site, name, command, beat, stop, busy, live, duplicate);
             catch (Exception e) why = e.msg; // reported below like any failure to connect

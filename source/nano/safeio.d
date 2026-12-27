@@ -1214,13 +1214,14 @@ enum LockResult { acquired, contended, unsupported }
 /// EINTR is retried: an interrupted attempt says nothing about the lock.
 /// With `noFollow` (issue #533: a lock beside a log a sandboxed command can
 /// write) it is opened as `openLockNoFollow` does, so a symlinked directory,
-/// a FIFO or a planted file is `unsupported` instead of followed or blocked on.
+/// a FIFO or a planted file is `unsupported` instead of followed. The open
+/// never waits either way: a FIFO without a writer would block it for good.
 LockResult tryLockFile(string path, bool noFollow = false) @trusted nothrow
 {
-    import core.sys.posix.fcntl : O_RDONLY;
+    import core.sys.posix.fcntl : O_NONBLOCK, O_RDONLY;
     import core.sys.posix.unistd : close;
     import core.stdc.errno : errno, EWOULDBLOCK, EAGAIN, EINTR;
-    auto fd = noFollow ? openLockNoFollow(path, false) : openPath(path, O_RDONLY);
+    auto fd = noFollow ? openLockNoFollow(path, false) : openPath(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return LockResult.unsupported;
     setCloexec(fd);
     scope (exit) close(fd);
@@ -1262,6 +1263,7 @@ unittest
     auto fifo = buildPath(dir, "f.lock");
     assert(execute(["mkfifo", fifo]).status == 0);
     assert(tryLockFile(fifo, true) == LockResult.unsupported);
+    assert(tryLockFile(fifo) != LockResult.contended, "nor by a probe that follows links");
     assert(!lockExclusive(fifo, false, true).held);
     // A lock through a symlinked directory is refused, and none is created there.
     auto real_ = buildPath(dir, "real");

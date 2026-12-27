@@ -100,17 +100,11 @@ private struct Entry
 /// The entry recorded for `handle` (`Entry.init` when none).
 private Entry recordedEntry(string dir, string handle)
 {
-    import std.file : exists, readText, FileException;
+    import nano.peers : readRegistryFile;
     import std.string : lineSplitter;
     import std.array : array;
-    auto p = handlePath(dir, handle);
-    if (!p.exists) return Entry.init;
-    import std.utf : UTFException;
-    string text;
-    try text = readText(p);
-    catch (FileException) return Entry.init; // unreadable (or removed meanwhile): no holder
-    catch (UTFException) return Entry.init; // not text: no holder
-    auto lines = text.lineSplitter.array;
+    // Absent, unreadable or not text: no holder.
+    auto lines = readRegistryFile(dir, handlePath(dir, handle)).lineSplitter.array;
     if (!lines.length) return Entry.init;
     return Entry(lines[0].strip, lines.length > 1 ? lines[1].strip : null);
 }

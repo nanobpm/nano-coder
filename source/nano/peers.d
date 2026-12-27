@@ -904,15 +904,11 @@ unittest
 /// Who owns `<dir>/<id>.sock`, per its pid file; `pid` is the recorded pid.
 Owner ownerOf(string dir, string id, out int pid)
 {
-    import std.file : readText, FileException;
     import std.process : thisProcessID;
     import nano.safeio : processExists, processStartTime;
-    string text;
-    try text = readText(pidPath(dir, id));
-    catch (FileException) return Owner.unknown; // none: an older listener
-    catch (imported!"std.utf".UTFException) return Owner.unknown; // garbage: no owner
     long start;
-    if (!parseOwner(text, pid, start)) return Owner.unknown;
+    // None (an older listener) or garbage: no owner.
+    if (!parseOwner(readRegistryFile(dir, pidPath(dir, id)), pid, start)) return Owner.unknown;
     if (!processExists(pid)) return Owner.gone;
     immutable now = processStartTime(pid);
     // A different start time means the pid was reused by another process.
@@ -1002,13 +998,41 @@ private string sessionDirPath(string dir, string id)
     return pidPath(dir, id).setExtension("dir");
 }
 
-/// `sessionDirPath` with the registry's own path resolved, as the no-follow
-/// calls need: only what is planted inside the registry is distrusted.
-private string resolvedSessionDirPath(string dir, string id)
+/// `path`, a file in the registry `dir`, with the registry's own path
+/// resolved, as the no-follow calls need: only what is planted inside the
+/// registry is distrusted.
+private string inResolved(string dir, string path)
 {
     import nano.safeio : realPath;
     import std.path : baseName, buildPath;
-    return buildPath(realPath(dir), sessionDirPath(dir, id).baseName);
+    return buildPath(realPath(dir), path.baseName);
+}
+
+/// The text of the registry file `path`, a direct child of `dir`; see
+/// `readOwnSmall`.
+string readRegistryFile(string dir, string path) => readOwnSmall(inResolved(dir, path));
+
+/// The text of the small file `path`, whose directory is already resolved;
+/// null when there is none. A sandboxed command may be able to write the
+/// registry, so only a plain file of this user is read, and only so much: a
+/// planted link, FIFO, endless file or non-text counts as no file, and none
+/// of them is waited on (issue #663).
+string readOwnSmall(string path)
+{
+    import nano.safeio : closeFd, openOwnRegularNoFollow, readFd;
+    import std.string : assumeUTF;
+    import std.utf : UTFException, validate;
+    ulong size;
+    immutable fd = openOwnRegularNoFollow(path, size);
+    if (fd < 0) return null;
+    scope (exit) closeFd(fd);
+    ubyte[8192] buf; // more than the longest path
+    immutable n = readFd(fd, buf[]);
+    if (n <= 0 || n == buf.length) return null;
+    string text = buf[0 .. n].idup.assumeUTF;
+    try validate(text);
+    catch (UTFException) return null; // garbage: none
+    return text;
 }
 
 /// Record `sessionDir`. The old entry is replaced, never written through: a
@@ -1019,30 +1043,17 @@ private void writeSessionDir(string dir, string id, string sessionDir)
     import std.path : absolutePath;
     import std.string : representation;
     if (!sessionDir.length
-        || replaceOwnFileNoFollow(resolvedSessionDirPath(dir, id), (absolutePath(sessionDir) ~ "\n").representation) != 0)
+        || replaceOwnFileNoFollow(inResolved(dir, sessionDirPath(dir, id)), (absolutePath(sessionDir) ~ "\n").representation) != 0)
         removeIfThere(sessionDirPath(dir, id)); // unrecorded: found only in the reader's own directory
 }
 
 /// Where the log of the session listening as `id` is, as it recorded it;
-/// null when it didn't (an older build). Only a plain file of this user is
-/// read, and only so much: a planted link or FIFO counts as no record.
+/// null when it didn't (an older build).
 string listenerSessionDir(string dir, string id)
 {
-    import nano.safeio : closeFd, openOwnRegularNoFollow, readFd;
     import std.path : isAbsolute;
-    import std.string : assumeUTF, chomp;
-    import std.utf : UTFException, validate;
-    ulong size;
-    immutable fd = openOwnRegularNoFollow(resolvedSessionDirPath(dir, id), size);
-    if (fd < 0) return null; // none recorded
-    scope (exit) closeFd(fd);
-    ubyte[8192] buf; // more than the longest path
-    immutable n = readFd(fd, buf[]);
-    if (n <= 0 || n == buf.length) return null;
-    string text = buf[0 .. n].idup.assumeUTF;
-    try validate(text);
-    catch (UTFException) return null; // garbage: none
-    text = text.chomp("\n");
+    import std.string : chomp;
+    immutable text = readRegistryFile(dir, sessionDirPath(dir, id)).chomp("\n");
     return text.isAbsolute ? text : null;
 }
 
@@ -2209,7 +2220,7 @@ unittest
 @("issue #349: a refused socket is kept while its owner runs, removed once it's gone")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, write;
+    import std.file : rmdirRecurse, tempDir, exists, write;
     import std.path : buildPath;
     import std.process : spawnProcess, wait, thisProcessID;
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
@@ -2217,7 +2228,7 @@ unittest
     import nano.safeio : processStartTime;
     auto dir = buildPath(tempDir, format("np349a%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     void refusing(string id)
     {
@@ -2260,14 +2271,14 @@ unittest
 @("issue #370: a refusing socket whose pid file names a live process is kept")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, write;
+    import std.file : rmdirRecurse, tempDir, exists, write;
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
     import nano.safeio : processStartTime;
     auto dir = buildPath(tempDir, format("np370%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     auto path = socketPath(dir, "sess-mid");
     // A listener caught between bind and listen: the socket exists and
@@ -2284,12 +2295,12 @@ unittest
 @("issue #370: listen records the owner and a racing listener keeps it")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, write;
+    import std.file : rmdirRecurse, tempDir, exists, write;
     import std.path : buildPath;
     import std.process : thisProcessID;
     auto dir = buildPath(tempDir, format("np370b%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     int pid;
     string error;
@@ -2333,7 +2344,7 @@ version (unittest)
 @("issue #349: listen closes this process's orphaned listener and rebinds")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists, readText;
+    import std.file : rmdirRecurse, tempDir, exists, readText;
     import std.path : buildPath;
     import std.process : thisProcessID;
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
@@ -2342,7 +2353,7 @@ unittest
     import core.atomic : atomicLoad;
     auto dir = buildPath(tempDir, format("np349b%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     auto path = socketPath(dir, "sess-self");
     // An orphan like one inherited across exec: listening, not close-on-exec,
@@ -2526,14 +2537,14 @@ unittest
 @("issue #370: a repeated listen for a live id keeps the owner's pid file")
 unittest
 {
-    import std.file : mkdirRecurse, rmdirRecurse, tempDir, exists;
+    import std.file : rmdirRecurse, tempDir, exists;
     import std.path : buildPath;
     import std.process : thisProcessID;
     import nano.control : TurnControl;
     import core.atomic : atomicLoad;
     auto dir = buildPath(tempDir, format("np370c%s", thisProcessID));
     if (dir.exists) rmdirRecurse(dir);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
     router.confirm(false);
@@ -2551,12 +2562,12 @@ unittest
 @("issue #370: listen/close leaves no per-id lock file, only the shared claim lock")
 unittest
 {
-    import std.file : exists, dirEntries, SpanMode, mkdirRecurse, rmdirRecurse, tempDir;
+    import std.file : exists, dirEntries, SpanMode, rmdirRecurse, tempDir;
     import std.path : buildPath, baseName;
     import std.process : thisProcessID;
     import std.conv : to;
     auto dir = buildPath(tempDir, "nano-peers-lock-" ~ thisProcessID.to!string);
-    mkdirRecurse(dir);
+    assert(ensureDir(dir)); // private, as a listener leaves it
     scope (exit) rmdirRecurse(dir);
     foreach (i; 0 .. 3)
     {

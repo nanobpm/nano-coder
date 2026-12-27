@@ -15,7 +15,7 @@ import std.path : buildPath;
 import std.process : Pipe, pipe, thisProcessID;
 
 import nano.clock : monoNow, since, sleepFor;
-import nano.peers : PeerMessage, Status;
+import nano.peers : PeerMessage, Status, ensureDir;
 import nano.remote_proto : Remote, maxLineBytes;
 import nano.remotes;
 import nano.safeio : Shared, spawn;
@@ -267,7 +267,7 @@ unittest // a machine name, which a model may choose, never reaches a file outsi
     auto root = scratch("escape");
     scope (exit) rmdirRecurse(root);
     auto site = siteAt(root);
-    mkdirRecurse(buildPath(site.peersDir, "remotes"));
+    assert(ensureDir(site.peersDir) && ensureDir(buildPath(site.peersDir, "remotes")));
     write(buildPath(root, "other.state"), `{"phase":"down","why":"LEAKED"}`);
     foreach (name; ["../../other", buildPath(root, "other"), "../remotes/../../other"])
     {
@@ -278,6 +278,77 @@ unittest // a machine name, which a model may choose, never reaches a file outsi
         string why;
         assert(resolveRemote(site, "x", name, status, why).isNone && !why.canFind("LEAKED"), why);
     }
+}
+
+unittest // a FIFO or link planted as any of a link's files is never waited on nor followed
+{
+    import std.file : remove, symlink, write;
+    import std.process : execute;
+    auto root = scratch("planted");
+    scope (exit) rmdirRecurse(root);
+    auto real_ = siteAt(root, [Remote("there", "there", true)]);
+    immutable dir = buildPath(real_.peersDir, "remotes"), outside = buildPath(root, "outside");
+    assert(ensureDir(real_.peersDir) && ensureDir(dir));
+    symlink(real_.peersDir, buildPath(root, "alias"));
+    // The registry itself may be reached through the user's own symlink.
+    auto viaLink = real_;
+    viaLink.peersDir = buildPath(root, "alias");
+    void plant(string ext, bool fifo)
+    {
+        immutable path = buildPath(dir, "there" ~ ext);
+        if (path.exists || path.isLink) remove(path);
+        if (fifo) assert(execute(["mkfifo", path]).status == 0);
+        else symlink(outside, path);
+    }
+    write(outside, `{"phase":"live","why":"PLANTED"}`);
+    foreach (fifo; [true, false])
+        foreach (site; [real_, viaLink])
+        {
+            foreach (ext; [".state", ".peer", ".key", ".in", ".lock"]) plant(ext, fifo);
+            assert(linkState(site, "there") == LinkState.init);
+            assert(!listRemotes(site, "there")[0].sessions.length);
+            // Not known by its key, so whether we are dialling it is looked up.
+            auto c = Caller.dial(site);
+            c.say(hello);
+            assert(c.hear["peer"].str.length == 64, "a planted key is replaced");
+            assert(c.hear["ready"].integer == 1);
+            c.hangUp();
+            // As the machine itself: its state and claim are replaced.
+            auto d = Caller.dial(site, "there");
+            d.say(hello);
+            d.hear;
+            assert(d.hear["ready"].integer == 1);
+            assert(linkState(site, "there").phase == "live");
+            d.hangUp();
+            assert(readText(outside).canFind("PLANTED"), "what a link names is untouched");
+        }
+    // Nor is a link made to dial through a planted lock file.
+    remove(outside);
+    foreach (ext; [".lock", ".bind"])
+    {
+        plant(ext, false);
+        auto links = Remotes.start(real_, ["true"].idup);
+        sleepFor(20.msecs);
+        links.close();
+        assert(!outside.exists, "no lock file is made where a link points");
+        remove(buildPath(dir, "there" ~ ext));
+    }
+    // A directory of links elsewhere is refused as a whole.
+    rmdirRecurse(dir);
+    immutable elsewhere = buildPath(root, "elsewhere");
+    mkdirRecurse(elsewhere);
+    symlink(elsewhere, dir);
+    auto links = Remotes.start(real_, ["true"].idup);
+    scope (exit) links.close();
+    string told;
+    assert(links.notices.tryTake(told) && told.canFind("private directory"), told);
+}
+
+private bool isLink(string path)
+{
+    import std.file : FileException, isSymlink;
+    try return path.isSymlink;
+    catch (FileException) return false; // nothing there
 }
 
 unittest // a failure to connect is told once, with its cause, and holds nothing up
