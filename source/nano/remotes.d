@@ -317,10 +317,11 @@ private JSONValue lostAnswer(string why)
 }
 
 /// Serve the link on `w` to `machine` until it ends; why it did (null when
-/// `stop` was set). `check` runs once a second and may end it with a reason;
+/// `stop` was set). `up` announces the link, once local sessions can use it:
+/// one that sees it live must be able to connect. `check` runs once a second and may end it with a reason;
 /// it is told whether the link is idle.
 private string serveLink(const ref Site site, string machine, bool trusted, ref Wire w, Shared!bool stop,
-    Beat beat, scope string delegate(bool idle) @safe check)
+    Beat beat, scope void delegate() @safe up, scope string delegate(bool idle) @safe check)
 {
     import core.sys.posix.poll : POLLIN;
     import core.sys.posix.unistd : getuid;
@@ -347,6 +348,8 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
         import std.exception : collectException;
         collectException(remove(path));
     }
+
+    up();
 
     Client[] clients;
     long lastId;
@@ -637,9 +640,10 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
         bind = lockExclusive(site.file(name, ".bind"), false);
     }
     if (!asked) writeSmall(site.file(name, ".in"), token);
-    setState(site, name, LinkState("live", "in", null, hash));
-    w.put("{\"ready\":1}\n");
-    auto why = serveLink(site, name, identified && remote.trust, w, stop, beat, (bool idle) {
+    auto why = serveLink(site, name, identified && remote.trust, w, stop, beat, () {
+        setState(site, name, LinkState("live", "in", null, hash));
+        w.put("{\"ready\":1}\n");
+    }, (bool idle) {
         if (readSmall(site.file(name, ".in")) != token) return "a newer link replaced this one";
         // Known by now: the caller redials and gets its configured name.
         if (!identified && idle && identify(site, hello.key).isSome) return "this machine now knows the caller";
@@ -822,13 +826,15 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
         foreach (j; parseFrame(line))
         {
             if (auto why = textField(j, "fatal")) return clean(why, 600);
+            if (auto why = textField(j, "bye")) return clean(why, 600);
             if (intField(j, "duplicate", 0)) { duplicate = true; return "the machines are already linked"; }
             if (intField(j, "ready", 0))
             {
-                live = true;
                 immutable trusted = site.remote(name).orElse(Remote.init).trust;
-                setState(site, name, LinkState("live", "out"));
-                return serveLink(site, name, trusted, w, stop, beat, (bool idle) => string.init);
+                return serveLink(site, name, trusted, w, stop, beat, () {
+                    live = true;
+                    setState(site, name, LinkState("live", "out"));
+                }, (bool idle) => string.init);
             }
         }
     }

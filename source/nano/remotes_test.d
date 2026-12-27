@@ -6,7 +6,7 @@ module nano.remotes_test;
 version (unittest):
 
 import core.time : msecs, seconds;
-import std.algorithm : canFind, startsWith;
+import std.algorithm : canFind, endsWith, startsWith;
 import std.array : replicate;
 import std.conv : to;
 import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir;
@@ -119,6 +119,23 @@ unittest // a version mismatch names both sides; an endless line ends the link
     assert(linkState(site, "there").why.canFind("over-long"));
 }
 
+unittest // a link shown as live takes requests: its socket is there first
+{
+    import std.algorithm : any;
+    import std.file : SpanMode, dirEntries;
+    auto root = scratch("live");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root);
+    foreach (_; 0 .. 40)
+    {
+        auto c = Caller.dial(site, "there");
+        c.say(hello);
+        for (auto start = monoNow; linkState(site, "there").phase != "live"; ) assert(since(start) < 10.seconds);
+        assert(dirEntries(buildPath(root, "peers", "remotes"), SpanMode.shallow).any!(e => e.name.endsWith(".s")));
+        c.hangUp();
+    }
+}
+
 unittest // a link that goes silent is dropped and redialled; a lost answer is never resent
 {
     auto root = scratch("dead");
@@ -133,11 +150,16 @@ unittest // a link that goes silent is dropped and redialled; a lost answer is n
     {
         for (auto start = monoNow; !done(); sleepFor(5.msecs)) assert(since(start) < 10.seconds, "timed out");
     }
-    await(() => linkState(site, "there").phase == "live");
     string note;
     bool uncertain;
-    immutable status = sendRemote(site, "sess-1", "there", PeerMessage.init, note, uncertain);
-    assert(status == Status.unreachable && uncertain && note.canFind("not sent again"), note);
+    // A link lives 200 ms here, so on a busy host a send can miss one: it
+    // then says that nothing was sent, and the next link gets another.
+    await(() {
+        await(() => linkState(site, "there").phase == "live");
+        assert(sendRemote(site, "sess-1", "there", PeerMessage.init, note, uncertain) == Status.unreachable, note);
+        return uncertain;
+    });
+    assert(note.canFind("not sent again"), note);
     await(() => dials.readText.length >= 4);
     immutable start = monoNow;
     links.close();

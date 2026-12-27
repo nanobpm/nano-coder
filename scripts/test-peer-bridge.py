@@ -388,7 +388,10 @@ def asks(w):
         a = w.session("laptop", "perf")
         w.linked("laptop", "server")
         until("listening", lambda: "[name: engine]" in a.call("sessions_list", machine="server"))
-        has(a.send("engine@server", "please-run"), "awaiting confirmation")
+        # Without a terminal the prompt may or may not wake by itself, so the
+        # answer (no) can come before the sender is told to wait for it.
+        said = a.send("engine@server", "please-run")
+        assert said.startswith(("awaiting confirmation", "refused: declined by the target session's user")), said
         until("gone's failure", lambda: w.state("server", "gone").get("phase") == "down")
         time.sleep(1)
     finally:
