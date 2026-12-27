@@ -141,6 +141,8 @@ test_() {
     # sends real signals to a running nano-coder and checks no descendant
     # of its bash command survives, on each CI OS.
     python3 scripts/test-signal-reap.py ./nano-coder
+    step "messages between two machines (real binaries, a stand-in ssh)"
+    python3 scripts/test-peer-bridge.py ./nano-coder
     step "docs reference drift"
     # docs/{cli,commands,tools,configuration}.md hold blocks generated from
     # `nano-coder --dump-reference` (issue #397): a flag, command, tool or

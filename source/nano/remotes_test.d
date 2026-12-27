@@ -1,0 +1,163 @@
+/// Tests of the SSH bridge (issue #663) against ends that misbehave. The
+/// whole of it, with real sessions, is in `scripts/test-peer-bridge.py`.
+module nano.remotes_test;
+@safe:
+
+version (unittest):
+
+import core.time : msecs, seconds;
+import std.algorithm : canFind, startsWith;
+import std.array : replicate;
+import std.conv : to;
+import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir;
+import std.json;
+import std.path : buildPath;
+import std.process : Pipe, pipe, thisProcessID;
+
+import nano.clock : monoNow, since, sleepFor;
+import nano.peers : PeerMessage, Status;
+import nano.remote_proto : Remote, maxLineBytes;
+import nano.remotes;
+import nano.safeio : Shared, spawn;
+
+private int bridge(Site site, string from, int inFd, int outFd, Shared!bool stop) => runBridge(site, from, inFd, outFd, stop);
+
+private Site siteAt(string root, immutable(Remote)[] remotes = null)
+{
+    mkdirRecurse(buildPath(root, "sessions"));
+    return Site(buildPath(root, "peers"), buildPath(root, "sessions"), "here", "nano-coder test", remotes);
+}
+
+private string scratch(string name) => buildPath(tempDir, "nrt-" ~ name ~ "-" ~ thisProcessID.to!string);
+
+/// A raw caller of `runBridge`.
+private struct Caller
+{
+    Pipe up, down;
+    Shared!bool stop;
+    imported!"nano.safeio".Join!int thread;
+
+    static Caller dial(Site site, string from = null)
+    {
+        Caller c;
+        c.up = pipe();
+        c.down = pipe();
+        c.stop = Shared!bool.make(false);
+        c.thread = spawn(&bridge, site, from, c.up.readEnd.fileno, c.down.writeEnd.fileno, c.stop);
+        return c;
+    }
+
+    void say(string line) { up.writeEnd.writeln(line); up.writeEnd.flush(); }
+    JSONValue hear() => parseJSON(down.readEnd.readln);
+
+    void hangUp()
+    {
+        up.writeEnd.close();
+        thread.join();
+    }
+}
+
+private enum key1 = "ab12".replicate(16), key2 = "cd34".replicate(16);
+private enum hello = `{"nano":"bridge","v":1,"name":"there","version":"x","key":"` ~ key1 ~ `"}`;
+
+unittest // a caller may list and send, nothing else, and never as a configured machine it isn't
+{
+    auto root = scratch("ops");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true)]);
+    auto c = Caller.dial(site);
+    c.say(hello);
+    const mine = c.hear;
+    assert(mine["name"].str == "here" && "key" !in mine, "our secret is never shown to a caller");
+    assert(c.hear["ready"].integer == 1);
+    assert(linkState(site, "there-unverified").phase == "live" && !linkState(site, "there").phase.length);
+    c.say("not json");
+    c.say(`["not","an","object"]`);
+    c.say(`{"op":"history_read","id":1,"to":"x"}`);
+    auto r = c.hear;
+    assert(r["re"].integer == 1 && r["status"].str == "refused");
+    c.say(`{"op":"send","id":2,"to":"../../etc/passwd","params":{}}`);
+    r = c.hear;
+    assert(r["re"].integer == 2 && r["status"].str == "refused");
+    c.say(`{"op":"send","id":3,"to":"sess-1"}`);
+    assert(c.hear["status"].str == "refused");
+    c.say(`{"op":"resolve","id":4,"to":"nobody"}`);
+    assert(c.hear["status"].str == "not running");
+    c.say(`{"op":"list","id":5}`);
+    assert(c.hear["sessions"].arrayNoRef.length == 0);
+    // Another machine can't take over the name while it is linked.
+    auto d = Caller.dial(site);
+    d.say(`{"nano":"bridge","v":1,"name":"there","version":"x","key":"` ~ key2 ~ `"}`);
+    d.hear;
+    assert(d.hear["fatal"].str.canFind("session_machine_name"));
+    d.hangUp();
+    c.hangUp();
+    assert(linkState(site, "there-unverified").phase == "down");
+}
+
+unittest // a version mismatch names both sides; an endless line ends the link
+{
+    auto root = scratch("bad");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root);
+    auto c = Caller.dial(site);
+    c.say(`{"nano":"bridge","v":99,"name":"there","version":"nano-coder 9.9.9"}`);
+    const why = c.hear["fatal"].str;
+    assert(why.canFind("nano-coder 9.9.9") && why.canFind("nano-coder test"), why);
+    c.hangUp();
+
+    auto d = Caller.dial(site, "there");
+    d.say(hello);
+    d.hear;
+    d.hear;
+    assert(linkState(site, "there").phase == "live", "the user said who calls");
+    auto flood = new char[](maxLineBytes + 2);
+    flood[] = 'x';
+    d.up.writeEnd.rawWrite(flood);
+    d.up.writeEnd.flush();
+    d.thread.join();
+    assert(linkState(site, "there").why.canFind("over-long"));
+}
+
+unittest // a link that goes silent is dropped and redialled; a lost answer is never resent
+{
+    auto root = scratch("dead");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true)]);
+    mkdirRecurse(root);
+    immutable dials = buildPath(root, "dials");
+    immutable script = `echo x >> "$0"; echo banner; echo '{"nano":"bridge","v":1,"name":"there","version":"x"}';`
+        ~ ` echo '{"ready":1}'; exec sleep 20`;
+    auto links = Remotes.start(site, ["sh", "-c", script, dials].idup, Beat(50.msecs, 200.msecs));
+    void await(scope bool delegate() @safe done)
+    {
+        for (auto start = monoNow; !done(); sleepFor(5.msecs)) assert(since(start) < 10.seconds, "timed out");
+    }
+    await(() => linkState(site, "there").phase == "live");
+    string note;
+    bool uncertain;
+    immutable status = sendRemote(site, "sess-1", "there", PeerMessage.init, note, uncertain);
+    assert(status == Status.unreachable && uncertain && note.canFind("not sent again"), note);
+    await(() => dials.readText.length >= 4);
+    immutable start = monoNow;
+    links.close();
+    assert(since(start) < 5.seconds);
+}
+
+unittest // a failure to connect is told once, with its cause, and holds nothing up
+{
+    auto root = scratch("fail");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true)]);
+    mkdirRecurse(root);
+    auto links = Remotes.start(site, ["sh", "-c", "echo 'Host key verification failed.' >&2; exit 255"].idup);
+    string told;
+    for (auto start = monoNow; !links.notices.tryTake(told); sleepFor(5.msecs)) assert(since(start) < 10.seconds);
+    assert(told.startsWith("there is unreachable: ") && told.canFind("Host key verification failed"), told);
+    immutable start = monoNow;
+    const l = listRemotes(site);
+    assert(l.length == 1 && l[0].why.canFind("Host key"), l[0].why);
+    assert(since(start) < 1.seconds);
+    links.close();
+    assert(!links.notices.tryTake(told));
+}

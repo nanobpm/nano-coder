@@ -3386,7 +3386,8 @@ class Agent
                     if (!crossSessionHistory)
                         throw new hist.HistoryError("sessions_list is disabled (cross_session_history = false)");
                     import std.file : getcwd;
-                    out_ = cross.listResult(policy, sessionDirOf(ownLog), getcwd(), args);
+                    out_ = cross.listResult(policy, sessionDirOf(ownLog), getcwd(), args,
+                        messaging.messagesOn ? site : typeof(site)(none));
                 }
                 else
                 {
@@ -3468,15 +3469,39 @@ class Agent
         self.path = ownLog.path;
         self.live = true;
         self.cwd = cwd;
-        auto target = cross.resolve(to, sessions, &self);
+        import nano.remote_proto : parseAddress;
+        // `perf@build-server` (issue #663): the part before the `@` is
+        // resolved there. This machine's own name is just a local address.
+        const address = parseAddress(to);
+        immutable away = address.machine.length && !site.match!(s => s.self == address.machine, () => false);
+        if (address.machine.length && !address.to.length)
+            throw new hist.HistoryError("session_send: `to` names a machine but no session");
+        cross.SessionInfo target;
+        if (!away) target = cross.resolve(address.to, sessions, &self);
         if (target.id == ownLog.id)
             throw new hist.HistoryError("session_send: the target is this session; just answer directly");
-        if (auto denied = cross.readDenied(policy, target, cwd))
-            throw new hist.HistoryError(denied);
+        if (!away)
+            if (auto denied = cross.readDenied(policy, target, cwd))
+                throw new hist.HistoryError(denied);
         // The sender's permission policy judges the send itself (a
         // `session_send(...)` deny rule matches the call's JSON).
         if (auto denied = policy.checkIn(peers.sendTool, args, cwd))
             throw new hist.HistoryError(denied);
+        // Judged by the full address before the other machine hears of it.
+        string remoteId;
+        if (away)
+        {
+            import nano.remotes : resolveRemote;
+            peers.Status failed;
+            string why = "this session has no links to other machines";
+            foreach (s; site)
+                foreach (found; resolveRemote(s, address.to, address.machine, failed, why)) remoteId = found.id;
+            if (!remoteId.length)
+                return format("%s: %s: %s", statusText(site.isNone ? peers.Status.unreachable : failed), address.machine,
+                    why.length ? why : "no such session");
+            // The cap is per session there, whatever address names it.
+            target.id = remoteId ~ "@" ~ address.machine;
+        }
         const now = stdTimeNow;
         if (auto why = messaging.rateRefusal(ownLog.id, target.id, now))
             throw new hist.HistoryError(why);
@@ -3490,10 +3515,20 @@ class Agent
         pm.hop = hop;
         pm.thread = messaging.nextThread(newThread, ownLog.id, pm.messageId);
         string note;
-        auto status = peers.send(peers.peersDir(), target.id, pm, note);
-        messaging.recordSend(ownLog.id, target.id, now, status);
+        peers.Status status;
+        // Counted unless it surely never left.
+        bool uncertain = true;
+        if (away)
+            foreach (s; site)
+                status = imported!"nano.remotes".sendRemote(s, remoteId, address.machine, pm, note, uncertain);
+        else status = peers.send(peers.peersDir(), target.id, pm, note);
+        if (status != peers.Status.unreachable || uncertain) messaging.recordSend(ownLog.id, target.id, now, status);
         return format("%s: %s", statusText(status), note.length ? note : defaultNote(status, target));
     }
+
+    /// This machine's end of its links to others (issue #663), used while
+    /// messages are on; none: only local sessions are reachable.
+    Option!(imported!"nano.remotes".Site) site;
 
     /// The question broker's answer count when last checked (issue #545).
     private ulong answersSeen;
@@ -3524,6 +3559,7 @@ class Agent
             case peers.Status.awaiting: return "awaiting confirmation";
             case peers.Status.refused: return "refused";
             case peers.Status.notRunning: return "not running";
+            case peers.Status.unreachable: return "unreachable";
         }
     }
 
@@ -3544,6 +3580,7 @@ class Agent
             case peers.Status.awaiting: return format("waiting for session %s's user to accept", target.id);
             case peers.Status.refused: return format("session %s refused the message", target.id);
             case peers.Status.notRunning: return format("session %s is not running (or has messages off)", target.id);
+            case peers.Status.unreachable: return format("the machine of session %s can't be reached", target.id);
         }
     }
 

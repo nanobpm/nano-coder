@@ -424,10 +424,15 @@ private string lineOf(const ref SessionInfo i) @safe
 /// keep only open / `session_send`-reachable sessions; `limit` (default
 /// `defaultListLimit`) caps the lines and says how many more matched. The
 /// text is also capped in bytes like other tool output.
-string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @safe
+///
+/// With `site` (messages on, issue #663) the linked machines' reachable
+/// sessions follow the local ones, `machine` keeps one machine's, and a
+/// machine that can't be reached gets a line saying why.
+string listResult(ref Policy policy, string dir, string cwd, JSONValue args,
+    imported!"nano.option".Option!(imported!"nano.remotes".Site) site = imported!"nano.option".none) @safe
 {
     import nano.tools : truncateOutputBytes, defaultMaxOutput;
-    string filter;
+    string filter, machine;
     bool onlyLive, onlyMessages;
     long limit = defaultListLimit;
     if (args.type == JSONType.object)
@@ -435,6 +440,8 @@ string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @sa
         auto o = args.objectNoRef;
         if (auto f = "filter" in o)
             if (f.type == JSONType.string) filter = f.str;
+        if (auto f = "machine" in o)
+            if (f.type == JSONType.string) machine = f.str.strip;
         if (auto f = "live" in o) onlyLive = f.type == JSONType.true_;
         if (auto f = "messages" in o) onlyMessages = f.type == JSONType.true_;
         if (auto f = "limit" in o)
@@ -445,7 +452,50 @@ string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @sa
     }
     if (limit < 1) limit = 1;
     if (limit > maxListLimit) limit = maxListLimit;
+    string remote;
+    foreach (s; site)
+    {
+        if (machine == s.self) break;
+        remote = remoteLines(s, machine, filter, limit);
+        if (machine.length) return truncateOutputBytes(remote, defaultMaxOutput, "sessions-list");
+    }
+    if (machine.length && site.isNone) return "Other machines are reachable only with session messages on.";
     auto sessions = selectSessions(listSessions(policy, dir, cwd, filter), onlyLive, onlyMessages);
+    auto local = localLines(sessions, filter, onlyLive, onlyMessages, limit);
+    return truncateOutputBytes(remote.length ? local ~ "\n" ~ remote : local, defaultMaxOutput, "sessions-list");
+}
+
+/// The linked machines' part of a listing: `only`'s, or every machine's.
+private string remoteLines(const ref imported!"nano.remotes".Site site, string only, string filter, long limit) @safe
+{
+    import nano.remotes : listRemotes;
+    string[] lines;
+    size_t more;
+    foreach (l; listRemotes(site, only))
+    {
+        if (l.why.length) { lines ~= format("%s: unreachable (%s)", l.machine, l.why); continue; }
+        size_t shown;
+        foreach (s; l.sessions)
+        {
+            SessionInfo i;
+            i.id = s.id;
+            i.name = s.name;
+            i.title = s.title;
+            if (filter.length && !sessionMatches(i, filter.toLower)) continue;
+            if (shown == limit) { more++; continue; }
+            shown++;
+            lines ~= format("%s@%s  %s  [machine: %s]  [live]  [messages]%s", s.id, l.machine,
+                s.title.length ? shortTitle(s.title) : "(no title)", l.machine, s.name.length ? "  [name: " ~ s.name ~ "]" : "");
+        }
+        if (!shown && only.length) lines ~= format("No %ssessions listening for messages on %s.", filter.length ? "matching " : "", l.machine);
+    }
+    if (more) lines ~= format("(%s more on other machines not shown; raise limit or narrow with filter/machine)", more);
+    return lines.join("\n");
+}
+
+/// The local part of a listing.
+private string localLines(SessionInfo[] sessions, string filter, bool onlyLive, bool onlyMessages, long limit) @safe
+{
     if (!sessions.length)
     {
         string what = onlyMessages ? "reachable " : onlyLive ? "live " : "";
@@ -453,7 +503,7 @@ string listResult(ref Policy policy, string dir, string cwd, JSONValue args) @sa
             ? format("No %ssessions match %s.", what, JSONValue(filter).jsonText)
             : what.length ? format("No %ssessions.", what) : "No saved sessions.";
     }
-    return truncateOutputBytes(limitedLines(sessions, limit), defaultMaxOutput, "sessions-list");
+    return limitedLines(sessions, limit);
 }
 
 /// The first `limit` (clamped to 1..`maxListLimit`) of `sessions` as lines,

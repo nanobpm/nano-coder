@@ -600,7 +600,7 @@ Available in plan mode: yes (read-only).
 
 ### sessions_list
 
-List this machine's nano-coder sessions, live ones first, then newest first: id, short title, working directory, last activity, whether a process currently has the session open ([live pid N], with its current directory when it moved) and whether session_send can reach it ([messages]). At most `limit` (default 50) are shown. Pass an id, a unique id prefix or a title as the `session` argument of history_search/history_read to read that session's history. Reading a session from another working directory may be blocked by the permission policy.
+List this machine's nano-coder sessions, live ones first, then newest first: id, short title, working directory, last activity, whether a process currently has the session open ([live pid N], with its current directory when it moved) and whether session_send can reach it ([messages]). At most `limit` (default 50) are shown. Pass an id, a unique id prefix or a title as the `session` argument of history_search/history_read to read that session's history. Reading a session from another working directory may be blocked by the permission policy. With session messages on, the sessions of linked machines follow, as `id@machine`: they can be messaged, not read.
 
 Available in plan mode: yes (read-only).
 
@@ -609,11 +609,12 @@ Available in plan mode: yes (read-only).
 | `filter` | string | no | Only sessions whose id, handle, title or working directory contains this (case-insensitive) |
 | `limit` | integer | no | Maximum sessions listed (default 50, max 500); the result says how many more matched |
 | `live` | boolean | no | Only sessions a process currently has open |
+| `machine` | string | no | Only this machine's sessions |
 | `messages` | boolean | no | Only sessions session_send can reach |
 
 ### session_send
 
-Send a message to another running nano-coder session on this machine (one that turned `session_messages` on; sessions_list marks it [messages]). `to` is a handle (a name the user set with /name), an id, a unique id prefix or a title, resolved like the history tools' `session` argument. The message joins the target's input labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target has messages off or declined), not running. Whether the target's user confirms is the target's setting (or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past session_messages_max_hops the send is refused: if the exchange still makes progress, resend with new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads included) it is refused: then stop or ask your user.
+Send a message to another running nano-coder session on this machine (one that turned `session_messages` on; sessions_list marks it [messages]). `to` is a handle (a name the user set with /name), an id, a unique id prefix or a title, resolved like the history tools' `session` argument; add `@machine` (perf@build-server) for a session on a linked machine. The message joins the target's input labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target has messages off or declined), not running, unreachable (its machine is not linked). Whether the target's user confirms is the target's setting (or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past session_messages_max_hops the send is refused: if the exchange still makes progress, resend with new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads included) it is refused: then stop or ask your user.
 
 Available in plan mode: no.
 
@@ -622,7 +623,7 @@ Available in plan mode: no.
 | `confirm` | boolean | no | Ask the target's user to accept even when their confirm setting is off (default false) |
 | `new_thread` | boolean | no | Start a new thread at hop 1 instead of continuing the one this turn is on (default false) |
 | `text` | string | yes | The message text |
-| `to` | string | yes | The target session: a handle, an id, a unique id prefix, or a title from sessions_list |
+| `to` | string | yes | The target session: a handle, an id, a unique id prefix, or a title from sessions_list; @machine appended for one on a linked machine |
 
 ### timer_set
 

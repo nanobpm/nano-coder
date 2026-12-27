@@ -73,6 +73,8 @@ static import nano.plan;
 static import nano.probe;
 static import nano.pureaudit;
 static import nano.result;
+static import nano.remote_proto;
+static import nano.remotes;
 static import nano.providers.anthropic;
 static import nano.providers.demo;
 static import nano.providers.mock;
@@ -194,6 +196,8 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.probe,
     nano.pureaudit,
     nano.result,
+    nano.remote_proto,
+    nano.remotes,
     nano.providers.anthropic,
     nano.providers.demo,
     nano.providers.mock,

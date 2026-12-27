@@ -72,6 +72,7 @@ enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] 
        nano-coder stats reminders [--json]   (or --stats reminders)
        nano-coder stats tools [--since DATE] [--sessions DIR]... [--json]
        nano-coder --list-models PROVIDER[/model]
+       nano-coder peers bridge [--from NAME] (or --peers bridge; run over ssh by a linked machine)
        nano-coder --decide FILE|- [--model provider/model]
        nano-coder --memory-migrate [--dry-run]
        nano-coder --login github-copilot
@@ -146,6 +147,8 @@ immutable Flag[] flags = [
     Flag("--markdown", [], "", "With `--trajectory`: print Markdown"),
     Flag("--trajectory", [], "SESSION_ID", "Print a session's turn-by-turn trajectory"),
     Flag("--stats", [], "reminders|tools", "`reminders`: print how often each kind of harness reminder fired in the saved sessions and how often the model followed it, and how many secrets were masked in tool output. `tools`: print how agents use each tool, its errors, refusals and result bytes, tool-specific outcomes and friction signals (`nano-coder stats reminders|tools` does the same)"),
+    Flag("--peers", [], "bridge", "`bridge`: answer another machine's session-message link on stdin/stdout; run by that machine over ssh as `nano-coder peers bridge`"),
+    Flag("--from", [], "NAME", "With `--peers bridge`: the caller is the `[[session_remotes]]` machine NAME (for a forced command in `authorized_keys`)"),
     Flag("--since", [], "DATE", "With `--stats tools`: only sessions created on or after DATE (`YYYY-MM-DD` or an RFC 3339 time)"),
     Flag("--sessions", [], "DIR", "With `--stats tools`: read the session logs in DIR instead of the configured session directory (repeatable; several directories may follow one flag)"),
     Flag("--list-models", [], "PROVIDER[/model]", "List a provider's models"),
@@ -208,6 +211,8 @@ struct Options
     string decide;
     /// `--stats` / `stats`: which statistics to print (`reminders`, `tools`); null when not given.
     string stats;
+    /// `--peers` / `peers`: `bridge`, or null; and `--from`'s machine.
+    string peers, from;
     /// `--since` (with `--stats tools`): the earliest session creation time kept; null: all.
     string since;
     /// `--sessions` (with `--stats tools`): the session directories to read; empty: the configured one.
@@ -230,6 +235,7 @@ Options parseArgs(string[] args)
     Options o;
     // `nano-coder stats reminders` is `--stats reminders`.
     if (args.length > 1 && args[1] == "stats") args = args[0 .. 1] ~ "--stats" ~ args[2 .. $];
+    if (args.length > 1 && args[1] == "peers") args = args[0 .. 1] ~ "--peers" ~ args[2 .. $];
     for (size_t i = 1; i < args.length; i++)
     {
         auto a = args[i];
@@ -255,6 +261,14 @@ Options parseArgs(string[] args)
             case "--allow": o.allow ~= value(); break;
             case "--deny": o.deny ~= value(); break;
             case "--deny-read": o.denyRead ~= value(); break;
+            case "--peers":
+                o.peers = value();
+                if (o.peers != "bridge") fail("--peers takes bridge, not " ~ o.peers);
+                break;
+            case "--from":
+                o.from = value();
+                if (auto bad = imported!"nano.handle".invalidHandle(o.from)) fail("--from: " ~ bad);
+                break;
             case "--plan": o.plan = true; break;
             case "--memory-migrate": o.memoryMigrate = true; break;
             case "--dry-run": o.dryRun = true; break;
@@ -358,6 +372,9 @@ Options parseArgs(string[] args)
     if (o.hasResume && o.trajectory !is null) fail("--resume and --trajectory are mutually exclusive");
     if (o.listSessions && (o.hasResume || o.acp || o.listModels.length || o.prompt.length || o.login.length))
         fail("--list-sessions can't be combined with --resume, --acp, --list-models, --login or -p");
+    if (o.from.length && !o.peers.length) fail("--from requires --peers bridge");
+    if (o.peers.length && (o.acp || o.prompt.length || o.hasResume || o.fork !is null || o.stats !is null || o.listSessions))
+        fail("--peers bridge can't be combined with another mode");
     if (o.dryRun && !o.memoryMigrate) fail("--dry-run requires --memory-migrate");
     if (o.memoryMigrate && (o.hasResume || o.acp || o.listModels.length || o.prompt.length || o.login.length
             || o.listSessions || o.trajectory !is null))
@@ -4478,6 +4495,11 @@ int runMain(string[] args)
         if (cfgPath.exists) rawConfig = parseToml(readText(cfgPath)).orThrow!(e => new Exception(e));
     }
     catch (Exception e) die(e.msg);
+    if (o.peers.length)
+    {
+        import nano.remotes : runBridge, siteOf;
+        return runBridge(siteOf(cfg, nano.session.sessionDir(cfg.sessionDir), packageVersion), o.from, 0, 1, Shared!bool.make(false));
+    }
 
     // `session_dir` relocates the logs; `persist_sessions = false` saves none.
     immutable sessionDir = nano.session.sessionDir(cfg.sessionDir);
@@ -4990,6 +5012,7 @@ int runMain(string[] args)
     auto questions = QuestionBroker.make;
     tools.register(questionDefinition, (JSONValue a) => questions.run(a));
     Agent agent = new Agent(client, tools, policy, systemFor(cwd, o.plan));
+    agent.site = some(imported!"nano.remotes".siteOf(cfg, sessionDir, packageVersion));
     agent.harnessVersion = packageVersion;
     // `session_settings set verbosity` (issue #361): the live verbosity is
     // the UI's; the step sync logs the change.
@@ -5474,6 +5497,19 @@ int runMain(string[] args)
         peerListener = null;
     }
     scope (exit) stopPeerListener();
+    // The links to other machines (issue #663), up while messages are on.
+    import nano.remotes : Remotes;
+    Remotes links;
+    bool linked;
+    scope (exit) links.close();
+    void syncLinks()
+    {
+        immutable want = peerListener.length != 0 && agent.messaging.messagesOn;
+        if (want == linked) return;
+        linked = want;
+        if (!want) { links.close(); return; }
+        foreach (s; agent.site) links = Remotes.start(s);
+    }
     string startPeerListener()
     {
         import nano.peers : ensureDir, peersDir;
@@ -5490,6 +5526,7 @@ int runMain(string[] args)
         {
             peerListener = [PeerListener.listen(dir, id, peerRouter.requests)];
             agent.messaging.messagesOn = true;
+            syncLinks();
             return null;
         }
         catch (ListenError e) return e.msg;
@@ -6214,6 +6251,8 @@ int runMain(string[] args)
             // back to the top, which confirms and runs it (issue #272).
             peerRouter.routePending(queue);
             if (peerRouter.hasWaiting) return "";
+            string linkNotice;
+            if (links.notices && links.notices.tryTake(linkNotice)) stdErr.writeln(console.dim("[messages: " ~ linkNotice ~ "]"));
             if (agent.backgroundResultsReady())
             {
                 string notice;
@@ -6376,6 +6415,7 @@ int runMain(string[] args)
         // A peer message that arrived between turns: confirm it (per the
         // setting), then run it as the next input, flagged for the loop
         // guard. Mid-turn deliveries were steered by routePending instead.
+        syncLinks(); // messages may have been switched off since
         peerRouter.routePending(queue);
         Inbound inbound;
         peerInput = false;
@@ -6498,6 +6538,7 @@ int runMain(string[] args)
             string updateHint;
             if (updateHints && updateHints.tryTake(updateHint)) writeln(console.dim(updateHint));
             updateHint = null;
+            string linkNotice; // a machine that can't be reached, and why
             string fetchedNotice;
             // Shows the fetched release notice, then records the version: once shown, it is done.
             void showNotice() @safe
@@ -6554,6 +6595,7 @@ int runMain(string[] args)
                 || titleSpendNow()
                 || idleNow()
                 || (updateHints && updateHints.tryTake(updateHint))
+                || (links.notices && links.notices.tryTake(linkNotice))
                 || (releaseNotice && releaseNotice.tryTake(fetchedNotice));
             auto r = () {
                 import nano.procreap : armOrderlyShutdown;
@@ -6572,10 +6614,11 @@ int runMain(string[] args)
             // Show a hint or notice the lapse already took before anything else:
             // the timer and idle branches below would otherwise drop it, and the
             // channel can't deliver it again.
-            immutable shownHint = updateHint.length || fetchedNotice.length;
+            immutable shownHint = updateHint.length || fetchedNotice.length || linkNotice.length;
             if (updateHint.length) writeln(console.dim(updateHint));
             updateHint = null;
             if (fetchedNotice.length) showNotice();
+            if (linkNotice.length) writeln(console.dim("[messages: " ~ linkNotice ~ "]"));
             // Honour an idle Esc Esc whatever ended the read (a line typed
             // before the lapse check keeps its text).
             if (stopBackground)
@@ -6976,6 +7019,9 @@ int runMain(string[] args)
                         runtimeDefaults.sessionMessages = cfg.sessionMessages;
                         runtimeDefaults.sessionMessagesConfirm = cfg.sessionMessagesConfirm;
                     }
+                    if (!arg.length && agent.messaging.messagesOn)
+                        foreach (s; agent.site)
+                            foreach (l; imported!"nano.remotes".statusLines(s)) reply ~= "\n  " ~ l;
                     writeln(reply);
                     continue;
                 }

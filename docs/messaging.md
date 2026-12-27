@@ -57,7 +57,8 @@ listens on a Unix socket in a peer registry (`<data dir>/peers/<session-id>.sock
 directory created mode 0700; `NANO_CODER_PEERS` overrides the directory) and the agent
 gets a fourth cross-session tool:
 
-- `session_send(to, text, confirm?)` - deliver a message to another running session.
+- `session_send(to, text, confirm?, new_thread?)` - deliver a message to another running session,
+  on this machine or a [linked one](#sessions-on-other-machines).
   `to` resolves like the history tools' `session` argument (a handle, an id, a unique id
   prefix, or a title from `sessions_list`, which marks reachable sessions `[messages]`). The
   result is one of `delivered`, `queued` (the target is mid-turn; the message sits in its
@@ -119,3 +120,107 @@ it receives messages as user input with the label, sent to the client as a
 client can tell them from its own input. ACP has no question channel, so a message that
 would need confirmation is declined with a note asking the sender to re-send with confirm
 off.
+
+## Sessions on other machines
+
+Sessions on two machines can message each other over SSH. There is no server, port or
+credential to add: one machine runs `ssh <destination> nano-coder peers bridge`, keeps it
+open, and both machines' sessions use that one link in both directions.
+
+### Setup
+
+1. Install nano-coder on both machines. On the one that is dialled it must be on the `PATH`
+   of a non-interactive shell: `ssh build-server nano-coder --version` has to print a version.
+2. Make sure `ssh build-server` logs in without a prompt (a key in an agent, or one without
+   a passphrase). The host key must be known already: connect once by hand and check it.
+   nano-coder runs `ssh` with `BatchMode=yes` and never weakens host key checking.
+3. On the machine that can reach the other, add to your config file:
+
+```toml
+session_messages = true
+
+[[session_remotes]]
+name = "build-server"        # used in addresses: perf@build-server
+ssh = "build-server"         # an ssh destination or a Host alias
+trust = false                # true: its messages follow your confirm setting
+```
+
+4. On the other machine set `session_messages = true` (sessions served over ACP need their
+   [own opt-in](#inter-session-messages)). It needs no entry unless you want to
+   [trust](#trust) the first machine.
+
+A machine is known by its short host name; `session_machine_name = "desk"` sets another.
+Names follow the handle rules (lowercase letters, digits and `-`), and both ends must have
+different ones. These keys are read only from your own config file: a repository can't add
+a machine or grant trust. Both machines must speak the same version of the link protocol;
+if they don't, the error names both nano-coder versions.
+
+### Addresses and listing
+
+- `session_send(to: "perf@build-server", …)` sends to a session on that machine. The part
+  before the last `@` resolves there by the [usual rules](#session-handles), among the
+  sessions that have messages on. An address without a machine name stays on this machine and
+  never falls through to another. A `session_send(...)` permission rule sees the full
+  address, so it can allow or deny a machine.
+- `sessions_list` adds the linked machines' reachable sessions as `id@machine`, marked
+  `[machine: build-server]`; its `machine` argument keeps one machine's. All machines are
+  asked at once, for at most 3 seconds; one that doesn't answer gets a line saying why.
+  `/messages` shows each machine's state.
+- A received message is labelled `[from perf@laptop · title]`, a reply to that address
+  works, and the session log records the sender as `<session id>@laptop`.
+- The result of a send has one more value, `unreachable`, with the cause. Nothing is kept
+  for later and nothing is sent twice: if the link is lost before the answer comes, the
+  result says that the message may or may not have arrived.
+
+### Trust
+
+A message from another machine is input to an agent that can run tools, so the machine that
+receives it decides.
+
+- By default it **asks for confirmation, even with `session_messages_confirm = false`**. A
+  session that can't ask (ACP) refuses it. `trust = true` for that machine makes its messages
+  follow the local setting.
+- Trust and the machine name in the label come from the receiver's config and from the link
+  the message came in on, never from the message.
+- The other machine can only list the sessions that have messages on (id, handle and title)
+  and send to them. It can't read history or files or run anything over the link, and
+  messages are not relayed to a third machine. (The SSH key itself allows whatever your
+  `authorized_keys` allows; see the forced command below.)
+
+On a link this machine dialled, SSH has authenticated the other end. On a link the *other*
+machine dialled, SSH only shows that the caller may log in to your account, so the bridge
+tells callers apart like this:
+
+1. **Forced command.** If the caller's line in `~/.ssh/authorized_keys` is
+   `command="nano-coder peers bridge --from laptop",restrict ssh-ed25519 …`, the caller is
+   `laptop`, and that key can do nothing else. This is the way to trust a machine you can't
+   dial: add a `[[session_remotes]]` entry named `laptop` with `trust = true` and no `ssh`.
+2. **Its key.** Each machine keeps a random secret per machine it dials
+   (`<peers dir>/remotes/<name>.key`, mode 0600). When your machine has dialled `laptop`, it
+   has learned the hash of the secret `laptop` shows, and recognizes it on later calls. This
+   needs an entry with `ssh` on both sides and one successful dial from yours.
+3. **Otherwise** the caller is unknown and never trusted. It goes by the name it claims; if
+   that is a name in your config, it becomes `laptop-unverified`.
+
+Anyone who can already log in to your account can read those files, so this protects against
+mix-ups between machines and against a machine posing as another, not against someone who
+holds your account.
+
+### The link
+
+There is one link per pair of machines, shared by all sessions.
+
+- **Who owns it.** Every session with messages on is ready to dial each configured machine;
+  the one that holds a lock file does, and `ssh` is its child. When it exits, crashes,
+  relaunches or updates, the lock is released, its `ssh` and the far end stop, and another session
+  takes over within about a second. When the last one ends, or turns messages off, no
+  process is left on either machine.
+- **Both sides configured.** Both may dial; one link stays in use and the other is dropped,
+  so messages arrive once.
+- **Lost links.** A heartbeat every 15 seconds notices a dead link within 45 seconds (sleep, a
+  changed network). It is dialled again within a second, then after longer waits, up to a minute.
+  A machine that can't be reached is reported once per cause: an unknown host key, failed
+  authentication, `nano-coder` not found, and so on. Local messages and listings never
+  wait for a link.
+- **Limits.** The hop limit and the hourly cap count across machines, and the size limits for
+  messages apply to everything read from a link.

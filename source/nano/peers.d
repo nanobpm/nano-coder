@@ -272,6 +272,8 @@ enum Status : string
     awaiting = "awaiting confirmation",
     refused = "refused",
     notRunning = "not running",
+    /// The target's machine can't be reached (issue #663).
+    unreachable = "unreachable",
 }
 
 /// The response line for one request.
@@ -1194,6 +1196,7 @@ Status send(string dir, string to, PeerMessage pm, out string note)
                     case "queued": return Status.queued;
                     case "awaiting confirmation": return Status.awaiting;
                     case "refused": return Status.refused;
+                    case "unreachable": return Status.unreachable;
                     default: return Status.notRunning;
                 }
         note = note.length ? note : "a malformed response from the receiver";
@@ -1503,15 +1506,16 @@ imported!"nano.llm".ToolDefinition sendDefinition() pure
     return ToolDefinition(sendTool,
         "Send a message to another running nano-coder session on this machine (one that turned "
         ~ "`session_messages` on; sessions_list marks it [messages]). `to` is a handle (a name the user set with /name), an id, a unique "
-        ~ "id prefix or a title, resolved like the history tools' `session` argument. The message joins the target's input "
+        ~ "id prefix or a title, resolved like the history tools' `session` argument; add `@machine` (perf@build-server) for a session on "
+        ~ "a linked machine. The message joins the target's input "
         ~ "labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, "
         ~ "queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target "
-        ~ "has messages off or declined), not running. Whether the target's user confirms is the target's setting "
+        ~ "has messages off or declined), not running, unreachable (its machine is not linked). Whether the target's user confirms is the target's setting "
         ~ "(or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past "
         ~ "session_messages_max_hops the send is refused: if the exchange still makes progress, resend with "
         ~ "new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads "
         ~ "included) it is refused: then stop or ask your user.",
-        parseJSON(`{"type":"object","properties":{"to":{"type":"string","description":"The target session: a handle, an id, a unique id prefix, or a title from sessions_list"},"text":{"type":"string","description":"The message text"},"confirm":{"type":"boolean","description":"Ask the target's user to accept even when their confirm setting is off (default false)"},"new_thread":{"type":"boolean","description":"Start a new thread at hop 1 instead of continuing the one this turn is on (default false)"}},"required":["to","text"]}`));
+        parseJSON(`{"type":"object","properties":{"to":{"type":"string","description":"The target session: a handle, an id, a unique id prefix, or a title from sessions_list; @machine appended for one on a linked machine"},"text":{"type":"string","description":"The message text"},"confirm":{"type":"boolean","description":"Ask the target's user to accept even when their confirm setting is off (default false)"},"new_thread":{"type":"boolean","description":"Start a new thread at hop 1 instead of continuing the one this turn is on (default false)"}},"required":["to","text"]}`));
 }
 
 // ---------------------------------------------------------------------------
