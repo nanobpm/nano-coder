@@ -319,3 +319,46 @@ unittest // what the link command started is gone with it, also when the command
     for (auto start = monoNow; processExists(child) && !processIsZombie(child); sleepFor(5.msecs))
         assert(since(start) < 5.seconds, "the child outlived the link");
 }
+
+unittest // an answer reaches its asker also on the number of a closed descriptor that had a shadow
+{
+    import nano.safeio : closeFd, dupFd, pipeFds, prepareBoundedWrites;
+    auto root = scratch("shadow");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root);
+    auto c = Caller.dial(site, "there");
+    c.say(hello);
+    c.hear;
+    c.hear;
+    // As `prepareBoundedWrites` callers may: registered, then closed. The asker
+    // gets the first number freed, its connection's other end one of the rest.
+    int[2] old;
+    assert(pipeFds(old) == 0);
+    scope (exit) closeFd(old[0]); // still open: a write to the shadow would succeed
+    int[2] shadowed = [dupFd(old[1]), dupFd(old[1])];
+    foreach (fd; shadowed) prepareBoundedWrites(fd);
+    foreach (fd; [old[1], shadowed[0], shadowed[1]]) closeFd(fd);
+    auto asking = spawn(&shownFor, site);
+    const req = c.hear;
+    c.say(`{"re":` ~ req["id"].integer.to!string ~ `,"sessions":[]}`);
+    immutable got = asking.join();
+    assert(got == "0 sessions", got);
+    c.hangUp();
+}
+
+unittest // a machine that goes by another name than its entry is refused, with the name to use
+{
+    auto root = scratch("alias");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("build", "there", true)]);
+    immutable script = `echo '{"nano":"bridge","v":1,"name":"there","version":"x"}'; echo '{"ready":1}'; exec sleep 20`;
+    auto links = Remotes.start(site, ["sh", "-c", script].idup);
+    scope (exit) links.close();
+    string told;
+    for (auto start = monoNow; !links.notices.tryTake(told); sleepFor(5.msecs))
+    {
+        assert(linkState(site, "build").phase != "live", "linked under the wrong name");
+        assert(since(start) < 10.seconds);
+    }
+    assert(told.startsWith("build is unreachable: ") && told.canFind(`it is called "there"`), told);
+}

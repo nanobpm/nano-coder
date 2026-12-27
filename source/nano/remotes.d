@@ -39,8 +39,8 @@ import nano.remote_proto : Hello, Remote, RemoteSession, backoffMs, clean, exitC
     maxLineBytes, parseFrame, parseHello, parseSessions, parseStatus, protocolVersion, sessionsJson, sshCommand, stampInbound,
     textField, unverifiedName, machineName;
 import nano.result : unwrap, unwrapErr;
-import nano.safeio : Chan, ExclusiveLock, JoinHandle, LockResult, Shared, closeFd, ignoreSigpipe, jsonText,
-    lockExclusive, pollFds, readFd, setCloexec, setNonBlocking, spawnDaemon, tryLockFile, writeBoundedFd, writeFd;
+import nano.safeio : Chan, ExclusiveLock, JoinHandle, LockResult, Shared, closeFd, jsonText,
+    lockExclusive, pollFds, readFd, setCloexec, setNonBlocking, spawnDaemon, tryLockFile, writeNoSigpipe;
 
 // setsid(2) takes nothing and returns a pid.
 extern (C) private int setsid() nothrow @nogc;
@@ -215,6 +215,29 @@ private void nap(Duration total, Shared!bool stop)
 /// than this while asking for more is cut off.
 private enum size_t maxUnsent = 8 * 1024 * 1024;
 
+/// Write `line` to a link's local socket, non-blocking `fd`, within a second;
+/// whether all of it went. Not `writeBoundedFd`: that redirects the few
+/// descriptor numbers registered for the terminal, also once such a number is
+/// closed and one of these sockets has it.
+private bool sendLine(int fd, string line)
+{
+    import core.stdc.errno : EAGAIN, EINTR, errno;
+    import core.sys.posix.poll : POLLOUT;
+    const(ubyte)[] left = line.representation;
+    for (auto start = monoNow; left.length && since(start) < 1.seconds; )
+    {
+        immutable sent = writeNoSigpipe(fd, left);
+        if (sent > 0) left = left[sent .. $];
+        else if (sent == 0 || (errno != EAGAIN && errno != EINTR)) return false;
+        else
+        {
+            pollfd[1] room = [pollfd(fd, POLLOUT)];
+            pollFds(room[], 50);
+        }
+    }
+    return !left.length;
+}
+
 private struct Wire
 {
     int inFd, outFd;
@@ -262,7 +285,7 @@ private struct Wire
         }
         if (fds[1].revents)
         {
-            immutable sent = writeFd(outFd, unsent.representation);
+            immutable sent = writeNoSigpipe(outFd, unsent.representation);
             if (sent > 0) unsent = sent == unsent.length ? null : unsent[sent .. $];
             else if (sent < 0 && errno != EAGAIN && errno != EINTR) { ended = true; unsent = null; }
         }
@@ -410,7 +433,7 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
     scope (exit) over.update((ref bool b) { b = true; });
     void answer(ref Client c, const JSONValue j)
     {
-        writeBoundedFd(c.fd, frameLine(j), 1000);
+        sendLine(c.fd, frameLine(j)); // a client that is gone needs no answer
         closeFd(c.fd);
         c.done = true;
     }
@@ -631,7 +654,6 @@ private Option!Remote identify(const ref Site site, string key)
 int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Beat beat = Beat.init)
 {
     import nano.safeio : stdErr;
-    ignoreSigpipe();
     setNonBlocking(inFd);
     setNonBlocking(outFd);
     auto w = Wire(inFd, outFd);
@@ -853,7 +875,6 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     import std.process : Config, pipe, spawnProcess, wait;
     setState(site, name, LinkState("connecting", "out"));
     immutable key = ownKey(site, name);
-    ignoreSigpipe();
     auto inP = pipe(), outP = pipe(), errP = pipe();
     Config cfg;
     // Its own session: Ctrl-C in the terminal must not reach it, ssh can't
@@ -917,6 +938,10 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
             {
                 if (h.isErr) return h.unwrapErr("checked isErr");
                 auto theirs = h.unwrap("checked isErr");
+                // Each end picks the links' lock and proves who it is by these
+                // names: under another one, both machines' links would stay.
+                if (theirs.name != name) return format("it is called \"%s\"; use that name in [[session_remotes]], or set session_machine_name = \"%s\" on it",
+                    theirs.name, name);
                 if (theirs.peer.length && readSmall(site.file(name, ".peer")) != theirs.peer)
                     writeSmall(site.file(name, ".peer"), theirs.peer);
                 greeted = true;
@@ -977,7 +1002,7 @@ Answer[] askAll(const ref Site site, const string[] names, const JSONValue reque
         {
             s.blocking = false;
             s.connect(new UnixAddress(site.socket(name)));
-            if (writeBoundedFd(s.handle, line, 1000) < line.length) throw new SocketException("busy");
+            if (!sendLine(s.handle, line)) throw new SocketException("busy");
             fds[i].fd = s.handle;
             socks[i] = some(s);
         }
@@ -1242,7 +1267,7 @@ unittest // a caller that is only waited on can't fill the memory
     flood[] = '\n';
     foreach (_; 0 .. 2 * maxLineBytes / flood.length + 4)
     {
-        writeFd(p.writeEnd.fileno, flood.representation);
+        writeNoSigpipe(p.writeEnd.fileno, flood.representation);
         w.pump(0);
         assert(w.input.length <= maxLineBytes + 16_384);
     }

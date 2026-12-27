@@ -1956,12 +1956,47 @@ void setNonBlocking(int fd)
     addFdFlag(fd, F_GETFL, F_SETFL, O_NONBLOCK);
 }
 
-/// Ignore SIGPIPE, so a child that closes its stdin can't kill the process.
-void ignoreSigpipe() @trusted
+/// `write(2)` of (a prefix of) `data` to a pipe or socket whose reader may be
+/// gone: that is -1 with `errno` EPIPE and never raises SIGPIPE. The
+/// process's own handling of SIGPIPE (the reaping handler) is left alone.
+ptrdiff_t writeNoSigpipe(int fd, scope const(ubyte)[] data) @trusted nothrow @nogc
 {
-    import core.stdc.signal : signal, SIG_IGN;
-    import core.sys.posix.signal : SIGPIPE;
-    signal(SIGPIPE, SIG_IGN);
+    import core.stdc.errno : EINTR, EPIPE, errno;
+    import core.sys.posix.unistd : write;
+    // `write` reads only the live slice `data`; the signal calls read and
+    // write only the locals here, and the caller's mask is put back.
+    version (OSX)
+    {
+        // macOS sends a pipe's SIGPIPE to the process, not to the writing
+        // thread, so a thread's mask can't hold it back; the fd's flag can.
+        enum F_SETNOSIGPIPE = 73;
+        fcntlInt(fd, F_SETNOSIGPIPE, 1);
+        return write(fd, data.ptr, data.length);
+    }
+    else
+    {
+        import core.sys.posix.signal : pthread_sigmask, sigaddset, sigemptyset, sigismember, sigpending,
+            sigset_t, sigtimedwait, SIG_BLOCK, SIG_SETMASK, SIGPIPE;
+        import core.sys.posix.time : timespec;
+        sigset_t pipe, old, waiting;
+        sigemptyset(&pipe);
+        sigaddset(&pipe, SIGPIPE);
+        sigemptyset(&waiting);
+        sigpending(&waiting);
+        // One already pending is somebody else's: it stays.
+        immutable before = sigismember(&waiting, SIGPIPE) == 1;
+        pthread_sigmask(SIG_BLOCK, &pipe, &old);
+        immutable n = write(fd, data.ptr, data.length);
+        immutable err = errno;
+        if (n < 0 && err == EPIPE && !before)
+        {
+            timespec now;
+            while (sigtimedwait(&pipe, null, &now) < 0 && errno == EINTR) {}
+        }
+        pthread_sigmask(SIG_SETMASK, &old, null);
+        errno = err;
+        return n;
+    }
 }
 
 import core.sys.posix.poll : pollfd;

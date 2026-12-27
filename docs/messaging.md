@@ -152,7 +152,9 @@ trust = false                # true: its messages follow your confirm setting
 
 A machine is known by its short host name; `session_machine_name = "desk"` sets another.
 Names follow the handle rules (lowercase letters, digits and `-`), and both ends must have
-different ones. These keys are read only from your own config file: a repository can't add
+different ones. `name` in `[[session_remotes]]` must be the name the other machine goes by;
+only `ssh` can be an alias. Otherwise the machine is not linked, and the error gives its
+real name. These keys are read only from your own config file: a repository can't add
 a machine or grant trust. Both machines must speak the same version of the link protocol;
 if they don't, the error names both nano-coder versions.
 

@@ -629,3 +629,51 @@ unittest
     }
     assert(gone(job), "a member in another group must die too");
 }
+
+version (unittest) private shared int sigpipes;
+version (unittest) extern (C) private void countSigpipe(int) nothrow @nogc @system
+{
+    import core.atomic : atomicOp;
+    atomicOp!"+="(sigpipes, 1);
+}
+
+unittest // a link or hook whose reader is gone raises no SIGPIPE, and a real one is still handled
+{
+    import core.atomic : atomicLoad;
+    import core.stdc.errno : EPIPE, errno;
+    import core.sys.posix.signal : SIGPIPE;
+    import core.time : msecs, seconds;
+    import nano.clock : monoNow, since, sleepFor;
+    import nano.remotes : Remotes, Site;
+    import nano.remote_proto : Remote;
+    import nano.safeio : closeFd, killPid, onSignal, pipeFds, withSigpipeIgnored, writeNoSigpipe;
+    import std.conv : to;
+    import std.file : mkdirRecurse, rmdirRecurse;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    // Only for its restoring the handler after.
+    withSigpipeIgnored(() {
+        onSignal(SIGPIPE, &countSigpipe);
+        int[2] p;
+        assert(pipeFds(p) == 0);
+        closeFd(p[0]);
+        static immutable ubyte[1] x = [1];
+        assert(writeNoSigpipe(p[1], x[]) == -1 && errno == EPIPE);
+        closeFd(p[1]);
+        assert(atomicLoad(sigpipes) == 0);
+
+        auto root = buildPath("/tmp", "nr-sigpipe-" ~ thisProcessID.to!string);
+        mkdirRecurse(root);
+        scope (exit) rmdirRecurse(root);
+        auto links = Remotes.start(Site(buildPath(root, "p"), root, "here", "test", [Remote("there", "there")]),
+            ["sh", "-c", "exec <&-; sleep 0.1; exit 7"].idup);
+        string told;
+        for (auto start = monoNow; !links.notices.tryTake(told); sleepFor(5.msecs)) assert(since(start) < 10.seconds);
+        links.close();
+        assert(atomicLoad(sigpipes) == 0);
+        killPid(thisProcessID, SIGPIPE);
+        for (auto start = monoNow; atomicLoad(sigpipes) == 0; sleepFor(1.msecs))
+            assert(since(start) < 5.seconds, "dialling changed how the process takes SIGPIPE");
+        return 0;
+    });
+}
