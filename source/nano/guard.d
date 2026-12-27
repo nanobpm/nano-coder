@@ -149,7 +149,7 @@ struct Guard
                     Simple[] reparsed;
                     try reparsed = expandAll(parse(line).orThrow!(m => new Exception(m)));
                     catch (Blocked rule) throw rule; // keep the rule's own hint
-                    catch (Exception e) throw new Blocked(format("could not inspect `%s` (%s)", line, e.msg), simplifyHint);
+                    catch (Exception e) throw new Blocked(format("could not inspect `%s` (%s)", line, e.msg), parseHint(e.msg));
                     ++depth;
                     scope (exit) --depth;
                     check(line, reparsed);

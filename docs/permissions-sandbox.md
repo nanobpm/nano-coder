@@ -35,7 +35,9 @@ wins. An allow rule approves a shell command only when *every* command in it mat
 (`FOO=1 cmd`), wrappers (`sudo`, `env`, `timeout`, `nice`, `xargs`, `nohup`, `command`, ...),
 `bash -c '...'`, `eval`, `ssh host cmd`, `find -exec`, and here-documents fed to a shell. A command
 that cannot be parsed, or a script computed at run time (`bash -c "$CMD"`,
-`eval "$(curl ...)"`), is blocked.
+`eval "$(curl ...)"`), is blocked; for an unterminated quote the message gives the line and column
+where it opens. Any other here-document body is text: quotes in it mean nothing, and only the
+`$(...)` and backtick commands of an unquoted one (`<<EOF`, not `<<'EOF'`) are checked.
 
 **Loops** (`for`, `while`, `until`, `select`): every command in a loop's body, condition and
 header substitutions is checked like a top-level command, against your deny and allow rules and

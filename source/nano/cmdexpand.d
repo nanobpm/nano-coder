@@ -50,6 +50,13 @@ enum string loopHint = "Write the loop out as explicit commands, one per item, c
 /// The rewrite for a command that is too complex or malformed to inspect.
 enum string simplifyHint = "Split it into simpler commands with literal arguments, one per call";
 
+/// The rewrite for a command with a quote that is never closed.
+enum string quoteHint = "Close or escape the quote at that position (inside single quotes write an apostrophe as "
+    ~ "`'\\''`), or pass the text in a here-document with a quoted delimiter (`<<'EOF'`)";
+
+/// The rewrite for a command that failed to parse with `error`.
+string parseHint(string error) pure { return isQuoteError(error) ? quoteHint : simplifyHint; }
+
 /// The rewrite for a command a configured deny rule matches.
 enum string denyHint = "A deny rule in the permissions config forbids it; don't rephrase the command to slip past "
     ~ "the rule";
@@ -625,9 +632,16 @@ bool bindsVariable(const Simple cmd)
 void parseInner(string script, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
+    // The position in the error counts from the start of the nested script.
+    expandInner(parseNested(script, depth)
+        .orThrow!(e => new Blocked("in a nested shell script: " ~ e, parseHint(e))), depth, out_, ctx);
+}
+
+/// Expand the commands parsed from a script or here-document body nested in
+/// a command at `depth`.
+private void expandInner(const Simple[] parsed, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
+{
     if (ctx.loopDepth) ctx.nestedInLoop = true;
-    Simple[] parsed;
-    parsed = parseNested(script, depth).orThrow!(e => new Blocked(e, simplifyHint));
     // The nested script's loops share the caller's context: their commands
     // stay marked as run-time dependent and their write redirects reach the
     // caller's confinement (the OS sandbox, or the target checks), issue #617.
@@ -2121,12 +2135,17 @@ void expandShell(const Simple simple, size_t at, size_t depth, ref Simple[] out_
 }
 
 /// Inspect expanding here-document bodies for command substitutions the
-/// parent shell runs before the command starts.
+/// parent shell runs before the command starts. The rest of a body is text,
+/// not shell words (issue #666).
 void inspectHeredocs(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     foreach (h; simple.heredocs)
-        if (h.expand && (h.body.canFind("$(") || h.body.canFind('`')))
-            parseInner(h.body, depth, out_, ctx);
+    {
+        if (!h.expand || !(h.body.canFind("$(") || h.body.canFind('`'))) continue;
+        if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply", simplifyHint);
+        expandInner(heredocSubstitutions(h.body, depth)
+            .orThrow!(e => new Blocked("in a here-document body: " ~ e, parseHint(e))), depth, out_, ctx);
+    }
 }
 
 // ---- assignment / loop-binding collection (used by the guard) -------------------

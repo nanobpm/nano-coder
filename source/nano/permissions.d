@@ -561,7 +561,7 @@ struct Policy
         Expansion e;
         try e = expandAllChecked(parse(command).orThrow!(m => new Exception(m)));
         catch (Blocked b) throw b;
-        catch (Exception ex) throw new Blocked(format("could not inspect this command (%s)", ex.msg), simplifyHint);
+        catch (Exception ex) throw new Blocked(format("could not inspect this command (%s)", ex.msg), parseHint(ex.msg));
         // A line with a directory-changing construct is not judged on the
         // write target's path alone: it goes to a prompt (issue #605).
         string constructAsk;

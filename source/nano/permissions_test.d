@@ -2443,7 +2443,7 @@ unittest // substitution_hints_on_hard_shell_forms
     auto param = blocked(`bash -c "${x:-$(id)}"`);
     assert(!param.canFind("Run `id` first"), param);
     // Unparseable input falls back to the generic message.
-    foreach (command; ["bash -c \"$(cat payload", "echo 'a'\"b", "echo ${x:-$(id"])
+    foreach (command; ["bash -c \"$(cat payload", "echo ${x:-$(id"])
     {
         auto m = blocked(command);
         assert(m.canFind("could not inspect") && m.canFind("Split it into simpler commands"), m);
@@ -2659,4 +2659,154 @@ unittest
         assert(blocked(c).length, c);
     // Without a binding builtin the tracked value is still trusted.
     allowed("d=./scratch; for f in a; do echo \"$f\"; done; rm -rf \"$d\"");
+}
+
+// Issue #666: valid commands from real sessions, trimmed, were blocked with
+// "unterminated single quote": an unquoted here-document with (escaped)
+// backticks had its prose parsed as shell words. Each must pass, and what
+// surrounds the here-documents must still be checked.
+unittest
+{
+    import nano.sandbox : SandboxMode;
+    // The sessions ran sandboxed; without it `> $T/x` is refused as such.
+    Policy sandboxed;
+    sandboxed.sandbox.mode = SandboxMode.workspace;
+    string onSandbox(string c) { return sandboxed.checkIn("bash", cmdArgs(c), "/work/project"); }
+
+    immutable string[] commands = [
+        // 1. Prose and JSON in `<<EOF`, Python in `<<'EOF'`, after a `;` line.
+        q"SCRIPT
+git push origin HEAD:feat/x 2>&1 | tail -2; SHA=$(git rev-parse HEAD); W=$(mktemp -d "$PWD/.git/nr.XXXX")
+cat > $W/c.md <<EOF
+Fixed in https://example.com/commit/$SHA. When a command's condition is not met, \`run_engine_commands\` stops.
+- \`Respond { when: StateMachineCommand }\` is queued (step 2 cannot happen).
+EOF
+gh pr comment 1 --body-file $W/c.md
+python3 - $W/b.md $SHA <<'EOF'
+import sys
+p,sha=sys.argv[1:];s=open(p).read()
+s=s.replace("A later push","the vendored openraft's `check`",1)
+open(p,'w').write(s)
+EOF
+gh pr view 1 --json body -q '[.isDraft,(.body|test("have \\*\\*not\\*\\* run"))]'
+cat > "$AGENT_RESULT_FILE" <<EOF
+{"summary":"Later appends queue behind the install's response: https://example.com/commit/$SHA."}
+EOF
+jq .status "$AGENT_RESULT_FILE"
+SCRIPT",
+        // 2. `set -e`, and an assignment before the here-document's command.
+        q"SCRIPT
+set -e
+T=$(mktemp -d); R=o/r; C=https://example.com/pull/1#issuecomment-2
+C=$C python3 - $T/b.md <<'EOF'
+import sys,os,re
+new=f"""- **Not enough:** `ca335fa0` fell behind: {os.environ['C']}."""
+s,n=re.subn(r"- \*\*Not yet:\*\*[^\n]*",lambda m:new,s); assert n==1
+EOF
+cat > $T/ack.md <<'EOF'
+The remaining cause isn't identified yet: `ATTACH`/`DETACH`.
+EOF
+cat > $T/fu.md <<EOF
+\`ca335fa0\` fell behind. Full table: $C
+1. Use the operator's pending run of \`cebf09e3\` (main just before it).
+EOF
+gh issue comment 4 --repo $R --body-file $T/fu.md
+git status -s
+SCRIPT",
+        // 3. An odd number of apostrophes, then `$(cat ...)` in an argument.
+        q"SCRIPT
+set -e
+S=$(git rev-parse HEAD)
+R=o/r
+cat > "$TMPDIR/b" <<EOF
+Fixed in https://example.com/$R/commit/$S: \`recoverUnlinkedBatches\` sets it to the run's creation plus 10 minutes.
+With the helper's 5-minute slack, only the interrupted run's process is read.
+EOF
+gh api repos/$R/pulls/1/comments/2/replies -f body="$(cat "$TMPDIR/b")" --jq .html_url; rm "$TMPDIR/b"
+gh api graphql -f query='mutation{resolveReviewThread(input:{threadId:"T"}){thread{isResolved}}}'
+node -e 'JSON.parse(fs.readFileSync(process.env.AGENT_RESULT_FILE))'
+SCRIPT",
+        // 4. An unquoted body with one apostrophe, after two quoted ones.
+        q"SCRIPT
+set -e
+R=o/r
+T=$(mktemp -d)
+cat > $T/issue.md <<'EOF'
+`ReadStore::export` holds the store's connection (`store.rs`).
+EOF
+URL=$(gh issue create --repo $R --title "limit (follow-up to 4)" --body-file $T/issue.md | tail -1); echo $URL
+URL=$URL python3 - $T/body.md <<'EOF'
+import sys,os
+s=f"""Anything else goes to {os.environ['URL']}."""
+EOF
+cat > $T/ack.md <<EOF
+- Filed as $URL. I made no code change, so the head stays \`3d7b14f9\`.
+Still needed: Copilot's review of this head.
+EOF
+gh api "repos/$R/pulls/4/reviews?per_page=100" --jq '.[-1]|"\(.user.login) \(.commit_id[0:8])"'; git status -s
+SCRIPT",
+        // 5. `git commit -F - <<'E'`, and `<<E` at the end of an argument list.
+        q"SCRIPT
+set -e
+git commit -qs -F - <<'E'
+chore: reject evidence whose owner is unknown
+
+A parallel task that forged this task's tag could lend it evidence (`<el>#<n>`).
+E
+R=o/r; SHA=$(git rev-parse HEAD)
+gh api repos/$R/pulls/2/comments/3/replies -F body=@- --jq .html_url <<E
+Confirmed and fixed in https://example.com/commit/$SHA.
+- It could be this task's own newest run (\`n\` hides its tag, \`m\` returns \`n#1\`), with only \`n\`'s known.
+- Tagged \`<el>#<n>\`, but the agent task's element is \`<el>_task\`.
+E
+gh api graphql -f query='{repository(owner:"o",name:"r"){id}}' --jq '[.nodes[]|select(.isResolved|not)]|length'
+git status -sb | head -3
+SCRIPT",
+        // 6. Tables of escaped backticks in `<<E`.
+        q"SCRIPT
+C=https://example.com/commit
+cat > "$TMPDIR/reply.md" <<E
+Fixed in $C/f779f18f. \`Fenced\` now carries \`took_over\`.
+| \`release\` (\`RolledBack\`) | keeps it; this directory can neither serve nor go live again |
+| \`clear_payload\` (removes the directory's files) | runs only on an unfinished pull |
+E
+cat > "$TMPDIR/ack.md" <<E
+This PR does not change \`server/tests/upgrade_e2e.rs\`.
+E
+rm -f /tmp/boot-1.log "$TMPDIR"/{reply,ack,body}.md
+cat > "$AGENT_RESULT_FILE" <<'EOF'
+{"summary":"The server's standby tests passed."}
+EOF
+python3 -m json.tool "$AGENT_RESULT_FILE" >/dev/null && echo ok
+SCRIPT",
+    ];
+    foreach (command; commands)
+    {
+        assert(onSandbox(command) is null, command ~ ": " ~ onSandbox(command));
+        assert(onSandbox(command ~ "rm -rf /").canFind("filesystem root"), command);
+        assert(onSandbox("rm -rf / ; " ~ command).canFind("filesystem root"), command);
+    }
+    // The rest of the operator's own line, and a substitution among the prose.
+    assert(blocked("cat <<EOF; rm -rf /\nit's \\`x\\`\nEOF").canFind("filesystem root"));
+    assert(blocked("cat <<EOF\nit's \\`x\\`, isn't $(rm -rf /)\nEOF").canFind("filesystem root"));
+    assert(blocked("cat <<-EOF\n\tit's `rm -rf /`\n\tEOF").canFind("filesystem root"));
+    assert(blocked("cat <<EOF\n${x:-'$(rm -rf /)'}\nEOF").canFind("filesystem root"));
+    assert(blocked("cat <<EOF\nit's $\\\n(rm -rf /)\nEOF").canFind("filesystem root"));
+    assert(blocked("cat <<EOF\nx\nEO\\\nF\nrm -rf /\nEOF").canFind("filesystem root"));
+    // Prose that only looks like a command is not one.
+    allowed("cat <<EOF\nDon't run \\`rm -rf /\\` or\nrm -rf /\non $(hostname)\nEOF");
+}
+
+// Issue #666: a real quoting error names where the quote opens and how to fix it.
+unittest
+{
+    foreach (command, where; ["echo ok\necho 'unterminated": "opened at line:col 2:6",
+            "echo 'a'\"b": "double quote opened at line:col 1:9",
+            "bash -c \"echo 'x\"": "in a nested shell script: unterminated single quote opened at line:col 1:6",
+            "cat <<EOF\nit's\n$(echo 'x)\nEOF":
+                "in a here-document body: unterminated single quote opened at line:col 2:8"])
+    {
+        auto m = blocked(command);
+        assert(m.canFind(where) && m.canFind("Close or escape the quote") && !m.canFind("simpler commands"), m);
+    }
 }
