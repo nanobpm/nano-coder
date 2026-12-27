@@ -813,7 +813,7 @@ private struct Parser
         else eat('$'); // `$$`: the second one starts nothing
     }
 
-    /// Skip a `${...}` (the `${` already consumed), returning its body, while
+    /// Skip a `${...}` (the `${` already consumed), returning its body (null when `matching`), while
     /// parsing the commands the shell runs to expand it. Like the shell, first
     /// find the closing brace, where quotes always count, and then walk the
     /// body, where they may not: `"${x:-'}$(cmd)'}"` is one expansion that
@@ -826,19 +826,20 @@ private struct Parser
         ++braceDepth;
         scope (exit) --braceDepth;
         immutable start = pos;
-        if (matching) skipBraces(within);
-        else
+        if (matching)
         {
-            auto finder = Parser(chars, pos, depth);
-            finder.matching = true;
-            finder.braceDepth = braceDepth;
-            finder.skipBraces(within);
-            pos = finder.pos;
-            auto body = Parser(chars[0 .. pos - 1], start, depth);
-            body.braceDepth = braceDepth;
-            body.braceBody(quoted, within);
-            out_ ~= body.out_;
+            skipBraces(within);
+            return null; // discarded, so not worth copying at every level
         }
+        auto finder = Parser(chars, pos, depth);
+        finder.matching = true;
+        finder.braceDepth = braceDepth;
+        finder.skipBraces(within);
+        pos = finder.pos;
+        auto body = Parser(chars[0 .. pos - 1], start, depth);
+        body.braceDepth = braceDepth;
+        body.braceBody(quoted, within);
+        out_ ~= body.out_;
         return chars[start .. pos - 1].to!string;
     }
 
@@ -1016,6 +1017,7 @@ private struct Parser
         {
             ++pos;
             auto body = braceExpansion(quoted, quoted);
+            if (matching) return; // the word is discarded: don't analyse it
             word.text ~= "${" ~ body ~ "}";
             word.dynamic = true;
             if (!quoted || topLevelList(body)) word.splits = true;
@@ -1560,6 +1562,10 @@ unittest // nested expansions are bounded, and cost no more than their size time
     assert(parse("echo " ~ "${x:-".replicate(60) ~ "}".replicate(60)).isOk);
     auto deep = parse("echo " ~ "${x:-$(echo ".replicate(15) ~ ")}".replicate(15)).unwrap("a valid test command");
     assert(deep.length == 16);
+    // Both at once: analysing the discarded words made this take minutes.
+    string mixed = "a";
+    foreach (_; 0 .. 5) mixed = "${x:-".replicate(60) ~ "$(echo " ~ mixed ~ ")" ~ "}".replicate(60);
+    assert(parse("echo " ~ mixed).unwrap("a valid test command").length == 6);
 }
 
 unittest // an expanding here-document joins continued lines first, a quoted one doesn't
