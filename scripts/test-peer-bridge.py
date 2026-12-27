@@ -126,7 +126,8 @@ class World:
         home = f"{self.root}/{name}"
         os.makedirs(f"{home}/config/nano-coder")
         env = {"HOME": home, "XDG_CONFIG_HOME": f"{home}/config", "XDG_DATA_HOME": f"{home}/data",
-               "NANO_CODER_PEERS": f"{home}/peers", "PATH": f"{self.root}/bin:{os.environ['PATH']}",
+               "NANO_CODER_PEERS": f"{home}/peers", "NANO_CODER_SESSIONS": f"{home}/sessions",
+               "PATH": f"{self.root}/bin:{os.environ['PATH']}",
                "NANO_CODER_NO_SKILLS": "1"}
         with open(f"{home}/env", "w") as f:
             f.writelines(f"export {k}='{v}'\n" for k, v in env.items())
@@ -280,7 +281,7 @@ def both_ways(w):
     has(b.send(a.id[:-2] + "@laptop", "by-prefix"), "delivered")
     assert len(w.dials()) == 1, "one link for both sessions"
     # The origin is in the receiving session's log.
-    logs = subprocess.run(["grep", "-rl", f"{b.id}@server", f"{w.root}/laptop/data"], capture_output=True, text=True).stdout
+    logs = subprocess.run(["grep", "-rl", f"{b.id}@server", f"{w.root}/laptop/sessions"], capture_output=True, text=True).stdout
     assert a.id in logs, logs
 
 

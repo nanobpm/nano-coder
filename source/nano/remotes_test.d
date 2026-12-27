@@ -188,6 +188,25 @@ unittest // a link that goes silent is dropped and redialled; a lost answer is n
     assert(since(start) < 5.seconds);
 }
 
+unittest // a machine name, which a model may choose, never reaches a file outside the registry
+{
+    import std.file : write;
+    auto root = scratch("escape");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root);
+    mkdirRecurse(buildPath(site.peersDir, "remotes"));
+    write(buildPath(root, "other.state"), `{"phase":"down","why":"LEAKED"}`);
+    foreach (name; ["../../other", buildPath(root, "other"), "../remotes/../../other"])
+    {
+        assert(linkState(site, name) == LinkState.init, name);
+        const l = listRemotes(site, name);
+        assert(l.length == 1 && l[0].why.canFind("no machine"), l[0].why);
+        Status status;
+        string why;
+        assert(resolveRemote(site, "x", name, status, why).isNone && !why.canFind("LEAKED"), why);
+    }
+}
+
 unittest // a failure to connect is told once, with its cause, and holds nothing up
 {
     auto root = scratch("fail");

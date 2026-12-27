@@ -62,10 +62,14 @@ struct Site
         return Option!Remote(none);
     }
 
+    /// The file with `ext` kept for machine `name`. Every such path is made
+    /// here: a name may come from a model, so one that no machine can have
+    /// (`../x`) is hashed, and can't lead out of the directory.
     private string file(string name, string ext) const
     {
+        import nano.handle : invalidHandle;
         import std.path : buildPath;
-        return buildPath(peersDir, "remotes", name ~ ext);
+        return buildPath(peersDir, "remotes", (invalidHandle(name) is null ? name : sha256(name)) ~ ext);
     }
 
     /// The link socket of machine `name`: hashed, as a socket path is short.

@@ -454,8 +454,11 @@ struct PeerListener
                 }
                 claimed = !already;
             }
-            writeSessionDir(dir, id, sessionDir);
             socket.bind(new UnixAddress(path));
+            // Only now is the id surely ours: a failed bind must leave a live
+            // owner's record alone. Before listen, so whoever finds the
+            // session accepting finds the record too.
+            writeSessionDir(dir, id, sessionDir);
             socket.listen(listenBacklog);
         }
         catch (SocketException e)
@@ -2616,6 +2619,14 @@ unittest // a send whose asker has gone doesn't wait for an answer (issue #663)
     auto listener = PeerListener.listen(dir, "sess-stuck", Chan!PeerRequest.make, "/some/where");
     scope (exit) listener.close();
     assert(listenerSessionDir(dir, "sess-stuck") == "/some/where" && listenerSessionDir(dir, "sess-other") is null);
+    // A listen that fails leaves the live session's record alone.
+    foreach (other; ["/else/where", null])
+    {
+        bool refused;
+        try PeerListener.listen(dir, "sess-stuck", Chan!PeerRequest.make, other);
+        catch (ListenError) refused = true;
+        assert(refused && listenerSessionDir(dir, "sess-stuck") == "/some/where");
+    }
     auto cancel = Shared!bool.make(true);
     string note;
     auto start = monoNow;
