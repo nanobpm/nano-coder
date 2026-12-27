@@ -2791,6 +2791,13 @@ SCRIPT",
     assert(blocked("cat <<EOF\nit's \\`x\\`, isn't $(rm -rf /)\nEOF").canFind("filesystem root"));
     assert(blocked("cat <<-EOF\n\tit's `rm -rf /`\n\tEOF").canFind("filesystem root"));
     assert(blocked("cat <<EOF\n${x:-'$(rm -rf /)'}\nEOF").canFind("filesystem root"));
+    assert(blocked("x=a; cat <<EOF\nit's ${x#\"'$(rm -rf /)'\"}\nEOF").canFind("filesystem root"));
+    assert(blocked("echo ${x:-{}; rm -rf / }").canFind("filesystem root"));
+    foreach (e; ["${x:-${y#'$(rm -rf /)'}}", "${x:-'{'}"])
+    {
+        allowed("unset x; y=abc; cat <<EOF\n" ~ e ~ "\nEOF");
+        allowed("unset x; y=abc; printf '%s\\n' \"" ~ e ~ "\"");
+    }
     assert(blocked("cat <<EOF\nit's $\\\n(rm -rf /)\nEOF").canFind("filesystem root"));
     assert(blocked("cat <<EOF\nx\nEO\\\nF\nrm -rf /\nEOF").canFind("filesystem root"));
     // Prose that only looks like a command is not one.

@@ -150,23 +150,6 @@ private size_t skipName(const dchar[] c, size_t i) pure nothrow
     return i;
 }
 
-/// Whether the `${` body starting `c` applies a pattern operator (`#`, `%`,
-/// `/`, `^`, `,`) to its parameter. False when unsure (a computed subscript).
-private bool takesPattern(const dchar[] c) pure nothrow
-{
-    size_t i = c.length && c[0] == '!' ? 1 : 0;
-    auto end = skipName(c, i);
-    if (end == i) ++end; // a special parameter such as `@`
-    if (end < c.length && c[end] == '[')
-    {
-        ++end;
-        while (end < c.length && (isIdent(c[end]) || c[end] == '@' || c[end] == '*')) ++end;
-        if (end >= c.length || c[end] != ']') return false;
-        ++end;
-    }
-    return end < c.length && "#%/^,"d.canFind(c[end]);
-}
-
 /// Whether a `${ ... }` parameter-expansion body assigns its variable.
 private bool paramExpansionAssigns(string body) pure
 {
@@ -394,6 +377,10 @@ private struct Parser
     size_t depth;
     Simple[] out_;
     size_t caseDepth;
+    /// Only looking for where a `${` ends: what is parsed gets discarded, so
+    /// expansions are not inspected (they are when the body is walked).
+    bool matching;
+    size_t braceDepth; /// `${` nested in each other around `pos`
 
     this(dchar[] chars, size_t pos, size_t depth) pure nothrow
     {
@@ -424,10 +411,13 @@ private struct Parser
         return format("%s:%s", line, col);
     }
 
-    /// The error for a construct opened at `opened` that never ends.
-    ShellParseError unterminated(string what, size_t opened) const pure
+    /// Give up on the text: `parseNested` turns this into its error result.
+    static noreturn fail(string msg) pure { throw new ShellParseError(msg); }
+
+    /// Fail on a construct opened at `opened` that never ends.
+    noreturn unterminated(string what, size_t opened) const pure
     {
-        return new ShellParseError(format("unterminated %s opened at line:col %s", what, position(opened)));
+        fail(format("unterminated %s opened at line:col %s", what, position(opened)));
     }
 
     /// Walk an expanding here-document body, collecting the commands of its
@@ -463,7 +453,7 @@ private struct Parser
     /// Decode one ANSI-C (`$'...'`) backslash escape; pos just past the `\`.
     void ansiCEscape(ref Word word, size_t opened) pure
     {
-        if (atEnd) throw unterminated(ansiCStringName, opened);
+        if (atEnd) unterminated(ansiCStringName, opened);
         auto next = chars[pos++];
         switch (next)
         {
@@ -540,8 +530,8 @@ private struct Parser
             skipBlanks();
             if (atEnd)
             {
-                if (untilParen) throw unterminated("command substitution", opened);
-                if (parens > 0) throw new ShellParseError("unmatched (");
+                if (untilParen) unterminated("command substitution", opened);
+                if (parens > 0) fail("unmatched (");
                 flush(current, pending);
                 return;
             }
@@ -597,11 +587,11 @@ private struct Parser
                 else if (untilParen)
                 {
                     flush(current, pending);
-                    if (pending.length) throw new ShellParseError("here-document inside a command substitution");
+                    if (pending.length) fail("here-document inside a command substitution");
                     return;
                 }
                 else
-                    throw new ShellParseError("unmatched )");
+                    fail("unmatched )");
                 break;
             case '<', '>':
                 if (peekAt(1) == '(')
@@ -708,7 +698,7 @@ private struct Parser
         auto op = chars[start .. pos].to!string;
         skipBlanks();
         if (atEnd || (isOperator(peek()) && peek() != '<' && peek() != '>'))
-            throw new ShellParseError(format("redirection %s has no target", op));
+            fail(format("redirection %s has no target", op));
         auto outStart = out_.length;
         auto target = word();
         if (opensLoopHeader(current.words)) markLoopHeaderSubs(outStart);
@@ -750,8 +740,9 @@ private struct Parser
     /// Parse a `$(...)` body (the opening `$(` already consumed) as commands.
     void substitution() pure
     {
-        if (depth >= maxDepth) throw new ShellParseError("command nests too deeply to inspect");
+        if (depth >= maxDepth) fail("command nests too deeply to inspect");
         auto inner = Parser(chars, pos, depth + 1);
+        inner.matching = matching;
         scope (exit) pos = inner.pos;
         inner.script(true);
         out_ ~= inner.out_;
@@ -763,7 +754,7 @@ private struct Parser
         dchar[] inner;
         for (;;)
         {
-            if (atEnd) throw unterminated("backtick", opened);
+            if (atEnd) unterminated("backtick", opened);
             auto c = peek();
             if (c == '`') { ++pos; break; }
             if (c == '\\' && (peekAt(1) == '`' || peekAt(1) == '\\' || peekAt(1) == '$'))
@@ -777,53 +768,223 @@ private struct Parser
                 ++pos;
             }
         }
+        if (matching) return;
         // Keep unwinding: the outer parseNested turns this into the error result.
         out_ ~= parseNested(inner.to!string, depth + 1)
             .orThrow!(e => new ShellParseError(format("in the backtick command opened at line:col %s: %s",
                 position(opened), e)));
     }
 
-    /// Skip a balanced `${...}` or `$((...))` body, returning its text, while
-    /// still parsing command substitutions nested in it. `quoted`: inside
-    /// double quotes or a here-document body, where single quotes hide a
-    /// substitution only in a pattern (`${x#'...'}`): `"${x:-'$(cmd)'}"`
-    /// runs `cmd`.
-    string balanced(dchar open, dchar close, bool quoted = false) pure
+    /// Skip a balanced `$((...))` body (the `$((` already consumed) and both
+    /// closing parentheses, returning its text, while still parsing command
+    /// substitutions nested in it. Quotes don't hide those here.
+    string arithmetic() pure
     {
         auto start = pos;
-        immutable quotes = open == '{' && (!quoted || takesPattern(chars[start .. $]));
         int level = 1;
         while (!atEnd)
         {
             auto c = peek();
             if (c == '\\') pos += 2;
-            else if (c == '\'' && quotes)
+            else if (c == '`' || c == '$') nestedExpansion(true, true);
+            else if (c == '(') { ++pos; ++level; }
+            else if (c == ')')
             {
                 ++pos;
-                while (!atEnd && peek() != '\'') ++pos;
-                ++pos;
-            }
-            else if (c == '`') { ++pos; backtick(); }
-            else if (c == '$' && peekAt(1) == '(' && peekAt(2) == '(')
-            {
-                pos += 3;
-                balanced('(', ')');
+                if (--level > 0) continue;
+                auto body = chars[start .. pos - 1].to!string;
                 eat(')');
+                return body;
             }
-            else if (c == '$' && peekAt(1) == '(')
+            else ++pos;
+        }
+        unterminated("$((", start - 3);
+    }
+
+    /// Step over a backtick or `$` and the expansion it starts, if any,
+    /// parsing the commands in it. The flags are those of `braceExpansion`.
+    void nestedExpansion(bool quoted, bool within) pure
+    {
+        if (eat('`')) return backtick();
+        ++pos; // the `$`
+        if (eat('{')) braceExpansion(quoted, within);
+        else if (peek() == '(' && peekAt(1) == '(') { pos += 2; arithmetic(); }
+        else if (eat('(')) substitution();
+        else eat('$'); // `$$`: the second one starts nothing
+    }
+
+    /// Skip a `${...}` (the `${` already consumed), returning its body, while
+    /// parsing the commands the shell runs to expand it. Like the shell, first
+    /// find the closing brace, where quotes always count, and then walk the
+    /// body, where they may not: `"${x:-'}$(cmd)'}"` is one expansion that
+    /// runs `cmd`. `quoted`: single quotes are literal around it (double
+    /// quotes, a here-document); `within`: they are further out, too.
+    string braceExpansion(bool quoted, bool within) pure
+    {
+        enum maxBraceDepth = 64; // bounds the recursion and the rescanning
+        if (braceDepth >= maxBraceDepth) fail("parameter expansions nest too deeply to inspect");
+        ++braceDepth;
+        scope (exit) --braceDepth;
+        immutable start = pos;
+        if (matching) skipBraces(within);
+        else
+        {
+            auto finder = Parser(chars, pos, depth);
+            finder.matching = true;
+            finder.braceDepth = braceDepth;
+            finder.skipBraces(within);
+            pos = finder.pos;
+            auto body = Parser(chars[0 .. pos - 1], start, depth);
+            body.braceDepth = braceDepth;
+            body.braceBody(quoted, within);
+            out_ ~= body.out_;
+        }
+        return chars[start .. pos - 1].to!string;
+    }
+
+    /// Move past the `}` that closes the `${` just consumed. A bare `{` does
+    /// not nest: `${x:-{}` is complete.
+    void skipBraces(bool within) pure
+    {
+        immutable opened = pos - 2;
+        while (!atEnd)
+        {
+            auto c = peek();
+            if (c == '\\') pos += 2;
+            else if (c == '\'') skipSingleQuotes(false, within);
+            else if (atAnsiC()) skipAnsiC(within);
+            else if (c == '"') skipDoubleQuotes();
+            else if (c == '`' || c == '$') nestedExpansion(within, within);
+            else if (eat('}')) return;
+            else ++pos;
+        }
+        unterminated("${", opened);
+    }
+
+    /// Whether a `$'...'` starts at `pos`, or a `$$'...'`: the shells disagree
+    /// on whether that is one.
+    bool atAnsiC() const pure nothrow
+    {
+        return peek() == '$' && (peekAt(1) == '\'' || (peekAt(1) == '$' && peekAt(2) == '\''));
+    }
+
+    /// Move past the `$'...'` or `$$'...'` at `pos`.
+    void skipAnsiC(bool within) pure
+    {
+        immutable pid = peekAt(1) == '$';
+        pos += pid ? 2 : 1;
+        skipSingleQuotes(true, within || pid);
+    }
+
+    /// Move past the single-quoted text at `pos`. `ansiC`: it is a `$'...'`,
+    /// where `\'` is an escaped quote. Shells disagree on that `within` double
+    /// quotes or a here-document (bash 3.2 decodes it first and then expands
+    /// the result, so `\x24(cmd)` can run `cmd`): there an escape is an error.
+    void skipSingleQuotes(bool ansiC, bool within) pure
+    {
+        immutable opened = pos++;
+        while (!atEnd)
+        {
+            auto c = chars[pos++];
+            if (c == '\'') return;
+            if (c != '\\' || !ansiC) continue;
+            if (within) fail("escape in a $'...' string that shells read differently inside ${...}");
+            ++pos;
+        }
+        unterminated(ansiC ? ansiCStringName : singleQuoteName, opened);
+    }
+
+    /// Move past the double-quoted text at `pos`, inside a `${...}`.
+    void skipDoubleQuotes() pure
+    {
+        immutable opened = pos++;
+        while (!atEnd)
+        {
+            auto c = peek();
+            if (c == '\\') pos += 2;
+            else if (c == '`' || c == '$') nestedExpansion(true, true);
+            else if (eat('"')) return;
+            else ++pos;
+        }
+        unterminated(doubleQuoteName, opened);
+    }
+
+    /// Parse the commands in a `${...}` body, which is the rest of `chars`.
+    /// Whether single quotes hide a substitution depends on the operator:
+    /// always in a pattern (`${x#'...'}`), never in arithmetic (`${x:'...'}`,
+    /// a subscript), and in other words only outside double quotes. In doubt,
+    /// they don't.
+    void braceBody(bool quoted, bool within) pure
+    {
+        immutable op = braceOperator();
+        immutable replaces = op == '/';
+        immutable pattern = op != none && "#%/^,"d.canFind(op);
+        bool hides = pattern || (!quoted && op != none && "-=?+"d.canFind(op));
+        bool inPattern = replaces;
+        if (pattern) ++pos;
+        if (replaces) eat('/'); // `${x//pattern/replacement}`
+        bool doubleQuoted;
+        while (!atEnd)
+        {
+            auto c = peek();
+            immutable bare = hides && !doubleQuoted;
+            if (c == '\\') pos += 2;
+            else if (c == '"') { ++pos; doubleQuoted = !doubleQuoted; }
+            else if (bare && within && atAnsiC()) hides = inPattern = false; // see skipSingleQuotes
+            else if (bare && (c == '\'' || atAnsiC()))
+            {
+                immutable from = pos;
+                if (c == '\'') skipSingleQuotes(false, within);
+                else skipAnsiC(within);
+                if (inPattern && chars[from .. pos].canFind('/')) { pos = from + 1; hides = inPattern = false; }
+            }
+            else if (c == '`' || c == '$') nestedExpansion(!bare, within || doubleQuoted);
+            else if ((c == '<' || c == '>') && peekAt(1) == '(' && !doubleQuoted && (!quoted || pattern))
             {
                 pos += 2;
                 substitution();
             }
-            else if (c == open) { ++pos; ++level; }
-            else if (c == close)
+            else if (c == '/' && inPattern)
             {
+                // The replacement: bash 3.2 runs `cmd` in `"${x/a/'$(cmd)'}"`,
+                // and ends the pattern even at a quoted `/`.
                 ++pos;
-                if (--level == 0) return chars[start .. pos - 1].to!string;
+                inPattern = false;
+                hides = !quoted && !doubleQuoted;
             }
             else ++pos;
         }
-        throw unterminated(open == '{' ? "${" : "$((", start - (open == '{' ? 2 : 3));
+    }
+
+    /// Step over the parameter that starts a `${...}` body and return the
+    /// operator after it (the character that tells its kind, at `pos`), or
+    /// `none` when there is none or the parameter is not a plain one.
+    dchar braceOperator() pure
+    {
+        if (peek() == '!' && (isIdent(peekAt(1)) || "@*"d.canFind(peekAt(1)))) ++pos;
+        immutable end = skipName(chars, pos);
+        if (end > pos) pos = end;
+        else if ("@*#?!-"d.canFind(peek()) || (peek() == '$' && !"({'\""d.canFind(peekAt(1)))) ++pos;
+        else return none;
+        if (eat('[') && !subscript()) return none;
+        if (peek() == ':' && "-=?+"d.canFind(peekAt(1))) ++pos;
+        return peek();
+    }
+
+    /// Parse the commands in a subscript up to its `]`. False when it is not
+    /// certain where that is.
+    bool subscript() pure
+    {
+        for (int level = 1; !atEnd;)
+        {
+            auto c = peek();
+            if (c == '\\' || c == '\'' || c == '"') return false;
+            if (c == '`' || c == '$') { nestedExpansion(true, true); continue; }
+            ++pos;
+            if (c == '[') ++level;
+            else if (c == ']' && --level == 0) return true;
+        }
+        return false;
     }
 
     /// `$...` at the current position (the `$` not yet consumed).
@@ -837,8 +998,7 @@ private struct Parser
         if (c == '(' && peekAt(1) == '(')
         {
             pos += 2;
-            auto body = balanced('(', ')');
-            eat(')');
+            auto body = arithmetic();
             word.text ~= "$((" ~ body ~ "))";
             word.dynamic = true;
             if (!quoted) word.splits = true;
@@ -855,7 +1015,7 @@ private struct Parser
         else if (c == '{')
         {
             ++pos;
-            auto body = balanced('{', '}', quoted);
+            auto body = braceExpansion(quoted, quoted);
             word.text ~= "${" ~ body ~ "}";
             word.dynamic = true;
             if (!quoted || topLevelList(body)) word.splits = true;
@@ -889,7 +1049,7 @@ private struct Parser
         word.quoted = true;
         for (;;)
         {
-            if (atEnd) throw unterminated(singleQuoteName, opened);
+            if (atEnd) unterminated(singleQuoteName, opened);
             auto c = chars[pos++];
             if (c == '\'') return;
             word.text ~= c;
@@ -902,7 +1062,7 @@ private struct Parser
         word.quoted = true;
         for (;;)
         {
-            if (atEnd) throw unterminated(doubleQuoteName, opened);
+            if (atEnd) unterminated(doubleQuoteName, opened);
             auto c = peek();
             if (c == '"') { ++pos; return; }
             auto n = peekAt(1);
@@ -935,7 +1095,7 @@ private struct Parser
         word.quoted = true;
         for (;;)
         {
-            if (atEnd) throw unterminated(ansiCStringName, opened);
+            if (atEnd) unterminated(ansiCStringName, opened);
             auto c = chars[pos++];
             if (c == '\'') return;
             if (c == '\\') ansiCEscape(word, opened);
@@ -1330,13 +1490,76 @@ unittest // here-document bodies are text: only their substitutions are commands
     }
     assert(run("it's \\`x\\` and \"half a quote") == []);
     assert(run("it's $(a 'b)') don't `c` \\$(no) \\\\$(d)") == ["a", "c", "d"]);
-    assert(run("'$(a)' ${x:-'$(b)'} ${x:-it's} $((1 + $(c)))") == ["a", "b", "c"]);
+    assert(run("'$(a)' ${x:-'$(b)'} $((1 + $(c)))") == ["a", "b", "c"]);
     // A pattern's single quotes do hide it, as in the shell.
     assert(run("${y#'$(a)'} ${y[1]%'$(a)'} ${@/'$(a)'/}") == []);
     assert(run("${y[$i]:-'$(a)'} ${y:-#'$(b)'}") == ["a", "b"]);
     assert(heredocSubstitutions("it's $(a 'b)", 0).isErr);
     // The same holds inside double quotes.
     assert(words("echo \"${x:-'$(a)'}\"")[0] == ["a"]);
+}
+
+unittest // which quotes in a `${...}` hide a substitution, in each context (checked against bash 3.2 and 5.2)
+{
+    static void check(string source, string expansion, bool runs)
+    {
+        auto parsed = parse(source).unwrap("a valid test command: " ~ source);
+        assert(parsed.length && parsed[$ - 1].words[0].text == "last", source);
+        auto all = parsed[0 .. $ - 1];
+        foreach (s; parsed)
+            foreach (h; s.heredocs) all ~= heredocSubstitutions(h.body, 0).unwrap("a valid test body: " ~ source);
+        assert(all.any!(s => s.words.length && s.words[0].text == "cmd") == runs, source ~ ": " ~ expansion);
+    }
+    static void all(string e, bool quoted, bool bare)
+    {
+        check("cat <<EOF\nit's " ~ e ~ "\nEOF\nlast", e, quoted);
+        check("echo \"" ~ e ~ "\"\nlast", e, quoted);
+        check("echo " ~ e ~ "\nlast", e, bare);
+    }
+    foreach (e; [`${y#"'$(cmd)'"}`, `${y/"'$(cmd)'"/b}`, `${y#"${u:-'$(cmd)'}"}`, `${u:-"'$(cmd)'"}`, `${y:'$(cmd)'}`,
+            `${y:'$(cmd)':1}`, `${y['$(cmd)']}`, `${y[']#']:'$(cmd)'}`, `${u:-'\'}$(cmd)`, `${y#\'$(cmd)\'}`,
+            `${u:-{}$(cmd)`, `${u:-'}'$(cmd)}`, `${y#'{'}$(cmd)`, `${y#<(cmd)}`, `$(( ${u:-(1)} + $(cmd) ))`,
+            `$(( ${u:-1} + '$(cmd)' ))`, `${$(cmd)}`, `${y/a/"${u:-'$(cmd)'}"}`, `${y:${u:-'$(cmd)'}}`,
+            `${y/"/"'$(cmd)'/z}`, `${y/'/$(cmd)'/z}`])
+        all(e, true, true);
+    // Words: single quotes are literal inside double quotes or a here-document.
+    foreach (e; [`${u:-'$(cmd)'}`, `${u-'$(cmd)'}`, `${y:+'$(cmd)'}`, `${y[1]:='$(cmd)'}`, `${u:-${u:-'$(cmd)'}}`,
+            `${u:-'it}$(cmd)'}`, `${u:-a "b'" '$(cmd)'}`, `${y/a/'$(cmd)'}`, `${y/{/'$(cmd)'}`, `${!i:-'$(cmd)'}`])
+        all(e, true, false);
+    // Patterns: single quotes hide it everywhere, at any level.
+    foreach (e; [`${u:-${y#'$(cmd)'}}`, `${u:-"${y#'$(cmd)'}"}`, `${y#${u:-'$(cmd)'}}`, `${y#'$(cmd)'}`,
+            `${y//'$(cmd)'/z}`, `${y/%'$(cmd)'/z}`, `${y^'$(cmd)'}`, `${y[$i]#'$(cmd)'}`, `${y[${u:-0}]%'$(cmd)'}`,
+            `${@#'$(cmd)'}`, `${!y#'$(cmd)'}`, `${##'$(cmd)'}`, `$(( ${y#'$(cmd)'} ))`, `${u:-'{'}`, `${u:-'}'}`,
+            `${y#'}'}`, `${y#"}"}`])
+        all(e, false, false);
+    all(`${y#$'$(cmd)'}`, true, false); // bash 3.2 runs it inside double quotes
+    all(`${u:-<(cmd)}`, false, true);
+    check(`echo ${u:-$'\''$(cmd)''}` ~ "\nlast", "ansi", true);
+}
+
+unittest // where a `${...}` ends decides what is a command
+{
+    static bool runs(string source)
+    {
+        return parse(source).unwrap("a valid test command").any!(s => s.words.length && s.words[0].text == "cmd");
+    }
+    assert(runs("echo ${u:-{}; cmd }"));
+    assert(!runs("echo \"${u:-'}; cmd; '}\""));
+    assert(words("printf '%s\\n' \"${x:-'{'}\" b")[0] == ["printf", "%s\\n", "${x:-'{'}", "b"]);
+    // The shell rejects these, or shells disagree about them.
+    foreach (source; ["echo \"${x:-it's}\"", "echo ${x:-a\"b}", "echo \"${x:-$'a\\'}\" '}\"; cmd '", "echo ${x:-$$'a\\'}",
+            "echo \"${x#$'\\x24(cmd)'}\"", "echo ${x:-{",
+            "echo \"${y:-'${y#'}\"; cmd; echo \"'}\""])
+        assert(parse(source).isErr, source);
+}
+
+unittest // nested expansions are bounded, and cost no more than their size times their depth
+{
+    import std.array : replicate;
+    assert(parse("echo " ~ "${x:-".replicate(100_000)).isErr);
+    assert(parse("echo " ~ "${x:-".replicate(60) ~ "}".replicate(60)).isOk);
+    auto deep = parse("echo " ~ "${x:-$(echo ".replicate(15) ~ ")}".replicate(15)).unwrap("a valid test command");
+    assert(deep.length == 16);
 }
 
 unittest // an expanding here-document joins continued lines first, a quoted one doesn't
