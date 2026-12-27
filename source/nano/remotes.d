@@ -697,7 +697,7 @@ struct Remotes
     private Shared!bool stop;
     private JoinHandle[] threads;
     /// Lines for the user: a remote that can't be reached, with its cause,
-    /// once per cause.
+    /// once per cause; of those not read yet only each remote's latest.
     Chan!string notices;
 
     /// Start a dialler for every remote with an ssh destination. `command`
@@ -729,6 +729,39 @@ struct Remotes
     }
 }
 
+/// Queue that `name` can't be reached. It replaces the machine's notice still
+/// waiting, if any: a long turn leaves them unread while the cause may change
+/// with every dial. Only `name`'s own dialler may call this for it.
+private void putUnreachable(Chan!string notices, string name, string why)
+{
+    import std.algorithm : startsWith;
+    immutable about = name ~ " is unreachable: "; // no other notice starts so: a name has no spaces
+    bool replaced;
+    notices.edit((ref string[] waiting) {
+        foreach (ref n; waiting)
+            if (n.startsWith(about)) { n = about ~ why; replaced = true; }
+    });
+    if (!replaced) notices.put(about ~ why);
+}
+
+unittest // causes that keep changing while nobody reads leave one notice per machine
+{
+    import std.conv : to;
+    auto notices = Chan!string.make;
+    notices.put("a start-up notice");
+    foreach (i; 0 .. 100)
+    {
+        putUnreachable(notices, "there", "cause " ~ i.to!string);
+        putUnreachable(notices, "there-2", "other " ~ i.to!string);
+    }
+    string[] waiting;
+    for (string n; notices.tryTake(n); ) waiting ~= n;
+    assert(waiting == ["a start-up notice", "there is unreachable: cause 99", "there-2 is unreachable: other 99"]);
+    putUnreachable(notices, "there", "cause 99");
+    string again;
+    assert(notices.tryTake(again), "one that was read is not replaced");
+}
+
 private void dial(Site site, string name, immutable(string)[] command, Beat beat, Shared!bool stop, Chan!string notices)
 {
     string told;
@@ -736,7 +769,7 @@ private void dial(Site site, string name, immutable(string)[] command, Beat beat
     {
         if (why == told) return;
         told = why;
-        if (why.length) notices.put(format("%s is unreachable: %s", name, why));
+        if (why.length) putUnreachable(notices, name, why);
     }
     // Another session (or an inbound link) has it: pass its trouble on.
     void observe()
@@ -783,7 +816,8 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     Shared!bool stop, Shared!size_t busy, out bool live, out bool duplicate)
 {
     import nano.procreap : sweepSession, track, untrack;
-    import std.process : Config, pipe, spawnProcess, tryWait, wait;
+    import nano.safeio : exitedUnreaped;
+    import std.process : Config, pipe, spawnProcess, wait;
     setState(site, name, LinkState("connecting", "out"));
     immutable key = ownKey(site, name);
     ignoreSigpipe();
@@ -808,19 +842,16 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     {
         w.dropOutput();
         inP.writeEnd.close();
-        untrack(sid);
+        // Its stdin ended, so it leaves by itself unless it is stuck.
         auto start = monoNow;
-        for (;;)
-        {
-            // Its stdin ended, so it leaves by itself unless it is stuck.
-            auto r = tryWait(pid);
-            if (r.terminated) return some(r.status);
-            if (since(start) > 500.msecs) break;
-            w.pump(20);
-        }
+        bool left = exitedUnreaped(sid);
+        for (; !left && since(start) <= 500.msecs; left = exitedUnreaped(sid)) w.pump(20);
+        // Either way what it started (a ProxyCommand's child) may still run.
+        // Sweep before `wait`: once reaped, its pid (= sid) can be reused.
         sweepSession(sid);
-        wait(pid);
-        return Option!int(none);
+        untrack(sid);
+        auto status = wait(pid);
+        return left ? some(status) : Option!int(none);
     }
     bool hungUp;
     scope (exit) if (!hungUp) hangUp();

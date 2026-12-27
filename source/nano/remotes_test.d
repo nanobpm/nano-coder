@@ -224,3 +224,25 @@ unittest // a failure to connect is told once, with its cause, and holds nothing
     links.close();
     assert(!links.notices.tryTake(told));
 }
+
+unittest // what the link command started is gone with it, also when the command ends by itself
+{
+    import nano.safeio : killPid, processExists, processIsZombie;
+    import std.array : split;
+    auto root = scratch("orphan");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root, [Remote("there", "there", true)]);
+    immutable pids = buildPath(root, "pids");
+    // Off the pipes, like a ProxyCommand's helper: a closed stdin won't end it.
+    immutable script = `sleep 60 </dev/null >/dev/null 2>&1 & echo $! >> "$0"; exit 7`;
+    auto links = Remotes.start(site, ["sh", "-c", script, pids].idup);
+    scope (exit) links.close();
+    string told;
+    for (auto start = monoNow; !links.notices.tryTake(told); sleepFor(5.msecs)) assert(since(start) < 10.seconds);
+    assert(told.canFind("status 7"), "its own exit status is still told: " ~ told);
+    immutable child = pids.readText.split[0].to!int;
+    scope (failure) killPid(child, 9);
+    // Killed by now, but its new parent may take a moment to reap it.
+    for (auto start = monoNow; processExists(child) && !processIsZombie(child); sleepFor(5.msecs))
+        assert(since(start) < 5.seconds, "the child outlived the link");
+}
