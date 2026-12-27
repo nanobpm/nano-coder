@@ -20,7 +20,8 @@ import nano.remote_proto : Remote, maxLineBytes;
 import nano.remotes;
 import nano.safeio : Shared, spawn;
 
-private int bridge(Site site, string from, int inFd, int outFd, Shared!bool stop) => runBridge(site, from, inFd, outFd, stop);
+private int bridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Beat beat)
+    => runBridge(site, from, inFd, outFd, stop, beat);
 
 private Site siteAt(string root, immutable(Remote)[] remotes = null)
 {
@@ -39,13 +40,13 @@ private struct Caller
     Shared!bool stop;
     imported!"nano.safeio".Join!int thread;
 
-    static Caller dial(Site site, string from = null)
+    static Caller dial(Site site, string from = null, Beat beat = Beat.init)
     {
         Caller c;
         c.up = pipe();
         c.down = pipe();
         c.stop = Shared!bool.make(false);
-        c.thread = spawn(&bridge, site, from, c.up.readEnd.fileno, c.down.writeEnd.fileno, c.stop);
+        c.thread = spawn(&bridge, site, from, c.up.readEnd.fileno, c.down.writeEnd.fileno, c.stop, beat);
         return c;
     }
 
@@ -139,6 +140,78 @@ unittest // a version mismatch names both sides; an endless line ends the link
     d.up.writeEnd.flush();
     d.thread.join();
     assert(linkState(site, "there").why.canFind("over-long"));
+}
+
+unittest // a claim that can't be written leaves the link up, and a newer link still replaces it
+{
+    import std.file : rmdir;
+    auto root = scratch("claim");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root);
+    immutable claim = buildPath(site.peersDir, "remotes", "there.in");
+    mkdirRecurse(claim); // no file can take its place, for root neither
+    immutable beat = Beat(0.seconds, 45.seconds, 0.seconds); // pings and checks every time round
+    // The check after the first ping is done before the second goes out.
+    void staysUp(ref Caller c)
+    {
+        foreach (_; 0 .. 2)
+        {
+            c.say("{}"); // wakes it
+            const j = c.hear;
+            assert("ping" in j, j.toString);
+        }
+    }
+    auto old = Caller.dial(site, "there", beat);
+    old.say(hello);
+    old.hear;
+    assert(old.hear["ready"].integer == 1);
+    staysUp(old);
+
+    rmdir(claim);
+    auto next = Caller.dial(site, "there", beat);
+    next.say(hello);
+    next.hear;
+    for (;;)
+    {
+        const j = old.hear;
+        if ("ping" in j) continue;
+        assert(j["bye"].str.canFind("newer link"), j.toString);
+        break;
+    }
+    old.hangUp();
+    assert(next.hear["ready"].integer == 1);
+    staysUp(next);
+    next.hangUp();
+}
+
+private string shownFor(Site site)
+{
+    const l = listRemotes(site, "there", 20.seconds);
+    return l[0].why.length ? l[0].problem : l[0].sessions.length.to!string ~ " sessions";
+}
+
+unittest // a machine that refuses to list its sessions is shown with its reason, not as having none
+{
+    auto root = scratch("refused");
+    scope (exit) rmdirRecurse(root);
+    auto site = siteAt(root);
+    auto c = Caller.dial(site, "there");
+    c.say(hello);
+    c.hear;
+    c.hear;
+    string shown(string answer)
+    {
+        auto asking = spawn(&shownFor, site);
+        const req = c.hear;
+        assert(req["op"].str == "list");
+        c.say(`{"re":` ~ req["id"].integer.to!string ~ `,` ~ answer ~ `}`);
+        return asking.join();
+    }
+    auto busy = shown(`"status":"refused","note":"the target machine is busy; try again"`);
+    assert(busy == "there: linked, but didn't list its sessions (the target machine is busy; try again)", busy);
+    auto empty = shown(`"sessions":[]`);
+    assert(empty == "0 sessions", empty);
+    c.hangUp();
 }
 
 unittest // a link shown as live takes requests: its socket is there first

@@ -126,11 +126,42 @@ private string readSmall(string path)
     catch (ErrnoException) return null; // absent: the caller has a default
 }
 
-private void writeSmall(string path, string text)
+/// Replace the file's content; whether that worked.
+private bool writeSmall(string path, string text)
 {
     import nano.copilot : writePrivateAtomic;
     try writePrivateAtomic(path, text);
-    catch (Exception) {} // bookkeeping: a full disk must not end the link
+    catch (Exception) return false; // bookkeeping: a full disk must not end the link
+    return true;
+}
+
+/// Claim a machine's link by writing `token` to `path`; what the file holds
+/// from now on until a newer link claims it. When it can't be written that is
+/// its earlier content: the claim is then unknown to others, but still good.
+private string claim(string path, string token)
+{
+    immutable before = readSmall(path);
+    return writeSmall(path, token) ? token : before;
+}
+
+unittest // a claim that can't be written over an older one expects the older one
+{
+    import std.array : replicate;
+    import std.file : mkdirRecurse, rmdirRecurse, write;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    auto dir = buildPath("/tmp", format("nr-claim-%s", thisProcessID));
+    scope (exit) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    // No room in the name for the temporary file's suffix: fails for root too.
+    immutable stuck = buildPath(dir, "x".replicate(250)), good = buildPath(dir, "in");
+    write(stuck, "older");
+    auto expected = claim(stuck, "mine");
+    assert(expected == "older" && readSmall(stuck) == expected);
+    write(stuck, "newer");
+    assert(readSmall(stuck) != expected, "a later claim is seen");
+    write(good, "older");
+    assert(claim(good, "mine") == "mine" && readSmall(good) == "mine");
 }
 
 /// The secret this machine shows when it dials `name`, made on first use.
@@ -307,6 +338,7 @@ struct Beat
 {
     Duration every = 15.seconds; /// a ping is sent this often
     Duration dead = 45.seconds; /// silence that ends the link
+    Duration check = 1.seconds; /// how often it is checked that the link is still wanted
 }
 
 /// Most requests served for the other machine at once, and most waiting
@@ -445,7 +477,7 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
         if (w.ended) return w.fault.length ? w.fault : "the connection closed";
         if (since(w.heard) > beat.dead) return "the connection went silent";
         if (since(lastPing) > beat.every) { lastPing = monoNow; w.put("{\"ping\":1}\n"); }
-        if (since(lastCheck) > 1.seconds)
+        if (since(lastCheck) > beat.check)
         {
             lastCheck = monoNow;
             if (auto why = check(!clients.length && !workers)) return why;
@@ -649,6 +681,7 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
     immutable name = remote.name, hash = sha256(hello.key);
     immutable token = randomHex();
     auto bind = lockExclusive(site.file(name, ".bind"), false);
+    string expected; // what our claim left in the file
     bool asked;
     for (auto start = monoNow; !bind.held; )
     {
@@ -658,7 +691,7 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
             // The same machine calling again: its old link is dead or dying.
             if (!identified && s.hash != hash)
                 return fail(format("another machine is already linked under the name \"%s\"; set session_machine_name on one of them", name));
-            if (!asked) { asked = true; writeSmall(site.file(name, ".in"), token); }
+            if (!asked) { asked = true; expected = claim(site.file(name, ".in"), token); }
         }
         // Of two simultaneous dials the one from the lesser name wins.
         else if (s.phase == "live" || (s.phase == "connecting" && site.self < hello.name))
@@ -672,12 +705,12 @@ int runBridge(Site site, string from, int inFd, int outFd, Shared!bool stop, Bea
         w.pump(50);
         bind = lockExclusive(site.file(name, ".bind"), false);
     }
-    if (!asked) writeSmall(site.file(name, ".in"), token);
+    if (!asked) expected = claim(site.file(name, ".in"), token);
     auto why = serveLink(site, name, identified && remote.trust, w, stop, beat, Shared!size_t.make(0), () {
         setState(site, name, LinkState("live", "in", null, hash));
         w.put("{\"ready\":1}\n");
     }, (bool idle) {
-        if (readSmall(site.file(name, ".in")) != token) return "a newer link replaced this one";
+        if (readSmall(site.file(name, ".in")) != expected) return "a newer link replaced this one";
         // Known by now: the caller redials and gets its configured name.
         if (!identified && idle && identify(site, hello.key).isSome) return "this machine now knows the caller";
         return null;
@@ -1029,7 +1062,43 @@ struct Listing
 {
     string machine;
     RemoteSession[] sessions;
-    string why; /// not reachable: the cause
+    string why; /// not known: the cause
+    bool linked; /// with `why`: the machine did answer, but not with its sessions
+
+    /// The line that says why the sessions are not known.
+    string problem() const => format(linked ? "%s: linked, but didn't list its sessions (%s)" : "%s: unreachable (%s)", machine, why);
+}
+
+/// What `machine`'s answer to a `list` request says.
+private Listing listingOf(string machine, const Answer a)
+{
+    if (!a.ok) return Listing(machine, null, a.why);
+    if (a.reply.type == JSONType.object && textField(a.reply, "status").length)
+    {
+        auto list = "sessions" in a.reply.objectNoRef;
+        if (list is null || list.type != JSONType.array)
+        {
+            auto got = parseStatus(a.reply);
+            return Listing(machine, null, got.note.length ? got.note : "it gave no reason", got.status != Status.unreachable);
+        }
+    }
+    return Listing(machine, parseSessions(a.reply));
+}
+
+unittest // a refusal to list is not an empty list
+{
+    import std.algorithm : startsWith;
+    Listing of(string reply) => listingOf("there", Answer(parseJSON(reply)));
+    auto busy = of(`{"re":1,"status":"refused","note":"the target machine is busy;\u001btry again"}`);
+    assert(busy.why == "the target machine is busy; try again" && busy.linked, busy.why);
+    assert(busy.problem == "there: linked, but didn't list its sessions (the target machine is busy; try again)", busy.problem);
+    assert(of(`{"re":1,"status":"refused"}`).why.length, "also without a note");
+    // Our own end answers so when the link is lost.
+    auto lost = listingOf("there", Answer(lostAnswer("no answer in time")));
+    assert(lost.why.length && lost.problem.startsWith("there: unreachable (no answer in time"), lost.problem);
+    assert(listingOf("there", Answer(JSONValue(null), "no route")).problem == "there: unreachable (no route)");
+    assert(of(`{"re":1,"sessions":[]}`) == Listing("there"));
+    assert(of(`{"re":1,"sessions":[{"id":"s1"}]}`).sessions.length == 1);
 }
 
 /// The sessions listening on `only`, or on every known machine, asked all at
@@ -1042,7 +1111,7 @@ Listing[] listRemotes(const ref Site site, string only = null, Duration limit = 
     {
         // A machine that only dialled in is no longer known once it left.
         if (!a.ok && !a.uncertain && !only.length && site.remote(names[i]).isNone) continue;
-        r ~= Listing(names[i], a.ok ? parseSessions(a.reply) : null, a.why);
+        r ~= listingOf(names[i], a);
     }
     return r;
 }
@@ -1052,7 +1121,7 @@ string[] statusLines(const ref Site site)
 {
     string[] r;
     foreach (l; listRemotes(site))
-        r ~= l.why.length ? format("%s: unreachable (%s)", l.machine, l.why)
+        r ~= l.why.length ? l.problem
             : format("%s: linked, %s session%s listening%s", l.machine, l.sessions.length, l.sessions.length == 1 ? "" : "s",
                 site.remote(l.machine).orElse(Remote.init).trust ? ", trusted" : "");
     return r;

@@ -165,7 +165,9 @@ if they don't, the error names both nano-coder versions.
   address, so it can allow or deny a machine.
 - `sessions_list` adds the linked machines' reachable sessions as `id@machine`, marked
   `[machine: build-server]`; its `machine` argument keeps one machine's. All machines are
-  asked at once, for at most 3 seconds; one that doesn't answer gets a line saying why.
+  asked at once, for at most 3 seconds; one that doesn't answer gets a line saying why
+  (`unreachable`), and so does one that answers without its sessions, for example because it
+  is busy (`linked, but didn't list its sessions`).
   `limit` counts the sessions of all machines together, this one's first.
   `/messages` shows each machine's state.
 - A received message is labelled `[from perf@laptop · title]`, a reply to that address

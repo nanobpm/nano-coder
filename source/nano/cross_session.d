@@ -509,7 +509,7 @@ private string remoteLines(const imported!"nano.remotes".Listing[] listings, boo
     size_t shown, more;
     foreach (l; listings)
     {
-        if (l.why.length) { lines ~= format("%s: unreachable (%s)", l.machine, l.why); continue; }
+        if (l.why.length) { lines ~= l.problem; continue; }
         foreach (s; l.sessions)
         {
             SessionInfo i;
@@ -539,6 +539,8 @@ unittest // machines share one limit; what is left out is counted; a dead one st
     assert(two.count("[messages]") == 2 && two.canFind("s2@a") && !two.canFind("s3@c") && two.canFind("(1 more"), two);
     auto none_ = remoteLines(all, false, null, 0);
     assert(!none_.canFind("[messages]") && none_.canFind("(3 more") && none_.canFind("b: unreachable (no route)"), none_);
+    const busy = [Listing("d", null, "busy", true)];
+    assert(remoteLines(busy, true, null, 5) == "d: linked, but didn't list its sessions (busy)");
     assert(remoteLines(all, false, "PERF", 1).canFind("(1 more"));
     assert(remoteLines(all[0 .. 1], true, "zzz", 5) == "No matching sessions listening for messages on a.");
 }
