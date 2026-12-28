@@ -250,6 +250,7 @@ be running to hold the link).
 - **`/messages`** shows how many messages wait for each machine. `/messages discard build-server`
   throws them away, whichever session sent them, except those being delivered at
   that moment, or sent within the last three minutes with no answer yet: they may still arrive.
+  For the same reason such a message expires only after those three minutes.
 - **Loop guard.** The hop count and thread are kept, and the hourly cap counts a message when
   it is sent.
 

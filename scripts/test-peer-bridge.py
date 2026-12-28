@@ -474,6 +474,7 @@ def lost_answer(w):
     until("up", lambda: w.state("laptop", "server").get("phase") == "live")
     has(a.send("engine@server", "once-live"), "queued", "may or may not have arrived")
     until("arrives", lambda: got("once-live"))
+    assert queue_of(w)["waiting"][0]["maybe"] > time.time(), "it may still arrive, so it can't be discarded"
     has(a.send("engine@server", "once-queued"), "queued")
     until("arrives", lambda: got("once-queued"), 90)
     assert len(queue_of(w)["waiting"]) >= 2, "their answers were lost"

@@ -577,7 +577,7 @@ private bool flushOnce(const ref Site site, string machine)
     // No answer for a message: it stays, whatever came of it. The other
     // machine recognizes the ones it did take.
     auto lost = Delivery(Status.unreachable, a.why, true);
-    // (Then the lease outlasts whatever the other machine is still doing.)
+    // (`settle` then has it count as arriving for as long as it may.)
     Delivery[] results;
     bool maybe = a.uncertain;
     if (a.ok)

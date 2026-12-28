@@ -3563,7 +3563,7 @@ class Agent
                 long expires;
                 immutable why = offline.length ? offline : note;
                 if (auto refused = enqueue(s.peersDir, address.machine, remoteId.length ? remoteId : address.to, pm,
-                        messaging.queueHours * 3600L, why, expires))
+                        messaging.queueHours * 3600L, why, expires, uncertain))
                 {
                     if (uncertain) countSend(ownLog.id, target.id, to, now, peers.Status.unreachable);
                     return format("%s: %s: %s, and the message can't be kept for later: %s",

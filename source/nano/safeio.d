@@ -300,6 +300,20 @@ int unlinkLogNoFollow(string path) nothrow
     return replaceOwnFileNoFollow(path, null, Replace.removeOnly);
 }
 
+/// Give the file `path` the name `leaf` in its private directory, relative to
+/// that directory's fd (`parentFdNoFollow`): a symlink swapped in for the
+/// directory is never followed, so nothing outside it is renamed. Returns 0,
+/// or -1 with errno set.
+int renameOwnNoFollow(string path, string leaf) nothrow
+{
+    import core.stdc.errno : errno, EINVAL;
+    import std.string : representation;
+    bool plain = leaf.length && leaf != "." && leaf != "..";
+    foreach (c; leaf.representation) if (c == '/' || c == 0) plain = false;
+    if (!plain) { errno = EINVAL; return -1; }
+    return replaceOwnFileNoFollow(path, leaf.representation, Replace.renameOnly);
+}
+
 /// Make the log directory `dir` (absolute) a private directory of this user,
 /// creating it and its missing ancestors 0700 (issue #490). The chain is
 /// walked as in `openDirChainNoFollow` and the mode is set through the
@@ -406,6 +420,7 @@ enum Replace
     /// content or the new, and a failed write leaves the old.
     atomic,
     removeOnly, /// nothing is written (`unlinkLogNoFollow`)
+    renameOnly, /// nothing is written: the data is its new name (`renameOwnNoFollow`)
 }
 
 /// Replace `path` with a new 0600 file holding `data`, for a log writer that
@@ -433,6 +448,9 @@ int replaceOwnFileNoFollow(string path, const(ubyte)[] data, Replace how = Repla
     final switch (how)
     {
         case Replace.removeOnly: return unlinkat(dfd, z, 0);
+        case Replace.renameOnly:
+            import std.string : assumeUTF;
+            return renameat(dfd, z, dfd, data.assumeUTF.toStringz);
         case Replace.unlinkFirst:
             if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
             break;
@@ -488,6 +506,10 @@ unittest // an atomic replacement follows no link, and leaves the old file and n
     // Through a link in place of the directory: refused.
     symlink(dir, buildPath(root, "link"));
     assert(put(buildPath(root, "link", "f"), "three") != 0 && f.readText == "two");
+    // Renaming stays in the directory, and follows no link either.
+    assert(renameOwnNoFollow(buildPath(root, "link", "f"), "g") != 0 && f.readText == "two");
+    foreach (bad; ["", ".", "..", "../g", "a/b", "a\0b"]) assert(renameOwnNoFollow(f, bad) != 0 && f.readText == "two");
+    assert(renameOwnNoFollow(f, "g") == 0 && buildPath(dir, "g").readText == "two" && renameOwnNoFollow(f, "g") != 0);
     // What can't be replaced: a directory.
     mkdirRecurse(buildPath(dir, "sub"));
     assert(put(buildPath(dir, "sub"), "x") != 0);

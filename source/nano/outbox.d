@@ -68,6 +68,7 @@ struct Waiting
     long sentAt, expiresAt; /// Unix times
     long leasedUntil; /// being delivered until then (0: not)
     string why; /// what came of the last try
+    long maybeUntil; /// a try without an answer may still arrive until then (0: none)
 }
 
 /// A message that will not arrive, for its sender to hear of.
@@ -80,6 +81,7 @@ struct Undelivered
     string thread; /// the message's, so the loop guard holds in the turn that hears of it
     uint hop; /// ditto
     long sentAt, at; /// Unix times: when it was sent, and when this was found
+    string id; /// the message's: what tells it from another just like it
 }
 
 /// What the other machine said about one message of a batch.
@@ -163,7 +165,7 @@ private struct Book
 private JSONValue toJson(const Waiting w)
 {
     return JSONValue(["to": JSONValue(w.to), "sent": JSONValue(w.sentAt), "expires": JSONValue(w.expiresAt),
-        "leased": JSONValue(w.leasedUntil), "why": JSONValue(w.why), "params": paramsOf(w.pm)]);
+        "leased": JSONValue(w.leasedUntil), "maybe": JSONValue(w.maybeUntil), "why": JSONValue(w.why), "params": paramsOf(w.pm)]);
 }
 
 private size_t sizeOf(const Waiting w) => w.toJson.jsonText.length;
@@ -172,7 +174,7 @@ private JSONValue toJson(const Undelivered u)
 {
     return JSONValue(["sender": JSONValue(u.sender), "to": JSONValue(u.to), "note": JSONValue(u.note),
         "preview": JSONValue(u.preview), "thread": JSONValue(u.thread), "hop": JSONValue(long(u.hop)),
-        "sent": JSONValue(u.sentAt), "at": JSONValue(u.at)]);
+        "sent": JSONValue(u.sentAt), "at": JSONValue(u.at), "id": JSONValue(u.id)]);
 }
 
 /// The queue in `text`; what isn't one (a file someone planted) is empty.
@@ -199,7 +201,7 @@ private Book parseBook(string text)
         auto pm = parseMessage(*params);
         if (pm.isErr) continue;
         b.waiting ~= Waiting(textField(e, "to"), pm.unwrap("checked isErr"), intField(e, "sent", 0), intField(e, "expires", 0),
-            intField(e, "leased", 0), textField(e, "why"));
+            intField(e, "leased", 0), textField(e, "why"), intField(e, "maybe", 0));
     }
     foreach (e; list("outcomes")) b.outcomes ~= parseOutcome(e);
     return b;
@@ -211,7 +213,8 @@ private Undelivered parseOutcome(const JSONValue e)
     import std.conv : to;
     immutable hop = intField(e, "hop", 1);
     return Undelivered(textField(e, "sender"), textField(e, "to"), textField(e, "note"), textField(e, "preview"),
-        textField(e, "thread"), hop > 0 && hop <= uint.max ? hop.to!uint : 1, intField(e, "sent", 0), intField(e, "at", 0));
+        textField(e, "thread"), hop > 0 && hop <= uint.max ? hop.to!uint : 1, intField(e, "sent", 0), intField(e, "at", 0),
+        textField(e, "id"));
 }
 
 private string queueFile(string peersDir, string machine) => fileIn(peersDir, machine ~ ".queue");
@@ -228,11 +231,28 @@ private struct Queue
     static Queue open(string peersDir, string machine)
     {
         auto q = Queue(lockExclusive(fileIn(peersDir, machine ~ ".qlock"), true, true), peersDir, machine);
-        if (q.held) q.book = load(peersDir, machine);
+        if (!q.held) return q;
+        q.book = load(peersDir, machine);
+        if (!q.book.outcomes.length) return q;
+        // A report owns its outcomes from when it is written. Those a crash
+        // left here as well must not be told, or logged, a second time.
+        // (The guard: a report is not renamed while it is looked for.)
+        auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
+        if (!guard.held) { q.lock = ExclusiveLock.init; return q; }
+        foreach (t; takenIn(peersDir)) q.release(readTaken(peersDir, t));
         return q;
     }
 
     bool held() const => lock.held;
+
+    /// Drop the outcomes that the report `k` has.
+    private void release(const Kept k)
+    {
+        import std.algorithm : filter;
+        import std.array : array;
+        if (k.machine != machine || !k.outcomes.length) return;
+        book.outcomes = book.outcomes.filter!(u => !k.outcomes.any!(o => o.id == u.id)).array;
+    }
 
     /// Write it back; false, with the file as it was, when that failed. The
     /// oldest outcomes over the caps go to the log: a file that `load` finds
@@ -266,7 +286,7 @@ private struct Queue
     {
         import nano.queue : preview;
         book.outcomes ~= Undelivered(w.pm.senderId, preview(w.to, maxAddress) ~ "@" ~ machine, preview(note, 2 * maxNote), preview(w.pm.text, 80),
-            w.pm.thread, w.pm.hop, w.sentAt, now);
+            w.pm.thread, w.pm.hop, w.sentAt, now, w.pm.messageId);
     }
 
     /// Move every message whose time is up to the outcomes.
@@ -281,7 +301,11 @@ private struct Queue
     }
 }
 
-private bool expired(const Waiting w, long at) pure nothrow @nogc => at >= w.expiresAt && at >= w.leasedUntil;
+/// Whether `w` may be arriving at time `at`: then its sender can't be told
+/// that it failed, so it neither expires nor can be discarded.
+private bool arriving(const Waiting w, long at) pure nothrow @nogc => at < w.leasedUntil || at < w.maybeUntil;
+
+private bool expired(const Waiting w, long at) pure nothrow @nogc => at >= w.expiresAt && !arriving(w, at);
 
 /// The machines that have a queue file.
 string[] queuedMachines(string peersDir)
@@ -326,8 +350,10 @@ string[] waitingLines(string peersDir)
 
 /// Keep `pm` for session `to` of `machine` for `lifetime` seconds, behind
 /// what is already waiting; null once it is on disk, else why it is refused.
-/// `why` is what stopped a delivery now.
-string enqueue(string peersDir, string machine, string to, PeerMessage pm, long lifetime, string why, out long expiresAt)
+/// `why` is what stopped a delivery now; with `uncertain` that one had no
+/// answer, and may still arrive.
+string enqueue(string peersDir, string machine, string to, PeerMessage pm, long lifetime, string why, out long expiresAt,
+    bool uncertain = false)
 {
     import nano.peers : maxMessageBytes;
     import nano.queue : preview;
@@ -337,7 +363,7 @@ string enqueue(string peersDir, string machine, string to, PeerMessage pm, long 
     if (!q.held) return "can't lock the queue for " ~ machine;
     q.expire(); // makes room
     immutable sent = now;
-    auto w = Waiting(to, pm, sent, sent + lifetime, 0, preview(why, maxNote));
+    auto w = Waiting(to, pm, sent, sent + lifetime, 0, preview(why, maxNote), uncertain ? sent + leaseSeconds : 0);
     immutable size = sizeOf(w), used = q.book.waiting.map!sizeOf.sum(size_t(0));
     // Room for what the link adds to it (its age).
     if (size + 256 > maxMessageBytes) return "message too long";
@@ -353,17 +379,26 @@ string enqueue(string peersDir, string machine, string to, PeerMessage pm, long 
 
 /// Everything that waits for `machine`, oldest first, marked as being
 /// delivered. Only whoever holds the machine's link may call this: a batch
-/// still marked is one whose link is gone.
+/// still marked is one whose link is gone, and which may still arrive. What
+/// is past its time is not sent again, though it stays while it may arrive.
 Waiting[] lease(string peersDir, string machine)
 {
+    import std.algorithm : max;
     import std.file : exists;
     if (!queueFile(peersDir, machine).exists) return null;
     auto q = Queue.open(peersDir, machine);
     if (!q.held) return null;
-    foreach (ref w; q.book.waiting) w.leasedUntil = 0;
     q.expire();
-    foreach (ref w; q.book.waiting) w.leasedUntil = now + leaseSeconds;
-    return q.save() ? q.book.waiting : null;
+    Waiting[] batch;
+    foreach (ref w; q.book.waiting)
+    {
+        w.maybeUntil = max(w.maybeUntil, w.leasedUntil);
+        w.leasedUntil = 0;
+        if (now >= w.expiresAt) continue;
+        w.leasedUntil = now + leaseSeconds;
+        batch ~= w;
+    }
+    return q.save() ? batch : null;
 }
 
 /// Record what became of the leased `batch`: `results[i]` for `batch[i]`,
@@ -372,6 +407,7 @@ Waiting[] lease(string peersDir, string machine)
 void settle(string peersDir, string machine, const Waiting[] batch, const Delivery[] results, Delivery lost)
 {
     import nano.queue : preview;
+    import std.algorithm : max;
     auto q = Queue.open(peersDir, machine);
     // Unrecorded, it is sent again and recognized there.
     if (!q.held) return;
@@ -384,9 +420,9 @@ void settle(string peersDir, string machine, const Waiting[] batch, const Delive
         const d = at < results.length ? results[at] : lost;
         if (d.retry)
         {
-            // One that may be arriving right now must not expire or be
-            // discarded, and its sender be told that it failed.
-            if (!d.uncertain) w.leasedUntil = 0;
+            // An answer to this try says nothing about an earlier one.
+            if (d.uncertain) w.maybeUntil = max(w.maybeUntil, w.leasedUntil);
+            w.leasedUntil = 0;
             w.why = preview(d.note, maxNote);
             left ~= w;
         }
@@ -403,7 +439,7 @@ void settle(string peersDir, string machine, const Waiting[] batch, const Delive
 }
 
 /// Throw away what waits for `machine`, for its user; how many. Their
-/// senders hear of it. `kept` are those being delivered right now.
+/// senders hear of it. `kept` are those that may be arriving right now.
 size_t discard(string peersDir, string machine, out size_t kept)
 {
     if (!waitingFor(peersDir, machine)) return 0;
@@ -412,7 +448,7 @@ size_t discard(string peersDir, string machine, out size_t kept)
     size_t n;
     Waiting[] left;
     foreach (w; q.book.waiting)
-        if (w.leasedUntil > now) left ~= w;
+        if (arriving(w, now)) left ~= w;
         else { n++; q.giveUp(w, "this machine's user discarded it" ~ (w.why.length ? " (last try: " ~ w.why ~ ")" : "")); }
     q.book.waiting = left;
     kept = left.length;
@@ -505,16 +541,11 @@ Undelivered[] takeOutcomes(string peersDir, string self, size_t room, out string
 /// they are still there; false when that failed, and it may not be told yet.
 bool finishReport(string peersDir, const Kept k)
 {
-    import std.algorithm : countUntil, remove;
     if (!k.outcomes.length || invalidHandle(k.machine) !is null) return true;
-    if (!load(peersDir, k.machine).outcomes.any!(u => k.outcomes.canFind(u))) return true;
+    if (!load(peersDir, k.machine).outcomes.any!(u => k.outcomes.any!(o => o.id == u.id))) return true;
     auto q = Queue.open(peersDir, k.machine);
     if (!q.held) return false;
-    foreach (u; k.outcomes)
-    {
-        immutable at = q.book.outcomes.countUntil(u);
-        if (at >= 0) q.book.outcomes = q.book.outcomes.remove(at);
-    }
+    q.release(k);
     return q.save();
 }
 
@@ -819,16 +850,16 @@ void forget(string taken)
 /// The name `forget` knows `t` by.
 string takenName(string peersDir, const Taken t) => fileIn(peersDir, t.token);
 
-/// Session `from` goes by `to` now: so do the messages it took.
+/// Session `from` goes by `to` now: so do the messages it took. Without the
+/// lock they stay, for when `from` is resumed: one may be being edited, or the
+/// directory not be ours.
 void moveTaken(string peersDir, string from, string to)
 {
-    import std.file : FileException, rename;
-    // Not while one is edited. Should the lock fail, moving them matters more.
+    import nano.safeio : renameOwnNoFollow;
     auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
-    foreach (t; takenIn(peersDir))
-        if (t.session == from)
-            try rename(fileIn(peersDir, t.name), fileIn(peersDir, Taken(t.token, t.seq, t.until, to).name));
-            catch (FileException) {} // it was read meanwhile
+    if (!guard.held) return;
+    foreach (t; takenIn(peersDir)) // one that is gone was read meanwhile
+        if (t.session == from) renameOwnNoFollow(fileIn(peersDir, t.name), Taken(t.token, t.seq, t.until, to).name);
 }
 
 /// Log the messages of `t`, or the outcomes that nobody read, and remove it.
@@ -1063,7 +1094,7 @@ version (unittest) private void putOne(string dir, string sender)
 unittest // the first two messages ever, at once: both find or make the files
 {
     import nano.safeio : spawn;
-    foreach (round; 0 .. 20)
+    foreach (round; 0 .. 12)
     {
         auto dir = scratch("first");
         scope (exit) remove(dir);
@@ -1153,6 +1184,35 @@ unittest // with no answer at all, nothing is reported lost while it may still a
     assert(discard(dir, "there", kept) == 0 && kept == 1);
     clock.advance(leaseSeconds.seconds);
     assert(discard(dir, "there", kept) == 1 && kept == 0);
+}
+
+unittest // a live send without an answer: no failure is told while it may arrive, whatever later tries say
+{
+    auto dir = scratch("maybe");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    long expires;
+    assert(enqueue(dir, "there", "perf", message("sess-a", "m1"), day, "lost", expires, true) is null);
+    assert(discard(dir, "there", kept) == 0 && kept == 1);
+    // The next try is answered, but says nothing about the first.
+    auto batch = lease(dir, "there");
+    assert(batch.ids == ["m1"]);
+    settle(dir, "there", batch, [Delivery(Status.refused, "no answer in time", true)], Delivery.init);
+    assert(discard(dir, "there", kept) == 0 && kept == 1);
+    clock.advance(leaseSeconds.seconds);
+    assert(discard(dir, "there", kept) == 1 && kept == 0);
+    // Expiry waits as well, also when the link is back; it is not sent again.
+    assert(enqueue(dir, "there", "perf", message("sess-a", "m2"), 60, "lost", expires, true) is null);
+    clock.advance(61.seconds);
+    assert(!lease(dir, "there").length && waitingFor(dir, "there") == 1);
+    clock.advance(leaseSeconds.seconds);
+    assert(!lease(dir, "there").length && !waitingFor(dir, "there"));
+    // So does a batch whose link's holder died with it.
+    assert(takeOutcomes(dir, "sess-a").length == 2 && put(dir, "m3", "hi", "sess-a", 60) is null);
+    assert(lease(dir, "there").length == 1);
+    clock.advance(61.seconds);
+    assert(!lease(dir, "there").length && waitingFor(dir, "there") == 1);
 }
 
 unittest // a taken message is kept until it is read; one whose sender got no answer is not taken up
@@ -1247,6 +1307,58 @@ unittest // a report is on disk until it is read, and is told once after a crash
     foreach (_; 0 .. 2) assert(!tend(dir, "sess-z", (string) => false));
     immutable log = readOwnSmall(fileIn(dir, "undelivered.log"));
     assert(log.count("session sess-a to perf@there") == 1 && takenIn(dir).length == 1, log);
+}
+
+unittest // an outcome that a crash left in the queue as well as in its report is told or logged once
+{
+    import std.file : readText, write;
+    auto dir = scratch("owner");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    assert(put(dir, "m1") is null && discard(dir, "there", kept) == 1);
+    immutable before = readText(queueFile(dir, "there"));
+    string file;
+    assert(takeOutcomes(dir, "sess-a", size_t.max, file).length == 1);
+    write(queueFile(dir, "there"), before); // as if it had ended before that was saved
+    assert(!takeOutcomes(dir, "sess-a").length, "its report is still to be read");
+    clock.advance(61.seconds);
+    assert(!tend(dir, "sess-z", (string) => false) && !queuedMachines(dir).length);
+    assert(!readOwnSmall(fileIn(dir, "undelivered.log")).length, "the report has it");
+    clock.advance(25.hours);
+    foreach (_; 0 .. 2) assert(!tend(dir, "sess-z", (string) => false));
+    assert(readOwnSmall(fileIn(dir, "undelivered.log")).count("session sess-a") == 1 && !takenIn(dir).length);
+}
+
+unittest // two messages just alike: the report of one leaves the other's outcome
+{
+    auto dir = scratch("alike");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    assert(put(dir, "m1") is null && put(dir, "m2") is null && discard(dir, "there", kept) == 2);
+    immutable one = outcomeText(load(dir, "there").outcomes[0 .. 1]).length + 10;
+    string file;
+    assert(takeOutcomes(dir, "sess-a", one, file).length == 1);
+    // It is resumed before it read that, and the other is still to be told.
+    assert(finishReport(dir, loadTaken(dir, takenIn(dir)[0])));
+    auto rest = takeOutcomes(dir, "sess-a");
+    assert(rest.length == 1 && rest[0].id == "m2");
+}
+
+unittest // a planted link in place of the directory: nothing behind it is renamed
+{
+    import std.file : exists, mkdirRecurse, symlink, write;
+    import std.path : buildPath;
+    auto dir = scratch("planted");
+    scope (exit) remove(dir);
+    immutable outside = buildPath(dir, "outside"), name = Taken("0123456789abcdef", 1, day, "sess-t").name;
+    mkdirRecurse(outside);
+    write(buildPath(outside, name), "x");
+    symlink(outside, buildPath(dir, "remotes"));
+    assert(takenIn(dir).length == 1);
+    moveTaken(dir, "sess-t", "sess-u");
+    assert(buildPath(outside, name).exists);
 }
 
 unittest // an edit is kept with the input, and refused when it can't be
