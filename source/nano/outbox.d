@@ -11,6 +11,8 @@
 ///   - `<name>.qlock`: held while `<name>.queue` changes.
 ///   - `seen.ids`, `seen.guard`: the ids of the messages that sessions here
 ///     took from other machines, and its lock.
+///   - `<key>-<until>-<session>.taken`: a message that session took and has
+///     not read yet. It is gone once the message is in the session's log.
 ///   - `undelivered.log`: the outcomes whose sender was gone.
 ///
 /// A message is written here before its sender is told so, and leaves only
@@ -41,10 +43,18 @@ enum long leaseSeconds = 170;
 enum long graceSeconds = 60;
 /// How much longer than a message may wait the receiver remembers it.
 enum long keepMargin = 3600;
-/// Most ids remembered, and most outcomes kept per machine.
-private enum size_t maxSeen = 20_000, maxOutcomes = 200;
+/// Most ids remembered, outcomes kept per machine, and unread messages kept
+/// for the sessions here.
+private enum size_t maxSeen = 20_000, maxOutcomes = 200, maxTaken = 200;
 /// Most bytes read of a file here, and kept in the log.
 private enum size_t maxFile = 2 * 1024 * 1024, maxLog = 256 * 1024;
+/// Most bytes of outcomes, as stored, in one machine's file: with everything
+/// that may wait there, well under `maxFile`.
+private enum size_t maxOutcomeBytes = 512 * 1024;
+/// Most characters kept of a target's address, and of what was said about it.
+private enum size_t maxAddress = 200, maxNote = 400;
+/// Where one report to a session stops; the rest makes the next one.
+private enum size_t maxReport = 64 * 1024;
 
 /// A message waiting for a machine.
 struct Waiting
@@ -74,10 +84,13 @@ struct Delivery
     Status status;
     string note;
     bool retry; /// it was not taken, but may be later: keep it
+    bool uncertain; /// there was no answer: it may still be arriving
 }
 
+private alias now = unixNow;
+
 /// The current Unix time.
-private long now()
+long unixNow()
 {
     import nano.clock : stdTimeNow;
     import std.datetime.systime : stdTimeToUnixTime;
@@ -214,23 +227,38 @@ private struct Queue
 
     bool held() const => lock.held;
 
-    /// Write it back; false, with the file as it was, when that failed.
+    /// Write it back; false, with the file as it was, when that failed. The
+    /// oldest outcomes over the caps go to the log: a file that `load` finds
+    /// too long would count as empty, and lose what waits.
     bool save()
     {
         import core.stdc.errno : ENOENT, errno;
         import nano.safeio : unlinkLogNoFollow;
         import std.array : array;
         immutable path = queueFile(peersDir, machine);
+        size_t first = book.outcomes.length, bytes;
+        while (first > 0 && book.outcomes.length - first < maxOutcomes)
+        {
+            bytes += book.outcomes[first - 1].toJson.jsonText.length + 1;
+            if (bytes > maxOutcomeBytes) break;
+            first--;
+        }
+        if (first > 0)
+        {
+            if (!logOutcomes(peersDir, book.outcomes[0 .. first])) return false;
+            book.outcomes = book.outcomes[first .. $];
+        }
         if (!book.waiting.length && !book.outcomes.length) return unlinkLogNoFollow(path) == 0 || errno == ENOENT;
-        return replaceOwnSmall(path, JSONValue(["waiting": JSONValue(book.waiting.map!(w => w.toJson).array),
-            "outcomes": JSONValue(book.outcomes.map!(u => u.toJson).array)]).jsonText);
+        immutable text = JSONValue(["waiting": JSONValue(book.waiting.map!(w => w.toJson).array),
+            "outcomes": JSONValue(book.outcomes.map!(u => u.toJson).array)]).jsonText;
+        return text.length <= maxFile && replaceOwnSmall(path, text);
     }
 
     /// Take `w` for lost, with `note` for its sender.
     private void giveUp(const Waiting w, string note)
     {
         import nano.queue : preview;
-        book.outcomes ~= Undelivered(w.pm.senderId, w.to ~ "@" ~ machine, note, preview(w.pm.text, 80),
+        book.outcomes ~= Undelivered(w.pm.senderId, preview(w.to, maxAddress) ~ "@" ~ machine, preview(note, 2 * maxNote), preview(w.pm.text, 80),
             w.pm.thread, w.pm.hop, w.sentAt, now);
     }
 
@@ -295,13 +323,14 @@ string[] waitingLines(string peersDir)
 string enqueue(string peersDir, string machine, string to, PeerMessage pm, long lifetime, string why, out long expiresAt)
 {
     import nano.peers : maxMessageBytes;
+    import nano.queue : preview;
     if (invalidHandle(machine) !is null) return "not a machine name";
     if (!prepareRemotes(peersDir)) return "can't create the private directory " ~ remotesDir(peersDir);
     auto q = Queue.open(peersDir, machine);
     if (!q.held) return "can't lock the queue for " ~ machine;
     q.expire(); // makes room
     immutable sent = now;
-    auto w = Waiting(to, pm, sent, sent + lifetime, 0, why);
+    auto w = Waiting(to, pm, sent, sent + lifetime, 0, preview(why, maxNote));
     immutable size = sizeOf(w), used = q.book.waiting.map!sizeOf.sum(size_t(0));
     // Room for what the link adds to it (its age).
     if (size + 256 > maxMessageBytes) return "message too long";
@@ -335,6 +364,7 @@ Waiting[] lease(string peersDir, string machine)
 /// with; what it refused for good is an outcome; the rest waits on.
 void settle(string peersDir, string machine, const Waiting[] batch, const Delivery[] results, Delivery lost)
 {
+    import nano.queue : preview;
     auto q = Queue.open(peersDir, machine);
     // Unrecorded, it is sent again and recognized there.
     if (!q.held) return;
@@ -347,8 +377,10 @@ void settle(string peersDir, string machine, const Waiting[] batch, const Delive
         const d = at < results.length ? results[at] : lost;
         if (d.retry)
         {
-            w.leasedUntil = 0;
-            w.why = d.note;
+            // One that may be arriving right now must not expire or be
+            // discarded, and its sender be told that it failed.
+            if (!d.uncertain) w.leasedUntil = 0;
+            w.why = preview(d.note, maxNote);
             left ~= w;
         }
         else final switch (d.status)
@@ -374,7 +406,7 @@ size_t discard(string peersDir, string machine, out size_t kept)
     Waiting[] left;
     foreach (w; q.book.waiting)
         if (w.leasedUntil > now) left ~= w;
-        else { n++; q.giveUp(w, "this machine's user discarded it"); }
+        else { n++; q.giveUp(w, "this machine's user discarded it" ~ (w.why.length ? " (last try: " ~ w.why ~ ")" : "")); }
     q.book.waiting = left;
     kept = left.length;
     return q.save() ? n : 0;
@@ -392,14 +424,14 @@ bool tend(string peersDir, string self, scope bool delegate(string id) @safe acc
         bool orphan(const Undelivered u) =>
             u.sender != self && now - u.at >= graceSeconds && !(plausibleId(u.sender) && accepting(u.sender));
         // Mostly nothing is due, and then nothing is locked or written.
-        if (b.waiting.any!(w => expired(w, now)) || b.outcomes.length > maxOutcomes || b.outcomes.any!orphan)
+        if (b.waiting.any!(w => expired(w, now)) || b.outcomes.any!orphan)
         {
             auto q = Queue.open(peersDir, machine);
             if (!q.held) continue;
             q.expire();
             Undelivered[] keep, drop;
-            foreach (i, u; q.book.outcomes)
-                if (orphan(u) || q.book.outcomes.length - i > maxOutcomes) drop ~= u;
+            foreach (u; q.book.outcomes)
+                if (orphan(u)) drop ~= u;
                 else keep ~= u;
             // One that can't be logged stays, for the next round.
             if (!drop.length || logOutcomes(peersDir, drop)) q.book.outcomes = keep;
@@ -408,21 +440,39 @@ bool tend(string peersDir, string self, scope bool delegate(string id) @safe acc
         }
         if (b.outcomes.any!(u => u.sender == self)) mine = true;
     }
+    foreach (t; takenIn(peersDir))
+        if (t.until <= now && t.session != self && !accepting(t.session)) giveUpTaken(peersDir, t);
     return mine;
 }
 
-/// The outcomes for session `self`, which hears of them now: they are gone
-/// from the queues.
-Undelivered[] takeOutcomes(string peersDir, string self)
+/// The outcomes for session `self`, oldest first, which hears of them now:
+/// they are gone from the queues. Those whose report (`outcomeText`) would
+/// take over `room` bytes, or make it very long, stay.
+Undelivered[] takeOutcomes(string peersDir, string self, size_t room = size_t.max)
 {
+    import std.algorithm : min;
     Undelivered[] r;
+    size_t used = outcomeText(null).length;
+    bool full;
     foreach (machine; queuedMachines(peersDir))
     {
+        if (full) break;
         if (!load(peersDir, machine).outcomes.any!(u => u.sender == self)) continue;
         auto q = Queue.open(peersDir, machine);
         if (!q.held) continue;
         Undelivered[] mine, others;
-        foreach (u; q.book.outcomes) (u.sender == self ? mine : others) ~= u;
+        foreach (u; q.book.outcomes)
+        {
+            if (u.sender == self && !full)
+            {
+                immutable size = outcomeLine(u).length + u.thread.length;
+                // The first may be longer than a report should be.
+                full = used + size > (r.length || mine.length ? min(room, maxReport) : room);
+                if (!full) { used += size; mine ~= u; continue; }
+            }
+            others ~= u;
+        }
+        if (!mine.length) continue;
         q.book.outcomes = others;
         if (q.save()) r ~= mine;
     }
@@ -435,9 +485,13 @@ string outcomeText(const Undelivered[] lost)
     string s = lost.length == 1 ? "[undelivered] A message you sent to another machine did not arrive."
         : format("[undelivered] %s messages you sent to other machines did not arrive.", lost.length);
     s ~= " No reply will come. Send again only if it still matters.";
-    foreach (u; lost)
-        s ~= format("\n- to %s, sent %s: %s. It began: \"%s\"", u.to, timeText(u.sentAt), u.note, u.preview);
+    foreach (u; lost) s ~= outcomeLine(u);
     return s;
+}
+
+private string outcomeLine(const Undelivered u)
+{
+    return format("\n- to %s, sent %s: %s. It began: \"%s\"", u.to, timeText(u.sentAt), u.note, u.preview);
 }
 
 /// Append `lost` to `undelivered.log`, dropping its oldest lines over
@@ -502,7 +556,11 @@ bool[] seen(string peersDir, const PeerMessage[] ms)
 /// Which of `ms` are new, remembering those for as long as their sender may
 /// send them again. A message sent only once (`keep` 0) is always new. None
 /// when that can't be recorded: then none of them may be taken.
-Option!(bool[]) remember(string peersDir, const PeerMessage[] ms)
+///
+/// The new ones are also written down for `session`, which takes them, in the
+/// file that `taken` names: they are answered for from here on, and the
+/// session may end before it reads them. `forget` removes it.
+Option!(bool[]) remember(string peersDir, const PeerMessage[] ms, string session, out string taken)
 {
     import std.array : appender;
     auto fresh = new bool[ms.length];
@@ -512,18 +570,140 @@ Option!(bool[]) remember(string peersDir, const PeerMessage[] ms)
     auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
     if (!guard.held) return Option!(bool[])(none);
     auto known = loadSeen(peersDir);
+    long until;
+    JSONValue[] unread;
+    string first;
     foreach (i, m; ms)
     {
-        if (m.keep <= 0) continue;
-        immutable key = keyOf(m);
-        if (key in known) { fresh[i] = false; continue; }
-        known[key] = now + m.keep;
+        if (m.keep > 0)
+        {
+            immutable key = keyOf(m);
+            if (key in known) { fresh[i] = false; continue; }
+            known[key] = now + m.keep;
+            if (until < known[key]) until = known[key];
+            if (!first.length) first = key;
+        }
+        unread ~= paramsOf(m);
     }
     // Forgetting one early could run a message twice.
     if (known.length > maxSeen) return Option!(bool[])(none);
+    if (!first.length) return some(fresh);
+    if (takenIn(peersDir).length >= maxTaken) return Option!(bool[])(none);
+    // Before the ids: a crash in between leaves a file whose ids nobody
+    // knows, which `loadTaken` ignores, as the sender then sends again.
+    immutable path = fileIn(peersDir, Taken(first, until, session).name);
+    immutable content = JSONValue(["at": JSONValue(now), "messages": JSONValue(unread)]).jsonText;
+    if (content.length > maxFile || !replaceOwnSmall(path, content)) return Option!(bool[])(none);
     auto text = appender!string;
-    foreach (key, until; known) text ~= format("%s %s\n", key, until);
-    return replaceOwnSmall(fileIn(peersDir, "seen.ids"), text.data) ? some(fresh) : Option!(bool[])(none);
+    foreach (key, end; known) text ~= format("%s %s\n", key, end);
+    if (!replaceOwnSmall(fileIn(peersDir, "seen.ids"), text.data))
+    {
+        import nano.safeio : unlinkLogNoFollow;
+        unlinkLogNoFollow(path);
+        return Option!(bool[])(none);
+    }
+    taken = fileIn(peersDir, first);
+    return some(fresh);
+}
+
+/// What the name of a file of taken messages says.
+struct Taken
+{
+    string key; /// its first message's
+    long until; /// how long the sender may send them again
+    string session; /// who took them
+
+    private string name() const => format("%s-%s-%s.taken", key, until, session);
+}
+
+/// The messages that sessions here took and have not read.
+Taken[] takenIn(string peersDir)
+{
+    import std.algorithm : sort;
+    import std.conv : ConvException, to;
+    import std.file : FileException, SpanMode, dirEntries, exists;
+    import std.path : baseName, stripExtension;
+    import std.string : indexOf;
+    Taken[] r;
+    immutable dir = remotesDir(peersDir);
+    try
+        if (dir.exists)
+            foreach (e; dirEntries(dir, "*.taken", SpanMode.shallow))
+            {
+                immutable name = e.name.baseName.stripExtension;
+                if (name.length < 34 || name[32] != '-') continue;
+                immutable rest = name[33 .. $], at = rest.indexOf('-');
+                if (at < 1 || !plausibleId(rest[at + 1 .. $])) continue;
+                try r ~= Taken(name[0 .. 32], rest[0 .. at].to!long, rest[at + 1 .. $]);
+                catch (ConvException) continue; // not a file of ours
+            }
+    catch (FileException) {} // an unreadable directory has none we could use
+    r.sort!((a, b) => a.until < b.until);
+    return r;
+}
+
+/// The messages of `t`, as old as they are now. None for those whose sender
+/// was never told that they were taken: it sends them again.
+PeerMessage[] loadTaken(string peersDir, const Taken t)
+{
+    import nano.remote_proto : intField;
+    PeerMessage[] r;
+    auto known = loadSeen(peersDir);
+    bool answered = t.until <= now; // too long ago to tell
+    JSONValue v;
+    try v = parseJSON(readOwnSmall(fileIn(peersDir, t.name), maxFile), 16);
+    catch (JSONException) return null; // not ours
+    if (v.type != JSONType.object) return null;
+    immutable at = intField(v, "at", now);
+    if (auto list = "messages" in v.objectNoRef)
+        if (list.type == JSONType.array)
+            foreach (e; list.arrayNoRef)
+            {
+                auto pm = parseMessage(e);
+                if (pm.isErr) continue;
+                auto m = pm.unwrap("checked isErr");
+                if (m.keep > 0 && keyOf(m) in known) answered = true;
+                if (now > at) m.age += now - at;
+                r ~= m;
+            }
+    return answered ? r : null;
+}
+
+/// The taken messages that `taken` (from `remember`) names are in their
+/// session's log, or its user withdrew them.
+void forget(string taken)
+{
+    import nano.safeio : unlinkLogNoFollow;
+    import std.file : FileException, SpanMode, dirEntries;
+    import std.path : baseName, dirName;
+    if (!taken.length) return;
+    try
+        foreach (e; dirEntries(taken.dirName, taken.baseName ~ "-*.taken", SpanMode.shallow)) unlinkLogNoFollow(e.name);
+    catch (FileException) {} // nothing left to remove
+}
+
+/// The name `forget` knows `t` by.
+string takenName(string peersDir, const Taken t) => fileIn(peersDir, t.key);
+
+/// Session `from` goes by `to` now: so do the messages it took.
+void moveTaken(string peersDir, string from, string to)
+{
+    import std.file : FileException, rename;
+    foreach (t; takenIn(peersDir))
+        if (t.session == from)
+            try rename(fileIn(peersDir, t.name), fileIn(peersDir, Taken(t.key, t.until, to).name));
+            catch (FileException) {} // it was read meanwhile
+}
+
+/// Log the messages of `t` as lost, and remove them.
+void giveUpTaken(string peersDir, const Taken t)
+{
+    import nano.queue : preview;
+    Undelivered[] lost;
+    foreach (m; loadTaken(peersDir, t))
+        lost ~= Undelivered(m.senderId, t.session, "the session ended before reading it, and was not resumed in time",
+            preview(m.text, 80), m.thread, m.hop, now - m.age, now);
+    if (!lost.length || logOutcomes(peersDir, lost)) forget(takenName(peersDir, t));
 }
 
 // ---------------------------------------------------------------------------
@@ -754,7 +934,8 @@ unittest // the memory outlives its process, and lasts as long as the sender may
     PeerMessage kept(string id) { auto m = message("sess-a@laptop", id); m.keep = day; return m; }
     bool[] fresh(PeerMessage[] ms...)
     {
-        foreach (r; remember(dir, ms.dup)) return r;
+        string taken;
+        foreach (r; remember(dir, ms.dup, "sess-t", taken)) return r;
         assert(0, "could not be recorded");
     }
     assert(fresh(kept("m1"), kept("m2")) == [true, true]);
@@ -768,6 +949,89 @@ unittest // the memory outlives its process, and lasts as long as the sender may
     assert(seen(dir, [kept("m1")]) == [true]);
     clock.advance(1.hours);
     assert(seen(dir, [kept("m1")]) == [false]);
+}
+
+unittest // outcomes are bounded in bytes: what waits is never lost to a file too long to read
+{
+    import std.array : replicate;
+    auto dir = scratch("bytes");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    long expires;
+    foreach (i; 0 .. 2)
+    {
+        assert(enqueue(dir, "there", "x".replicate(60_000), message("sess-a", format("m%s", i)), day, "y".replicate(9000), expires) is null);
+        size_t kept;
+        assert(discard(dir, "there", kept) == 1);
+    }
+    assert(put(dir, "keep") is null && waitingFor(dir, "there") == 1);
+    auto lost = takeOutcomes(dir, "sess-a");
+    assert(lost.length == 2 && lost[0].to.length < 1000 && lost[0].note.length < 4000);
+    // Also with outcomes an earlier version stored whole: the oldest are logged.
+    {
+        auto q = Queue.open(dir, "there");
+        foreach (i; 0 .. 36)
+            q.book.outcomes ~= Undelivered("sess-a", format("%s-", i) ~ "x".replicate(60_000), "n", "p", null, 1, now, now);
+        assert(q.save());
+    }
+    assert(waitingFor(dir, "there") == 1);
+    const left = load(dir, "there").outcomes;
+    assert(left.length == 8 && left[$ - 1].to[0 .. 3] == "35-");
+    assert(readOwnSmall(fileIn(dir, "undelivered.log"), maxFile).canFind("27-x"));
+}
+
+unittest // a report takes what fits; the rest stays for the next one
+{
+    auto dir = scratch("report");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    foreach (id; ["m1", "m2", "m3"]) assert(put(dir, id) is null);
+    assert(discard(dir, "there", kept) == 3);
+    assert(!takeOutcomes(dir, "sess-a", 10).length);
+    auto two = takeOutcomes(dir, "sess-a", outcomeText(null).length + 2 * outcomeLine(load(dir, "there").outcomes[0]).length + 10);
+    assert(two.length == 2);
+    assert(takeOutcomes(dir, "sess-a").length == 1 && !takeOutcomes(dir, "sess-a").length);
+}
+
+unittest // with no answer at all, nothing is reported lost while it may still arrive
+{
+    auto dir = scratch("uncertain");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    assert(put(dir, "m1") is null);
+    settle(dir, "there", lease(dir, "there"), null, Delivery(Status.unreachable, "lost", true, true));
+    assert(discard(dir, "there", kept) == 0 && kept == 1);
+    clock.advance(leaseSeconds.seconds);
+    assert(discard(dir, "there", kept) == 1 && kept == 0);
+}
+
+unittest // a taken message is kept until it is read; one whose sender got no answer is not taken up
+{
+    import std.file : remove_ = remove;
+    auto dir = scratch("taken");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    PeerMessage kept(string id) { auto m = message("sess-a@laptop", id); m.keep = day; return m; }
+    string file;
+    assert(remember(dir, [kept("m1"), kept("m2")], "sess-t", file).isSome && file.length);
+    auto t = takenIn(dir);
+    assert(t.length == 1 && t[0].session == "sess-t" && takenName(dir, t[0]) == file);
+    clock.advance(1.hours);
+    auto back = loadTaken(dir, t[0]);
+    assert(back.length == 2 && back[1].messageId == "m2" && back[0].age == 3600);
+    moveTaken(dir, "sess-t", "sess-u");
+    assert(takenIn(dir)[0].session == "sess-u");
+    // Its session never came back: logged, once.
+    clock.advance(24.hours);
+    assert(!tend(dir, "sess-z", (string) => false) && !takenIn(dir).length);
+    assert(readOwnSmall(fileIn(dir, "undelivered.log")).canFind("sess-u"));
+    assert(remember(dir, [kept("m3")], "sess-t", file).isSome);
+    remove_(fileIn(dir, "seen.ids")); // as if it ended before writing that
+    assert(!loadTaken(dir, takenIn(dir)[0]).length);
+    forget(file);
+    assert(!takenIn(dir).length);
 }
 
 unittest // files that aren't ours count as empty

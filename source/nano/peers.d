@@ -49,7 +49,7 @@ import std.format : format;
 import std.json;
 import std.string : strip;
 import std.conv : octal;
-import core.time : Duration, seconds;
+import core.time : Duration, MonoTime, seconds;
 
 import nano.option : NotNull, nullable;
 import nano.result : Result, unwrap, unwrapErr;
@@ -174,6 +174,9 @@ struct PeerMessage
     long keep;
     /// How many seconds ago it was sent, for one that waited for a link.
     long age;
+    /// The file that keeps it until its session has read it
+    /// (`outbox.remember`): this machine's own, never on the wire.
+    string taken;
 }
 
 /// The `message/send` params, or the error the sender reads.
@@ -367,9 +370,30 @@ struct PeerRequest
     immutable(PeerMessage)[] more;
     /// The registry's directory, where taken messages are remembered.
     string dir;
+    /// The session that takes them.
+    string session;
     /// No message, but word that the session has outcomes of its own queued
     /// messages to read (`outbox.takeOutcomes`); its id is `pm.senderId`.
     bool outcomes;
+    /// No message, but word that messages which this session, `pm.senderId`,
+    /// took before it was restarted are still unread (`outbox.takenIn`).
+    bool unread;
+    /// When its sender stops waiting for the answer: not taken after that.
+    MonoTime by = MonoTime.max;
+
+    /// Whether to route it: claims it unless its sender was, or is about to
+    /// be, told that it was not taken.
+    private bool claim()
+    {
+        import nano.clock : monoNow;
+        bool live;
+        immutable late = monoNow >= by;
+        reply.update((ref ReplyCell c) {
+            if (late && !c.resolved) c.expired = true;
+            if (!c.expired) { c.claimed = true; live = true; }
+        });
+        return live;
+    }
 }
 
 struct ReplyCell
@@ -534,6 +558,8 @@ struct PeerListener
             throw new ListenError(format("cannot dup listener fd for %s", path));
         }
         impl.serveFd = serveFd;
+        // Before anything new: what it took and didn't read before a restart.
+        tellUnread(requests, dir, id);
         impl.thread = spawnDaemon(&serve, serveFd, requests, impl.stop, dir, id);
         return PeerListener(NotNull!Impl(impl));
     }
@@ -596,14 +622,16 @@ struct PeerListener
             import nano.outbox : tend;
             if (since(lastRound) < 2.seconds) return;
             lastRound = monoNow;
-            if (!tend(dir, id, (string other) => accepts(dir, other))) return;
+            immutable mine = tend(dir, id, (string other) => accepts(dir, other));
+            tellUnread(requests, dir, id); // those there was no room for
+            if (!mine) return;
             // One word at a time, however long the session takes to read it.
             bool pending;
             told.update((ref ReplyCell c) { pending = telling && !c.resolved; });
             if (pending) return;
             telling = true;
             told = Shared!ReplyCell.make;
-            requests.put(PeerRequest(PeerMessage(id), told, null, dir, true));
+            requests.put(PeerRequest(PeerMessage(id), told, null, dir, id, true));
         }
         while (!stop.get)
         {
@@ -656,17 +684,32 @@ struct PeerListener
                 conn.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, 5.seconds);
             }
             catch (SocketException) continue; // the peer already left (EINVAL on macOS)
-            handle(conn, requests, stop, dir);
+            handle(conn, requests, stop, dir, id);
         }
+    }
+
+    /// Have the router look for messages session `id` took and hasn't read.
+    private static void tellUnread(Chan!PeerRequest requests, string dir, string id)
+    {
+        import nano.outbox : takenIn;
+        import std.algorithm : any;
+        if (!takenIn(dir).any!(t => t.session == id)) return;
+        // One word is enough, however long the session takes to read it.
+        requests.edit((ref PeerRequest[] a) {
+            if (a.any!(q => q.unread)) return;
+            PeerRequest q = PeerRequest(PeerMessage(id), Shared!ReplyCell.make, null, dir);
+            q.unread = true;
+            a ~= q;
+        });
     }
 
     /// One request/response exchange on an accepted connection: parse, hand
     /// to the UI thread, wait for its answer (bounded, so a stuck consumer
     /// never pins the listener), reply.
-    private static void handle(Socket conn, Chan!PeerRequest requests, Shared!bool stop, string dir)
+    private static void handle(Socket conn, Chan!PeerRequest requests, Shared!bool stop, string dir, string session)
     {
-        import nano.clock : monoNow, since;
-        import core.time : msecs, seconds;
+        import nano.clock : monoNow;
+        import core.time : hnsecs, seconds;
         auto line = readLine(conn, 30.seconds, Shared!bool.init, maxBatchBytes);
         if (line is null) return;
         JSONValue id0 = JSONValue(0);
@@ -731,13 +774,27 @@ struct PeerListener
             return;
         }
         auto cell = Shared!ReplyCell.make;
-        requests.put(PeerRequest(messages[0], cell, messages[1 .. $], dir));
+        auto request = PeerRequest(messages[0], cell, messages[1 .. $], dir);
+        request.session = session;
+        auto wait = 120.seconds;
+        // Not longer than a sender that says how long it waits: one that gave
+        // up has told that nothing was taken.
+        if (params.type == JSONType.object)
+            if (auto t = "by" in params.objectNoRef)
+                if (t.type == JSONType.integer)
+                {
+                    import std.algorithm : clamp;
+                    immutable left = clamp(t.integer - ticksNow, 0, wait.total!"hnsecs");
+                    wait = left.hnsecs;
+                    request.by = monoNow + wait;
+                }
+        requests.put(request);
         // The UI thread answers within moments (mid-turn) or after the user
         // decides (idle, confirm on): block on the cell's condition (woken
         // by the answering update), bounded so a wedged consumer never pins
         // the listener thread.
         ReplyCell r;
-        auto answered = awaitOrStop(cell, stop, r);
+        auto answered = awaitOrStop(cell, stop, r, wait);
         if (!answered)
         {
             // Expire it atomically unless routing already claimed it (then
@@ -781,15 +838,16 @@ struct PeerListener
         });
     }
 
-    /// Wait up to 120 s for `cell` to resolve, in short slices so close()
+    /// Wait up to `most` for `cell` to resolve, in short slices so close()
     /// (setting `stop`) ends the wait promptly; true when it resolved.
-    private static bool awaitOrStop(Shared!ReplyCell cell, Shared!bool stop, out ReplyCell r)
+    private static bool awaitOrStop(Shared!ReplyCell cell, Shared!bool stop, out ReplyCell r,
+        Duration most = 120.seconds)
     {
         import nano.clock : monoNow, since;
         import core.time : msecs, seconds;
         ReplyCell got;
         auto start = monoNow;
-        while (since(start) < 120.seconds)
+        while (since(start) < most)
         {
             if (cell.await((ref const ReplyCell c) => c.resolved, (ref ReplyCell c) { got = c; }, 100.msecs))
             {
@@ -1295,16 +1353,26 @@ private enum batchMethod = "message/deliver", noBatch = "expected a message/send
 /// Deliver `pms`, which waited for this machine (issue #664), to session `to`
 /// as one input, in order: `send` for several. One status holds for all; one
 /// that was already taken is not taken again. `retry` says that a refusal is
-/// only for now. An answer is waited for at most `limit`.
+/// only for now. An answer is waited for at most `limit`; the session takes
+/// them somewhat before that or not at all, so that a refusal for lack of an
+/// answer is true.
 Status sendBatch(string dir, string to, const PeerMessage[] pms, out string note, out bool retry, Shared!bool cancel,
     Duration limit)
 {
     JSONValue[] each;
     foreach (pm; pms) each ~= paramsOf(pm);
-    immutable status = exchange(dir, to, rpcLine(batchMethod, JSONValue(["messages": each]), 1), note, retry, cancel, limit);
+    immutable by = ticksNow + limit.total!"hnsecs" / 5 * 4;
+    immutable status = exchange(dir, to, rpcLine(batchMethod, JSONValue(["messages": JSONValue(each), "by": JSONValue(by)]), 1), note, retry, cancel, limit);
     if (status == Status.refused && note == noBatch)
         note = "the target session runs an older nano-coder, which can't take messages that waited; it must be restarted";
     return status;
+}
+
+/// The monotonic clock, which all processes of this machine share, in hnsecs.
+private long ticksNow()
+{
+    import nano.clock : monoNow;
+    return (monoNow - MonoTime.zero).total!"hnsecs";
 }
 
 /// Send `request` to the socket of session `to` and read the answer.
@@ -1459,6 +1527,7 @@ struct Inbound
 /// accepted messages report `delivered`, declined ones `refused`.
 void settle(ref Inbound m, bool accepted, string note = null)
 {
+    if (!accepted) imported!"nano.outbox".forget(m.pm.taken); // for good
     m.outcome.update((ref ReplyCell r) {
         r.resolved = true;
         r.status = accepted ? Status.delivered : Status.refused;
@@ -1507,6 +1576,9 @@ struct PeerRouter
     private Shared!bool noConfirmChannel;
     /// Serialises routing passes with `midTurn` changes.
     private Shared!bool routeLock;
+    /// The kept messages (`PeerMessage.taken`) this process has, read or not,
+    /// so none is taken up again while its file is still there.
+    private Shared!(immutable(string)[]) inHand;
 
     // A waiting delivery: the message's strings are immutable (sendable).
     private struct WaitingItem
@@ -1526,6 +1598,7 @@ struct PeerRouter
         r.queuedBytes = Shared!size_t.make(0);
         r.noConfirmChannel = Shared!bool.make(false);
         r.routeLock = Shared!bool.make(false);
+        r.inHand = Shared!(immutable(string)[]).make(null);
         return r;
     }
 
@@ -1569,12 +1642,11 @@ struct PeerRouter
         PeerRequest req;
         while (requests.tryTake(req))
         {
-            // Claim it, unless the listener already timed it out (the
-            // sender was told `refused`, so it must not run).
-            bool live;
-            req.reply.update((ref ReplyCell c) { if (!c.expired) { c.claimed = true; live = true; } });
-            if (!live) continue;
-            if (req.outcomes) tellOutcomes(req, queue);
+            // Unless the listener already timed it out (the sender was told
+            // `refused`, so it must not run).
+            if (!req.claim) continue;
+            if (req.unread) takeUnread(req, queue);
+            else if (req.outcomes) tellOutcomes(req, queue);
             else
             {
                 PeerMessage[] all = [req.pm];
@@ -1614,7 +1686,8 @@ struct PeerRouter
         if (known)
         {
             bool recorded;
-            foreach (fresh; remember(req.dir, all))
+            string file;
+            foreach (fresh; remember(req.dir, all, req.session, file))
             {
                 recorded = true;
                 auto taken = new bool[fresh.length];
@@ -1624,6 +1697,7 @@ struct PeerRouter
             if (!recorded) return answer(req.reply, Status.refused, "the target machine can't record which messages it took", true);
             if (!all.length) return answer(req.reply, Status.delivered, again);
             one = merged(all);
+            hold(req.dir, one, file);
         }
         if (steer)
         {
@@ -1640,14 +1714,58 @@ struct PeerRouter
                 : "starts a turn in the target session");
     }
 
+    /// Note that `one`, kept in `file`, is in this process's hands.
+    private void hold(string dir, ref Arrival one, string file)
+    {
+        import nano.outbox : takenIn, takenName;
+        import std.algorithm : canFind;
+        one.pm.taken = file;
+        immutable(string)[] there; // the rest was read, and is forgotten
+        foreach (t; takenIn(dir)) there ~= takenName(dir, t);
+        inHand.update((ref immutable(string)[] held) {
+            immutable(string)[] left;
+            foreach (h; held) if (there.canFind(h)) left ~= h;
+            held = left ~ file;
+        });
+    }
+
+    /// Take up the messages this session took before it was restarted and
+    /// never read. Their senders were answered then. Those there is no room
+    /// for, or that nobody can confirm here, stay on disk.
+    private void takeUnread(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
+    {
+        import nano.outbox : forget, giveUpTaken, loadTaken, takenIn, takenName, unixNow;
+        import std.algorithm : any, canFind;
+        foreach (t; takenIn(req.dir))
+        {
+            immutable file = takenName(req.dir, t);
+            if (t.session != req.pm.senderId || inHand.get.canFind(file)) continue;
+            if (t.until <= unixNow) { giveUpTaken(req.dir, t); continue; }
+            auto all = loadTaken(req.dir, t);
+            if (!all.length) { forget(file); continue; } // it is sent again
+            immutable confirm = this.confirm || all.any!(m => m.confirm);
+            if (confirm && noConfirmChannel.get) continue;
+            auto one = merged(all);
+            if (!hasRoom(midTurn && !confirm, one)) continue;
+            hold(req.dir, one, file);
+            put(one, confirm, Shared!ReplyCell.make, queue);
+        }
+    }
+
     /// Tell this session what became of messages it sent (issue #664), as an
     /// input of its own. With no room for that they stay for the next word.
     private void tellOutcomes(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
+        import core.atomic : atomicLoad;
+        import nano.arith : saturatingSub;
         import nano.outbox : outcomeText, takeOutcomes;
         scope (exit) answer(req.reply, Status.delivered, null);
-        if (queuedBytes.get > maxQueuedBytes / 2) return;
-        const lost = takeOutcomes(req.dir, req.pm.senderId);
+        // What `hasRoom` will count besides the report: ids. An idle inbox
+        // holds the text twice.
+        immutable steer = midTurn;
+        immutable used = (steer ? atomicLoad(control).pendingSteerBytes : queuedBytes.get) + 2 * req.pm.senderId.length;
+        immutable left = saturatingSub(maxQueuedBytes, used);
+        const lost = takeOutcomes(req.dir, req.pm.senderId, steer ? left : left / 2);
         if (!lost.length) return;
         Arrival a;
         a.labelled = outcomeText(lost);
@@ -1701,7 +1819,7 @@ struct PeerRouter
         if (midTurn && !confirm)
         {
             auto id = queue.reserveId();
-            atomicLoad(control).steerWithId(a.labelled, id, true, a.pm.senderId, a.pm.hop, a.pm.thread);
+            atomicLoad(control).steerWithId(a.labelled, id, true, a.pm.senderId, a.pm.hop, a.pm.thread, a.pm.taken);
             return;
         }
         immutable bytes = retainedBytes(a.pm, a.labelled);
@@ -1741,12 +1859,15 @@ struct PeerRouter
         PeerRequest req;
         while (requests.tryTake(req))
         {
-            bool live;
-            req.reply.update((ref ReplyCell c) { if (!c.expired) { c.claimed = true; live = true; } });
-            if (live) answer(req.reply, Status.refused, note);
+            if (req.claim) answer(req.reply, Status.refused, note);
         }
         Inbound m;
-        while (takeWaiting(m)) settle(m, false, note);
+        while (takeWaiting(m))
+        {
+            m.pm.taken = null; // stays on disk, for when its session is resumed
+            settle(m, false, note);
+        }
+        inHand.update((ref immutable(string)[] held) { held = null; });
         import core.atomic : atomicLoad;
         atomicLoad(control).dropPeerSteers();
     }
@@ -1755,7 +1876,8 @@ struct PeerRouter
     /// it keeps its provenance (the loop guard) instead of becoming an
     /// ordinary prompt. Its sender was answered when it was steered.
     /// Returns false when the inbox is full and the message was dropped.
-    bool requeueLate(string labelled, string sender = null, uint hop = 1, string thread = null)
+    bool requeueLate(string labelled, string sender = null, uint hop = 1, string thread = null,
+        string taken = null)
     {
         auto done = Shared!ReplyCell.make;
         answer(done, Status.queued, "queued");
@@ -1764,6 +1886,7 @@ struct PeerRouter
         pm.senderId = sender;
         pm.hop = hop ? hop : 1;
         pm.thread = thread;
+        pm.taken = taken;
         // Its steer budget was freed when the turn drained it, so admit it
         // against the inbox cap (with one steer budget of headroom, since its
         // sender was already told `queued`). Beyond that it is dropped: the
@@ -1885,6 +2008,8 @@ string moveListener(ref PeerListener[] listener, string dir, string newId, Chan!
     // A failed close leaves only a stale socket: the new listener is what counts.
     foreach (ref l; listener)
         if (collectException(l.close())) {}
+    // On failure they are found when the old id is resumed.
+    if (collectException(imported!"nano.outbox".moveTaken(dir, listener[0].impl.id, newId))) {}
     listener = next;
     return null;
 }
@@ -2940,8 +3065,68 @@ unittest
     assert(listenerSessionDir(dir, "sess-1") is null);
 }
 
+unittest // a batch whose sender stopped waiting is not taken later
+{
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    import core.time : msecs;
+    auto root = buildPath(tempDir, "nd-p-by");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(root);
+    auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+    router.confirm(false);
+    auto listener = PeerListener.listen(root, "sess-t", router.requests);
+    scope (exit) listener.close();
+    auto pm = PeerMessage("s@laptop", "t", "hi", "m1");
+    pm.keep = 7200;
+    string note;
+    bool retry;
+    assert(sendBatch(root, "sess-t", [pm], note, retry, Shared!bool.make(false), 200.msecs) != Status.delivered && retry, note);
+    auto queue = MessageQueue.make;
+    router.routePending(queue);
+    assert(!router.hasWaiting && !imported!"nano.outbox".seen(root, [pm])[0]);
+}
+
+unittest // mid-turn, outcomes wait on disk while unread steers fill the budget
+{
+    import std.array : replicate;
+    import std.file : tempDir, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : discard, enqueue, tend;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-full");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    long expires;
+    size_t kept;
+    assert(enqueue(root, "there", "perf", PeerMessage("sess-a", null, "hi", "m1"), 3600, "offline", expires) is null);
+    assert(discard(root, "there", kept) == 1);
+    auto control = new shared TurnControl;
+    auto router = PeerRouter.make(atomicLoad(control));
+    auto queue = MessageQueue.make;
+    router.midTurn(true);
+    control.steerWithId("x".replicate(maxQueuedBytes - 100), queue.reserveId(), true, "sess-b");
+    void tell()
+    {
+        router.requests.put(PeerRequest(PeerMessage("sess-a"), Shared!ReplyCell.make, null, root, "sess-a", true));
+        router.routePending(queue);
+    }
+    tell();
+    assert(control.pendingSteerBytes <= maxQueuedBytes && tend(root, "sess-a", (string) => true), "still on disk");
+    control.clearSteers();
+    tell();
+    assert(control.pendingSteerBytes > 0 && !tend(root, "sess-a", (string) => true));
+}
+
 unittest // messages that waited (issue #664) come as one input, once, also across a restart
 {
+    import nano.outbox : forget, takenIn;
     import std.algorithm : count;
     import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists;
     import std.path : buildPath;
@@ -2973,16 +3158,28 @@ unittest // messages that waited (issue #664) come as one input, once, also acro
         auto pump = TestPump.start(router);
         scope (exit) pump.stop();
         Inbound got;
+        if (round)
+        {
+            // The steer that was unread when the process ended comes back.
+            import nano.clock : sleepFor;
+            import core.time : msecs;
+            foreach (_; 0 .. 500) { if (router.hasWaiting) break; sleepFor(10.msecs); }
+            assert(router.takeWaiting(got) && got.count == 2 && got.labelled.canFind("text m5") && got.labelled.canFind("text m6"));
+            settle(got, true);
+            forget(got.pm.taken);
+            assert(!takenIn(root).length);
+        }
         assert(deliver(late("m1", 2), late("m2", 4)) == Status.delivered, note);
         assert(router.takeWaiting(got) == (round == 0), "taken by the session before the restart");
         if (round) continue;
         assert(got.count == 2 && got.pm.hop == 4 && !router.hasWaiting);
         assert(got.labelled.count("[from perf@laptop · t · sent ") == 2 && got.labelled.canFind("3 hours ago] text m1\n\n[from"), got.labelled);
         settle(got, true);
+        forget(got.pm.taken); // as the agent does once it is logged
         // Part of it is new: only that is taken. The same id twice is one.
         assert(deliver(late("m2", 1), late("m3", 1), late("m3", 1)) == Status.delivered);
         assert(router.takeWaiting(got) && got.count == 1 && got.pm.messageId == "m3");
-        settle(got, true);
+        settle(got, false); // declined: it doesn't come back
         // A refused message was not taken, so it may come again.
         router.confirm(true);
         router.confirmUnavailable(true);
@@ -2991,6 +3188,7 @@ unittest // messages that waited (issue #664) come as one input, once, also acro
         assert(send(root, "sess-t", late("m4", 1), note) == Status.delivered);
         assert(router.takeWaiting(got) && got.pm.messageId == "m4");
         settle(got, true);
+        forget(got.pm.taken);
         // Mid-turn they are one steer.
         router.midTurn(true);
         assert(deliver(late("m5", 1), late("m6", 1)) == Status.queued && !router.hasWaiting);
@@ -3023,7 +3221,7 @@ unittest // what became of a queued message is one input of the session that sen
     foreach (i, id; ["sess-b", "sess-a", "sess-a"])
     {
         auto told = Shared!ReplyCell.make;
-        router.requests.put(PeerRequest(PeerMessage(id), told, null, root, true));
+        router.requests.put(PeerRequest(PeerMessage(id), told, null, root, id, true));
         router.routePending(queue);
         Inbound got;
         assert(router.takeWaiting(got) == (i == 1), "told once, and nobody else");

@@ -227,6 +227,8 @@ struct Steer
     uint hop;
     /// ditto
     string thread;
+    /// The file that keeps it until it is read (`outbox.remember`), or null.
+    string taken;
     /// When it arrived on the shared arrival clock (`nextArrival`), so a
     /// turn can order it against question answers (issue #545).
     ulong seq;
@@ -331,7 +333,7 @@ final class TurnControl
     /// Queue a steer carrying a `/queue` id, so it can be edited or
     /// withdrawn until the agent reads it.
     void steerWithId(string text, size_t id, bool fromPeer = false, string sender = null,
-        uint hop = 0, string thread = null) shared
+        uint hop = 0, string thread = null, string taken = null) shared
     {
         auto m = Steer(text);
         m.id = id;
@@ -339,11 +341,13 @@ final class TurnControl
         m.sender = sender;
         m.hop = hop;
         m.thread = thread;
+        m.taken = taken;
         steer(m);
     }
 
     /// Withdraw every unread peer steer (its session is being left, so it
-    /// must not reach the next one); returns how many.
+    /// must not reach the next one); returns how many. One that is kept on
+    /// disk stays there, for when its session is resumed.
     size_t dropPeerSteers() shared
     {
         import std.algorithm : filter;
@@ -376,13 +380,25 @@ final class TurnControl
     /// the agent already read is gone from the list, so it is not counted.
     size_t removeSteers(const size_t[] ids) shared
     {
-        import std.algorithm : canFind, filter;
-        import std.array : array;
-        return state.update!size_t((ref State s) {
-            auto before = s.steers.length;
-            s.steers = s.steers.filter!(m => m.id < 0 || !ids.canFind(toSize(m.id))).array;
-            return before - s.steers.length;
+        import std.algorithm : canFind;
+        return withdraw((ref const Steer m) => m.id >= 0 && ids.canFind(toSize(m.id)));
+    }
+
+    /// Remove the unread steers that `which` picks, for good; how many.
+    private size_t withdraw(scope bool delegate(ref const Steer) @safe which) shared
+    {
+        import nano.outbox : forget;
+        string[] taken;
+        immutable n = state.update!size_t((ref State s) {
+            typeof(s.steers) left;
+            foreach (m; s.steers)
+                if (which(m)) taken ~= m.taken;
+                else left ~= m;
+            s.steers = left;
+            return taken.length;
         });
+        foreach (t; taken) forget(t);
+        return n;
     }
 
     /// Rewrite an unread steer; false when none has that id (never sent, or
@@ -405,13 +421,7 @@ final class TurnControl
     /// Withdraw every unread id-carrying steer; returns how many.
     size_t clearSteers() shared
     {
-        import std.algorithm : filter;
-        import std.array : array;
-        return state.update!size_t((ref State s) {
-            auto before = s.steers.length;
-            s.steers = s.steers.filter!(m => m.id < 0).array;
-            return before - s.steers.length;
-        });
+        return withdraw((ref const Steer m) => m.id >= 0);
     }
 
     /// Whether steering messages are waiting.

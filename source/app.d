@@ -6115,7 +6115,7 @@ int runMain(string[] args)
             import std.algorithm : filter;
             import std.array : array;
             foreach (t; late)
-                if (t.fromPeer && !peerRouter.requeueLate(t.text, t.sender, t.hop, t.thread))
+                if (t.fromPeer && !peerRouter.requeueLate(t.text, t.sender, t.hop, t.thread, t.taken))
                     stdErr.writeln(console.dim(format("[peer message from %s dropped: inbox full]",
                         escapeMarks(sanitizeBlock(PeerRouter.senderFromLabel(t.text))))));
             late = late.filter!(t => !t.fromPeer).array;
@@ -6478,6 +6478,7 @@ int runMain(string[] args)
                 peerSender = inbound.pm.senderId;
                 peerHop = inbound.pm.hop;
                 peerThread = inbound.pm.thread;
+                agent.takenInput = inbound.pm.taken;
             }
             else
             {

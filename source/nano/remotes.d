@@ -577,6 +577,7 @@ private bool flushOnce(const ref Site site, string machine)
     // No answer for a message: it stays, whatever came of it. The other
     // machine recognizes the ones it did take.
     auto lost = Delivery(Status.unreachable, a.why, true);
+    // (Then the lease outlasts whatever the other machine is still doing.)
     Delivery[] results;
     bool maybe = a.uncertain;
     if (a.ok)
@@ -592,6 +593,7 @@ private bool flushOnce(const ref Site site, string machine)
                     results ~= Delivery(o.status, o.note, again !is null && again.type == JSONType.true_);
                 }
     }
+    lost.uncertain = maybe;
     if (maybe) lost.note ~= maybeArrived;
     settle(site.peersDir, machine, batch, results, lost);
     return results.length >= batch.length && !results.any!(d => d.retry);
@@ -682,34 +684,86 @@ private string serveOp(const ref Site site, string machine, bool trusted, string
     return frameLine(r);
 }
 
+/// Hand `pms` to session `id`: a thread of `deliverGroups`.
+private imported!"nano.outbox".Delivery deliverGroup(string peersDir, string id, immutable(imported!"nano.peers".PeerMessage)[] pms,
+    Shared!bool over, Duration limit)
+{
+    typeof(return) d;
+    d.status = imported!"nano.peers".sendBatch(peersDir, id, pms, d.note, d.retry, over, limit);
+    return d;
+}
+
+/// The messages for one session, and where in the request each of them is.
+private struct Group { string id; immutable(imported!"nano.peers".PeerMessage)[] pms; size_t[] at; }
+
+/// Hand each of `groups` to its session; what came of each. `total` is for
+/// all of them, `each` for one. Sessions that are slow to answer must not hold
+/// up the others: several are asked at once, so that even the last of a full
+/// batch (`maxWaiting` sessions) has its turn in time.
+private imported!"nano.outbox".Delivery[] deliverGroups(string peersDir, const Group[] groups, Shared!bool over, Duration total,
+    Duration each)
+{
+    import nano.outbox : Delivery;
+    import nano.safeio : Join, spawn;
+    import std.algorithm : min;
+    enum size_t atOnce = 16;
+    Delivery[] results;
+    auto start = monoNow;
+    while (results.length < groups.length)
+    {
+        auto turn = groups[results.length .. min(results.length + atOnce, groups.length)];
+        immutable left = total - since(start);
+        Join!Delivery[] running;
+        if (left > 1.seconds && !over.get)
+            foreach (g; turn)
+            {
+                Duration limit = min(left, each);
+                running ~= spawn(&deliverGroup, peersDir, g.id, g.pms, over, limit);
+            }
+        foreach (n; 0 .. turn.length)
+            results ~= n < running.length ? running[n].join()
+                : Delivery(Status.unreachable, "the target machine ran out of time", true);
+    }
+    return results;
+}
+
 /// Hand out messages that waited for this machine, those for one session
 /// together and in order; what came of each. `retry` marks the ones that
 /// should be sent again.
 private JSONValue deliverAll(const ref Site site, string machine, bool trusted, const JSONValue req, Shared!bool over)
 {
     import nano.outbox : Delivery, seen;
-    import nano.peers : PeerMessage, sendBatch;
+    import nano.peers : PeerMessage;
+    import std.algorithm : any;
     const(JSONValue)[] all;
     if (auto list = "messages" in req.objectNoRef)
         if (list.type == JSONType.array) all = list.arrayNoRef;
     if (all.length > imported!"nano.outbox".maxWaiting) all = all[0 .. imported!"nano.outbox".maxWaiting];
     auto results = new Delivery[all.length];
-    static struct Group { string id; PeerMessage[] pms; size_t[] at; }
     Group[] groups;
     auto start = monoNow;
     // Under the sender's own limit for an answer to all of them.
     enum total = 100.seconds;
+    PeerMessage[] parsed;
+    size_t[] from; // where in `all` each of them is
     foreach (i, e; all)
     {
         auto params = e.type == JSONType.object ? "params" in e.objectNoRef : null;
         if (params is null) { results[i] = Delivery(Status.refused, "no message"); continue; }
         auto pm = stampInbound(*params, machine, trusted);
         if (pm.isErr) { results[i] = Delivery(Status.refused, pm.unwrapErr("checked isErr")); continue; }
-        auto m = pm.unwrap("checked isErr");
-        // Before its target is looked up, which may be gone since.
-        if (seen(site.peersDir, [m])[0]) { results[i] = Delivery(Status.delivered); continue; }
+        parsed ~= pm.unwrap("checked isErr");
+        from ~= i;
+    }
+    // Before the targets are looked up, which may be gone since. Once for
+    // all: the file can be long.
+    const taken = seen(site.peersDir, parsed);
+    foreach (n, m; parsed)
+    {
+        immutable i = from[n];
+        if (taken[n]) { results[i] = Delivery(Status.delivered); continue; }
         Outcome why;
-        immutable id = resolveHere(site, textField(e, "to"), why);
+        immutable id = resolveHere(site, textField(all[i], "to"), why);
         if (!id.length) { results[i] = Delivery(why.status, why.note); continue; }
         size_t g;
         while (g < groups.length && groups[g].id != id) g++;
@@ -717,16 +771,12 @@ private JSONValue deliverAll(const ref Site site, string machine, bool trusted, 
         groups[g].pms ~= m;
         groups[g].at ~= i;
     }
-    foreach (g; groups)
-    {
-        auto d = Delivery(Status.unreachable, "the target machine ran out of time", true);
-        immutable left = total - since(start);
-        // A session that is slow to answer must not hold up the others: it
-        // is asked again, and knows what it took.
-        if (left > 1.seconds && !over.get)
-            d.status = sendBatch(site.peersDir, g.id, g.pms, d.note, d.retry, over, left < 10.seconds ? left : 10.seconds);
-        foreach (i; g.at) results[i] = d;
-    }
+    foreach (n, d; deliverGroups(site.peersDir, groups, over, total - since(start), 10.seconds))
+        foreach (i; groups[n].at) results[i] = d;
+    // One may have been taken with its answer too late: it did arrive.
+    if (results.any!(d => d.retry))
+        foreach (n, there; seen(site.peersDir, parsed))
+            if (there && results[from[n]].retry) results[from[n]] = Delivery(Status.delivered);
     JSONValue[] r;
     foreach (d; results)
     {
@@ -734,6 +784,45 @@ private JSONValue deliverAll(const ref Site site, string machine, bool trusted, 
         r ~= JSONValue(["status": JSONValue(status), "note": JSONValue(d.note), "retry": JSONValue(d.retry)]);
     }
     return JSONValue(r);
+}
+
+unittest // slow sessions don't keep a healthy one from its messages
+{
+    import nano.control : TurnControl;
+    import nano.peers : PeerListener, PeerMessage, PeerRouter, TestPump;
+    import core.atomic : atomicLoad;
+    import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    auto root = buildPath(tempDir, format("nd-r-fair-%s", thisProcessID));
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(root);
+    PeerListener[] open;
+    scope (exit) foreach (ref l; open) l.close();
+    Group[] groups;
+    void add(string to)
+    {
+        auto pm = PeerMessage("sess-s", "t", "hi", "id-" ~ to);
+        pm.keep = 7200;
+        groups ~= Group(to, [pm]);
+    }
+    foreach (i; 0 .. 5)
+    {
+        auto stuck = PeerRouter.make(atomicLoad(new shared TurnControl)); // nobody routes
+        open ~= PeerListener.listen(root, format("slow-%s", i), stuck.requests, root);
+        add(format("slow-%s", i));
+    }
+    auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+    router.confirm(false);
+    open ~= PeerListener.listen(root, "well", router.requests, root);
+    add("well");
+    auto pump = TestPump.start(router);
+    scope (exit) pump.stop();
+    // One after the other, two slow ones would use up the time.
+    const r = deliverGroups(root, groups, Shared!bool.make(false), 1400.msecs, 300.msecs);
+    assert(r.length == 6 && r[5].status == Status.delivered, r[$ - 1].note);
+    foreach (d; r[0 .. 5]) assert(d.retry && d.status != Status.delivered, d.note);
 }
 
 /// The listening session here that `to` names, by the local rules but not

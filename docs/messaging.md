@@ -235,13 +235,18 @@ be running to hold the link).
   minute old says when it was sent: `[from perf@laptop · title · sent 2026-01-31 06:00, 3 hours ago]`.
 - **Once.** If the link breaks before the answer comes, the message is sent again under the
   same id. The receiving machine remembers the ids it took, across restarts and for longer
-  than a message can wait, so it runs once.
+  than a message can wait, so it runs once. A message that a session took but hasn't read
+  is kept on that machine too (`<peers dir>/remotes/*.taken`, mode 0600): if the session
+  ends first, it gets the message when it is resumed. If it isn't resumed while the sender
+  could still send the message again, that is added to `undelivered.log` there.
 - **If it doesn't arrive**, because it expired, was refused or discarded, or its session isn't
   running there, the sending session is told once, by an input that starts with
   `[undelivered]`. If that session has ended, or accepts no messages, the outcome is added to
-  `<peers dir>/remotes/undelivered.log`.
+  `<peers dir>/remotes/undelivered.log`, and so are the oldest outcomes when more than 200, or
+  512 KiB, are unread for a machine. A long list comes in several inputs.
 - **`/messages`** shows how many messages wait for each machine. `/messages discard build-server`
-  throws them away, whichever session sent them, except those being delivered at that moment.
+  throws them away, whichever session sent them, except those being delivered at
+  that moment, or sent within the last three minutes with no answer yet: they may still arrive.
 - **Loop guard.** The hop count and thread are kept, and the hourly cap counts a message when
   it is sent.
 

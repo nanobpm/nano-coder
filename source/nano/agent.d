@@ -738,6 +738,10 @@ class Agent
         messages ~= m;
     }
 
+    /// The file that keeps the next input until it is in the log: a message
+    /// another machine sent (`outbox.remember`). Set just before `run`.
+    string takenInput;
+
     /// Run one user input to completion. Returns the final assistant text,
     /// or `cancelledResponse` when the turn was cancelled. Steers that arrive
     /// too late for this turn stay in `control` for the caller to queue.
@@ -788,6 +792,10 @@ class Agent
                 }
             }
         }
+        // This input's only: should logging it fail, the next one must not
+        // have the message forgotten.
+        immutable kept = takenInput;
+        takenInput = null;
         // Every input carries an id; the log pairs it with a turn_end record,
         // so an input without one marks a turn a crash interrupted.
         auto inputId = givenId.length ? givenId
@@ -806,6 +814,7 @@ class Agent
                     break;
                 }
         if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, messaging.inputSender); });
+        imported!"nano.outbox".forget(kept); // it is in the log now
         turnHistoryCalls = 0;
         turnSerial++;
         outcomeSecrets = null;
@@ -1258,6 +1267,7 @@ class Agent
             sm.steered = true;
             sm.fromSession = s.sender;
             push(sm);
+            imported!"nano.outbox".forget(s.taken); // it is in the log now
             echoSender = s.fromPeer ? s.sender : null;
             ev.userMessage(s.text);
             echoSender = null;
