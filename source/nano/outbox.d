@@ -13,9 +13,15 @@
 ///     took from other machines, each with the token of the file it was
 ///     written to, and the lock for this and the next.
 ///   - `<token>-<seq>-<until>-<session>.taken`: an input that session took and
-///     has not read yet: messages from another machine, or the report of what
-///     became of its own. It is gone once the input is in the session's log.
+///     has not read yet: messages from another machine. It is gone once the
+///     input is in the session's log.
+///   - `<token>-<seq>-<until>-<session>.<name>.report`: likewise, what became
+///     of messages it sent to machine `<name>`.
+///   - `retire.guard`: held while such a file is given up or changes hands.
 ///   - `undelivered.log`: the outcomes whose sender was gone.
+///
+/// Locks are taken in this order: `retire.guard`, `<name>.qlock`,
+/// `seen.guard`, and last the log's.
 ///
 /// A message is written here before its sender is told so, and leaves only
 /// when the other machine has answered for it, it expired or the user threw
@@ -146,6 +152,21 @@ bool prepareRemotes(string peersDir)
     catch (FileException) return false; // the caller reports it
 }
 
+/// Whether a command that `sandbox` confines, run in `cwd`, could write the
+/// files here, or put another directory in their place: then what they say
+/// became of a message is no more to be trusted than a message. Not with the
+/// sandbox off: such a command can write the session's own log as well.
+bool plantable(const ref imported!"nano.sandbox".SandboxConfig sandbox, string peersDir, string cwd)
+{
+    import std.path : absolutePath, buildNormalizedPath, dirName;
+    if (!sandbox.active) return false;
+    if (sandbox.allowsWrite(remotesDir(peersDir), cwd)) return true;
+    // Each directory on the way as named: a link in it can be replaced.
+    for (string at = peersDir.absolutePath.buildNormalizedPath; at != at.dirName; at = at.dirName)
+        if (sandbox.allowsWrite(at.dirName, cwd)) return true;
+    return false;
+}
+
 private string fileIn(string peersDir, string name)
 {
     import std.path : buildPath;
@@ -239,7 +260,9 @@ private struct Queue
         // (The guard: a report is not renamed while it is looked for.)
         auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
         if (!guard.held) { q.lock = ExclusiveLock.init; return q; }
-        foreach (t; takenIn(peersDir)) q.release(readTaken(peersDir, t));
+        // Only this machine's reports: what else is unread can be long.
+        foreach (t; takenIn(peersDir))
+            if (t.machine == machine) q.release(readTaken(peersDir, t));
         return q;
     }
 
@@ -523,9 +546,8 @@ Undelivered[] takeOutcomes(string peersDir, string self, size_t room, out string
             auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
             if (!guard.held) continue;
             import std.array : array;
-            foreach (t; newTaken(peersDir, now + reportKeep, self))
-                if (writeTaken(peersDir, t, JSONValue(["machine": JSONValue(machine),
-                    "outcomes": JSONValue(mine.map!(u => u.toJson).array)])))
+            foreach (t; newTaken(peersDir, now + reportKeep, self, machine))
+                if (writeTaken(peersDir, t, JSONValue(["outcomes": JSONValue(mine.map!(u => u.toJson).array)])))
                     file = takenName(peersDir, t);
         }
         if (!file.length) continue;
@@ -697,12 +719,12 @@ private void dropUncommitted(string peersDir, const Receipt[string] known)
     bool[string] tokens;
     foreach (e; known) tokens[e.token] = true;
     foreach (t; takenIn(peersDir))
-        if (t.until > now && t.token !in tokens && !readTaken(peersDir, t).outcomes.length) forget(takenName(peersDir, t));
+        if (t.until > now && t.token !in tokens && !t.machine.length) forget(takenName(peersDir, t));
 }
 
-/// A name for the next input that `session` takes, after all that are kept;
-/// none when too many are. With `seen.guard` held until it is written.
-private Option!Taken newTaken(string peersDir, long until, string session)
+/// A name for the next input that `session` takes, after all that are kept
+/// (for a report, with the `machine` it is about); none when too many are. With `seen.guard` held until it is written.
+private Option!Taken newTaken(string peersDir, long until, string session, string machine = null)
 {
     import std.digest : LetterCase, toHexString;
     import std.exception : ErrnoException;
@@ -713,7 +735,7 @@ private Option!Taken newTaken(string peersDir, long until, string session)
     try
         if (File("/dev/urandom", "rb").rawRead(buf[]).length != buf.length) return Option!Taken(none);
     catch (ErrnoException) return Option!Taken(none); // the caller refuses
-    return some(Taken(toHexString!(LetterCase.lower)(buf).idup, there.length ? there[$ - 1].seq + 1 : 1, until, session));
+    return some(Taken(toHexString!(LetterCase.lower)(buf).idup, there.length ? there[$ - 1].seq + 1 : 1, until, session, machine));
 }
 
 private bool writeTaken(string peersDir, const Taken t, const JSONValue content)
@@ -729,8 +751,10 @@ struct Taken
     long seq; /// its place in the order in which they were taken
     long until; /// how long the sender may send them again
     string session; /// who took them
+    string machine; /// for a report: whose queue its outcomes came from; else null
 
-    private string name() const => format("%s-%s-%s-%s.taken", token, seq, until, session);
+    private string name() const => format("%s-%s-%s-%s%s", token, seq, until, session,
+        machine.length ? "." ~ machine ~ ".report" : ".taken");
 }
 
 /// The inputs that sessions here took and have not read, in that order.
@@ -739,18 +763,26 @@ Taken[] takenIn(string peersDir)
     import std.algorithm : findSplit, sort;
     import std.conv : ConvException, to;
     import std.file : FileException, SpanMode, dirEntries, exists;
-    import std.path : baseName, stripExtension;
+    import std.path : baseName, extension, stripExtension;
     Taken[] r;
     immutable dir = remotesDir(peersDir);
     try
         if (dir.exists)
-            foreach (e; dirEntries(dir, "*.taken", SpanMode.shallow))
+            foreach (e; dirEntries(dir, "*.{taken,report}", SpanMode.shallow))
             {
-                const token = e.name.baseName.stripExtension.findSplit("-");
+                string stem = e.name.baseName.stripExtension, machine;
+                if (e.name.extension == ".report")
+                {
+                    machine = stem.extension;
+                    if (!machine.length || invalidHandle(machine[1 .. $]) !is null) continue;
+                    machine = machine[1 .. $];
+                    stem = stem.stripExtension;
+                }
+                const token = stem.findSplit("-");
                 const seq = token[2].findSplit("-");
                 const until = seq[2].findSplit("-");
                 if (token[0].length != 16 || !plausibleId(until[2])) continue;
-                try r ~= Taken(token[0], seq[0].to!long, until[0].to!long, until[2]);
+                try r ~= Taken(token[0], seq[0].to!long, until[0].to!long, until[2], machine);
                 catch (ConvException) continue; // not a file of ours
             }
     catch (FileException) {} // an unreadable directory has none we could use
@@ -783,8 +815,12 @@ Kept loadTaken(string peersDir, const Taken t)
     return Kept.init;
 }
 
+/// How many such files this thread read, for the test that few are.
+version (unittest) private size_t takenReads;
+
 private Kept readTaken(string peersDir, const Taken t)
 {
+    version (unittest) takenReads++;
     import nano.remote_proto : intField, textField;
     Kept k;
     JSONValue v;
@@ -792,21 +828,19 @@ private Kept readTaken(string peersDir, const Taken t)
     catch (JSONException) return k; // not ours
     if (v.type != JSONType.object) return k;
     immutable at = intField(v, "at", now);
-    k.machine = textField(v, "machine");
+    k.machine = t.machine;
     k.edited = textField(v, "edited");
-    if (auto list = "messages" in v.objectNoRef)
+    if (auto list = (t.machine.length ? "outcomes" : "messages") in v.objectNoRef)
         if (list.type == JSONType.array)
             foreach (e; list.arrayNoRef)
             {
+                if (t.machine.length) { k.outcomes ~= parseOutcome(e); continue; }
                 auto pm = parseMessage(e);
                 if (pm.isErr) continue;
                 auto m = pm.unwrap("checked isErr");
                 if (now > at) m.age += now - at;
                 k.messages ~= m;
             }
-    if (auto list = "outcomes" in v.objectNoRef)
-        if (list.type == JSONType.array)
-            foreach (e; list.arrayNoRef) k.outcomes ~= parseOutcome(e);
     return k;
 }
 
@@ -843,29 +877,52 @@ void forget(string taken)
     import std.path : baseName, dirName;
     if (!taken.length) return;
     try
-        foreach (e; dirEntries(taken.dirName, taken.baseName ~ "-*.taken", SpanMode.shallow)) unlinkLogNoFollow(e.name);
+        foreach (e; dirEntries(taken.dirName, taken.baseName ~ "-*.{taken,report}", SpanMode.shallow)) unlinkLogNoFollow(e.name);
     catch (FileException) {} // nothing left to remove
 }
 
 /// The name `forget` knows `t` by.
 string takenName(string peersDir, const Taken t) => fileIn(peersDir, t.token);
 
-/// Session `from` goes by `to` now: so do the messages it took. Without the
-/// lock they stay, for when `from` is resumed: one may be being edited, or the
+/// Session `from` goes by `to` now: so do the messages it sent, and with them
+/// what it is to hear of them, and those it took. What can't be locked stays
+/// with `from`, for when that is resumed: it may be being edited, or the
 /// directory not be ours.
-void moveTaken(string peersDir, string from, string to)
+void moveSession(string peersDir, string from, string to)
+{
+    if (from == to) return;
+    foreach (machine; queuedMachines(peersDir))
+    {
+        const b = load(peersDir, machine);
+        if (!b.waiting.any!(w => w.pm.senderId == from) && !b.outcomes.any!(u => u.sender == from)) continue;
+        auto q = Queue.open(peersDir, machine);
+        if (!q.held) continue;
+        foreach (ref w; q.book.waiting) if (w.pm.senderId == from) w.pm.senderId = to;
+        foreach (ref u; q.book.outcomes) if (u.sender == from) u.sender = to;
+        q.save();
+    }
+    if (takenIn(peersDir).any!(t => t.session == from)) moveTaken(peersDir, from, to);
+}
+
+private void moveTaken(string peersDir, string from, string to)
 {
     import nano.safeio : renameOwnNoFollow;
+    auto retiring = lockExclusive(fileIn(peersDir, "retire.guard"), true, true);
+    if (!retiring.held) return;
     auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
     if (!guard.held) return;
     foreach (t; takenIn(peersDir)) // one that is gone was read meanwhile
-        if (t.session == from) renameOwnNoFollow(fileIn(peersDir, t.name), Taken(t.token, t.seq, t.until, to).name);
+        if (t.session == from) renameOwnNoFollow(fileIn(peersDir, t.name), Taken(t.token, t.seq, t.until, to, t.machine).name);
 }
 
 /// Log the messages of `t`, or the outcomes that nobody read, and remove it.
+/// Every session here may find that it is time to: only the first does it, and
+/// none for a file that changed hands.
 void giveUpTaken(string peersDir, const Taken t)
 {
     import nano.queue : preview;
+    auto retiring = lockExclusive(fileIn(peersDir, "retire.guard"), true, true);
+    if (!retiring.held || !takenIn(peersDir).canFind(t)) return;
     auto k = loadTaken(peersDir, t);
     if (!finishReport(peersDir, k)) return; // the next round tries again
     auto lost = k.outcomes;
@@ -1229,8 +1286,11 @@ unittest // a taken message is kept until it is read; one whose sender got no an
     clock.advance(1.hours);
     auto back = loadTaken(dir, t[0]).messages;
     assert(back.length == 2 && back[1].messageId == "m2" && back[0].age == 3600);
-    moveTaken(dir, "sess-t", "sess-u");
+    moveSession(dir, "sess-t", "sess-u");
     assert(takenIn(dir)[0].session == "sess-u");
+    t[0].until = 0;
+    giveUpTaken(dir, t[0]);
+    assert(takenIn(dir).length == 1, "whoever still sees the old name leaves it alone");
     // Its session never came back: logged, once.
     clock.advance(24.hours);
     assert(!tend(dir, "sess-z", (string) => false) && !takenIn(dir).length);
@@ -1330,6 +1390,91 @@ unittest // an outcome that a crash left in the queue as well as in its report i
     assert(readOwnSmall(fileIn(dir, "undelivered.log")).count("session sess-a") == 1 && !takenIn(dir).length);
 }
 
+unittest // a report's owner is told by its name: no other unread input is read to find it
+{
+    auto dir = scratch("unrelated");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    assert(put(dir, "m1") is null && discard(dir, "there", kept) == 1);
+    immutable same = `{"machine":"there","outcomes":[{"id":"m1"}],"messages":[]}`;
+    replaceOwnSmall(fileIn(dir, Taken("0123456789abcdef", 1, now + day, "sess-t").name), same);
+    replaceOwnSmall(fileIn(dir, Taken("0123456789abcdeb", 2, now + day, "s.recovered-1", "elsewhere").name), same);
+    replaceOwnSmall(fileIn(dir, "0123456789abcdec-3-9999999999-sess-t.UP.report"), same);
+    assert(takenIn(dir).length == 2 && takenIn(dir)[1].session == "s.recovered-1" && takenIn(dir)[1].machine == "elsewhere");
+    assert(loadTaken(dir, takenIn(dir)[0]).empty, "messages only");
+    assert(loadTaken(dir, takenIn(dir)[1]).outcomes.length == 1);
+    takenReads = 0;
+    string file;
+    assert(takeOutcomes(dir, "sess-a", size_t.max, file).length == 1 && !takenReads);
+    assert(put(dir, "m2") is null && discard(dir, "there", kept) == 1 && !takenReads);
+    { auto q = Queue.open(dir, "there"); }
+    assert(takenReads == 1, "its own machine's report only");
+}
+
+version (unittest) private void retire(string dir, immutable(Taken)[] all)
+{
+    foreach (t; all) giveUpTaken(dir, t);
+}
+
+unittest // two sessions that give up the same reports at once log each of them once
+{
+    import nano.safeio : spawn;
+    import std.conv : to;
+    auto dir = scratch("retire");
+    scope (exit) remove(dir);
+    size_t kept;
+    enum n = 12;
+    foreach (i; 0 .. n)
+    {
+        string file;
+        assert(put(dir, i.to!string) is null && discard(dir, "there", kept) == 1);
+        assert(takeOutcomes(dir, "sess-a", size_t.max, file).length == 1);
+    }
+    immutable(Taken)[] all;
+    foreach (t; takenIn(dir)) all ~= t;
+    auto a = spawn(&retire, dir, all), b = spawn(&retire, dir, all);
+    a.join();
+    b.join();
+    assert(!takenIn(dir).length);
+    assert(readOwnSmall(fileIn(dir, "undelivered.log")).count("session sess-a to perf@there") == n);
+}
+
+unittest // a session that goes by another id hears of what it sent before, wherever that is kept
+{
+    auto dir = scratch("renamed");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    string file;
+    moveSession(dir, "sess-a", "sess-z"); // nothing there yet
+    assert(put(dir, "m1") is null && discard(dir, "there", kept) == 1);
+    assert(takeOutcomes(dir, "sess-a", size_t.max, file).length == 1); // unread
+    assert(put(dir, "m2") is null && discard(dir, "there", kept) == 1); // an outcome
+    assert(put(dir, "m3") is null && put(dir, "m4", "hi", "sess-b") is null); // waiting
+    moveSession(dir, "sess-a", "sess-a.recovered-1");
+    assert(takenIn(dir)[0].session == "sess-a.recovered-1" && takenIn(dir)[0].machine == "there");
+    assert(discard(dir, "there", kept) == 2);
+    assert(!takeOutcomes(dir, "sess-a").length && takeOutcomes(dir, "sess-a.recovered-1").length == 2);
+    assert(takeOutcomes(dir, "sess-b").length == 1, "another's stay its own");
+}
+
+unittest // whether a sandboxed command could plant a report
+{
+    import nano.sandbox : SandboxConfig, SandboxMode;
+    import std.file : mkdirRecurse, symlink;
+    import std.path : buildPath;
+    auto dir = scratch("plantable");
+    scope (exit) remove(dir);
+    immutable ws = buildPath(dir, "ws");
+    mkdirRecurse(ws);
+    SandboxConfig on = { mode: SandboxMode.workspace, toolCaches: false }, off = { mode: SandboxMode.off };
+    assert(plantable(on, buildPath(ws, "peers"), ws) && !plantable(off, buildPath(ws, "peers"), ws));
+    assert(!plantable(on, "/usr/share/peers", ws));
+    symlink("/usr/share", buildPath(ws, "link"));
+    assert(plantable(on, buildPath(ws, "link"), ws), "the link can be replaced");
+}
+
 unittest // two messages just alike: the report of one leaves the other's outcome
 {
     auto dir = scratch("alike");
@@ -1357,7 +1502,7 @@ unittest // a planted link in place of the directory: nothing behind it is renam
     write(buildPath(outside, name), "x");
     symlink(outside, buildPath(dir, "remotes"));
     assert(takenIn(dir).length == 1);
-    moveTaken(dir, "sess-t", "sess-u");
+    moveSession(dir, "sess-t", "sess-u");
     assert(buildPath(outside, name).exists);
 }
 
@@ -1373,7 +1518,7 @@ unittest // an edit is kept with the input, and refused when it can't be
     string file;
     assert(remember(dir, [m], "sess-t", file).isSome);
     assert(editTaken(file, "é\nnew") && loadTaken(dir, takenIn(dir)[0]).edited == "é\nnew");
-    moveTaken(dir, "sess-t", "sess-u");
+    moveSession(dir, "sess-t", "sess-u");
     assert(editTaken(file, "newer") && takenIn(dir).length == 1);
     assert(!editTaken(file, "x".replicate(maxWaitingBytes + 1)));
     const k = loadTaken(dir, takenIn(dir)[0]);

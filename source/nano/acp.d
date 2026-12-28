@@ -1150,6 +1150,7 @@ final class AcpServer : AgentEvents
             stdErr.writeln("nano-coder: ACP: messages are off: ", dirFailed);
             return;
         }
+        peerRouter.reportsPlantable(imported!"nano.outbox".plantable(agent.policy.sandbox, dir, imported!"std.file".getcwd()));
         try peerListener = [peers.PeerListener.listen(dir, agent.log.unwrap("checked isSome").id, peerRouter.requests, host.sessionDir)];
         catch (peers.ListenError e)
         {
@@ -1174,7 +1175,7 @@ final class AcpServer : AgentEvents
     /// (the log reports what its hook throws).
     private void peerIdChanged(string oldId, string newId)
     {
-        if (auto failed = peers.moveListener(peerListener, peers.peersDir(), newId, peerRouter.requests))
+        if (auto failed = peers.moveListener(peerListener, peers.peersDir(), oldId, newId, peerRouter.requests))
             throw new Exception("messages: " ~ failed);
     }
 

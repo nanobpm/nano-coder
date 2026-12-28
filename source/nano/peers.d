@@ -43,7 +43,7 @@ module nano.peers;
 
 @safe:
 
-import std.algorithm : canFind, endsWith;
+import std.algorithm : canFind, endsWith, startsWith;
 import std.array : appender, join;
 import std.format : format;
 import std.json;
@@ -1542,6 +1542,7 @@ string confirmQuestion(const ref Inbound m) pure
     import nano.queue : preview;
     if (m.count > 1)
         return format("Accept %s messages that waited for this machine? \"%s\"", m.count, preview(m.labelled, 400));
+    if (m.labelled.startsWith("[undelivered]")) return format("Accept a report on what this session sent? \"%s\"", preview(m.labelled, 400));
     return format("Accept a message %s? \"%s\"", label(m.pm.senderId, m.pm.senderTitle, m.pm.senderName), preview(m.pm.text, 120));
 }
 
@@ -1574,6 +1575,8 @@ struct PeerRouter
     /// needs confirmation is refused at routing time, before the sender's
     /// reply is resolved, so the sender reliably hears the refusal.
     private Shared!bool noConfirmChannel;
+    /// Set unless the host found the registry out of its commands' reach.
+    private Shared!bool plantableReports;
     /// Serialises routing passes with `midTurn` changes.
     private Shared!bool routeLock;
     /// The kept messages (`PeerMessage.taken`) this process has, read or not,
@@ -1597,6 +1600,7 @@ struct PeerRouter
             Shared!bool.make(true), Shared!bool.make(false));
         r.queuedBytes = Shared!size_t.make(0);
         r.noConfirmChannel = Shared!bool.make(false);
+        r.plantableReports = Shared!bool.make(true);
         r.routeLock = Shared!bool.make(false);
         r.inHand = Shared!(immutable(string)[]).make(null);
         return r;
@@ -1622,6 +1626,13 @@ struct PeerRouter
     /// The host can't ask its user to confirm (ACP): refuse such messages
     /// in routing, with an explanatory note, instead of queueing them.
     void confirmUnavailable(bool on) { noConfirmChannel.update((ref bool b) { b = on; }); }
+
+    /// Whether a sandboxed command could have written a report of what became
+    /// of this session's messages (`outbox.plantable`): such reports follow
+    /// the confirm setting, like messages. Assumed until the host says no.
+    void reportsPlantable(bool on) { plantableReports.update((ref bool b) { b = on; }); }
+
+    private bool confirmReports() { return confirm && plantableReports.get; }
 
     /// Whether an idle delivery is waiting for `takeWaiting`.
     bool hasWaiting() { return queuedBytes.get > 0; }
@@ -1746,7 +1757,7 @@ struct PeerRouter
             if (kept.empty) { forget(file); continue; } // it is sent again
             if (!finishReport(req.dir, kept)) continue;
             immutable report = kept.outcomes.length > 0;
-            immutable confirm = !report && (this.confirm || kept.messages.any!(m => m.confirm));
+            immutable confirm = report ? confirmReports : this.confirm || kept.messages.any!(m => m.confirm);
             if (confirm && noConfirmChannel.get) continue;
             auto one = report ? reportOf(kept.outcomes, t.session) : merged(kept.messages);
             if (kept.edited.length) one.labelled = one.pm.text = kept.edited;
@@ -1757,16 +1768,19 @@ struct PeerRouter
     }
 
     /// Tell this session what became of messages it sent (issue #664), as an
-    /// input of its own. With no room for that they stay for the next word.
+    /// input of its own. With no room for that, or nobody to confirm it, they stay
+    /// for the next word.
     private void tellOutcomes(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
         import core.atomic : atomicLoad;
         import nano.arith : saturatingSub;
         import nano.outbox : takeOutcomes;
         scope (exit) answer(req.reply, Status.delivered, null);
+        immutable confirm = confirmReports;
+        if (confirm && noConfirmChannel.get) return;
         // What `hasRoom` will count besides the report: ids. An idle inbox
         // holds the text twice.
-        immutable steer = midTurn;
+        immutable steer = midTurn && !confirm;
         immutable used = (steer ? atomicLoad(control).pendingSteerBytes : queuedBytes.get) + 2 * req.pm.senderId.length;
         immutable left = saturatingSub(maxQueuedBytes, used);
         string file;
@@ -1774,7 +1788,7 @@ struct PeerRouter
         if (!lost.length) return;
         auto a = reportOf(lost, req.pm.senderId);
         hold(req.dir, a, file);
-        put(a, false, req.reply, queue);
+        put(a, confirm, req.reply, queue);
     }
 
     /// The report of `lost` to `session`, which sent them.
@@ -2009,21 +2023,24 @@ unittest // restoredMessages: the record wins; unrecorded settings reset only on
 /// Move an open listener to `newId` after the session log moved to a
 /// recovery id (issue #338), so peers reach the session under its current
 /// id: listen under the new id first, then close the old listener (which
-/// removes its socket). Does nothing when no listener is open. Never throws
-/// (it runs on the log's append path): returns why the new socket couldn't
-/// be bound, keeping the old listener; null on success.
-string moveListener(ref PeerListener[] listener, string dir, string newId, Chan!PeerRequest requests) nothrow
+/// removes its socket). What waits for the session, and what it sent, moves
+/// along from `oldId`, also when no listener is open. Never throws (it runs
+/// on the log's append path): returns why the new socket couldn't be bound,
+/// keeping the old listener; null on success.
+string moveListener(ref PeerListener[] listener, string dir, string oldId, string newId, Chan!PeerRequest requests) nothrow
 {
-    if (!listener.length) return null;
     import std.exception : collectException;
+    // On failure it is found when the old id is resumed.
+    void move(string from) { if (collectException(imported!"nano.outbox".moveSession(dir, from, newId))) {} }
+    if (!listener.length) { move(oldId); return null; }
     PeerListener[] next;
     if (auto e = collectException(next = [PeerListener.listen(dir, newId, requests, listener[0].impl.sessionDir)]))
         return "messages still go to the old id: " ~ e.msg;
     // A failed close leaves only a stale socket: the new listener is what counts.
     foreach (ref l; listener)
         if (collectException(l.close())) {}
-    // On failure they are found when the old id is resumed.
-    if (collectException(imported!"nano.outbox".moveTaken(dir, listener[0].impl.id, newId))) {}
+    move(oldId);
+    move(listener[0].impl.id); // an earlier move may have failed
     listener = next;
     return null;
 }
@@ -2570,7 +2587,7 @@ unittest
     scope (exit) foreach (ref l; listener) l.close();
     string failed = "unset";
     log.onIdChangeListener = (string oldId, string newId) {
-        failed = moveListener(listener, root, newId, router.requests);
+        failed = moveListener(listener, root, oldId, newId, router.requests);
     };
     auto sys = Message.system("sys");
     log.append(sys);
@@ -2590,9 +2607,14 @@ unittest
     Inbound inbound;
     assert(router.takeWaiting(inbound) && inbound.pm.text == "hi");
     settle(inbound, true);
-    // No listener open: nothing to move.
+    // No listener open: only what is kept for the session moves.
+    import nano.outbox : discard, enqueue, tend;
     PeerListener[] none;
-    assert(moveListener(none, root, "x", router.requests) is null && none.length == 0);
+    long expires;
+    size_t kept;
+    assert(enqueue(root, "there", "perf", PeerMessage("r", null, "hi", "m1"), 3600, "offline", expires) is null);
+    assert(moveListener(none, root, "r", "x", router.requests) is null && none.length == 0);
+    assert(discard(root, "there", kept) == 1 && tend(root, "x", (string) => true));
 }
 
 @("issue #349: a refused socket is kept while its owner runs, removed once it's gone")
@@ -3124,6 +3146,7 @@ unittest // mid-turn, outcomes wait on disk while unread steers fill the budget
     auto control = new shared TurnControl;
     auto router = PeerRouter.make(atomicLoad(control));
     auto queue = MessageQueue.make;
+    router.reportsPlantable(false);
     router.midTurn(true);
     control.steerWithId("x".replicate(maxQueuedBytes - 100), queue.reserveId(), true, "sess-b");
     void tell()
@@ -3232,6 +3255,7 @@ unittest // what became of a queued message is one input of the session that sen
     auto control = new shared TurnControl;
     auto router = PeerRouter.make(atomicLoad(control));
     auto queue = MessageQueue.make;
+    router.reportsPlantable(false);
     foreach (i, id; ["sess-b", "sess-a", "sess-a"])
     {
         auto told = Shared!ReplyCell.make;
@@ -3243,6 +3267,48 @@ unittest // what became of a queued message is one input of the session that sen
         assert(!got.needsConfirm && got.pm.hop == 3 && got.pm.thread == "th" && got.pm.senderId == "sess-a");
         assert(got.labelled.canFind("perf@there") && got.labelled.canFind("discarded"), got.labelled);
     }
+}
+
+unittest // a report that a sandboxed command could have planted follows the confirm setting
+{
+    import std.file : tempDir, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : discard, enqueue, takenIn;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-plant");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    long expires;
+    size_t kept;
+    assert(enqueue(root, "there", "perf", PeerMessage("sess-t", null, "hi", "m1"), 3600, "offline", expires) is null);
+    assert(discard(root, "there", kept) == 1);
+    auto queue = MessageQueue.make;
+    foreach (recovered; [false, true])
+    {
+        auto control = new shared TurnControl;
+        auto router = PeerRouter.make(atomicLoad(control));
+        void word()
+        {
+            auto req = PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, root, "sess-t", !recovered);
+            req.unread = recovered;
+            router.requests.put(req);
+            router.routePending(queue);
+        }
+        router.midTurn(true);
+        router.confirmUnavailable(true);
+        word();
+        assert(!router.hasWaiting && takenIn(root).length == recovered, "nobody to ask: it stays");
+        router.confirmUnavailable(false);
+        word();
+        assert(!control.pendingSteerBytes, "not steered past the user");
+        Inbound got;
+        assert(router.takeWaiting(got) && got.needsConfirm);
+        assert(confirmQuestion(got).canFind("report") && takenIn(root).length == 1);
+        if (recovered) settle(got, false);
+    }
+    assert(!takenIn(root).length, "declined for good");
 }
 
 unittest // an unread steer comes back as edited, and an unread report comes back too

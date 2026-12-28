@@ -5538,6 +5538,7 @@ int runMain(string[] args)
         }
         catch (FileException e) return "could not create the peers directory " ~ dir ~ ": " ~ e.msg;
         auto id = agent.log.unwrap("checked above").id;
+        peerRouter.reportsPlantable(imported!"nano.outbox".plantable(cfg.sandbox, dir, getcwd()));
         try
         {
             peerListener = [PeerListener.listen(dir, id, peerRouter.requests, sessionDir)];
@@ -5554,7 +5555,7 @@ int runMain(string[] args)
     void peerIdChanged(string oldId, string newId)
     {
         import nano.peers : moveListener, peersDir;
-        if (auto failed = moveListener(peerListener, peersDir(), newId, peerRouter.requests))
+        if (auto failed = moveListener(peerListener, peersDir(), oldId, newId, peerRouter.requests))
             throw new Exception("messages: " ~ failed);
     }
     void watchLogId()
