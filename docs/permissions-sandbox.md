@@ -98,6 +98,10 @@ rewrite for its rule, then asks the model not to work around the block and to as
 | a deny rule | nothing to rewrite: the rule forbids it |
 | a destructive command (`mkfs`, `rm -rf /`, ...) | nothing to rewrite: nano-coder never runs it on its own |
 
+The two rules agents trip over most are also stated up front, in the `bash` tool's description:
+write program paths literally, and don't pipe or redirect a script into `bash`/`sh`. The text is
+left out when `builtin_rules = false`.
+
 **Without the sandbox, write confinement is best effort.** The loop redirect rule above checks the
 redirect target, not what the other commands on the line resolve to. Two gaps remain when the
 sandbox is off:

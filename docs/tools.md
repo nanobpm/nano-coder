@@ -334,7 +334,7 @@ Available in plan mode: no.
 
 ### bash
 
-Run a shell command with `bash -c` and return its stdout, stderr and exit code. Long output is truncated to its head and tail; the complete output is saved to a file whose path is included.
+Run a shell command with `bash -c` and return its stdout, stderr and exit code. Long output is truncated to its head and tail; the complete output is saved to a file whose path is included. Every command must be inspectable before it runs: write program paths literally (not `$VAR args`), and don't pipe or redirect a script into bash/sh; use `bash -c '…'` or run a script file in the workspace.
 
 Available in plan mode: no.
 

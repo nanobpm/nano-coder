@@ -2278,9 +2278,11 @@ Verbosity verbosity() { return atomicLoad(gVerbosity); }
 /// resolves and the secrets its command received (issue #491), so the agent
 /// masks their values and records their names; its specs come from `cfg`.
 /// `agentId` gives a command its session's `NANO_AGENT_ID` (issue #660).
+/// `guarded` says the permission guard is on (`Policy.builtinRules`), so the
+/// `bash` description states its rules (issue #670).
 void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState readState, DenyScan deny,
     DenyRules denyRules = null, imported!"nano.tools.bash".SecretUse onSecret = imported!"nano.tools.bash".SecretUse.init,
-    string delegate() @safe agentId = null)
+    string delegate() @safe agentId = null, bool guarded = true)
 {
     import nano.named_secrets : discoveryNote;
     import nano.tools.bash : SecretUse;
@@ -2288,7 +2290,7 @@ void registerBuiltinTools(ToolRegistry tools, const ref Config cfg, ReadState re
     auto sandbox = cfg.sandbox;
     SecretUse secrets = onSecret;
     secrets.specs = cfg.secretSpecs;
-    tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs)),
+    tools.register(bashDefinition(bashTimeout, discoveryNote(cfg.secretSpecs), guarded),
         (JSONValue a) => bashExecute(a, bashTimeout, sandbox, secrets, agentId));
     registerFiles(tools, readState);
     registerSearch(tools, deny, denyRules);
@@ -2305,6 +2307,32 @@ unittest
     auto names = reg.definitions.map!(d => d.name).array;
     assert(names.canFind("grep") && names.canFind("glob") && names.canFind("bash") && names.canFind("edit_file"));
     assert(!names.canFind("echo"), "no vestigial echo tool");
+}
+
+unittest // the bash description states the guard's rules only while it is on (issue #670)
+{
+    import nano.permissions : Policy;
+    import nano.tools.bash : inspectableNote;
+    import std.algorithm : canFind, filter;
+    string described(string permissions)
+    {
+        auto policy = Policy.fromConfig(parseJSON(permissions));
+        Config c;
+        auto reg = new ToolRegistry;
+        registerBuiltinTools(reg, c, new ReadState, (string root) @safe => Denied.init, guarded: policy.builtinRules);
+        return reg.definitions.filter!(d => d.name == "bash").front.description;
+    }
+    assert(described(`{}`).canFind(inspectableNote), "the guard is on by default");
+    assert(!described(`{"builtin_rules": false}`).canFind("inspectable"));
+
+    // The note says what the guard does: it refuses these and allows its advice.
+    Policy guard;
+    string verdict(string command) { return guard.check("bash", JSONValue(["command": command])); }
+    // `B` is computed on the line: an inherited `B=echo` would be resolved and allowed.
+    foreach (refused; ["B=$(command -v foo); $B --help", "cat x.sh | bash", "bash < x.sh"])
+        assert(verdict(refused) !is null, refused);
+    foreach (advised; ["./target/debug/foo --help", "bash -c 'echo hi'", "bash x.sh"])
+        assert(verdict(advised) is null, advised);
 }
 
 /// Whether a saved `provider/model` spec names a provider still in the
@@ -4762,7 +4790,8 @@ int runMain(string[] args)
             () => (const(imported!"nano.secretmask".KnownSecret)[]).init);
     }, cfg.secretsFragments,
         (string text) @safe => built.match!((Agent a) => a.learnSecretsFrom(text), () => (string[]).init),
-        cfg.secretsAllow), () @safe => built.match!((Agent a) => a.agentId, () => string.init));
+        cfg.secretsAllow), () @safe => built.match!((Agent a) => a.agentId, () => string.init),
+        policy.builtinRules);
     // The web tools (issue #386): offered per `[web]`, `--web`/`--no-web`
     // and the mode (off in ACP unless `--web`). A fetch no allow rule covers
     // follows `[web] fetch_permission` (allow by default; ask or deny on
