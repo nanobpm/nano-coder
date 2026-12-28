@@ -1729,24 +1729,28 @@ struct PeerRouter
         });
     }
 
-    /// Take up the messages this session took before it was restarted and
-    /// never read. Their senders were answered then. Those there is no room
-    /// for, or that nobody can confirm here, stay on disk.
+    /// Take up what this session took before it was restarted and never read:
+    /// messages, whose senders were answered then, and reports. Those there is
+    /// no room for, and all after them, stay on disk, as do those that nobody
+    /// can confirm here.
     private void takeUnread(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
-        import nano.outbox : forget, giveUpTaken, loadTaken, takenIn, takenName, unixNow;
+        import nano.outbox : finishReport, forget, giveUpTaken, loadTaken, takenIn, takenName, unixNow;
         import std.algorithm : any, canFind;
         foreach (t; takenIn(req.dir))
         {
             immutable file = takenName(req.dir, t);
             if (t.session != req.pm.senderId || inHand.get.canFind(file)) continue;
             if (t.until <= unixNow) { giveUpTaken(req.dir, t); continue; }
-            auto all = loadTaken(req.dir, t);
-            if (!all.length) { forget(file); continue; } // it is sent again
-            immutable confirm = this.confirm || all.any!(m => m.confirm);
+            auto kept = loadTaken(req.dir, t);
+            if (kept.empty) { forget(file); continue; } // it is sent again
+            if (!finishReport(req.dir, kept)) continue;
+            immutable report = kept.outcomes.length > 0;
+            immutable confirm = !report && (this.confirm || kept.messages.any!(m => m.confirm));
             if (confirm && noConfirmChannel.get) continue;
-            auto one = merged(all);
-            if (!hasRoom(midTurn && !confirm, one)) continue;
+            auto one = report ? reportOf(kept.outcomes, t.session) : merged(kept.messages);
+            if (kept.edited.length) one.labelled = one.pm.text = kept.edited;
+            if (!hasRoom(midTurn && !confirm, one)) break; // the next would overtake it
             hold(req.dir, one, file);
             put(one, confirm, Shared!ReplyCell.make, queue);
         }
@@ -1758,23 +1762,33 @@ struct PeerRouter
     {
         import core.atomic : atomicLoad;
         import nano.arith : saturatingSub;
-        import nano.outbox : outcomeText, takeOutcomes;
+        import nano.outbox : takeOutcomes;
         scope (exit) answer(req.reply, Status.delivered, null);
         // What `hasRoom` will count besides the report: ids. An idle inbox
         // holds the text twice.
         immutable steer = midTurn;
         immutable used = (steer ? atomicLoad(control).pendingSteerBytes : queuedBytes.get) + 2 * req.pm.senderId.length;
         immutable left = saturatingSub(maxQueuedBytes, used);
-        const lost = takeOutcomes(req.dir, req.pm.senderId, steer ? left : left / 2);
+        string file;
+        const lost = takeOutcomes(req.dir, req.pm.senderId, steer ? left : left / 2, file);
         if (!lost.length) return;
+        auto a = reportOf(lost, req.pm.senderId);
+        hold(req.dir, a, file);
+        put(a, false, req.reply, queue);
+    }
+
+    /// The report of `lost` to `session`, which sent them.
+    private static Arrival reportOf(const imported!"nano.outbox".Undelivered[] lost, string session)
+    {
+        import nano.outbox : outcomeText;
         Arrival a;
         a.labelled = outcomeText(lost);
-        a.pm.senderId = req.pm.senderId;
+        a.pm.senderId = session;
         a.pm.text = a.labelled;
         // The turn is as far along the thread as the message was.
         foreach (u; lost)
             if (u.hop >= a.pm.hop) { a.pm.hop = u.hop; a.pm.thread = u.thread; }
-        put(a, false, req.reply, queue);
+        return a;
     }
 
     /// Messages as one input.
@@ -3229,4 +3243,56 @@ unittest // what became of a queued message is one input of the session that sen
         assert(!got.needsConfirm && got.pm.hop == 3 && got.pm.thread == "th" && got.pm.senderId == "sess-a");
         assert(got.labelled.canFind("perf@there") && got.labelled.canFind("discarded"), got.labelled);
     }
+}
+
+unittest // an unread steer comes back as edited, and an unread report comes back too
+{
+    import std.file : tempDir, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : discard, enqueue, forget, takenIn;
+    import nano.arith : toSize;
+    import nano.queue : EditOp, MessageQueue, QueueOp, apply;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-unread");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    long expires;
+    size_t kept;
+    assert(enqueue(root, "there", "perf", PeerMessage("sess-t", null, "first words", "m1"), 3600, "offline", expires) is null);
+    assert(discard(root, "there", kept) == 1);
+    auto pm = PeerMessage("s@laptop", "t", "delete it all", "m2");
+    pm.keep = 7200;
+    pm.hop = 3;
+    {
+        auto control = new shared TurnControl;
+        auto router = PeerRouter.make(atomicLoad(control));
+        auto queue = MessageQueue.make;
+        router.confirm(false);
+        router.midTurn(true);
+        router.requests.put(PeerRequest(pm, Shared!ReplyCell.make, null, root, "sess-t"));
+        router.requests.put(PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, root, "sess-t", true));
+        router.routePending(queue);
+        const steers = control.pendingSteers;
+        assert(steers.length == 2 && steers[1].text.canFind("[undelivered]"));
+        immutable said = apply(queue, atomicLoad(control), QueueOp(EditOp(toSize(steers[0].id), "keep it all")));
+        assert(said.canFind("updated"), said);
+    } // the process ends, with both unread
+    auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+    auto queue = MessageQueue.make;
+    router.confirm(false);
+    foreach (_; 0 .. 2)
+    {
+        auto req = PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, root);
+        req.unread = true;
+        router.requests.put(req);
+        router.routePending(queue);
+    }
+    Inbound got;
+    assert(router.takeWaiting(got) && got.labelled == "keep it all" && got.pm.text == "keep it all");
+    assert(got.pm.hop == 3 && got.pm.senderId == "s@laptop");
+    forget(got.pm.taken);
+    assert(router.takeWaiting(got) && got.labelled.canFind("first words") && !got.needsConfirm);
+    forget(got.pm.taken);
+    assert(!router.takeWaiting(got) && !takenIn(root).length);
 }

@@ -10,9 +10,11 @@
 ///     senders were told. There is none when both are empty.
 ///   - `<name>.qlock`: held while `<name>.queue` changes.
 ///   - `seen.ids`, `seen.guard`: the ids of the messages that sessions here
-///     took from other machines, and its lock.
-///   - `<key>-<until>-<session>.taken`: a message that session took and has
-///     not read yet. It is gone once the message is in the session's log.
+///     took from other machines, each with the token of the file it was
+///     written to, and the lock for this and the next.
+///   - `<token>-<seq>-<until>-<session>.taken`: an input that session took and
+///     has not read yet: messages from another machine, or the report of what
+///     became of its own. It is gone once the input is in the session's log.
 ///   - `undelivered.log`: the outcomes whose sender was gone.
 ///
 /// A message is written here before its sender is told so, and leaves only
@@ -23,7 +25,7 @@
 module nano.outbox;
 @safe:
 
-import std.algorithm : any, canFind, map, sum;
+import std.algorithm : any, canFind, count, map, sum;
 import std.format : format;
 import std.json;
 
@@ -55,6 +57,8 @@ private enum size_t maxOutcomeBytes = 512 * 1024;
 private enum size_t maxAddress = 200, maxNote = 400;
 /// Where one report to a session stops; the rest makes the next one.
 private enum size_t maxReport = 64 * 1024;
+/// How long a report waits for its session to be resumed.
+private enum long reportKeep = 86_400;
 
 /// A message waiting for a machine.
 struct Waiting
@@ -175,7 +179,6 @@ private JSONValue toJson(const Undelivered u)
 private Book parseBook(string text)
 {
     import nano.remote_proto : intField, textField;
-    import std.conv : to;
     Book b;
     if (!text.length) return b;
     JSONValue v;
@@ -198,13 +201,17 @@ private Book parseBook(string text)
         b.waiting ~= Waiting(textField(e, "to"), pm.unwrap("checked isErr"), intField(e, "sent", 0), intField(e, "expires", 0),
             intField(e, "leased", 0), textField(e, "why"));
     }
-    foreach (e; list("outcomes"))
-    {
-        immutable hop = intField(e, "hop", 1);
-        b.outcomes ~= Undelivered(textField(e, "sender"), textField(e, "to"), textField(e, "note"), textField(e, "preview"),
-            textField(e, "thread"), hop > 0 && hop <= uint.max ? hop.to!uint : 1, intField(e, "sent", 0), intField(e, "at", 0));
-    }
+    foreach (e; list("outcomes")) b.outcomes ~= parseOutcome(e);
     return b;
+}
+
+private Undelivered parseOutcome(const JSONValue e)
+{
+    import nano.remote_proto : intField, textField;
+    import std.conv : to;
+    immutable hop = intField(e, "hop", 1);
+    return Undelivered(textField(e, "sender"), textField(e, "to"), textField(e, "note"), textField(e, "preview"),
+        textField(e, "thread"), hop > 0 && hop <= uint.max ? hop.to!uint : 1, intField(e, "sent", 0), intField(e, "at", 0));
 }
 
 private string queueFile(string peersDir, string machine) => fileIn(peersDir, machine ~ ".queue");
@@ -445,21 +452,21 @@ bool tend(string peersDir, string self, scope bool delegate(string id) @safe acc
     return mine;
 }
 
-/// The outcomes for session `self`, oldest first, which hears of them now:
-/// they are gone from the queues. Those whose report (`outcomeText`) would
-/// take over `room` bytes, or make it very long, stay.
-Undelivered[] takeOutcomes(string peersDir, string self, size_t room = size_t.max)
+/// The outcomes at one machine for session `self`, oldest first, which hears
+/// of them now: they move from the queue to the file that `taken` names, where
+/// they stay until `forget`, as the session may end before it reads them.
+/// Those whose report (`outcomeText`) would take over `room` bytes, or make it
+/// very long, and those at other machines, wait for the next call.
+Undelivered[] takeOutcomes(string peersDir, string self, size_t room, out string taken)
 {
     import std.algorithm : min;
-    Undelivered[] r;
-    size_t used = outcomeText(null).length;
-    bool full;
     foreach (machine; queuedMachines(peersDir))
     {
-        if (full) break;
         if (!load(peersDir, machine).outcomes.any!(u => u.sender == self)) continue;
         auto q = Queue.open(peersDir, machine);
         if (!q.held) continue;
+        size_t used = outcomeText(null).length;
+        bool full;
         Undelivered[] mine, others;
         foreach (u; q.book.outcomes)
         {
@@ -467,16 +474,48 @@ Undelivered[] takeOutcomes(string peersDir, string self, size_t room = size_t.ma
             {
                 immutable size = outcomeLine(u).length + u.thread.length;
                 // The first may be longer than a report should be.
-                full = used + size > (r.length || mine.length ? min(room, maxReport) : room);
+                full = used + size > (mine.length ? min(room, maxReport) : room);
                 if (!full) { used += size; mine ~= u; continue; }
             }
             others ~= u;
         }
         if (!mine.length) continue;
+        // The report first: `finishReport` completes what a crash in between
+        // leaves half done.
+        string file;
+        {
+            auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
+            if (!guard.held) continue;
+            import std.array : array;
+            foreach (t; newTaken(peersDir, now + reportKeep, self))
+                if (writeTaken(peersDir, t, JSONValue(["machine": JSONValue(machine),
+                    "outcomes": JSONValue(mine.map!(u => u.toJson).array)])))
+                    file = takenName(peersDir, t);
+        }
+        if (!file.length) continue;
         q.book.outcomes = others;
-        if (q.save()) r ~= mine;
+        if (!q.save()) { forget(file); continue; }
+        taken = file;
+        return mine;
     }
-    return r;
+    return null;
+}
+
+/// Remove the outcomes of the report `k` from the queue they came from, if
+/// they are still there; false when that failed, and it may not be told yet.
+bool finishReport(string peersDir, const Kept k)
+{
+    import std.algorithm : countUntil, remove;
+    if (!k.outcomes.length || invalidHandle(k.machine) !is null) return true;
+    if (!load(peersDir, k.machine).outcomes.any!(u => k.outcomes.canFind(u))) return true;
+    auto q = Queue.open(peersDir, k.machine);
+    if (!q.held) return false;
+    foreach (u; k.outcomes)
+    {
+        immutable at = q.book.outcomes.countUntil(u);
+        if (at >= 0) q.book.outcomes = q.book.outcomes.remove(at);
+    }
+    return q.save();
 }
 
 /// What a session is told about its `lost` messages.
@@ -528,19 +567,30 @@ private string keyOf(const PeerMessage pm)
     return toHexString!(LetterCase.lower)(sha256Of(pm.messageId))[0 .. 32].idup;
 }
 
-/// The ids still remembered, each with the time to forget it.
-private long[string] loadSeen(string peersDir)
+/// That a message was taken: until when to remember it, and the token of the
+/// file it was written to. Only that file's session has it: another that
+/// names the same message was left by a crash before this was recorded.
+private struct Receipt
 {
+    long until;
+    string token;
+}
+
+/// The ids still remembered.
+private Receipt[string] loadSeen(string peersDir)
+{
+    import std.array : split;
     import std.conv : ConvException, to;
     import std.string : lineSplitter;
-    long[string] r;
+    Receipt[string] r;
     foreach (line; readOwnSmall(fileIn(peersDir, "seen.ids"), maxFile).lineSplitter)
     {
-        if (line.length < 34) continue;
+        const f = line.split(' ');
+        if (f.length != 3 || f[0].length != 32) continue;
         long until;
-        try until = line[33 .. $].to!long;
+        try until = f[1].to!long;
         catch (ConvException) continue; // not a line of ours
-        if (until > now) r[line[0 .. 32]] = until;
+        if (until > now) r[f[0]] = Receipt(until, f[2]);
     }
     return r;
 }
@@ -570,91 +620,149 @@ Option!(bool[]) remember(string peersDir, const PeerMessage[] ms, string session
     auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
     if (!guard.held) return Option!(bool[])(none);
     auto known = loadSeen(peersDir);
+    string[] keys;
     long until;
     JSONValue[] unread;
-    string first;
     foreach (i, m; ms)
     {
         if (m.keep > 0)
         {
             immutable key = keyOf(m);
             if (key in known) { fresh[i] = false; continue; }
-            known[key] = now + m.keep;
-            if (until < known[key]) until = known[key];
-            if (!first.length) first = key;
+            known[key] = Receipt(now + m.keep);
+            if (until < known[key].until) until = known[key].until;
+            keys ~= key;
         }
         unread ~= paramsOf(m);
     }
     // Forgetting one early could run a message twice.
     if (known.length > maxSeen) return Option!(bool[])(none);
-    if (!first.length) return some(fresh);
-    if (takenIn(peersDir).length >= maxTaken) return Option!(bool[])(none);
-    // Before the ids: a crash in between leaves a file whose ids nobody
-    // knows, which `loadTaken` ignores, as the sender then sends again.
-    immutable path = fileIn(peersDir, Taken(first, until, session).name);
-    immutable content = JSONValue(["at": JSONValue(now), "messages": JSONValue(unread)]).jsonText;
-    if (content.length > maxFile || !replaceOwnSmall(path, content)) return Option!(bool[])(none);
-    auto text = appender!string;
-    foreach (key, end; known) text ~= format("%s %s\n", key, end);
-    if (!replaceOwnSmall(fileIn(peersDir, "seen.ids"), text.data))
+    if (!keys.length) return some(fresh);
+    dropUncommitted(peersDir, known);
+    // Before the ids: a crash in between leaves a file that no id names,
+    // which `loadTaken` ignores, as the sender then sends again.
+    foreach (t; newTaken(peersDir, until, session))
     {
         import nano.safeio : unlinkLogNoFollow;
-        unlinkLogNoFollow(path);
-        return Option!(bool[])(none);
+        if (!writeTaken(peersDir, t, JSONValue(["at": JSONValue(now), "messages": JSONValue(unread)]))) break;
+        foreach (key; keys) known[key].token = t.token;
+        auto text = appender!string;
+        foreach (key, e; known) text ~= format("%s %s %s\n", key, e.until, e.token);
+        if (!replaceOwnSmall(fileIn(peersDir, "seen.ids"), text.data))
+        {
+            unlinkLogNoFollow(fileIn(peersDir, t.name));
+            break;
+        }
+        taken = takenName(peersDir, t);
+        return some(fresh);
     }
-    taken = fileIn(peersDir, first);
-    return some(fresh);
+    return Option!(bool[])(none);
+}
+
+/// Remove the files of messages that a crash kept from being recorded in
+/// `known`: their senders send them again. With `seen.guard` held.
+private void dropUncommitted(string peersDir, const Receipt[string] known)
+{
+    bool[string] tokens;
+    foreach (e; known) tokens[e.token] = true;
+    foreach (t; takenIn(peersDir))
+        if (t.until > now && t.token !in tokens && !readTaken(peersDir, t).outcomes.length) forget(takenName(peersDir, t));
+}
+
+/// A name for the next input that `session` takes, after all that are kept;
+/// none when too many are. With `seen.guard` held until it is written.
+private Option!Taken newTaken(string peersDir, long until, string session)
+{
+    import std.digest : LetterCase, toHexString;
+    import std.exception : ErrnoException;
+    import std.stdio : File;
+    const there = takenIn(peersDir);
+    if (there.length >= maxTaken) return Option!Taken(none);
+    ubyte[8] buf;
+    try
+        if (File("/dev/urandom", "rb").rawRead(buf[]).length != buf.length) return Option!Taken(none);
+    catch (ErrnoException) return Option!Taken(none); // the caller refuses
+    return some(Taken(toHexString!(LetterCase.lower)(buf).idup, there.length ? there[$ - 1].seq + 1 : 1, until, session));
+}
+
+private bool writeTaken(string peersDir, const Taken t, const JSONValue content)
+{
+    immutable text = content.jsonText;
+    return text.length <= maxFile && replaceOwnSmall(fileIn(peersDir, t.name), text);
 }
 
 /// What the name of a file of taken messages says.
 struct Taken
 {
-    string key; /// its first message's
+    string token; /// random: what its messages' receipts name
+    long seq; /// its place in the order in which they were taken
     long until; /// how long the sender may send them again
     string session; /// who took them
 
-    private string name() const => format("%s-%s-%s.taken", key, until, session);
+    private string name() const => format("%s-%s-%s-%s.taken", token, seq, until, session);
 }
 
-/// The messages that sessions here took and have not read.
+/// The inputs that sessions here took and have not read, in that order.
 Taken[] takenIn(string peersDir)
 {
-    import std.algorithm : sort;
+    import std.algorithm : findSplit, sort;
     import std.conv : ConvException, to;
     import std.file : FileException, SpanMode, dirEntries, exists;
     import std.path : baseName, stripExtension;
-    import std.string : indexOf;
     Taken[] r;
     immutable dir = remotesDir(peersDir);
     try
         if (dir.exists)
             foreach (e; dirEntries(dir, "*.taken", SpanMode.shallow))
             {
-                immutable name = e.name.baseName.stripExtension;
-                if (name.length < 34 || name[32] != '-') continue;
-                immutable rest = name[33 .. $], at = rest.indexOf('-');
-                if (at < 1 || !plausibleId(rest[at + 1 .. $])) continue;
-                try r ~= Taken(name[0 .. 32], rest[0 .. at].to!long, rest[at + 1 .. $]);
+                const token = e.name.baseName.stripExtension.findSplit("-");
+                const seq = token[2].findSplit("-");
+                const until = seq[2].findSplit("-");
+                if (token[0].length != 16 || !plausibleId(until[2])) continue;
+                try r ~= Taken(token[0], seq[0].to!long, until[0].to!long, until[2]);
                 catch (ConvException) continue; // not a file of ours
             }
     catch (FileException) {} // an unreadable directory has none we could use
-    r.sort!((a, b) => a.until < b.until);
+    r.sort!((a, b) => a.seq < b.seq);
     return r;
 }
 
-/// The messages of `t`, as old as they are now. None for those whose sender
-/// was never told that they were taken: it sends them again.
-PeerMessage[] loadTaken(string peersDir, const Taken t)
+/// What a file of taken messages holds: messages, or a report's outcomes.
+struct Kept
 {
-    import nano.remote_proto : intField;
-    PeerMessage[] r;
+    PeerMessage[] messages; /// as old as they are now
+    Undelivered[] outcomes;
+    string machine; /// whose queue the outcomes came from
+    string edited; /// what the user made of the input, or null
+
+    bool empty() const => !messages.length && !outcomes.length;
+}
+
+/// What `t` holds. Nothing for messages whose sender was never told that
+/// they were taken by this session: it sends them again.
+Kept loadTaken(string peersDir, const Taken t)
+{
+    auto k = readTaken(peersDir, t);
+    if (!k.messages.length || t.until <= now) return k; // too long ago to tell
     auto known = loadSeen(peersDir);
-    bool answered = t.until <= now; // too long ago to tell
+    foreach (m; k.messages)
+        if (m.keep > 0)
+            if (auto e = keyOf(m) in known)
+                if (e.token == t.token) return k;
+    return Kept.init;
+}
+
+private Kept readTaken(string peersDir, const Taken t)
+{
+    import nano.remote_proto : intField, textField;
+    Kept k;
     JSONValue v;
     try v = parseJSON(readOwnSmall(fileIn(peersDir, t.name), maxFile), 16);
-    catch (JSONException) return null; // not ours
-    if (v.type != JSONType.object) return null;
+    catch (JSONException) return k; // not ours
+    if (v.type != JSONType.object) return k;
     immutable at = intField(v, "at", now);
+    k.machine = textField(v, "machine");
+    k.edited = textField(v, "edited");
     if (auto list = "messages" in v.objectNoRef)
         if (list.type == JSONType.array)
             foreach (e; list.arrayNoRef)
@@ -662,14 +770,40 @@ PeerMessage[] loadTaken(string peersDir, const Taken t)
                 auto pm = parseMessage(e);
                 if (pm.isErr) continue;
                 auto m = pm.unwrap("checked isErr");
-                if (m.keep > 0 && keyOf(m) in known) answered = true;
                 if (now > at) m.age += now - at;
-                r ~= m;
+                k.messages ~= m;
             }
-    return answered ? r : null;
+    if (auto list = "outcomes" in v.objectNoRef)
+        if (list.type == JSONType.array)
+            foreach (e; list.arrayNoRef) k.outcomes ~= parseOutcome(e);
+    return k;
 }
 
-/// The taken messages that `taken` (from `remember`) names are in their
+/// The user made `text` of the unread input that `taken` names: that is what
+/// a resumed session gets. False, with the file as it was, when that can't be
+/// kept.
+bool editTaken(string taken, string text)
+{
+    import std.path : baseName, dirName;
+    if (!taken.length) return true;
+    if (text.length > maxWaitingBytes) return false;
+    immutable peersDir = taken.dirName.dirName;
+    auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
+    if (!guard.held) return false;
+    foreach (t; takenIn(peersDir))
+    {
+        if (t.token != taken.baseName) continue;
+        JSONValue v;
+        try v = parseJSON(readOwnSmall(fileIn(peersDir, t.name), maxFile), 16);
+        catch (JSONException) return false;
+        if (v.type != JSONType.object) return false;
+        v["edited"] = text;
+        return writeTaken(peersDir, t, v);
+    }
+    return true; // no file: nothing would bring the old text back
+}
+
+/// The input that `taken` (from `remember` or `takeOutcomes`) names is in its
 /// session's log, or its user withdrew them.
 void forget(string taken)
 {
@@ -683,24 +817,28 @@ void forget(string taken)
 }
 
 /// The name `forget` knows `t` by.
-string takenName(string peersDir, const Taken t) => fileIn(peersDir, t.key);
+string takenName(string peersDir, const Taken t) => fileIn(peersDir, t.token);
 
 /// Session `from` goes by `to` now: so do the messages it took.
 void moveTaken(string peersDir, string from, string to)
 {
     import std.file : FileException, rename;
+    // Not while one is edited. Should the lock fail, moving them matters more.
+    auto guard = lockExclusive(fileIn(peersDir, "seen.guard"), true, true);
     foreach (t; takenIn(peersDir))
         if (t.session == from)
-            try rename(fileIn(peersDir, t.name), fileIn(peersDir, Taken(t.key, t.until, to).name));
+            try rename(fileIn(peersDir, t.name), fileIn(peersDir, Taken(t.token, t.seq, t.until, to).name));
             catch (FileException) {} // it was read meanwhile
 }
 
-/// Log the messages of `t` as lost, and remove them.
+/// Log the messages of `t`, or the outcomes that nobody read, and remove it.
 void giveUpTaken(string peersDir, const Taken t)
 {
     import nano.queue : preview;
-    Undelivered[] lost;
-    foreach (m; loadTaken(peersDir, t))
+    auto k = loadTaken(peersDir, t);
+    if (!finishReport(peersDir, k)) return; // the next round tries again
+    auto lost = k.outcomes;
+    foreach (m; k.messages)
         lost ~= Undelivered(m.senderId, t.session, "the session ended before reading it, and was not resumed in time",
             preview(m.text, 80), m.thread, m.hop, now - m.age, now);
     if (!lost.length || logOutcomes(peersDir, lost)) forget(takenName(peersDir, t));
@@ -750,6 +888,16 @@ private string put(string dir, string id, string text = "hi", string sender = "s
 {
     long expires;
     return enqueue(dir, "there", "perf", message(sender, id, text), lifetime, "offline", expires);
+}
+
+/// The outcomes for `self` that fit, as if it had read them.
+private Undelivered[] takeOutcomes(string dir, string self, size_t room = size_t.max)
+{
+    string taken;
+    auto r = takeOutcomes(dir, self, room, taken);
+    assert(!r.length == !taken.length);
+    forget(taken);
+    return r;
 }
 
 private string[] ids(const Waiting[] ws)
@@ -1019,7 +1167,7 @@ unittest // a taken message is kept until it is read; one whose sender got no an
     auto t = takenIn(dir);
     assert(t.length == 1 && t[0].session == "sess-t" && takenName(dir, t[0]) == file);
     clock.advance(1.hours);
-    auto back = loadTaken(dir, t[0]);
+    auto back = loadTaken(dir, t[0]).messages;
     assert(back.length == 2 && back[1].messageId == "m2" && back[0].age == 3600);
     moveTaken(dir, "sess-t", "sess-u");
     assert(takenIn(dir)[0].session == "sess-u");
@@ -1029,9 +1177,99 @@ unittest // a taken message is kept until it is read; one whose sender got no an
     assert(readOwnSmall(fileIn(dir, "undelivered.log")).canFind("sess-u"));
     assert(remember(dir, [kept("m3")], "sess-t", file).isSome);
     remove_(fileIn(dir, "seen.ids")); // as if it ended before writing that
-    assert(!loadTaken(dir, takenIn(dir)[0]).length);
+    assert(loadTaken(dir, takenIn(dir)[0]).empty);
     forget(file);
     assert(!takenIn(dir).length);
+}
+
+unittest // unread messages come back in the order they were taken, whatever their lifetimes
+{
+    import std.array : array;
+    auto dir = scratch("sequence");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    string file;
+    foreach (i, hours; [25, 2, 9])
+    {
+        auto m = message("sess-a@laptop", format("m%s", i));
+        m.keep = hours * 3600;
+        assert(remember(dir, [m], "sess-t", file).isSome);
+    }
+    assert(takenIn(dir).map!(t => loadTaken(dir, t).messages[0].messageId.idup).array == ["m0", "m1", "m2"]);
+}
+
+unittest // a receipt is for one session's file: another's, left by a crash, is not taken up
+{
+    import std.file : readText, remove_ = remove, write;
+    auto dir = scratch("receipt");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    auto m = message("sess-a@laptop", "m1");
+    m.keep = day;
+    string a, b;
+    assert(remember(dir, [m], "sess-a", a).isSome);
+    remove_(fileIn(dir, "seen.ids")); // sess-a ended before writing that
+    const left = takenIn(dir)[0];
+    immutable was = readText(fileIn(dir, left.name));
+    assert(remember(dir, [m], "sess-b", b).isSome);
+    assert(takenIn(dir).length == 1 && takenIn(dir)[0].session == "sess-b", "the leftover is removed");
+    // And if it were still there, only sess-b has the message.
+    write(fileIn(dir, left.name), was);
+    foreach (t; takenIn(dir)) assert(loadTaken(dir, t).empty == (t.session == "sess-a"));
+    forget(a);
+    assert(takenIn(dir).length == 1 && !loadTaken(dir, takenIn(dir)[0]).empty, "forgetting one leaves the other");
+}
+
+unittest // a report is on disk until it is read, and is told once after a crash half way
+{
+    import std.file : readText, write;
+    auto dir = scratch("journal");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    assert(put(dir, "m1") is null && discard(dir, "there", kept) == 1);
+    immutable before = readText(queueFile(dir, "there"));
+    string file;
+    assert(takeOutcomes(dir, "sess-a", size_t.max, file).length == 1 && !queuedMachines(dir).length);
+    const t = takenIn(dir)[0];
+    assert(takenName(dir, t) == file && t.session == "sess-a");
+    // Another message taken here doesn't mistake it for a leftover.
+    auto m = message("sess-x@laptop", "x");
+    m.keep = 3 * day;
+    string other;
+    assert(remember(dir, [m], "sess-t", other).isSome && takenIn(dir).length == 2);
+    write(queueFile(dir, "there"), before); // as if it had ended before that was saved
+    auto k = loadTaken(dir, t);
+    assert(k.outcomes.length == 1 && k.machine == "there");
+    assert(finishReport(dir, k) && !queuedMachines(dir).length && finishReport(dir, k));
+    // Nobody resumes it: logged, once.
+    clock.advance(25.hours);
+    foreach (_; 0 .. 2) assert(!tend(dir, "sess-z", (string) => false));
+    immutable log = readOwnSmall(fileIn(dir, "undelivered.log"));
+    assert(log.count("session sess-a to perf@there") == 1 && takenIn(dir).length == 1, log);
+}
+
+unittest // an edit is kept with the input, and refused when it can't be
+{
+    import std.array : replicate;
+    import std.file : write;
+    auto dir = scratch("edit");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    auto m = message("sess-a@laptop", "m1");
+    m.keep = day;
+    string file;
+    assert(remember(dir, [m], "sess-t", file).isSome);
+    assert(editTaken(file, "é\nnew") && loadTaken(dir, takenIn(dir)[0]).edited == "é\nnew");
+    moveTaken(dir, "sess-t", "sess-u");
+    assert(editTaken(file, "newer") && takenIn(dir).length == 1);
+    assert(!editTaken(file, "x".replicate(maxWaitingBytes + 1)));
+    const k = loadTaken(dir, takenIn(dir)[0]);
+    assert(k.edited == "newer" && k.messages.length == 1);
+    write(fileIn(dir, takenIn(dir)[0].name), "junk");
+    assert(!editTaken(file, "x"));
+    forget(file);
+    assert(editTaken(file, "x") && !takenIn(dir).length && editTaken(null, "x"));
 }
 
 unittest // files that aren't ours count as empty

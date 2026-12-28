@@ -21,7 +21,7 @@ import std.format : format;
 import std.string : strip, indexOf;
 import std.conv : to, ConvException;
 import std.array : join, split, replicate;
-import nano.control : TurnControl;
+import nano.control : SteerEdit, TurnControl;
 import core.atomic : atomicLoad;
 
 struct QueuedMessage
@@ -223,8 +223,13 @@ string apply(MessageQueue queue, shared TurnControl steers, const QueueOp op)
                 removed, plural(removed), sum);
         },
         (const EditOp e) {
-            if (steers.editSteer(e.id, e.text))
-                return format!"Steer #%s updated: %s"(e.id, preview(e.text, 60));
+            final switch (steers.editSteer(e.id, e.text))
+            {
+                case SteerEdit.done: return format!"Steer #%s updated: %s"(e.id, preview(e.text, 60));
+                case SteerEdit.unsaved:
+                    return format!"Steer #%s is unchanged: the new text is too long, or can't be saved for a restart"(e.id);
+                case SteerEdit.none: break;
+            }
             if (queue.edit(e.id, e.text)) return format!"Queue #%s updated: %s"(e.id, preview(e.text, 60));
             return format!"No pending message with id %s (%s)"(e.id, summary(queue, atomicLoad(steers)));
         },

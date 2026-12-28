@@ -206,6 +206,14 @@ ulong nextArrival() nothrow @nogc
     return atomicOp!"+="(arrivals, 1);
 }
 
+/// What came of an edit (`TurnControl.editSteer`).
+enum SteerEdit
+{
+    none, /// no such steer: never sent, or already read by the agent
+    done,
+    unsaved, /// it stays as it was, as the edit would not survive a restart
+}
+
 /// A steering message. `tag` is the ACP request id that sent it, if any. It is
 /// kept as JSON text so a `Steer` holds no mutable references and can cross
 /// threads.
@@ -401,20 +409,22 @@ final class TurnControl
         return n;
     }
 
-    /// Rewrite an unread steer; false when none has that id (never sent, or
-    /// already read by the agent).
-    bool editSteer(size_t id, string text) shared
+    /// Rewrite an unread steer. One that is kept on disk is changed there
+    /// first, while it can't be read: else a restart would undo the edit.
+    SteerEdit editSteer(size_t id, string text) shared
     {
-        return state.update!bool((ref State s) {
+        import nano.outbox : editTaken;
+        return state.update!SteerEdit((ref State s) {
             foreach (i, m; s.steers)
                 if (m.id >= 0 && m.id == id)
                 {
+                    if (!editTaken(m.taken, text)) return SteerEdit.unsaved;
                     Steer edited = m;
                     edited.text = text;
                     s.steers = s.steers[0 .. i] ~ edited ~ s.steers[i + 1 .. $];
-                    return true;
+                    return SteerEdit.done;
                 }
-            return false;
+            return SteerEdit.none;
         });
     }
 
