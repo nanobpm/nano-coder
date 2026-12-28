@@ -88,6 +88,7 @@ struct Undelivered
     uint hop; /// ditto
     long sentAt, at; /// Unix times: when it was sent, and when this was found
     string id; /// the message's: what tells it from another just like it
+    bool maybe; /// a try had no answer: it may have arrived all the same
 }
 
 /// What the other machine said about one message of a batch.
@@ -152,21 +153,6 @@ bool prepareRemotes(string peersDir)
     catch (FileException) return false; // the caller reports it
 }
 
-/// Whether a command that `sandbox` confines, run in `cwd`, could write the
-/// files here, or put another directory in their place: then what they say
-/// became of a message is no more to be trusted than a message. Not with the
-/// sandbox off: such a command can write the session's own log as well.
-bool plantable(const ref imported!"nano.sandbox".SandboxConfig sandbox, string peersDir, string cwd)
-{
-    import std.path : absolutePath, buildNormalizedPath, dirName;
-    if (!sandbox.active) return false;
-    if (sandbox.allowsWrite(remotesDir(peersDir), cwd)) return true;
-    // Each directory on the way as named: a link in it can be replaced.
-    for (string at = peersDir.absolutePath.buildNormalizedPath; at != at.dirName; at = at.dirName)
-        if (sandbox.allowsWrite(at.dirName, cwd)) return true;
-    return false;
-}
-
 private string fileIn(string peersDir, string name)
 {
     import std.path : buildPath;
@@ -195,7 +181,8 @@ private JSONValue toJson(const Undelivered u)
 {
     return JSONValue(["sender": JSONValue(u.sender), "to": JSONValue(u.to), "note": JSONValue(u.note),
         "preview": JSONValue(u.preview), "thread": JSONValue(u.thread), "hop": JSONValue(long(u.hop)),
-        "sent": JSONValue(u.sentAt), "at": JSONValue(u.at), "id": JSONValue(u.id)]);
+        "sent": JSONValue(u.sentAt), "at": JSONValue(u.at), "id": JSONValue(u.id),
+        "maybe": JSONValue(u.maybe)]);
 }
 
 /// The queue in `text`; what isn't one (a file someone planted) is empty.
@@ -233,9 +220,10 @@ private Undelivered parseOutcome(const JSONValue e)
     import nano.remote_proto : intField, textField;
     import std.conv : to;
     immutable hop = intField(e, "hop", 1);
+    const maybe = e.type == JSONType.object ? "maybe" in e.objectNoRef : null;
     return Undelivered(textField(e, "sender"), textField(e, "to"), textField(e, "note"), textField(e, "preview"),
         textField(e, "thread"), hop > 0 && hop <= uint.max ? hop.to!uint : 1, intField(e, "sent", 0), intField(e, "at", 0),
-        textField(e, "id"));
+        textField(e, "id"), maybe !is null && maybe.type == JSONType.true_);
 }
 
 private string queueFile(string peersDir, string machine) => fileIn(peersDir, machine ~ ".queue");
@@ -304,12 +292,15 @@ private struct Queue
         return text.length <= maxFile && replaceOwnSmall(path, text);
     }
 
-    /// Take `w` for lost, with `note` for its sender.
+    /// Stop trying to deliver `w`, with `note` for its sender. A try without
+    /// an answer may have left it with a session there, which can still read
+    /// it days later: only the other machine could say that it won't, so the
+    /// outcome then says that it may have arrived.
     private void giveUp(const Waiting w, string note)
     {
         import nano.queue : preview;
         book.outcomes ~= Undelivered(w.pm.senderId, preview(w.to, maxAddress) ~ "@" ~ machine, preview(note, 2 * maxNote), preview(w.pm.text, 80),
-            w.pm.thread, w.pm.hop, w.sentAt, now, w.pm.messageId);
+            w.pm.thread, w.pm.hop, w.sentAt, now, w.pm.messageId, w.maybeUntil > 0 || w.leasedUntil > 0);
     }
 
     /// Move every message whose time is up to the outcomes.
@@ -454,6 +445,7 @@ void settle(string peersDir, string machine, const Waiting[] batch, const Delive
             case Status.delivered, Status.queued, Status.awaiting: break;
             case Status.refused, Status.notRunning, Status.unreachable:
                 immutable string status = d.status;
+                w.leasedUntil = 0; // this try was answered
                 q.giveUp(w, status ~ (d.note.length ? ": " ~ d.note : ""));
         }
     }
@@ -524,8 +516,8 @@ Undelivered[] takeOutcomes(string peersDir, string self, size_t room, out string
         if (!load(peersDir, machine).outcomes.any!(u => u.sender == self)) continue;
         auto q = Queue.open(peersDir, machine);
         if (!q.held) continue;
-        size_t used = outcomeText(null).length;
-        bool full;
+        size_t used;
+        bool full, maybe;
         Undelivered[] mine, others;
         foreach (u; q.book.outcomes)
         {
@@ -533,8 +525,8 @@ Undelivered[] takeOutcomes(string peersDir, string self, size_t room, out string
             {
                 immutable size = outcomeLine(u).length + u.thread.length;
                 // The first may be longer than a report should be.
-                full = used + size > (mine.length ? min(room, maxReport) : room);
-                if (!full) { used += size; mine ~= u; continue; }
+                full = outcomeHead(mine.length + 1, maybe || u.maybe).length + used + size > (mine.length ? min(room, maxReport) : room);
+                if (!full) { used += size; maybe = maybe || u.maybe; mine ~= u; continue; }
             }
             others ~= u;
         }
@@ -574,16 +566,40 @@ bool finishReport(string peersDir, const Kept k)
 /// What a session is told about its `lost` messages.
 string outcomeText(const Undelivered[] lost)
 {
-    string s = lost.length == 1 ? "[undelivered] A message you sent to another machine did not arrive."
-        : format("[undelivered] %s messages you sent to other machines did not arrive.", lost.length);
-    s ~= " No reply will come. Send again only if it still matters.";
+    string s = outcomeHead(lost.length, lost.any!(u => u.maybe));
     foreach (u; lost) s ~= outcomeLine(u);
     return s;
 }
 
+/// How a report on `n` messages begins; `maybe`: some may have arrived.
+private string outcomeHead(size_t n, bool maybe) pure
+{
+    immutable what = n == 1 ? "A message you sent to another machine" : format("%s messages you sent to other machines", n);
+    return "[undelivered] " ~ what ~ (maybe
+        ? (n == 1 ? " may not have arrived." : " did not arrive, or may not have.")
+            ~ " Send again only if it still matters, and one that may have arrived only if a repeat does no harm."
+        : " did not arrive. No reply will come. Send again only if it still matters.");
+}
+
+/// What a session is told instead by a host that can't ask its user to
+/// confirm a report: no word of it, as a sandboxed command may have written
+/// that, but where to find it.
+string withheldText(string peersDir)
+{
+    return "[undelivered] Messages you sent to other machines did not arrive, or may not have. This session can't ask its "
+        ~ "user to confirm the report on them, so it was added to " ~ fileIn(peersDir, "undelivered.log") ~ " instead.";
+}
+
 private string outcomeLine(const Undelivered u)
 {
-    return format("\n- to %s, sent %s: %s. It began: \"%s\"", u.to, timeText(u.sentAt), u.note, u.preview);
+    return format("\n- to %s, sent %s: %s", u.to, timeText(u.sentAt), u.told);
+}
+
+/// What happened to `u`, and how it began.
+private string told(const Undelivered u) pure
+{
+    return format("%s. %sIt began: \"%s\"", u.note,
+        u.maybe ? "It may have arrived all the same, or still arrive: a try to deliver it had no answer. " : "", u.preview);
 }
 
 /// Append `lost` to `undelivered.log`, dropping its oldest lines over
@@ -596,8 +612,7 @@ private bool logOutcomes(string peersDir, const Undelivered[] lost)
     if (!guard.held) return false;
     string text = readOwnSmall(path, maxFile);
     foreach (u; lost)
-        text ~= format("%s session %s to %s, sent %s: %s. It began: \"%s\"\n", timeText(u.at), u.sender, u.to,
-            timeText(u.sentAt), u.note, u.preview);
+        text ~= format("%s session %s to %s, sent %s: %s\n", timeText(u.at), u.sender, u.to, timeText(u.sentAt), u.told);
     if (text.length > maxLog)
     {
         text = text[$ - maxLog .. $];
@@ -917,19 +932,21 @@ private void moveTaken(string peersDir, string from, string to)
 
 /// Log the messages of `t`, or the outcomes that nobody read, and remove it.
 /// Every session here may find that it is time to: only the first does it, and
-/// none for a file that changed hands.
-void giveUpTaken(string peersDir, const Taken t)
+/// none for a file that changed hands. Whether this call did.
+bool giveUpTaken(string peersDir, const Taken t)
 {
     import nano.queue : preview;
     auto retiring = lockExclusive(fileIn(peersDir, "retire.guard"), true, true);
-    if (!retiring.held || !takenIn(peersDir).canFind(t)) return;
+    if (!retiring.held || !takenIn(peersDir).canFind(t)) return false;
     auto k = loadTaken(peersDir, t);
-    if (!finishReport(peersDir, k)) return; // the next round tries again
+    if (!finishReport(peersDir, k)) return false; // the next round tries again
     auto lost = k.outcomes;
     foreach (m; k.messages)
         lost ~= Undelivered(m.senderId, t.session, "the session ended before reading it, and was not resumed in time",
             preview(m.text, 80), m.thread, m.hop, now - m.age, now);
-    if (!lost.length || logOutcomes(peersDir, lost)) forget(takenName(peersDir, t));
+    if (lost.length && !logOutcomes(peersDir, lost)) return false;
+    forget(takenName(peersDir, t));
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1270,6 +1287,63 @@ unittest // a live send without an answer: no failure is told while it may arriv
     assert(lease(dir, "there").length == 1);
     clock.advance(61.seconds);
     assert(!lease(dir, "there").length && waitingFor(dir, "there") == 1);
+    clock.advance(leaseSeconds.seconds);
+    assert(!tend(dir, "sess-z", (string) => true) && takeOutcomes(dir, "sess-a")[0].maybe);
+}
+
+unittest // a message that had no answer to some try is never said to be lost for sure (it may wait there for its user)
+{
+    auto dir = scratch("doubt");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    long expires;
+    enum doubt = "It may have arrived all the same";
+    void send(string id, bool uncertain, long lifetime = day)
+    {
+        assert(enqueue(dir, "there", "perf", message("sess-a", id), lifetime, "x", expires, uncertain) is null);
+    }
+    string told()
+    {
+        auto lost = takeOutcomes(dir, "sess-a");
+        return lost.length ? outcomeText(lost) : null;
+    }
+    // Discarded once the try is over, and expired.
+    send("m1", true);
+    clock.advance(leaseSeconds.seconds);
+    assert(discard(dir, "there", kept) == 1);
+    auto text = told();
+    assert(text.canFind(doubt) && text.canFind("may not have arrived.") && !text.canFind("No reply will come"), text);
+    send("m2", true, 3600);
+    clock.advance(2.hours);
+    assert(tend(dir, "sess-a", (string) => true));
+    assert(told().canFind(doubt));
+    // Its session has ended there meanwhile, but gets it when resumed.
+    send("m3", true);
+    settle(dir, "there", lease(dir, "there"), [Delivery(Status.notRunning, "no such session")], Delivery.init);
+    assert(told().canFind(doubt));
+    // The batch's answer was lost, or whoever sent it ended.
+    foreach (ended; [false, true])
+    {
+        send("m4", false);
+        auto batch = lease(dir, "there");
+        if (!ended) settle(dir, "there", batch, null, Delivery(Status.unreachable, "lost", true, true));
+        clock.advance(leaseSeconds.seconds);
+        assert(discard(dir, "there", kept) == 1);
+        if (!ended) { assert(told().canFind(doubt)); continue; }
+        // The log says so too.
+        clock.advance(61.seconds);
+        assert(!tend(dir, "sess-z", (string) => false) && readOwnSmall(fileIn(dir, "undelivered.log")).canFind(doubt));
+    }
+    // Every try answered: sure. Both kinds in one report: each is told apart.
+    send("m5", false);
+    settle(dir, "there", lease(dir, "there"), [Delivery(Status.refused, "inbox full", true)], Delivery.init);
+    settle(dir, "there", lease(dir, "there"), [Delivery(Status.refused, "declined")], Delivery.init);
+    send("m6", true);
+    clock.advance(leaseSeconds.seconds);
+    assert(discard(dir, "there", kept) == 1);
+    text = told();
+    assert(text.canFind("2 messages you sent to other machines did not arrive, or may not have.") && text.count(doubt) == 1, text);
 }
 
 unittest // a taken message is kept until it is read; one whose sender got no answer is not taken up
@@ -1457,22 +1531,6 @@ unittest // a session that goes by another id hears of what it sent before, wher
     assert(discard(dir, "there", kept) == 2);
     assert(!takeOutcomes(dir, "sess-a").length && takeOutcomes(dir, "sess-a.recovered-1").length == 2);
     assert(takeOutcomes(dir, "sess-b").length == 1, "another's stay its own");
-}
-
-unittest // whether a sandboxed command could plant a report
-{
-    import nano.sandbox : SandboxConfig, SandboxMode;
-    import std.file : mkdirRecurse, symlink;
-    import std.path : buildPath;
-    auto dir = scratch("plantable");
-    scope (exit) remove(dir);
-    immutable ws = buildPath(dir, "ws");
-    mkdirRecurse(ws);
-    SandboxConfig on = { mode: SandboxMode.workspace, toolCaches: false }, off = { mode: SandboxMode.off };
-    assert(plantable(on, buildPath(ws, "peers"), ws) && !plantable(off, buildPath(ws, "peers"), ws));
-    assert(!plantable(on, "/usr/share/peers", ws));
-    symlink("/usr/share", buildPath(ws, "link"));
-    assert(plantable(on, buildPath(ws, "link"), ws), "the link can be replaced");
 }
 
 unittest // two messages just alike: the report of one leaves the other's outcome

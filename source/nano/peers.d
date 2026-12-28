@@ -1575,8 +1575,6 @@ struct PeerRouter
     /// needs confirmation is refused at routing time, before the sender's
     /// reply is resolved, so the sender reliably hears the refusal.
     private Shared!bool noConfirmChannel;
-    /// Set unless the host found the registry out of its commands' reach.
-    private Shared!bool plantableReports;
     /// Serialises routing passes with `midTurn` changes.
     private Shared!bool routeLock;
     /// The kept messages (`PeerMessage.taken`) this process has, read or not,
@@ -1600,7 +1598,6 @@ struct PeerRouter
             Shared!bool.make(true), Shared!bool.make(false));
         r.queuedBytes = Shared!size_t.make(0);
         r.noConfirmChannel = Shared!bool.make(false);
-        r.plantableReports = Shared!bool.make(true);
         r.routeLock = Shared!bool.make(false);
         r.inHand = Shared!(immutable(string)[]).make(null);
         return r;
@@ -1626,13 +1623,6 @@ struct PeerRouter
     /// The host can't ask its user to confirm (ACP): refuse such messages
     /// in routing, with an explanatory note, instead of queueing them.
     void confirmUnavailable(bool on) { noConfirmChannel.update((ref bool b) { b = on; }); }
-
-    /// Whether a sandboxed command could have written a report of what became
-    /// of this session's messages (`outbox.plantable`): such reports follow
-    /// the confirm setting, like messages. Assumed until the host says no.
-    void reportsPlantable(bool on) { plantableReports.update((ref bool b) { b = on; }); }
-
-    private bool confirmReports() { return confirm && plantableReports.get; }
 
     /// Whether an idle delivery is waiting for `takeWaiting`.
     bool hasWaiting() { return queuedBytes.get > 0; }
@@ -1742,8 +1732,9 @@ struct PeerRouter
 
     /// Take up what this session took before it was restarted and never read:
     /// messages, whose senders were answered then, and reports. Those there is
-    /// no room for, and all after them, stay on disk, as do those that nobody
-    /// can confirm here.
+    /// no room for, and all after them, stay on disk, as do messages that
+    /// nobody can confirm here. A report is no safer than a message: any
+    /// session's sandboxed commands may be able to write the registry.
     private void takeUnread(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
         import nano.outbox : finishReport, forget, giveUpTaken, loadTaken, takenIn, takenName, unixNow;
@@ -1757,8 +1748,15 @@ struct PeerRouter
             if (kept.empty) { forget(file); continue; } // it is sent again
             if (!finishReport(req.dir, kept)) continue;
             immutable report = kept.outcomes.length > 0;
-            immutable confirm = report ? confirmReports : this.confirm || kept.messages.any!(m => m.confirm);
-            if (confirm && noConfirmChannel.get) continue;
+            immutable confirm = this.confirm || kept.messages.any!(m => m.confirm);
+            if (confirm && noConfirmChannel.get)
+            {
+                if (!report) continue;
+                auto notice = withheld(req.dir, t.session);
+                if (!hasRoom(midTurn, notice)) break;
+                if (giveUpTaken(req.dir, t)) put(sameThread(notice, kept.outcomes), false, Shared!ReplyCell.make, queue);
+                continue;
+            }
             auto one = report ? reportOf(kept.outcomes, t.session) : merged(kept.messages);
             if (kept.edited.length) one.labelled = one.pm.text = kept.edited;
             if (!hasRoom(midTurn && !confirm, one)) break; // the next would overtake it
@@ -1768,22 +1766,32 @@ struct PeerRouter
     }
 
     /// Tell this session what became of messages it sent (issue #664), as an
-    /// input of its own. With no room for that, or nobody to confirm it, they stay
-    /// for the next word.
+    /// input of its own, which follows the confirm setting like a message. With
+    /// no room for that they stay for the next word. With nobody to confirm it
+    /// they are logged, and the session is told just that.
     private void tellOutcomes(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
         import core.atomic : atomicLoad;
         import nano.arith : saturatingSub;
-        import nano.outbox : takeOutcomes;
+        import nano.outbox : giveUpTaken, takeOutcomes, takenIn, takenName;
         scope (exit) answer(req.reply, Status.delivered, null);
-        immutable confirm = confirmReports;
-        if (confirm && noConfirmChannel.get) return;
+        immutable confirm = this.confirm;
+        string file;
+        if (confirm && noConfirmChannel.get)
+        {
+            auto notice = withheld(req.dir, req.pm.senderId);
+            if (!hasRoom(midTurn, notice)) return;
+            const held = takeOutcomes(req.dir, req.pm.senderId, size_t.max, file);
+            if (!held.length) return;
+            foreach (t; takenIn(req.dir))
+                if (takenName(req.dir, t) == file && giveUpTaken(req.dir, t)) put(sameThread(notice, held), false, req.reply, queue);
+            return;
+        }
         // What `hasRoom` will count besides the report: ids. An idle inbox
         // holds the text twice.
         immutable steer = midTurn && !confirm;
         immutable used = (steer ? atomicLoad(control).pendingSteerBytes : queuedBytes.get) + 2 * req.pm.senderId.length;
         immutable left = saturatingSub(maxQueuedBytes, used);
-        string file;
         const lost = takeOutcomes(req.dir, req.pm.senderId, steer ? left : left / 2, file);
         if (!lost.length) return;
         auto a = reportOf(lost, req.pm.senderId);
@@ -1799,7 +1807,23 @@ struct PeerRouter
         a.labelled = outcomeText(lost);
         a.pm.senderId = session;
         a.pm.text = a.labelled;
-        // The turn is as far along the thread as the message was.
+        return sameThread(a, lost);
+    }
+
+    /// What `session` is told in place of a report nobody can confirm.
+    private static Arrival withheld(string dir, string session)
+    {
+        import nano.outbox : withheldText;
+        Arrival a;
+        a.labelled = withheldText(dir);
+        a.pm.senderId = session;
+        a.pm.text = a.labelled;
+        return a;
+    }
+
+    /// `a` as far along the thread as the furthest of the `lost` messages.
+    private static Arrival sameThread(Arrival a, const imported!"nano.outbox".Undelivered[] lost)
+    {
         foreach (u; lost)
             if (u.hop >= a.pm.hop) { a.pm.hop = u.hop; a.pm.thread = u.thread; }
         return a;
@@ -3146,7 +3170,7 @@ unittest // mid-turn, outcomes wait on disk while unread steers fill the budget
     auto control = new shared TurnControl;
     auto router = PeerRouter.make(atomicLoad(control));
     auto queue = MessageQueue.make;
-    router.reportsPlantable(false);
+    router.confirm(false);
     router.midTurn(true);
     control.steerWithId("x".replicate(maxQueuedBytes - 100), queue.reserveId(), true, "sess-b");
     void tell()
@@ -3255,7 +3279,7 @@ unittest // what became of a queued message is one input of the session that sen
     auto control = new shared TurnControl;
     auto router = PeerRouter.make(atomicLoad(control));
     auto queue = MessageQueue.make;
-    router.reportsPlantable(false);
+    router.confirm(false);
     foreach (i, id; ["sess-b", "sess-a", "sess-a"])
     {
         auto told = Shared!ReplyCell.make;
@@ -3269,7 +3293,7 @@ unittest // what became of a queued message is one input of the session that sen
     }
 }
 
-unittest // a report that a sandboxed command could have planted follows the confirm setting
+unittest // a report, which any session's sandboxed command may have planted, follows the confirm setting
 {
     import std.file : tempDir, rmdirRecurse, exists;
     import std.path : buildPath;
@@ -3297,10 +3321,6 @@ unittest // a report that a sandboxed command could have planted follows the con
             router.routePending(queue);
         }
         router.midTurn(true);
-        router.confirmUnavailable(true);
-        word();
-        assert(!router.hasWaiting && takenIn(root).length == recovered, "nobody to ask: it stays");
-        router.confirmUnavailable(false);
         word();
         assert(!control.pendingSteerBytes, "not steered past the user");
         Inbound got;
@@ -3309,6 +3329,48 @@ unittest // a report that a sandboxed command could have planted follows the con
         if (recovered) settle(got, false);
     }
     assert(!takenIn(root).length, "declined for good");
+}
+
+unittest // with nobody to confirm a report, the session hears that there is one, but not a word of it
+{
+    import std.algorithm : count;
+    import std.file : tempDir, readText, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : discard, editTaken, enqueue, takeOutcomes, takenIn;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-withheld");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    auto queue = MessageQueue.make;
+    auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+    router.confirmUnavailable(true);
+    foreach (recovered; [false, true])
+    {
+        long expires;
+        size_t kept;
+        auto pm = PeerMessage("sess-t", null, "planted words", "m1");
+        pm.hop = 3;
+        assert(enqueue(root, "there", "perf", pm, 3600, "offline", expires) is null);
+        assert(discard(root, "there", kept) == 1);
+        string file;
+        if (recovered) assert(takeOutcomes(root, "sess-t", size_t.max, file).length == 1 && editTaken(file, "planted edit"));
+        foreach (i; 0 .. 2)
+        {
+            auto req = PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, root, "sess-t", !recovered);
+            req.unread = recovered;
+            router.requests.put(req);
+            router.routePending(queue);
+            Inbound got;
+            assert(router.takeWaiting(got) == (i == 0), "told once");
+            if (i) continue;
+            assert(!got.needsConfirm && got.pm.hop == 3 && got.labelled.startsWith("[undelivered]"));
+            assert(got.labelled.canFind("undelivered.log") && !got.labelled.canFind("planted"), got.labelled);
+        }
+        assert(!takenIn(root).length);
+        assert(readText(buildPath(root, "remotes", "undelivered.log")).count("planted words") == 1 + recovered);
+    }
 }
 
 unittest // an unread steer comes back as edited, and an unread report comes back too

@@ -5538,7 +5538,6 @@ int runMain(string[] args)
         }
         catch (FileException e) return "could not create the peers directory " ~ dir ~ ": " ~ e.msg;
         auto id = agent.log.unwrap("checked above").id;
-        peerRouter.reportsPlantable(imported!"nano.outbox".plantable(cfg.sandbox, dir, getcwd()));
         try
         {
             peerListener = [PeerListener.listen(dir, id, peerRouter.requests, sessionDir)];

@@ -246,11 +246,14 @@ be running to hold the link).
   `<peers dir>/remotes/undelivered.log`, and so are the oldest outcomes when more than 200, or
   512 KiB, are unread for a machine. There is one input for each machine, and more for a long
   list. If the session ends before it reads one, it gets it when it is resumed; after a day
-  that is added to `undelivered.log` instead. These reports need no confirmation, unless
-  sandboxed commands can write the peers directory (`NANO_CODER_PEERS` inside a workspace or a
-  temporary directory): a command could then write a report itself, so they follow
-  `session_messages_confirm`, and a session that can't ask (ACP) leaves them on disk while that
-  is on. Keep the directory outside every workspace.
+  that is added to `undelivered.log` instead.
+- **If it may have arrived.** When a try to deliver a message had no answer, the other machine may
+  have it, for example waiting for its user to accept it. If the message then expires, is
+  discarded, or is refused at a later try, the report says that it may have arrived all the same.
+- **Reports are confirmed like messages.** They come from files that a sandboxed command of some
+  session may be able to write, so they follow `session_messages_confirm`. A session that can't
+  ask (ACP) is, while that is on, only told that there is a report; the report itself is added to
+  `undelivered.log`.
 - **`/messages`** shows how many messages wait for each machine. `/messages discard build-server`
   throws them away, whichever session sent them, except those being delivered at
   that moment, or sent within the last three minutes with no answer yet: they may still arrive.

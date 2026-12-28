@@ -1150,7 +1150,6 @@ final class AcpServer : AgentEvents
             stdErr.writeln("nano-coder: ACP: messages are off: ", dirFailed);
             return;
         }
-        peerRouter.reportsPlantable(imported!"nano.outbox".plantable(agent.policy.sandbox, dir, imported!"std.file".getcwd()));
         try peerListener = [peers.PeerListener.listen(dir, agent.log.unwrap("checked isSome").id, peerRouter.requests, host.sessionDir)];
         catch (peers.ListenError e)
         {
