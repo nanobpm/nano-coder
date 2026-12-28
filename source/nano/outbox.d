@@ -32,6 +32,7 @@
 module nano.outbox;
 @safe:
 
+import core.time : Duration, seconds;
 import std.algorithm : any, canFind, count, map, min, sum;
 import std.format : format;
 import std.json;
@@ -66,6 +67,9 @@ private enum size_t maxAddress = 200, maxNote = 400;
 private enum size_t maxReport = 64 * 1024;
 /// How long a report waits for its session to be resumed.
 private enum long reportKeep = 86_400;
+/// How long one round goes on to files whose session's log has to be read
+/// (`wasRead`). A sandboxed command may plant many, each with a long log.
+enum Duration scanLimit = 2.seconds;
 
 /// A message waiting for a machine.
 struct Waiting
@@ -478,9 +482,11 @@ size_t discard(string peersDir, string machine, out size_t kept)
 
 /// A session's regular round: expire what is due in every queue, and log the
 /// outcomes whose sender has stopped `accepting` messages. Whether there are
-/// outcomes for the session `self` itself, for `takeOutcomes`.
-bool tend(string peersDir, string self, scope bool delegate(string id) @safe accepting)
+/// outcomes for the session `self` itself, for `takeOutcomes`. Files of unread
+/// messages are given up until `limit` is over; the next round goes on.
+bool tend(string peersDir, string self, scope bool delegate(string id) @safe accepting, Duration limit = scanLimit)
 {
+    import nano.clock : monoNow, since;
     bool mine;
     foreach (machine; queuedMachines(peersDir))
     {
@@ -504,8 +510,13 @@ bool tend(string peersDir, string self, scope bool delegate(string id) @safe acc
         }
         if (b.outcomes.any!(u => u.sender == self)) mine = true;
     }
+    immutable start = monoNow;
     foreach (t; takenIn(peersDir))
-        if (t.until <= now && t.session != self && !accepting(t.session)) giveUpTaken(peersDir, t);
+    {
+        if (t.until > now || t.session == self || accepting(t.session)) continue;
+        giveUpTaken(peersDir, t);
+        if (since(start) >= limit) break;
+    }
     return mine;
 }
 
@@ -970,7 +981,8 @@ bool giveUpTaken(string peersDir, const Taken t)
     if (!retiring.held || !takenIn(peersDir).canFind(t)) return false;
     auto k = loadTaken(peersDir, t);
     if (!finishReport(peersDir, k)) return false; // the next round tries again
-    if (wasRead(peersDir, t)) { removeTaken(peersDir, t); return true; }
+    // Nothing in it, nothing to look up.
+    if (k.empty || wasRead(peersDir, t)) { removeTaken(peersDir, t); return true; }
     auto lost = k.outcomes;
     foreach (m; k.messages)
         lost ~= Undelivered(m.senderId, t.session, "the session ended before reading it, and was not resumed in time",
@@ -984,7 +996,7 @@ bool giveUpTaken(string peersDir, const Taken t)
 
 version (unittest):
 
-import core.time : hours, minutes, seconds;
+import core.time : hours, minutes;
 import nano.clock : FakeClock;
 
 private enum long day = 86_400;
@@ -1565,6 +1577,27 @@ unittest // a planted file is removed alone, whatever its name says, and can't h
     assert(takenIn(dir).length == 3 && takenIn(dir).any!(t => takenName(dir, t) == other && !loadTaken(dir, t).empty));
     forget(file);
     assert(takenIn(dir).length == 2 && !takenIn(dir).canFind(mine));
+}
+
+unittest // a round stops when its time is over, and the next goes on
+{
+    auto dir = scratch("rounds");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    size_t kept;
+    foreach (id; ["m1", "m2", "m3"])
+    {
+        string file;
+        assert(put(dir, id) is null && discard(dir, "there", kept) == 1);
+        assert(takeOutcomes(dir, "sess-a", size_t.max, file).length == 1);
+    }
+    clock.advance(48.hours);
+    foreach (left; [2, 1, 0])
+    {
+        tend(dir, "sess-z", (string) => false, Duration.zero);
+        assert(takenIn(dir).length == left);
+    }
+    assert(readOwnSmall(fileIn(dir, "undelivered.log")).count("session sess-a to perf@there") == 3);
 }
 
 unittest // two sessions that give up the same reports at once log each of them once

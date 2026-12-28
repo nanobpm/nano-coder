@@ -1580,6 +1580,8 @@ struct PeerRouter
     /// The kept messages (`PeerMessage.taken`) this process has, read or not,
     /// so none is taken up again while its file is still there.
     private Shared!(immutable(string)[]) inHand;
+    /// How long a pass goes on to unread messages (`outbox.scanLimit`).
+    private Duration scanLimit = imported!"nano.outbox".scanLimit;
 
     // A waiting delivery: the message's strings are immutable (sendable).
     private struct WaitingItem
@@ -1734,16 +1736,24 @@ struct PeerRouter
     /// messages, whose senders were answered then, and reports. Those there is
     /// no room for, and all after them, stay on disk, as do messages that
     /// nobody can confirm here. A report is no safer than a message: any
-    /// session's sandboxed commands may be able to write the registry.
+    /// session's sandboxed commands may be able to write the registry. So the
+    /// pass, which holds the routing lock, also ends when it took too long over
+    /// their logs; the listener's next round asks for the rest.
     private void takeUnread(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
-        import nano.outbox : finishReport, giveUpTaken, loadTaken, removeTaken, takenIn, takenName, unixNow, wasRead;
+        import nano.outbox : Taken, finishReport, giveUpTaken, loadTaken, removeTaken, takenIn, takenName, unixNow, wasRead;
+        import nano.clock : monoNow, since;
         import std.algorithm : any, canFind;
+        immutable start = monoNow;
+        bool scanned; // so each pass gets on, however slow
+        bool read(const Taken t) { scanned = true; return wasRead(req.dir, t); }
+        bool giveUp(const Taken t) { scanned = true; return giveUpTaken(req.dir, t); }
         foreach (t; takenIn(req.dir))
         {
             immutable file = takenName(req.dir, t);
             if (t.session != req.pm.senderId || inHand.get.canFind(file)) continue;
-            if (t.until <= unixNow) { giveUpTaken(req.dir, t); continue; }
+            if (scanned && since(start) >= scanLimit) break;
+            if (t.until <= unixNow) { giveUp(t); continue; }
             auto kept = loadTaken(req.dir, t);
             if (kept.empty) { removeTaken(req.dir, t); continue; } // it is sent again
             if (!finishReport(req.dir, kept)) continue;
@@ -1754,14 +1764,14 @@ struct PeerRouter
                 if (!report) continue;
                 auto notice = withheld(req.dir, t.session);
                 if (!hasRoom(midTurn, notice)) break;
-                if (wasRead(req.dir, t)) { removeTaken(req.dir, t); continue; }
-                if (giveUpTaken(req.dir, t)) put(sameThread(notice, kept.outcomes), false, Shared!ReplyCell.make, queue);
+                if (read(t)) { removeTaken(req.dir, t); continue; }
+                if (giveUp(t)) put(sameThread(notice, kept.outcomes), false, Shared!ReplyCell.make, queue);
                 continue;
             }
             auto one = report ? reportOf(kept.outcomes, t.session) : merged(kept.messages);
             if (kept.edited.length) one.labelled = one.pm.text = kept.edited;
             if (!hasRoom(midTurn && !confirm, one)) break; // the next would overtake it
-            if (wasRead(req.dir, t)) { removeTaken(req.dir, t); continue; } // a crash kept it from being removed
+            if (read(t)) { removeTaken(req.dir, t); continue; } // a crash kept it from being removed
             hold(req.dir, one, file);
             put(one, confirm, Shared!ReplyCell.make, queue);
         }
@@ -3379,6 +3389,40 @@ unittest // with nobody to confirm a report, the session hears that there is one
         }
         assert(!takenIn(root).length);
         assert(readText(buildPath(root, "remotes", "undelivered.log")).count("planted words") == 1 + recovered);
+    }
+}
+
+unittest // a pass over unread messages stops when its time is over, and the next goes on
+{
+    import std.file : tempDir, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : remember;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-passes");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (id; ["m1", "m2", "m3"])
+    {
+        auto pm = PeerMessage("s@laptop", "t", "text " ~ id, id);
+        pm.keep = 7200;
+        string file;
+        assert(remember(root, [pm], "sess-t", file).isSome);
+    }
+    auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+    auto queue = MessageQueue.make;
+    router.confirm(false);
+    router.scanLimit = Duration.zero;
+    foreach (id; ["m1", "m2", "m3"])
+    {
+        auto req = PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, root);
+        req.unread = true;
+        router.requests.put(req);
+        router.routePending(queue);
+        Inbound got;
+        assert(router.takeWaiting(got) && got.pm.text == "text " ~ id);
+        assert(!router.takeWaiting(got), "one for each pass");
     }
 }
 

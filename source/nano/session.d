@@ -2252,8 +2252,8 @@ Option!CompletedTurn findCompletedTurn(string path, string inputId)
     return found;
 }
 
-/// Most log text that `logHasTaken` reads: more than a session writes, and
-/// read in seconds.
+/// Most bytes of a log, and of the text in it, that `logHasTaken` reads: more
+/// than a session writes, and read in seconds.
 private enum ulong maxTakenScan = 1024 * 1024 * 1024;
 
 /// Whether the log of session `id` in `dir` has the message that was kept
@@ -2268,6 +2268,7 @@ bool logHasTaken(string dir, string id, string token, ulong most = maxTakenScan)
     StreamOptions o;
     o.planted = true;
     o.maxTextBytes = most;
+    o.maxFileBytes = most; // an archive can go on without giving any text
     o.keep = (const(char)[] head) {
         auto t = skimType(head);
         return t is null || t == "message";
@@ -2311,6 +2312,18 @@ unittest // logHasTaken reads a plain log wherever the user keeps it, and waits 
     remove(log);
     std.file.write(buildPath(real_, "s" ~ compressedExtension), gzipLog(zeros));
     assert(logHasTaken(real_, "s", "tok") && !logHasTaken(real_, "s", "tok", 500_000));
+    // Nor is an archive read on that gives no text: a long comment in its
+    // header, or empty blocks.
+    const gz = gzipLog(text);
+    const(ubyte)[] commented = gz[0 .. 3] ~ ubyte(0x10) ~ gz[4 .. 10], blocks = gz[0 .. 10];
+    commented ~= new ubyte[](200_000).map!(b => ubyte('c')).array ~ ubyte(0) ~ gz[10 .. $];
+    static immutable ubyte[5] empty = [0, 0, 0, 0xff, 0xff];
+    blocks ~= empty[].replicate(40_000) ~ gz[10 .. $];
+    foreach (planted; [commented, blocks])
+    {
+        std.file.write(buildPath(real_, "s" ~ compressedExtension), planted);
+        assert(logHasTaken(real_, "s", "tok") && !logHasTaken(real_, "s", "tok", 100_000));
+    }
     remove(buildPath(real_, "s" ~ compressedExtension));
     // Opened without a check before it, as if it had been swapped in after one.
     assert(execute(["mkfifo", log]).status == 0);
