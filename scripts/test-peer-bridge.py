@@ -200,7 +200,7 @@ class World:
 
 class Session:
     def __init__(self, world, machine, name, more):
-        self.lines, self.next = [], 1
+        self.lines, self.next, self.world, self.machine = [], 1, world, machine
         home = f"{world.root}/{machine}"
         env = {**os.environ}
         with open(f"{home}/env") as f:
@@ -238,6 +238,20 @@ class Session:
     def send(self, to, text, **more):
         return self.call("session_send", to=to, text=text, **more)
 
+    def reach(self, to, text):
+        """Send `text` to `to` on another machine until its session takes it at once.
+
+        A try made while the link is changing is kept on disk instead. It is
+        settled before the next one, which would only line up behind it (and
+        use up the hourly cap); nothing of ours waits when this returns.
+        """
+        def sent():
+            said = self.send(to, text)
+            if KEPT in said:
+                until("the kept message is settled", lambda: queue_of(self.world, self.machine, to.split("@")[1]) is None, 90)
+            return taken(said)
+        until(f"{to} takes {text!r}", sent)
+
     def stderr(self):
         with open(self.err.name) as f:
             return f.read()
@@ -264,6 +278,20 @@ def has(answer, *parts):
         assert p in answer, f"{p!r} not in {answer!r}"
 
 
+# In the answer for a message that waits on the sender's disk. That answer also
+# says "delivered once when", so looking for "delivered" can't tell them apart.
+KEPT = "kept on this machine until"
+
+
+def taken(answer):
+    """Whether the target session has the message now: idle, or mid-turn in its queue."""
+    return answer.startswith(("delivered: ", "queued: ")) and KEPT not in answer
+
+
+def has_taken(answer):
+    assert taken(answer), f"not taken by the target: {answer!r}"
+
+
 def both_ways(w):
     """One side dials; both send, reply and list over the one link."""
     w.machine("laptop", {"server": True})
@@ -274,7 +302,7 @@ def both_ways(w):
     # The server doesn't trust it: refused by a session that can't ask, though confirm is off.
     has(a.send("engine@server", "hello-untrusted"), "refused", "confirm")
     assert not got("hello-untrusted")
-    has(b.send("perf@laptop", "hello-back"), "delivered")
+    has_taken(b.send("perf@laptop", "hello-back"))
     until("arrives", lambda: got("hello-back"))
     has(got("hello-back")[0], "[from engine@server")
     listing = a2.call("sessions_list")
@@ -295,7 +323,7 @@ def both_ways(w):
     assert "server" not in a.send("engine", "x").split("sessions")[0], "a bare name never leaves the machine"
     has(a.send("nobody@server", "x"), "not running")
     has(a.send("perf@nowhere", "x"), "unreachable")
-    has(b.send(a.id[:-2] + "@laptop", "by-prefix"), "delivered")
+    has_taken(b.send(a.id[:-2] + "@laptop", "by-prefix"))
     assert len(w.dials()) == 1, "one link for both sessions"
     # The origin is in the receiving session's log.
     logs = subprocess.run(["grep", "-rl", f"{b.id}@server", f"{w.root}/laptop/sessions"], capture_output=True, text=True).stdout
@@ -314,7 +342,7 @@ def handover(w):
     a.proc.kill()
     until("a second dial", lambda: len(w.dials("server")) == 2)
     until("one link", lambda: len(w.running()) == 1)
-    until("it carries messages", lambda: "delivered" in b.send("docs@laptop-unverified", "after-handover"))
+    b.reach("docs@laptop-unverified", "after-handover")
     until("arrives", lambda: got("after-handover"))
     a2.quit()
     until("nothing left", lambda: not w.running(), 10)
@@ -330,7 +358,7 @@ def reconnect(w):
     a, a2, b = w.session("laptop", "perf"), w.session("laptop", "docs"), w.session("server", "engine")
     w.linked("laptop", "server", "laptop-unverified")
     for i in range(3):
-        has(b.send("perf@laptop-unverified", f"round-{i}."), "delivered")
+        has_taken(b.send("perf@laptop-unverified", f"round-{i}."))
         until("arrives", lambda: got(f"round-{i}."))
         os.kill(w.dials("server")[-1], signal.SIGKILL)
         until("redial", lambda: len(w.dials("server")) == i + 2)
@@ -338,7 +366,7 @@ def reconnect(w):
     time.sleep(1)
     assert [len(got(f"round-{i}.")) for i in range(3)] == [1, 1, 1]
     start = time.monotonic()
-    has(a.send("docs", "local"), "delivered")
+    has_taken(a.send("docs", "local"))
     has(a.send("x@gone", "x"), "queued: machine offline", "No route to host")
     listing = a.call("sessions_list")
     took = time.monotonic() - start
@@ -358,8 +386,11 @@ def both_dial(w):
     w.linked("laptop", "server")
     until("one link", lambda: len(w.running()) == 1)
     # Each knows the other by its key now, so both directions are trusted.
-    until("trusted", lambda: "delivered" in a.send("engine@server", "from-a"))
-    until("trusted", lambda: "delivered" in b.send("perf@laptop", "from-b"))
+    a.reach("engine@server", "warm-up")
+    b.reach("perf@laptop", "warm-up")
+    a.send("engine@server", "from-a")
+    b.send("perf@laptop", "from-b")
+    until("both arrive", lambda: got("from-a") and got("from-b"))
     time.sleep(3)
     assert len(w.running()) == 1, w.running()
     assert len(got("from-a")) == 1 and len(got("from-b")) == 1, SEEN
@@ -375,8 +406,9 @@ def trusting(w):
     w.machine("server", {"laptop": True})
     a, b = w.session("laptop", "perf"), w.session("server", "engine")
     w.linked("laptop", "server")
-    until("trusted", lambda: "delivered" in a.send("engine@server", "warm-up"))
-    until("trusted", lambda: "delivered" in b.send("perf@laptop", "warm-up"))
+    a.reach("engine@server", "warm-up")
+    b.reach("perf@laptop", "warm-up")
+    del LOST[:]  # a warm-up kept, then refused before the machines knew each other
     open(f"{w.root}/offline-laptop", "w").close()
     return a, b
 
@@ -429,7 +461,7 @@ def offline(w):
     assert text.index("late-1") < text.index("late-2") < text.index("late-3"), text
     assert len(LOST) == 1, LOST
     has(LOST[0], "nobody@server", "not running", "lost-1")
-    has(a.send("engine@server", "live-again"), "delivered")
+    has_taken(a.send("engine@server", "live-again"))
 
 
 def lost_answer(w):
@@ -464,11 +496,11 @@ def limits(w):
     # The server knows the laptop only by its claim until it could dial it,
     # so its trust doesn't apply and it goes by a name that says so.
     has(a.send("engine@server", "claimed"), "refused")
-    has(b.send("perf@laptop-unverified", "PINGPONG"), "delivered")
+    has_taken(b.send("perf@laptop-unverified", "PINGPONG"))
     until("a refused reply", lambda: REFUSED)
     has(REFUSED[-1], "refused")
     for i in range(2):
-        has(b.send("perf@laptop-unverified", f"cap-{i}"), "delivered")
+        has_taken(b.send("perf@laptop-unverified", f"cap-{i}"))
     has(b.send(a.id + "@laptop-unverified", "cap-3"), "rate limit")
 
 
@@ -479,9 +511,9 @@ def hops(w):
     a = w.session("laptop", "perf")
     w.session("server", "engine")
     w.linked("laptop", "server")
-    until("trusted", lambda: "delivered" in a.send("engine@server", "hi"))
+    a.reach("engine@server", "hi")
     del SEEN[:], REFUSED[:]
-    has(a.send("engine@server", "PINGPONG"), "delivered")
+    has_taken(a.send("engine@server", "PINGPONG"))
     until("the limit", lambda: REFUSED)
     has(REFUSED[-1], "session_messages_max_hops")
     time.sleep(0.5)
