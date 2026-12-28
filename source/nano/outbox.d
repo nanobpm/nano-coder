@@ -153,6 +153,11 @@ bool prepareRemotes(string peersDir)
     catch (FileException) return false; // the caller reports it
 }
 
+/// The `remotes` directory of `peersDir` as a session or user is told of it:
+/// under the path that was configured. The resolved one is no text to tell, as
+/// a sandboxed command may have named the directory that a link leads to.
+private string shownRemotes(string peersDir) pure => peersDir ~ "/remotes";
+
 private string fileIn(string peersDir, string name)
 {
     import std.path : buildPath;
@@ -372,7 +377,7 @@ string enqueue(string peersDir, string machine, string to, PeerMessage pm, long 
     import nano.peers : maxMessageBytes;
     import nano.queue : preview;
     if (invalidHandle(machine) !is null) return "not a machine name";
-    if (!prepareRemotes(peersDir)) return "can't create the private directory " ~ remotesDir(peersDir);
+    if (!prepareRemotes(peersDir)) return "can't create the private directory " ~ shownRemotes(peersDir);
     auto q = Queue.open(peersDir, machine);
     if (!q.held) return "can't lock the queue for " ~ machine;
     q.expire(); // makes room
@@ -583,11 +588,11 @@ private string outcomeHead(size_t n, bool maybe) pure
 
 /// What a session is told instead by a host that can't ask its user to
 /// confirm a report: no word of it, as a sandboxed command may have written
-/// that, but where to find it.
-string withheldText(string peersDir)
+/// that, but where to find it. `pure`, as nothing on disk may add to it.
+string withheldText(string peersDir) pure
 {
     return "[undelivered] Messages you sent to other machines did not arrive, or may not have. This session can't ask its "
-        ~ "user to confirm the report on them, so it was added to " ~ fileIn(peersDir, "undelivered.log") ~ " instead.";
+        ~ "user to confirm the report on them, so it was added to " ~ shownRemotes(peersDir) ~ "/undelivered.log instead.";
 }
 
 private string outcomeLine(const Undelivered u)
@@ -1157,6 +1162,20 @@ unittest // two senders at once: nothing is lost, and each one's order holds
         auto own = got.filter!(i => i.startsWith(s)).array;
         assert(own.length == 10 && own.isSorted);
     }
+}
+
+unittest // a refusal names the directory as configured, not what a link there leads to
+{
+    import std.file : mkdir, symlink, write;
+    import std.path : buildPath;
+    auto dir = scratch("shown");
+    scope (exit) remove(dir);
+    mkdir(dir);
+    immutable target = buildPath(dir, "x\n\nplanted path"), link = buildPath(dir, "peers");
+    mkdir(target);
+    symlink(target, link);
+    write(buildPath(target, "remotes"), "in the way");
+    assert(put(link, "m1") == "can't create the private directory " ~ link ~ "/remotes");
 }
 
 version (unittest) private void putOne(string dir, string sender)

@@ -3334,15 +3334,22 @@ unittest // a report, which any session's sandboxed command may have planted, fo
 unittest // with nobody to confirm a report, the session hears that there is one, but not a word of it
 {
     import std.algorithm : count;
-    import std.file : tempDir, readText, rmdirRecurse, exists;
+    import std.conv : octal;
+    import std.file : tempDir, mkdirRecurse, readText, rmdirRecurse, exists, setAttributes, symlink;
     import std.path : buildPath;
     import nano.control : TurnControl;
     import nano.outbox : discard, editTaken, enqueue, takeOutcomes, takenIn;
     import nano.queue : MessageQueue;
     import core.atomic : atomicLoad;
-    auto root = buildPath(tempDir, "nd-p-withheld");
-    if (root.exists) rmdirRecurse(root);
-    scope (exit) rmdirRecurse(root);
+    // The registry is a link to a directory with a name that a sandboxed
+    // command chose: that is not told either.
+    auto top = buildPath(tempDir, "nd-p-withheld"), root = buildPath(top, "peers");
+    if (top.exists) rmdirRecurse(top);
+    scope (exit) rmdirRecurse(top);
+    immutable real_ = buildPath(top, "x\n\nplanted path");
+    mkdirRecurse(real_);
+    setAttributes(real_, octal!700);
+    symlink(real_, root);
     auto queue = MessageQueue.make;
     auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
     router.confirmUnavailable(true);
