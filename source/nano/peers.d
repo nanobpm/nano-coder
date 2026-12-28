@@ -1640,22 +1640,32 @@ struct PeerRouter
         routeLock.update((ref bool _) { routePendingLocked(queue); });
     }
 
+    /// The pass ends after a request that may have a log read
+    /// (`outbox.wasRead`): the listener goes on asking during it, so one pass
+    /// for all of them might never give the lock back. What is left waits for
+    /// the next pass.
     private void routePendingLocked(ref imported!"nano.queue".MessageQueue queue)
     {
+        import std.algorithm : filter;
+        import std.array : array;
         PeerRequest req;
         while (requests.tryTake(req))
         {
             // Unless the listener already timed it out (the sender was told
             // `refused`, so it must not run).
             if (!req.claim) continue;
-            if (req.unread) takeUnread(req, queue);
-            else if (req.outcomes) tellOutcomes(req, queue);
-            else
+            if (req.outcomes) return tellOutcomes(req, queue);
+            if (req.unread)
             {
-                PeerMessage[] all = [req.pm];
-                foreach (m; req.more) all ~= m;
-                admit(req, all, queue);
+                takeUnread(req, queue);
+                // Asked again meanwhile: the listener's next round does too,
+                // and the session gets on until then.
+                requests.edit((ref PeerRequest[] a) { a = a.filter!(q => !q.unread).array; });
+                return;
             }
+            PeerMessage[] all = [req.pm];
+            foreach (m; req.more) all ~= m;
+            admit(req, all, queue);
         }
     }
 
@@ -3424,6 +3434,61 @@ unittest // a pass over unread messages stops when its time is over, and the nex
         assert(router.takeWaiting(got) && got.pm.text == "text " ~ id);
         assert(!router.takeWaiting(got), "one for each pass");
     }
+}
+
+unittest // a pass ends after a request that may read a log, though more came in during it
+{
+    import std.file : tempDir, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : discard, enqueue, remember, takenIn;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-onescan");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    foreach (id; ["m1", "m2", "m3"])
+    {
+        auto pm = PeerMessage("s@laptop", "t", "text " ~ id, id);
+        pm.keep = 7200;
+        string file;
+        assert(remember(root, [pm], "sess-t", file).isSome);
+    }
+    long expires;
+    size_t kept;
+    assert(enqueue(root, "there", "perf", PeerMessage("sess-t", null, "lost words", "m4"), 3600, "offline", expires) is null);
+    assert(discard(root, "there", kept) == 1);
+    auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+    auto queue = MessageQueue.make;
+    router.confirm(false);
+    router.scanLimit = Duration.zero;
+    void ask(bool unread)
+    {
+        auto req = PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, root, "sess-t", !unread);
+        req.unread = unread;
+        router.requests.put(req);
+    }
+    string[] pass()
+    {
+        router.routePending(queue);
+        string[] told;
+        for (Inbound got; router.takeWaiting(got); ) told ~= got.pm.text;
+        return told;
+    }
+    // As the listener leaves them when it asks again during a reading.
+    ask(true);
+    ask(true);
+    ask(false);
+    auto live = PeerRequest(PeerMessage("s", "t", "live"), Shared!ReplyCell.make);
+    router.requests.put(live);
+    assert(pass() == ["text m1"]);
+    auto report = pass(); // not the second word on unread messages
+    assert(report.length == 1 && report[0].canFind("lost words"), "the report, and nothing after it");
+    assert(pass() == ["live"], "what was left is not lost");
+    assert(!pass().length, "until the listener's next round");
+    ask(true);
+    assert(pass() == ["text m2"]);
+    assert(takenIn(root).length == 4, "all on disk until read");
 }
 
 unittest // an unread steer comes back as edited, and an unread report comes back too
