@@ -71,11 +71,21 @@ string heartbeatText(string command, Duration elapsed)
     return format("… still running (%sm%02ss, %s)", total / 60, total % 60, head);
 }
 
-/// The bash tool's definition. `secretsNote` (from
+/// What the permission guard (`permissions.builtin_rules`) refuses on every
+/// call because it can't be inspected, said up front so a session doesn't
+/// spend a turn learning each rule from its block message (issue #670). Sent
+/// on every request: keep it short.
+enum string inspectableNote = " Every command must be inspectable before it runs: write program paths literally "
+    ~ "(not `$VAR args`), and don't pipe or redirect a script into bash/sh; use `bash -c '…'` or run a script file "
+    ~ "in the workspace.";
+
+/// The bash tool's definition. `guarded` (the permission guard is on) adds
+/// `inspectableNote`. `secretsNote` (from
 /// `nano.named_secrets.discoveryNote`) lists the declared secrets' names, so
 /// the agent knows what it may ask for; the `secrets` argument is offered
 /// only when there are some (issue #491).
-ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs, string secretsNote = null) pure
+ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs, string secretsNote = null,
+    bool guarded = true) pure
 {
     auto secretsArg = secretsNote.length
         ? `,
@@ -84,6 +94,7 @@ ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs, string secre
     return ToolDefinition("bash",
         "Run a shell command with `bash -c` and return its stdout, stderr and exit code. "
         ~ "Long output is truncated to its head and tail; the complete output is saved to a file whose path is included."
+        ~ (guarded ? inspectableNote : "")
         ~ secretsNote,
         parseJSON(format(`{
             "type": "object",
