@@ -2328,7 +2328,8 @@ unittest // the bash description states the guard's rules only while it is on (i
     // The note says what the guard does: it refuses these and allows its advice.
     Policy guard;
     string verdict(string command) { return guard.check("bash", JSONValue(["command": command])); }
-    foreach (refused; ["$B --help", "cat x.sh | bash", "bash < x.sh"])
+    // `B` is computed on the line: an inherited `B=echo` would be resolved and allowed.
+    foreach (refused; ["B=$(command -v foo); $B --help", "cat x.sh | bash", "bash < x.sh"])
         assert(verdict(refused) !is null, refused);
     foreach (advised; ["./target/debug/foo --help", "bash -c 'echo hi'", "bash x.sh"])
         assert(verdict(advised) is null, advised);
