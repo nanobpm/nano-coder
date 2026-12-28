@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration test: session messages between two machines (issue #663).
+"""Integration test: session messages between two machines (issues #663, #664).
 
 Two "machines" are two homes, each with its own config, session logs and peer
 registry. A stand-in `ssh` on PATH runs the remote command in the other home,
@@ -26,6 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TIMEOUT = 40
 RESULTS = {}  # prompt token -> what its tool answered
 SEEN = []  # every peer message a model was given: its text
+RAW = []  # the same, with their labels
+LOST = []  # every report of undelivered messages a model was given
 REFUSED = []  # answers to PINGPONG replies that were not delivered
 
 # The stand-in: `ssh <options> -- <destination> <command>`.
@@ -42,6 +44,11 @@ fi
 . "$root/$dest/env"
 echo "Welcome to $dest"
 cd "$HOME"
+# The link breaks right before the answer to a message comes back.
+if [ -e "$root/drop-$dest" ]; then
+    sh -c "exec $3" | awk '/"results":|"status":"(delivered|queued)"/ { system("kill -9 '$$'"); exit } { print; fflush() }'
+    exit 255
+fi
 exec sh -c "exec $3"
 """
 
@@ -67,7 +74,8 @@ class Handler(BaseHTTPRequestHandler):
         last = messages[-1]
         call = None
         if last.get("role") == "tool":
-            asked = next(text_of(m) for m in reversed(messages) if m["role"] == "user")
+            asked = next(text_of(m) for m in reversed(messages) if m["role"] == "user"
+                         and not text_of(m).startswith("[undelivered]"))
             if not asked.startswith("[from "):
                 RESULTS[re.search(r"TOKEN=(\w+)", asked).group(1)] = text_of(last)
             elif not text_of(last).startswith(("delivered", "queued")):
@@ -77,7 +85,10 @@ class Handler(BaseHTTPRequestHandler):
             m = re.search(r"CALL (\w+) (\{.*\}) TOKEN=", text, re.S)
             # First: its label holds the sender's title, which is a CALL here.
             peer = re.match(r"\[from ([^\] ]+)[^\]]*\] (.*)", text, re.S)
-            if peer:
+            if text.startswith("[undelivered]"):
+                LOST.append(text)
+            elif peer:
+                RAW.append(text)
                 SEEN.append(f"[from {peer.group(1)}] {peer.group(2)}")
                 if "PINGPONG" in peer.group(2):
                     call = ("session_send", json.dumps({"to": peer.group(1), "text": "PINGPONG"}))
@@ -154,12 +165,18 @@ class World:
         return [int(p) for p, d in rows if dest in (None, d)]
 
     def running(self):
-        """Processes that belong to this world: its ssh stand-ins and bridges."""
-        out = subprocess.run(["ps", "-eo", "pid=,stat=,args="], capture_output=True, text=True).stdout
-        rows = [l.split(None, 2) for l in out.splitlines()]
-        dialled = set(self.dials())
-        # The stand-in execs the bridge, so a link is one pid from `dials`.
-        return [r for r in rows if len(r) == 3 and not r[1].startswith("Z") and int(r[0]) in dialled]
+        """The pids of this world's links that are alive.
+
+        The stand-in execs the bridge, so a link is one pid from `dials`.
+        Asked with signal 0, not `ps`: a macOS sandbox can't run that.
+        """
+        def alive(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+        return [p for p in self.dials() if alive(p)]
 
     def state(self, machine, remote):
         try:
@@ -301,7 +318,7 @@ def handover(w):
     until("arrives", lambda: got("after-handover"))
     a2.quit()
     until("nothing left", lambda: not w.running(), 10)
-    has(b.send("docs@laptop-unverified", "x"), "unreachable")
+    has(b.send("docs@laptop-unverified", "x"), "queued: machine offline")
 
 
 def reconnect(w):
@@ -322,7 +339,7 @@ def reconnect(w):
     assert [len(got(f"round-{i}.")) for i in range(3)] == [1, 1, 1]
     start = time.monotonic()
     has(a.send("docs", "local"), "delivered")
-    has(a.send("x@gone", "x"), "unreachable", "No route to host")
+    has(a.send("x@gone", "x"), "queued: machine offline", "No route to host")
     listing = a.call("sessions_list")
     took = time.monotonic() - start
     has(listing, a2.id, b.id, "gone: unreachable", "slow: unreachable")
@@ -350,6 +367,91 @@ def both_dial(w):
     a.quit()
     b.quit()
     until("nothing left", lambda: not w.running(), 10)
+
+
+def trusting(w):
+    """Two machines that know each other by their keys; from now on only the laptop dials."""
+    w.machine("laptop", {"server": True})
+    w.machine("server", {"laptop": True})
+    a, b = w.session("laptop", "perf"), w.session("server", "engine")
+    w.linked("laptop", "server")
+    until("trusted", lambda: "delivered" in a.send("engine@server", "warm-up"))
+    until("trusted", lambda: "delivered" in b.send("perf@laptop", "warm-up"))
+    open(f"{w.root}/offline-laptop", "w").close()
+    return a, b
+
+
+def cut(w, flag):
+    """End the link; dials to the server meet `flag` until it is removed."""
+    open(f"{w.root}/{flag}-server", "w").close()
+    for pid in w.running():
+        os.kill(pid, signal.SIGKILL)
+
+
+def queue_of(w, machine="laptop", remote="server"):
+    try:
+        with open(f"{w.root}/{machine}/peers/remotes/{remote}.queue") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def offline(w):
+    """Messages sent while the link is down wait on disk, and arrive once, together, after a restart."""
+    a, b = trusting(w)
+    a2 = w.session("laptop", "docs")
+    cut(w, "offline")
+    until("down", lambda: w.state("laptop", "server").get("phase") == "down")
+    has(a.send("engine@server", "late-1"), "queued: machine offline", "kept on this machine until", "couldn't be checked")
+    has(a.send("engine@server", "late-2"), "queued")
+    has(a.send(f"{b.id}@server", "late-3"), "queued")
+    has(a2.send("nobody@server", "lost-1"), "queued")
+    path = f"{w.root}/laptop/peers/remotes/server.queue"
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    a.quit()
+    # As if they had been sent two hours ago.
+    q = queue_of(w)
+    assert len(q["waiting"]) == 4, q
+    for m in q["waiting"]:
+        m["sent"] -= 7200
+    with open(path, "w") as f:
+        json.dump(q, f)
+    a = w.session("laptop", "perf")
+    turns = len(RAW)
+    os.unlink(f"{w.root}/offline-server")
+    until("arrives", lambda: got("late-1"), 90)
+    until("settled", lambda: queue_of(w) is None)
+    until("the sender is told", lambda: LOST)
+    time.sleep(3)
+    assert len(RAW) == turns + 1, RAW[turns:]
+    text = RAW[-1]
+    has(text, "[from perf@laptop", "2 hours ago]")
+    assert text.index("late-1") < text.index("late-2") < text.index("late-3"), text
+    assert len(LOST) == 1, LOST
+    has(LOST[0], "nobody@server", "not running", "lost-1")
+    has(a.send("engine@server", "live-again"), "delivered")
+
+
+def lost_answer(w):
+    """The link breaks between delivery and its answer: exactly one delivery, also after the receiver restarts."""
+    a, b = trusting(w)
+    cut(w, "offline")
+    until("down", lambda: w.state("laptop", "server").get("phase") == "down")
+    open(f"{w.root}/drop-server", "w").close()
+    os.unlink(f"{w.root}/offline-server")
+    until("up", lambda: w.state("laptop", "server").get("phase") == "live")
+    has(a.send("engine@server", "once-live"), "queued", "may or may not have arrived")
+    until("arrives", lambda: got("once-live"))
+    has(a.send("engine@server", "once-queued"), "queued")
+    until("arrives", lambda: got("once-queued"), 90)
+    assert len(queue_of(w)["waiting"]) >= 2, "their answers were lost"
+    b.quit()
+    w.session("server", "engine")
+    os.unlink(f"{w.root}/drop-server")
+    until("settled", lambda: queue_of(w) is None, 90)
+    time.sleep(1)
+    assert [len(got("once-live")), len(got("once-queued"))] == [1, 1], SEEN
+    assert not LOST, LOST
 
 
 def limits(w):
@@ -423,10 +525,10 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ok = True
     names = sys.argv[2:]
-    for case in (both_ways, handover, reconnect, both_dial, limits, hops, asks):
+    for case in (both_ways, handover, reconnect, both_dial, limits, hops, offline, lost_answer, asks):
         if names and case.__name__ not in names:
             continue
-        del SEEN[:], REFUSED[:]
+        del SEEN[:], RAW[:], LOST[:], REFUSED[:]
         # Not in TMPDIR: a macOS one leaves no room for a socket path (at most 104 bytes).
         root = tempfile.mkdtemp(prefix="npb.", dir="/tmp")
         w = World(binary, f"http://127.0.0.1:{server.server_address[1]}/v1", root)

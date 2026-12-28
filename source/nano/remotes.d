@@ -23,6 +23,8 @@
 ///     us, learned over our own (ssh-authenticated) link to it.
 ///   - `<name>.in`: which bridge for `<name>` is the newest; older ones exit.
 ///   - `<12 hex digits>.s`: the link's socket.
+///   - the queue of messages for each machine, and what this one remembers of
+///     those it took (`nano.outbox`). Whoever serves the link sends the queue.
 module nano.remotes;
 @safe:
 
@@ -35,7 +37,7 @@ import std.string : indexOf, representation, strip;
 import nano.clock : monoNow, since, sleepFor;
 import nano.option : Option, none, orElse, some, unwrap;
 import nano.peers : Status, ensureDir, maxMessageBytes, readOwnSmall, replaceOwnSmall;
-import nano.remote_proto : Hello, Remote, RemoteSession, backoffMs, clean, exitCause, frameLine, helloLine, intField,
+import nano.remote_proto : Hello, Outcome, Remote, RemoteSession, backoffMs, clean, exitCause, frameLine, helloLine, intField,
     maxLineBytes, parseFrame, parseHello, parseSessions, parseStatus, protocolVersion, sessionsJson, sshCommand, stampInbound,
     textField, unverifiedName, machineName;
 import nano.result : Result, unwrap, unwrapErr;
@@ -77,10 +79,7 @@ struct Site
     /// through one, but what is planted inside it is distrusted.
     private string resolvedDir() const
     {
-        import nano.safeio : realPath;
-        import std.path : buildPath;
-        immutable real_ = realPath(peersDir);
-        return buildPath(real_.length ? real_ : peersDir, "remotes");
+        return imported!"nano.outbox".remotesDir(peersDir);
     }
 
     /// Remove the link socket of machine `name`, if any; whether it is gone.
@@ -104,10 +103,7 @@ struct Site
     /// Create the `remotes` directory; false when it can't be private.
     private bool prepare() const
     {
-        import nano.safeio : makeLogDirNoFollow;
-        import std.file : FileException;
-        try return ensureDir(peersDir) && makeLogDirNoFollow(resolvedDir) == 0;
-        catch (FileException) return false; // the caller reports it
+        return imported!"nano.outbox".prepareRemotes(peersDir);
     }
 }
 
@@ -133,7 +129,7 @@ private string sha256(string s)
 }
 
 /// 64 random hex digits from the OS; throws when it has none to give.
-private string randomHex()
+string randomHex()
 {
     import std.digest : LetterCase, toHexString;
     import std.stdio : File;
@@ -408,9 +404,11 @@ private struct Client
 
 private JSONValue lostAnswer(string why)
 {
-    return JSONValue(["status": JSONValue("unreachable"), "uncertain": JSONValue(true),
-        "note": JSONValue(why ~ "; the message may or may not have arrived, and it is not sent again")]);
+    return JSONValue(["status": JSONValue("unreachable"), "uncertain": JSONValue(true), "note": JSONValue(why)]);
 }
+
+/// Added to the cause when a message's answer was lost.
+private enum maybeArrived = "; the message may or may not have arrived";
 
 /// Serve the link on `w` to `machine` until it ends; why it did (null when
 /// `stop` was set). `up` announces the link, once local sessions can use it:
@@ -429,6 +427,17 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
 
     // The caller holds `<name>.bind`, so a socket still there is stale.
     immutable path = site.socket(machine);
+    // Sends what waited for the machine. It is a client of the socket below,
+    // so it is waited for only once that is closed (its answer comes at
+    // once), but before the caller gives `<name>.bind` up: that makes it the
+    // only one to send this queue.
+    auto halt = Shared!bool.make(false);
+    JoinHandle[] flusher;
+    scope (exit)
+    {
+        halt.update((ref bool b) { b = true; });
+        foreach (ref t; flusher) t.join();
+    }
     auto listener = unixSocket();
     scope (exit) listener.close();
     if (!site.dropSocket(machine)) return "cannot replace " ~ path;
@@ -442,6 +451,8 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
     scope (exit) site.dropSocket(machine);
 
     up();
+    Site here = site;
+    flusher = [spawnDaemon(&flushQueue, here, machine, halt)];
 
     Client[] clients;
     long lastId;
@@ -527,6 +538,65 @@ private string serveLink(const ref Site site, string machine, bool trusted, ref 
     }
 }
 
+/// Send what waits for `machine`, now and as it comes in, until `halt`.
+private void flushQueue(Site site, string machine, Shared!bool halt)
+{
+    import nano.outbox : waitingFor;
+    import std.algorithm : min;
+    enum first = 1.seconds;
+    Duration pause = first;
+    for (; !halt.get; )
+    {
+        if (!waitingFor(site.peersDir, machine)) { pause = first; nap(500.msecs, halt); continue; }
+        // What must wait on (a full inbox) isn't asked about all the time.
+        if (flushOnce(site, machine)) pause = first;
+        else { nap(pause, halt); pause = min(pause * 2, 30.seconds); }
+    }
+}
+
+/// Send all that waits for `machine` in one request and record the answers;
+/// whether nothing of it has to be sent again.
+private bool flushOnce(const ref Site site, string machine)
+{
+    import nano.clock : stdTimeNow;
+    import nano.outbox : Delivery, lease, settle;
+    import nano.peers : paramsOf;
+    import std.algorithm : any;
+    import std.datetime.systime : stdTimeToUnixTime;
+    auto batch = lease(site.peersDir, machine);
+    if (!batch.length) return false;
+    JSONValue[] messages;
+    immutable now = stdTimeToUnixTime!long(stdTimeNow);
+    foreach (w; batch)
+    {
+        auto pm = w.pm;
+        pm.age = now - w.sentAt;
+        messages ~= JSONValue(["to": JSONValue(w.to), "params": paramsOf(pm)]);
+    }
+    auto a = askAll(site, [machine], JSONValue(["op": JSONValue("deliver"), "messages": JSONValue(messages)]), answerLimit + 5.seconds)[0];
+    // No answer for a message: it stays, whatever came of it. The other
+    // machine recognizes the ones it did take.
+    auto lost = Delivery(Status.unreachable, a.why, true);
+    Delivery[] results;
+    bool maybe = a.uncertain;
+    if (a.ok)
+    {
+        lost.note = parseStatus(a.reply).note;
+        if (auto u = "uncertain" in a.reply.objectNoRef) maybe = u.type == JSONType.true_;
+        if (auto list = "results" in a.reply.objectNoRef)
+            if (list.type == JSONType.array)
+                foreach (e; list.arrayNoRef)
+                {
+                    immutable o = parseStatus(e);
+                    auto again = e.type == JSONType.object ? "retry" in e.objectNoRef : null;
+                    results ~= Delivery(o.status, o.note, again !is null && again.type == JSONType.true_);
+                }
+    }
+    if (maybe) lost.note ~= maybeArrived;
+    settle(site.peersDir, machine, batch, results, lost);
+    return results.length >= batch.length && !results.any!(d => d.retry);
+}
+
 /// Take what local client `c` sent; its one request goes out on the link
 /// under a fresh id. A client that hangs up or misbehaves is closed.
 private void readClient(ref Client c, ref Wire w, ref long lastId)
@@ -574,9 +644,7 @@ private void work(Site site, string machine, bool trusted, string line, Chan!str
 /// a target is always a session of this machine, so nothing is relayed.
 private string serveOp(const ref Site site, string machine, bool trusted, string line, Shared!bool over)
 {
-    import nano.cross_session : resolve;
     import nano.handle : plausibleId;
-    import nano.session_history : HistoryError;
     auto req = parseFrame(line).orElse(JSONValue(string[string].init));
     JSONValue r = ["re": JSONValue(intField(req, "id", 0))];
     void refuse(Status s, string note) { immutable string status = s; r["status"] = status; r["note"] = note; }
@@ -587,22 +655,13 @@ private string serveOp(const ref Site site, string machine, bool trusted, string
             r["sessions"] = sessionsJson(listening(site));
             break;
         case "resolve":
-            // The local rules over the sessions that listen, but not their
-            // error texts, which would name directories.
-            RemoteSession[] all = listening(site), found;
-            auto infos = asInfos(all);
-            try
-            {
-                immutable id = resolve(to, infos).id;
-                foreach (s; all) if (s.id == id) found ~= s;
-            }
-            catch (HistoryError e)
-            {
-                import std.algorithm : canFind;
-                if (e.msg.canFind("ambiguous")) refuse(Status.refused, "the address matches several sessions there; use a handle or id");
-                else refuse(Status.notRunning, "no session listening for messages there matches");
-            }
+            Outcome why;
+            RemoteSession[] found;
+            immutable id = resolveHere(site, to, why);
+            foreach (s; listening(site)) if (id.length && s.id == id) found ~= s;
             if (found.length) r["sessions"] = sessionsJson(found);
+            else if (id.length) refuse(Status.notRunning, "the session has just ended");
+            else refuse(why.status, why.note);
             break;
         case "send":
             if (!plausibleId(to)) { refuse(Status.refused, "the target is not a session id"); break; }
@@ -614,10 +673,82 @@ private string serveOp(const ref Site site, string machine, bool trusted, string
             immutable status = imported!"nano.peers".send(site.peersDir, to, pm.unwrap("checked isErr"), note, over);
             refuse(status, note);
             break;
+        case "deliver":
+            r["results"] = deliverAll(site, machine, trusted, req, over);
+            break;
         default:
             refuse(Status.refused, "not something a linked machine may ask for");
     }
     return frameLine(r);
+}
+
+/// Hand out messages that waited for this machine, those for one session
+/// together and in order; what came of each. `retry` marks the ones that
+/// should be sent again.
+private JSONValue deliverAll(const ref Site site, string machine, bool trusted, const JSONValue req, Shared!bool over)
+{
+    import nano.outbox : Delivery, seen;
+    import nano.peers : PeerMessage, sendBatch;
+    const(JSONValue)[] all;
+    if (auto list = "messages" in req.objectNoRef)
+        if (list.type == JSONType.array) all = list.arrayNoRef;
+    if (all.length > imported!"nano.outbox".maxWaiting) all = all[0 .. imported!"nano.outbox".maxWaiting];
+    auto results = new Delivery[all.length];
+    static struct Group { string id; PeerMessage[] pms; size_t[] at; }
+    Group[] groups;
+    auto start = monoNow;
+    // Under the sender's own limit for an answer to all of them.
+    enum total = 100.seconds;
+    foreach (i, e; all)
+    {
+        auto params = e.type == JSONType.object ? "params" in e.objectNoRef : null;
+        if (params is null) { results[i] = Delivery(Status.refused, "no message"); continue; }
+        auto pm = stampInbound(*params, machine, trusted);
+        if (pm.isErr) { results[i] = Delivery(Status.refused, pm.unwrapErr("checked isErr")); continue; }
+        auto m = pm.unwrap("checked isErr");
+        // Before its target is looked up, which may be gone since.
+        if (seen(site.peersDir, [m])[0]) { results[i] = Delivery(Status.delivered); continue; }
+        Outcome why;
+        immutable id = resolveHere(site, textField(e, "to"), why);
+        if (!id.length) { results[i] = Delivery(why.status, why.note); continue; }
+        size_t g;
+        while (g < groups.length && groups[g].id != id) g++;
+        if (g == groups.length) groups ~= Group(id);
+        groups[g].pms ~= m;
+        groups[g].at ~= i;
+    }
+    foreach (g; groups)
+    {
+        auto d = Delivery(Status.unreachable, "the target machine ran out of time", true);
+        immutable left = total - since(start);
+        // A session that is slow to answer must not hold up the others: it
+        // is asked again, and knows what it took.
+        if (left > 1.seconds && !over.get)
+            d.status = sendBatch(site.peersDir, g.id, g.pms, d.note, d.retry, over, left < 10.seconds ? left : 10.seconds);
+        foreach (i; g.at) results[i] = d;
+    }
+    JSONValue[] r;
+    foreach (d; results)
+    {
+        immutable string status = d.status;
+        r ~= JSONValue(["status": JSONValue(status), "note": JSONValue(d.note), "retry": JSONValue(d.retry)]);
+    }
+    return JSONValue(r);
+}
+
+/// The listening session here that `to` names, by the local rules but not
+/// with their error texts, which would name directories; else null and `why`.
+private string resolveHere(const ref Site site, string to, out Outcome why)
+{
+    import nano.cross_session : resolve;
+    import nano.session_history : HistoryError;
+    import std.algorithm : canFind;
+    auto infos = asInfos(listening(site));
+    try return resolve(to, infos).id;
+    catch (HistoryError e)
+        why = e.msg.canFind("ambiguous") ? Outcome(Status.refused, "the address matches several sessions there; use a handle or id")
+            : Outcome(Status.notRunning, "no session listening for messages there matches");
+    return null;
 }
 
 /// The sessions here that accept messages.
@@ -1175,7 +1306,14 @@ string[] statusLines(const ref Site site)
         r ~= l.why.length ? l.problem
             : format("%s: linked, %s session%s listening%s", l.machine, l.sessions.length, l.sessions.length == 1 ? "" : "s",
                 site.remote(l.machine).orElse(Remote.init).trust ? ", trusted" : "");
-    return r;
+    return r ~ imported!"nano.outbox".waitingLines(site.peersDir);
+}
+
+/// Whether messages for `machine` may be kept while it can't be reached: it
+/// is configured, or has been linked. Any other name may be a typo.
+bool mayQueue(const ref Site site, string machine)
+{
+    return machine != site.self && (site.remote(machine).isSome || linkState(site, machine).phase.length);
 }
 
 /// The session `to` on `machine` per that machine's rules, or none with why
@@ -1197,20 +1335,19 @@ Option!RemoteSession resolveRemote(const ref Site site, string to, string machin
     return Option!RemoteSession(none);
 }
 
-/// Deliver `pm` to session `id` on `machine`: once, never again. A message
-/// whose answer was lost is `unreachable` with `uncertain` set.
+/// Deliver `pm` to session `id` on `machine`, trying once. A message whose answer was lost is `unreachable` with `uncertain` set.
 Status sendRemote(const ref Site site, string id, string machine, imported!"nano.peers".PeerMessage pm,
     out string note, out bool uncertain)
 {
-    import nano.peers : requestLine;
+    import nano.peers : paramsOf;
     auto req = JSONValue(["op": JSONValue("send"), "to": JSONValue(id),
-        "params": parseJSON(requestLine(pm, 1))["params"]]);
+        "params": paramsOf(pm)]);
     // The other side reads no longer line; say so rather than lose the link.
     if (frameLine(req).length > maxMessageBytes) { note = "message too long"; return Status.refused; }
     auto a = askAll(site, [machine], req, answerLimit + 10.seconds)[0];
     if (!a.ok)
     {
-        note = a.uncertain ? a.why ~ "; the message may or may not have arrived, and it is not sent again" : a.why;
+        note = a.uncertain ? a.why ~ maybeArrived : a.why;
         uncertain = a.uncertain;
         return Status.unreachable;
     }
@@ -1218,6 +1355,7 @@ Status sendRemote(const ref Site site, string id, string machine, imported!"nano
     note = got.note;
     if (got.status == Status.unreachable)
         if (auto u = "uncertain" in a.reply.objectNoRef) uncertain = u.type == JSONType.true_;
+    if (uncertain) note ~= maybeArrived;
     return got.status;
 }
 

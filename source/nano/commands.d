@@ -37,7 +37,7 @@ immutable Command[] commands = [
     Command("/tools", "", "List available tools"),
     Command("/skills", "", "List skills the agent can load"),
     Command("/subagents", "[on|off] [--save] | show <id> | stop <id>|all", "List sub-agents, show or stop one, or switch the agent tool on/off"),
-    Command("/messages", "[on|off|confirm on|off] [--save]", "Show or switch inter-session messages (session_send) and confirmation"),
+    Command("/messages", "[on|off|confirm on|off|discard <machine>] [--save]", "Show or switch inter-session messages (session_send) and confirmation, or discard what waits for an offline machine"),
     Command("/model", "[provider/model]", "Show the model and pick a new one (or switch directly)"),
     Command("/mode", "[normal|plan|auto]", "Show or set the agent mode (Shift+Tab cycles)"),
     Command("/tweet", "[on|off]", "Toggle tweet mode (or set on|off): messages you type are held to 140 characters"),

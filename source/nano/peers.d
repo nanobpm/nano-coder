@@ -44,7 +44,7 @@ module nano.peers;
 @safe:
 
 import std.algorithm : canFind, endsWith;
-import std.array : appender;
+import std.array : appender, join;
 import std.format : format;
 import std.json;
 import std.string : strip;
@@ -67,21 +67,22 @@ enum size_t maxMessageBytes = 64 * 1024;
 /// user must not let peers grow the session's memory without bound.
 enum size_t maxQueuedBytes = 1024 * 1024;
 
+/// The longest request line a listener reads: a batch of messages that waited
+/// for this machine (`sendBatch`). A single message keeps `maxMessageBytes`.
+enum size_t maxBatchBytes = 512 * 1024;
+
 /// The label a delivered message carries, e.g.
 /// `[from session ab88e980 · ts-performance-matrix] …`, or with the sender's
-/// handle (issue #300) `[from perf-matrix · ts-performance-matrix] …`.
-string label(string senderId, string title, string name = null) pure
+/// handle (issue #300) `[from perf-matrix · ts-performance-matrix] …`. `late`
+/// says when a message that was held up was sent (issue #664).
+string label(string senderId, string title, string name = null, string late = null) pure
 {
-    if (name.strip.length)
-        return title.strip.length
-            ? format("[from %s · %s]", name.strip, title.strip)
-            : format("[from %s]", name.strip);
+    immutable tail = (title.strip.length ? " · " ~ title.strip : "") ~ (late.length ? " · " ~ late : "") ~ "]";
+    if (name.strip.length) return "[from " ~ name.strip ~ tail;
     // Generated ids are `sess-<timestamp>-<random>`: their prefix is shared
     // by every session, so a short label must keep the distinguishing tail.
     auto brief = senderId.length > 8 ? senderId[$ - 8 .. $] : senderId;
-    return title.strip.length
-        ? format("[from session %s · %s]", brief, title.strip)
-        : format("[from session %s]", brief);
+    return "[from session " ~ brief ~ tail;
 }
 
 unittest
@@ -92,6 +93,8 @@ unittest
     assert(label("short", "t") == "[from session short · t]");
     assert(label("rest-ab88e980", "matrix", "perf") == "[from perf · matrix]");
     assert(label("rest-ab88e980", "", "perf") == "[from perf]");
+    assert(label("rest-ab88e980", "t", "perf", "sent then") == "[from perf · t · sent then]");
+    assert(label("rest-ab88e980", "", null, "sent then") == "[from session ab88e980 · sent then]");
 }
 
 /// The peers directory: `NANO_CODER_PEERS`, else `peers` next to the
@@ -166,6 +169,11 @@ struct PeerMessage
     /// The thread: the originating message's contextId, kept by replies in
     /// both directions (null from an older sender).
     string thread;
+    /// For how many seconds the receiver must remember `messageId`, as the
+    /// sender may send the message again (issue #664); 0: it is sent once.
+    long keep;
+    /// How many seconds ago it was sent, for one that waited for a link.
+    long age;
 }
 
 /// The `message/send` params, or the error the sender reads.
@@ -210,6 +218,10 @@ Result!(PeerMessage, string) parseMessage(JSONValue params) pure
                         }
                     if (auto v = "thread" in n.objectNoRef)
                         if (v.type == JSONType.string) pm.thread = v.str;
+                    if (auto v = "keep" in n.objectNoRef)
+                        if (v.type == JSONType.integer && v.integer > 0) pm.keep = v.integer;
+                    if (auto v = "age" in n.objectNoRef)
+                        if (v.type == JSONType.integer && v.integer > 0) pm.age = v.integer;
                 }
     return R.ok(pm);
 }
@@ -217,10 +229,29 @@ Result!(PeerMessage, string) parseMessage(JSONValue params) pure
 /// The request line for `pm` (one JSON object, newline-terminated).
 string requestLine(PeerMessage pm, long id) pure
 {
+    return rpcLine("message/send", paramsOf(pm), id);
+}
+
+private string rpcLine(string method, JSONValue params, long id) pure
+{
+    JSONValue req = [
+        "jsonrpc": JSONValue("2.0"),
+        "id": JSONValue(id),
+        "method": JSONValue(method),
+        "params": params,
+    ];
+    return req.jsonText(JSONOptions.doNotEscapeSlashes) ~ "\n";
+}
+
+/// The `message/send` params for `pm`: what `parseMessage` reads.
+JSONValue paramsOf(const PeerMessage pm) pure
+{
     JSONValue nano = ["title": JSONValue(pm.senderTitle), "confirm": JSONValue(pm.confirm)];
     if (pm.senderName.length) nano["name"] = pm.senderName;
     nano["hop"] = pm.hop ? pm.hop : 1;
     if (pm.thread.length) nano["thread"] = pm.thread;
+    if (pm.keep > 0) nano["keep"] = pm.keep;
+    if (pm.age > 0) nano["age"] = pm.age;
     JSONValue part = ["kind": JSONValue("text"), "text": JSONValue(pm.text)];
     JSONValue msg = [
         "role": JSONValue("user"),
@@ -229,13 +260,7 @@ string requestLine(PeerMessage pm, long id) pure
         "contextId": JSONValue(pm.senderId),
         "metadata": JSONValue(["nano": nano]),
     ];
-    JSONValue req = [
-        "jsonrpc": JSONValue("2.0"),
-        "id": JSONValue(id),
-        "method": JSONValue("message/send"),
-        "params": JSONValue(["message": msg]),
-    ];
-    return req.jsonText(JSONOptions.doNotEscapeSlashes) ~ "\n";
+    return JSONValue(["message": msg]);
 }
 
 unittest
@@ -276,13 +301,15 @@ enum Status : string
     unreachable = "unreachable",
 }
 
-/// The response line for one request.
-private string responseLine(JSONValue id, Status status, string message) pure
+/// The response line for one request; `retry`: not taken, but it may be later.
+private string responseLine(JSONValue id, Status status, string message, bool retry = false) pure
 {
+    JSONValue result = ["status": JSONValue(status), "message": JSONValue(message)];
+    if (retry) result["retry"] = true;
     JSONValue resp = [
         "jsonrpc": JSONValue("2.0"),
         "id": id,
-        "result": JSONValue(["status": JSONValue(status), "message": JSONValue(message)]),
+        "result": result,
     ];
     return resp.jsonText(JSONOptions.doNotEscapeSlashes) ~ "\n";
 }
@@ -336,6 +363,13 @@ struct PeerRequest
     /// The UI thread's answer: status and note for the sender (a handle:
     /// default-constructible, always set before the request is put).
     Shared!ReplyCell reply;
+    /// The messages that come with `pm`, after it (`sendBatch`).
+    immutable(PeerMessage)[] more;
+    /// The registry's directory, where taken messages are remembered.
+    string dir;
+    /// No message, but word that the session has outcomes of its own queued
+    /// messages to read (`outbox.takeOutcomes`); its id is `pm.senderId`.
+    bool outcomes;
 }
 
 struct ReplyCell
@@ -349,6 +383,8 @@ struct ReplyCell
     /// The listener gave up waiting and told the sender `refused`: routing
     /// must drop the request, or a retry of the "failed" send runs twice.
     bool expired;
+    /// Refused, but only for now.
+    bool retry;
 }
 
 /// The peers-dir file whose flock serializes every listener's owner claim
@@ -498,7 +534,7 @@ struct PeerListener
             throw new ListenError(format("cannot dup listener fd for %s", path));
         }
         impl.serveFd = serveFd;
-        impl.thread = spawnDaemon(&serve, serveFd, requests, impl.stop);
+        impl.thread = spawnDaemon(&serve, serveFd, requests, impl.stop, dir, id);
         return PeerListener(NotNull!Impl(impl));
     }
 
@@ -538,8 +574,10 @@ struct PeerListener
         removeOwner(impl.dir, impl.id);
     }
 
-    private static void serve(imported!"std.socket".socket_t handle_, Chan!PeerRequest requests, Shared!bool stop)
+    private static void serve(imported!"std.socket".socket_t handle_, Chan!PeerRequest requests, Shared!bool stop,
+        string dir, string id)
     {
+        import nano.clock : monoNow, since;
         import core.time : msecs;
         import std.socket : Socket, SocketSet, SocketException, AddressFamily, SocketType;
         import core.sys.posix.unistd : getuid;
@@ -547,9 +585,30 @@ struct PeerListener
         auto listener = new Socket(handle_, AddressFamily.UNIX);
         scope (exit) listener.close();
         auto set = new SocketSet;
+        // Messages this machine holds for others (issue #664): their expiry
+        // needs somebody to notice it, and this session its outcomes.
+        auto told = Shared!ReplyCell.make;
+        bool telling;
+        auto lastRound = monoNow;
+        void round()
+        {
+            import core.time : seconds;
+            import nano.outbox : tend;
+            if (since(lastRound) < 2.seconds) return;
+            lastRound = monoNow;
+            if (!tend(dir, id, (string other) => accepts(dir, other))) return;
+            // One word at a time, however long the session takes to read it.
+            bool pending;
+            told.update((ref ReplyCell c) { pending = telling && !c.resolved; });
+            if (pending) return;
+            telling = true;
+            told = Shared!ReplyCell.make;
+            requests.put(PeerRequest(PeerMessage(id), told, null, dir, true));
+        }
         while (!stop.get)
         {
             import core.stdc.errno : errno, EINTR;
+            round();
             set.reset();
             set.add(listener);
             int n;
@@ -597,21 +656,21 @@ struct PeerListener
                 conn.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, 5.seconds);
             }
             catch (SocketException) continue; // the peer already left (EINVAL on macOS)
-            handle(conn, requests, stop);
+            handle(conn, requests, stop, dir);
         }
     }
 
     /// One request/response exchange on an accepted connection: parse, hand
     /// to the UI thread, wait for its answer (bounded, so a stuck consumer
     /// never pins the listener), reply.
-    private static void handle(Socket conn, Chan!PeerRequest requests, Shared!bool stop)
+    private static void handle(Socket conn, Chan!PeerRequest requests, Shared!bool stop, string dir)
     {
         import nano.clock : monoNow, since;
         import core.time : msecs, seconds;
-        auto line = readLine(conn);
+        auto line = readLine(conn, 30.seconds, Shared!bool.init, maxBatchBytes);
         if (line is null) return;
         JSONValue id0 = JSONValue(0);
-        if (line.length > maxMessageBytes)
+        if (line.length > maxBatchBytes)
         {
             sendReply(conn, responseLine(id0, Status.refused, "message too long"));
             return;
@@ -639,20 +698,40 @@ struct PeerListener
         if (auto pid = "id" in v.objectNoRef) id = *pid;
         auto method = "method" in v.objectNoRef;
         auto params = "params" in v.objectNoRef;
-        if (method is null || method.type != JSONType.string
-            || method.str != "message/send" || params is null)
+        immutable name = method !is null && method.type == JSONType.string ? method.str : null;
+        if ((name != "message/send" && name != batchMethod) || params is null)
         {
-            sendReply(conn, responseLine(id, Status.refused, "expected a message/send request"));
+            sendReply(conn, responseLine(id, Status.refused, noBatch));
             return;
         }
-        auto pm = parseMessage(*params);
-        if (pm.isErr)
+        if (name == "message/send" && line.length > maxMessageBytes)
         {
-            sendReply(conn, responseLine(id, Status.refused, pm.unwrapErr("isErr")));
+            sendReply(conn, responseLine(id, Status.refused, "message too long"));
+            return;
+        }
+        const(JSONValue)[] each;
+        if (name == "message/send") each = [*params];
+        else if (params.type == JSONType.object)
+            if (auto list = "messages" in params.objectNoRef)
+                if (list.type == JSONType.array) each = list.arrayNoRef;
+        immutable(PeerMessage)[] messages;
+        foreach (e; each)
+        {
+            auto pm = parseMessage(e);
+            if (pm.isErr)
+            {
+                sendReply(conn, responseLine(id, Status.refused, pm.unwrapErr("isErr")));
+                return;
+            }
+            messages ~= pm.unwrap("isOk");
+        }
+        if (!messages.length)
+        {
+            sendReply(conn, responseLine(id, Status.refused, "no messages"));
             return;
         }
         auto cell = Shared!ReplyCell.make;
-        requests.put(PeerRequest(pm.unwrap("isOk"), cell));
+        requests.put(PeerRequest(messages[0], cell, messages[1 .. $], dir));
         // The UI thread answers within moments (mid-turn) or after the user
         // decides (idle, confirm on): block on the cell's condition (woken
         // by the answering update), bounded so a wedged consumer never pins
@@ -670,17 +749,17 @@ struct PeerListener
             if (expired)
             {
                 purgeExpired(requests);
-                sendReply(conn, responseLine(id, Status.refused, "the target session did not answer in time"));
+                sendReply(conn, responseLine(id, Status.refused, "the target session did not answer in time", true));
                 return;
             }
             // Never report success for an unanswered request.
             if (!awaitOrStop(cell, stop, r))
             {
-                sendReply(conn, responseLine(id, Status.refused, "the target session did not answer in time"));
+                sendReply(conn, responseLine(id, Status.refused, "the target session did not answer in time", true));
                 return;
             }
         }
-        sendReply(conn, responseLine(id, r.status, r.note));
+        sendReply(conn, responseLine(id, r.status, r.note, r.retry));
     }
 
     /// Drop every expired request still waiting in `requests`: while the
@@ -770,14 +849,15 @@ string socketPath(string dir, string id)
 }
 
 /// Read one newline-terminated line (bounded), or null on a clean close.
-private string readLine(imported!"std.socket".Socket conn, Duration total = 30.seconds, Shared!bool cancel = Shared!bool.init)
+private string readLine(imported!"std.socket".Socket conn, Duration total = 30.seconds, Shared!bool cancel = Shared!bool.init,
+    size_t most = maxMessageBytes)
 {
     import core.stdc.errno : EAGAIN, errno, EINTR;
     import nano.clock : monoNow, since;
     auto buf = appender!(char[]);
     ubyte[1] b;
     auto start = monoNow;
-    while (buf.data.length < maxMessageBytes + 1)
+    while (buf.data.length < most + 1)
     {
         // A total deadline, not only the per-receive timeout: a sender
         // trickling one byte at a time must not hold the listener.
@@ -899,6 +979,14 @@ unittest
     assert(!parseOwner("x 1", pid, start));
     assert(!parseOwner("0 1", pid, start));
     assert(!parseOwner("1 2 3", pid, start));
+}
+
+/// Whether session `id` listens, as its files tell; nobody is asked.
+bool accepts(string dir, string id)
+{
+    import std.file : exists;
+    int pid;
+    return socketPath(dir, id).exists && ownerOf(dir, id, pid) != Owner.gone;
 }
 
 /// Who owns `<dir>/<id>.sock`, per its pid file; `pid` is the recorded pid.
@@ -1038,8 +1126,8 @@ bool replaceOwnSmall(string path, string text)
 /// null when there is none. A sandboxed command may be able to write the
 /// registry, so only a plain file of this user is read, and only so much: a
 /// planted link, FIFO, endless file or non-text counts as no file, and none
-/// of them is waited on (issue #663).
-string readOwnSmall(string path)
+/// of them is waited on (issue #663). So does one over `most` bytes.
+string readOwnSmall(string path, size_t most = 8191) // more than the longest path
 {
     import nano.safeio : closeFd, openOwnRegularNoFollow, readFd;
     import std.string : assumeUTF;
@@ -1048,9 +1136,17 @@ string readOwnSmall(string path)
     immutable fd = openOwnRegularNoFollow(path, size);
     if (fd < 0) return null;
     scope (exit) closeFd(fd);
-    ubyte[8192] buf; // more than the longest path
-    immutable n = readFd(fd, buf[]);
-    if (n <= 0 || n == buf.length) return null;
+    if (size > most) return null;
+    auto buf = new ubyte[](most > 8191 ? size + 1 : most + 1);
+    size_t n;
+    while (n < buf.length)
+    {
+        immutable got = readFd(fd, buf[n .. $]);
+        if (got < 0) return null;
+        if (!got) break;
+        n += got;
+    }
+    if (!n || n == buf.length) return null; // empty, or it grew
     string text = buf[0 .. n].idup.assumeUTF;
     try validate(text);
     catch (UTFException) return null; // garbage: none
@@ -1188,6 +1284,33 @@ unittest
 /// the wait for the receiver's answer.
 Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool cancel = Shared!bool.init)
 {
+    bool retry;
+    return exchange(dir, to, requestLine(pm, 1), note, retry, cancel, cancel ? 130.seconds : 140.seconds);
+}
+
+/// The method of a request that carries several messages, and what a listener
+/// says to a method it doesn't know.
+private enum batchMethod = "message/deliver", noBatch = "expected a message/send request";
+
+/// Deliver `pms`, which waited for this machine (issue #664), to session `to`
+/// as one input, in order: `send` for several. One status holds for all; one
+/// that was already taken is not taken again. `retry` says that a refusal is
+/// only for now. An answer is waited for at most `limit`.
+Status sendBatch(string dir, string to, const PeerMessage[] pms, out string note, out bool retry, Shared!bool cancel,
+    Duration limit)
+{
+    JSONValue[] each;
+    foreach (pm; pms) each ~= paramsOf(pm);
+    immutable status = exchange(dir, to, rpcLine(batchMethod, JSONValue(["messages": each]), 1), note, retry, cancel, limit);
+    if (status == Status.refused && note == noBatch)
+        note = "the target session runs an older nano-coder, which can't take messages that waited; it must be restarted";
+    return status;
+}
+
+/// Send `request` to the socket of session `to` and read the answer.
+private Status exchange(string dir, string to, string request, out string note, out bool retry, Shared!bool cancel,
+    Duration limit)
+{
     import std.socket : Socket, UnixAddress, AddressFamily, SocketType;
     import std.file : exists, remove;
     auto path = socketPath(dir, to);
@@ -1205,6 +1328,7 @@ Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool 
     // outlasts the receiver's own 120 s answer deadline.
     s.setOption(SocketOptionLevel.SOCKET, SocketOption.SNDTIMEO, 10.seconds);
     s.setOption(SocketOptionLevel.SOCKET, SocketOption.RCVTIMEO, cancel ? 100.msecs : 130.seconds);
+    retry = true; // until an answer or a dead session says otherwise
     bool failed;
     int code;
     try s.connect(new UnixAddress(path));
@@ -1245,6 +1369,7 @@ Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool 
         }
         // Stale: nobody is accepting. Remove it so the next listing is clean.
         removeIfThere(path);
+        retry = false;
         note = format("session %s is not running (removed a stale socket)", to);
         return Status.notRunning;
     }
@@ -1252,12 +1377,12 @@ Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool 
     try
     {
         import std.string : representation;
-        if (!sendAll(s, requestLine(pm, 1).representation))
+        if (!sendAll(s, request.representation))
         {
             note = "delivery failed: could not send request";
             return Status.refused;
         }
-        line = readLine(s, cancel ? 130.seconds : 140.seconds, cancel);
+        line = readLine(s, limit, cancel);
     }
     catch (SocketException e)
     {
@@ -1283,6 +1408,8 @@ Status send(string dir, string to, PeerMessage pm, out string note, Shared!bool 
             note = "a malformed response from the receiver";
             return Status.refused;
         }
+        retry = false;
+        if (auto again = "retry" in r.objectNoRef) retry = again.type == JSONType.true_;
         if (auto m = "message" in r.objectNoRef)
             if (m.type == JSONType.string) note = m.str;
         if (auto st = "status" in r.objectNoRef)
@@ -1323,6 +1450,9 @@ struct Inbound
     /// The sender hears the outcome through this cell (the request's
     /// reply; a handle, always set before the message can wait here).
     Shared!ReplyCell outcome;
+    /// How many messages this is: those that waited for this machine
+    /// (issue #664) come as one, `labelled` holding each with its label.
+    size_t count = 1;
 }
 
 /// Resolve an inbound the user answered (or one that needs no answer):
@@ -1341,6 +1471,8 @@ void settle(ref Inbound m, bool accepted, string note = null)
 string confirmQuestion(const ref Inbound m) pure
 {
     import nano.queue : preview;
+    if (m.count > 1)
+        return format("Accept %s messages that waited for this machine? \"%s\"", m.count, preview(m.labelled, 400));
     return format("Accept a message %s? \"%s\"", label(m.pm.senderId, m.pm.senderTitle, m.pm.senderName), preview(m.pm.text, 120));
 }
 
@@ -1383,6 +1515,7 @@ struct PeerRouter
         string labelled;
         bool needsConfirm;
         Shared!ReplyCell outcome;
+        size_t count = 1;
     }
 
     static PeerRouter make(shared TurnControl control)
@@ -1441,53 +1574,139 @@ struct PeerRouter
             bool live;
             req.reply.update((ref ReplyCell c) { if (!c.expired) { c.claimed = true; live = true; } });
             if (!live) continue;
-            auto labelled = label(req.pm.senderId, req.pm.senderTitle, req.pm.senderName) ~ " " ~ req.pm.text;
-            auto confirm = this.confirm || req.pm.confirm;
-            if (confirm && noConfirmChannel.get)
-            {
-                answer(req.reply, Status.refused,
-                    "the target session can't ask its user to confirm; it accepts only sends without confirm, and only if its own session_messages_confirm is off");
-                continue;
-            }
-            // Confirmation-requiring messages always wait for the user,
-            // even mid-turn: steering them in would bypass the approval.
-            if (midTurn && !confirm)
-            {
-                import core.atomic : atomicLoad;
-                // Unread steers are bounded like the idle inbox; the budget
-                // frees as the turn reads them (or `/queue` withdraws them).
-                if (atomicLoad(control).pendingSteerBytes + labelled.length + req.pm.senderId.length
-                    + req.pm.thread.length > maxQueuedBytes)
-                {
-                    answer(req.reply, Status.refused, "the target session's inbox is full; try again later");
-                    continue;
-                }
-                auto id = queue.reserveId();
-                atomicLoad(control).steerWithId(labelled, id, true, req.pm.senderId, req.pm.hop, req.pm.thread);
-                answer(req.reply, Status.queued, "queued in the target session (visible and editable in /queue)");
-            }
+            if (req.outcomes) tellOutcomes(req, queue);
             else
             {
-                auto bytes = retainedBytes(req.pm, labelled);
-                bool admitted;
-                queuedBytes.update((ref size_t q) {
-                    if (q + bytes <= maxQueuedBytes) { q += bytes; admitted = true; }
-                });
-                if (!admitted)
-                {
-                    answer(req.reply, Status.refused, "the target session's inbox is full; try again later");
-                    continue;
-                }
-                waiting.put(WaitingItem(req.pm, labelled.idup, confirm, req.reply));
-                // Confirm off: delivered at once (the prompt loop starts the
-                // turn). Confirm on: the sender hears awaiting-confirmation
-                // at once — a slow user never pins the sender; the outcome
-                // is visible in the target's own log and /queue.
-                answer(req.reply, confirm ? Status.awaiting : Status.delivered,
-                    confirm ? "waiting for the target session's user to accept or decline"
-                        : "starts a turn in the target session");
+                PeerMessage[] all = [req.pm];
+                foreach (m; req.more) all ~= m;
+                admit(req, all, queue);
             }
         }
+    }
+
+    /// Take the messages `all` of `req` as one input, or refuse them.
+    private void admit(PeerRequest req, PeerMessage[] all, ref imported!"nano.queue".MessageQueue queue)
+    {
+        import nano.outbox : remember, seen;
+        import std.algorithm : any;
+        void dropTaken(const bool[] taken)
+        {
+            PeerMessage[] left;
+            foreach (i, m; all) if (!taken[i]) left ~= m;
+            all = left;
+        }
+        // A sender that missed our answer sends again (issue #664).
+        immutable known = req.dir.length && all.any!(m => m.keep > 0);
+        if (known) dropTaken(seen(req.dir, all));
+        enum again = "it had already arrived";
+        if (!all.length) return answer(req.reply, Status.delivered, again);
+        auto confirm = this.confirm || all.any!(m => m.confirm);
+        if (confirm && noConfirmChannel.get)
+            return answer(req.reply, Status.refused,
+                "the target session can't ask its user to confirm; it accepts only sends without confirm, and only if its own session_messages_confirm is off");
+        // Confirmation-requiring messages always wait for the user,
+        // even mid-turn: steering them in would bypass the approval.
+        immutable steer = midTurn && !confirm;
+        auto one = merged(all);
+        if (!hasRoom(steer, one)) return answer(req.reply, Status.refused, "the target session's inbox is full; try again later", true);
+        // From here on they are taken: remembered first, so that a crash
+        // can't make one run twice.
+        if (known)
+        {
+            bool recorded;
+            foreach (fresh; remember(req.dir, all))
+            {
+                recorded = true;
+                auto taken = new bool[fresh.length];
+                foreach (i, f; fresh) taken[i] = !f;
+                dropTaken(taken); // another delivery of it got here first
+            }
+            if (!recorded) return answer(req.reply, Status.refused, "the target machine can't record which messages it took", true);
+            if (!all.length) return answer(req.reply, Status.delivered, again);
+            one = merged(all);
+        }
+        if (steer)
+        {
+            put(one, false, req.reply, queue);
+            return answer(req.reply, Status.queued, "queued in the target session (visible and editable in /queue)");
+        }
+        put(one, confirm, req.reply, queue);
+        // Confirm off: delivered at once (the prompt loop starts the
+        // turn). Confirm on: the sender hears awaiting-confirmation
+        // at once — a slow user never pins the sender; the outcome
+        // is visible in the target's own log and /queue.
+        answer(req.reply, confirm ? Status.awaiting : Status.delivered,
+            confirm ? "waiting for the target session's user to accept or decline"
+                : "starts a turn in the target session");
+    }
+
+    /// Tell this session what became of messages it sent (issue #664), as an
+    /// input of its own. With no room for that they stay for the next word.
+    private void tellOutcomes(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
+    {
+        import nano.outbox : outcomeText, takeOutcomes;
+        scope (exit) answer(req.reply, Status.delivered, null);
+        if (queuedBytes.get > maxQueuedBytes / 2) return;
+        const lost = takeOutcomes(req.dir, req.pm.senderId);
+        if (!lost.length) return;
+        Arrival a;
+        a.labelled = outcomeText(lost);
+        a.pm.senderId = req.pm.senderId;
+        a.pm.text = a.labelled;
+        // The turn is as far along the thread as the message was.
+        foreach (u; lost)
+            if (u.hop >= a.pm.hop) { a.pm.hop = u.hop; a.pm.thread = u.thread; }
+        put(a, false, req.reply, queue);
+    }
+
+    /// Messages as one input.
+    private static struct Arrival
+    {
+        PeerMessage pm; /// what it counts as: the furthest hop among them
+        string labelled;
+        size_t count = 1;
+    }
+
+    private static Arrival merged(const PeerMessage[] all)
+    {
+        import nano.outbox : lateText;
+        Arrival a;
+        a.pm = all[0];
+        a.count = all.length;
+        string[] each;
+        foreach (m; all)
+        {
+            each ~= label(m.senderId, m.senderTitle, m.senderName, lateText(m.age)) ~ " " ~ m.text;
+            if (m.hop > a.pm.hop) a.pm = m;
+        }
+        a.labelled = each.join("\n\n");
+        if (all.length > 1) a.pm.text = a.labelled;
+        return a;
+    }
+
+    /// Whether `a` fits: unread steers are bounded like the idle inbox; the
+    /// budget frees as the turn reads them (or `/queue` withdraws them).
+    private bool hasRoom(bool steer, const Arrival a)
+    {
+        import core.atomic : atomicLoad;
+        return steer
+            ? atomicLoad(control).pendingSteerBytes + a.labelled.length + a.pm.senderId.length + a.pm.thread.length <= maxQueuedBytes
+            : queuedBytes.get + retainedBytes(a.pm, a.labelled) <= maxQueuedBytes;
+    }
+
+    /// Steer `a` into the running turn, or keep it for the prompt loop.
+    private void put(Arrival a, bool confirm, Shared!ReplyCell reply, ref imported!"nano.queue".MessageQueue queue)
+    {
+        import core.atomic : atomicLoad;
+        if (midTurn && !confirm)
+        {
+            auto id = queue.reserveId();
+            atomicLoad(control).steerWithId(a.labelled, id, true, a.pm.senderId, a.pm.hop, a.pm.thread);
+            return;
+        }
+        immutable bytes = retainedBytes(a.pm, a.labelled);
+        queuedBytes.update((ref size_t q) { q += bytes; });
+        waiting.put(WaitingItem(a.pm, a.labelled, confirm, reply, a.count));
     }
 
     /// Whether the agent is mid-turn (set at each turn boundary by the
@@ -1508,7 +1727,7 @@ struct PeerRouter
         if (!waiting.tryTake(item)) return false;
         auto bytes = retainedBytes(item.pm, item.labelled);
         queuedBytes.update((ref size_t q) { import nano.arith : saturatingSub; q = saturatingSub(q, bytes); });
-        first = Inbound(item.pm, item.labelled, item.needsConfirm, item.outcome);
+        first = Inbound(item.pm, item.labelled, item.needsConfirm, item.outcome, item.count);
         return true;
     }
 
@@ -1590,9 +1809,9 @@ struct PeerRouter
         return labelled.length + pm.text.length + pm.senderId.length + pm.senderTitle.length + pm.senderName.length + pm.messageId.length + pm.thread.length;
     }
 
-    private static void answer(Shared!ReplyCell reply, Status status, string note)
+    private static void answer(Shared!ReplyCell reply, Status status, string note, bool retry = false)
     {
-        reply.update((ref ReplyCell r) { r.resolved = true; r.status = status; r.note = note; });
+        reply.update((ref ReplyCell r) { r.resolved = true; r.status = status; r.note = note; r.retry = retry; });
     }
 }
 
@@ -1607,7 +1826,8 @@ imported!"nano.llm".ToolDefinition sendDefinition() pure
         ~ "a linked machine. The message joins the target's input "
         ~ "labelled with this session's handle or id; the target may confirm it first. The result is one of: delivered, "
         ~ "queued (the target is mid-turn; visible in its /queue), awaiting confirmation, refused (the target "
-        ~ "has messages off or declined), not running, unreachable (its machine is not linked). Whether the target's user confirms is the target's setting "
+        ~ "has messages off or declined), not running, unreachable (its machine is not linked), or queued: machine offline (kept here "
+        ~ "and delivered when its machine is linked again: don't resend it or wait for a reply; you are told if it can't be delivered). Whether the target's user confirms is the target's setting "
         ~ "(or pass confirm: true). A reply from a turn a peer started is one hop further along its thread; past "
         ~ "session_messages_max_hops the send is refused: if the exchange still makes progress, resend with "
         ~ "new_thread: true to start a new thread. Past session_messages_max_per_hour sends to one target (new threads "
@@ -2718,4 +2938,97 @@ unittest
     mkdirRecurse(buildPath(record, "child"));
     writeSessionDir(dir, "sess-1", "/some/where");
     assert(listenerSessionDir(dir, "sess-1") is null);
+}
+
+unittest // messages that waited (issue #664) come as one input, once, also across a restart
+{
+    import std.algorithm : count;
+    import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-batch");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    mkdirRecurse(root);
+    PeerMessage late(string id, uint hop)
+    {
+        auto pm = PeerMessage("s@laptop", "t", "text " ~ id, id, false, "perf@laptop");
+        pm.hop = hop;
+        pm.keep = 7200;
+        pm.age = 3 * 3600;
+        return pm;
+    }
+    auto never = Shared!bool.make(false);
+    string note;
+    bool retry;
+    Status deliver(PeerMessage[] pms...) => sendBatch(root, "sess-t", pms.dup, note, retry, never, 10.seconds);
+    foreach (round; 0 .. 2)
+    {
+        auto control = new shared TurnControl;
+        auto router = PeerRouter.make(atomicLoad(control));
+        router.confirm(false);
+        auto listener = PeerListener.listen(root, "sess-t", router.requests);
+        scope (exit) listener.close();
+        auto pump = TestPump.start(router);
+        scope (exit) pump.stop();
+        Inbound got;
+        assert(deliver(late("m1", 2), late("m2", 4)) == Status.delivered, note);
+        assert(router.takeWaiting(got) == (round == 0), "taken by the session before the restart");
+        if (round) continue;
+        assert(got.count == 2 && got.pm.hop == 4 && !router.hasWaiting);
+        assert(got.labelled.count("[from perf@laptop · t · sent ") == 2 && got.labelled.canFind("3 hours ago] text m1\n\n[from"), got.labelled);
+        settle(got, true);
+        // Part of it is new: only that is taken. The same id twice is one.
+        assert(deliver(late("m2", 1), late("m3", 1), late("m3", 1)) == Status.delivered);
+        assert(router.takeWaiting(got) && got.count == 1 && got.pm.messageId == "m3");
+        settle(got, true);
+        // A refused message was not taken, so it may come again.
+        router.confirm(true);
+        router.confirmUnavailable(true);
+        assert(deliver(late("m4", 1)) == Status.refused && !retry && note.canFind("confirm"));
+        router.confirm(false);
+        assert(send(root, "sess-t", late("m4", 1), note) == Status.delivered);
+        assert(router.takeWaiting(got) && got.pm.messageId == "m4");
+        settle(got, true);
+        // Mid-turn they are one steer.
+        router.midTurn(true);
+        assert(deliver(late("m5", 1), late("m6", 1)) == Status.queued && !router.hasWaiting);
+        router.midTurn(false);
+    }
+    assert(deliver(late("m7", 1)) == Status.notRunning && !retry);
+}
+
+unittest // what became of a queued message is one input of the session that sent it
+{
+    import std.file : tempDir, rmdirRecurse, exists;
+    import std.path : buildPath;
+    import nano.control : TurnControl;
+    import nano.outbox : discard, enqueue;
+    import nano.queue : MessageQueue;
+    import core.atomic : atomicLoad;
+    auto root = buildPath(tempDir, "nd-p-lost");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    long expires;
+    size_t kept;
+    auto pm = PeerMessage("sess-a", null, "first words", "m1");
+    pm.hop = 3;
+    pm.thread = "th";
+    assert(enqueue(root, "there", "perf", pm, 3600, "offline", expires) is null);
+    assert(discard(root, "there", kept) == 1);
+    auto control = new shared TurnControl;
+    auto router = PeerRouter.make(atomicLoad(control));
+    auto queue = MessageQueue.make;
+    foreach (i, id; ["sess-b", "sess-a", "sess-a"])
+    {
+        auto told = Shared!ReplyCell.make;
+        router.requests.put(PeerRequest(PeerMessage(id), told, null, root, true));
+        router.routePending(queue);
+        Inbound got;
+        assert(router.takeWaiting(got) == (i == 1), "told once, and nobody else");
+        if (i != 1) continue;
+        assert(!got.needsConfirm && got.pm.hop == 3 && got.pm.thread == "th" && got.pm.senderId == "sess-a");
+        assert(got.labelled.canFind("perf@there") && got.labelled.canFind("discarded"), got.labelled);
+    }
 }

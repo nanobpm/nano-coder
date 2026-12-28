@@ -9,6 +9,7 @@ version (unittest):
 
 import std.algorithm : any, canFind;
 import std.file : tempDir, mkdirRecurse, rmdirRecurse, exists;
+import std.format : format;
 import std.json : JSONValue, parseJSON;
 import std.path : buildPath;
 import nano.agent;
@@ -574,4 +575,43 @@ unittest
     Inbound got;
     assert(t.targetRouter.takeWaiting(got) && got.pm.hop == 1);
     settle(got, true);
+}
+
+// A message for a machine that can't be reached (issue #664) is kept, in
+// order, and the sender is told until when; the hourly cap counts it. Without
+// the queue, or for a machine nobody configured, the send fails.
+unittest
+{
+    import nano.outbox : lease, waitingFor;
+    import nano.remote_proto : Remote;
+    import nano.remotes : Site;
+    LLMResponse[] calls;
+    foreach (i, to; ["perf@away", "perf@away", "perf@away", "perf@typo", "docs@away"])
+        calls ~= call(format("s%s", i), sendTool, format(`{"to":"%s","text":"text %s"}`, to, i));
+    auto mock = new MockClient(calls ~ LLMResponse("done"));
+    auto t = TwoSessions.make("nd-ap-away", mock);
+    scope (exit) t.cleanup();
+    t.agent.site = some(Site(t.peers, buildPath(t.root, "sessions"), "here", "test", [Remote("away", "away", false)].idup));
+    t.agent.messaging.maxSendsPerHour = 2;
+    t.agent.run("send", new NullEvents, true, null, true, "sess-peer", 3, "th");
+    string[] texts;
+    foreach (m; mock.seen[$ - 1]) if (m.role == Role.tool) texts ~= m.content;
+    assert(texts.length == 5);
+    assert(texts[0].canFind("queued: machine offline: away: not linked. The message is kept on this machine until 20"), texts[0]);
+    assert(texts[0].canFind("couldn't be checked") && texts[0].canFind("Don't resend"), texts[0]);
+    assert(texts[1].canFind("queued: away: earlier messages are still waiting"), texts[1]);
+    assert(texts[2].canFind("rate limit reached"), texts[2]);
+    assert(texts[3].canFind("unreachable: typo: no machine"), texts[3]);
+    assert(texts[4].canFind("queued"), texts[4]);
+    const kept = lease(t.peers, "away");
+    assert(kept.length == 3 && kept[0].pm.text == "text 0" && kept[1].pm.text == "text 1" && kept[2].to == "docs");
+    assert(kept[0].pm.hop == 4 && kept[0].pm.thread == "th" && kept[0].pm.keep == 25 * 3600);
+    assert(kept[0].pm.messageId.length > 32 && kept[0].pm.messageId != kept[1].pm.messageId);
+    assert(waitingFor(t.peers, "typo") == 0);
+
+    t.agent.client = new MockClient([call("z", sendTool, `{"to":"x@gone","text":"no"}`), LLMResponse("done")]);
+    t.agent.site = some(Site(t.peers, buildPath(t.root, "sessions"), "here", "test", [Remote("gone", "gone", false)].idup));
+    t.agent.messaging.queueHours = 0;
+    t.agent.run("send", new NullEvents);
+    assert(waitingFor(t.peers, "gone") == 0);
 }

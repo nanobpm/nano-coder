@@ -1618,14 +1618,28 @@ private string subagentsToggle(Agent agent, ref Config cfg, imported!"nano.subag
     return msg;
 }
 
-/// Run `/messages [on|off|confirm on|off] [--save]` (issue #272): show the
-/// state, or switch inter-session messages (and confirmation) for this
+/// `/messages discard <machine>`: throw away the messages of this machine's
+/// sessions that wait for `machine` (issue #664).
+private string discardWaiting(string machine)
+{
+    import nano.outbox : discard;
+    import nano.peers : peersDir;
+    size_t kept;
+    immutable n = discard(peersDir(), machine, kept);
+    if (!n && !kept) return format("No messages are waiting for \"%s\"", machine);
+    return format("Discarded %s message%s waiting for %s; the sending sessions are told%s", n, n == 1 ? "" : "s", machine,
+        kept ? format(" (%s being delivered right now can't be)", kept) : "");
+}
+
+/// Run `/messages [on|off|confirm on|off] [--save]` (issue #272) or `/messages
+/// discard <machine>` (issue #664): show the state, throw away what waits for
+/// a machine, or switch inter-session messages (and confirmation) for this
 /// session; `--save` writes the user config.
 string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter router,
         bool listening, string delegate() @safe start, void delegate() @safe stop)
 {
     import nano.settings : Changes, save;
-    import std.algorithm : endsWith;
+    import std.algorithm : endsWith, startsWith;
     import std.string : strip;
     auto words = arg.strip;
     bool saveIt;
@@ -1660,11 +1674,12 @@ string messagesCommand(Agent agent, ref Config cfg, string arg, ref PeerRouter r
     if (!words.length) return stateText();
     bool on;
     bool confirmChange, confirmValue;
+    if (words.startsWith("discard ")) return discardWaiting(words["discard ".length .. $].strip);
     if (words == "on") on = true;
     else if (words == "off") on = false;
     else if (words == "confirm on") { confirmChange = true; confirmValue = true; }
     else if (words == "confirm off") { confirmChange = true; confirmValue = false; }
-    else return "usage: /messages [on|off|confirm on|off] [--save]";
+    else return "usage: /messages [on|off|confirm on|off] [--save], or /messages discard <machine>";
 
     // A resume restores the session's messaging state (issue #336).
     // Writing the record can recover a replaced log under a new session ID;
@@ -5068,6 +5083,7 @@ int runMain(string[] args)
     agent.crossSessionHistory = cfg.crossSessionHistory;
     agent.messaging.maxHops = cfg.sessionMessagesMaxHops;
     agent.messaging.maxSendsPerHour = cfg.sessionMessagesMaxPerHour;
+    agent.messaging.queueHours = cfg.sessionMessagesQueueHours;
     agent.titleModel = cfg.titleModel;
     agent.titleClient = (string spec) {
         auto rp = resolve(cfg, spec);
@@ -7019,9 +7035,15 @@ int runMain(string[] args)
                         runtimeDefaults.sessionMessages = cfg.sessionMessages;
                         runtimeDefaults.sessionMessagesConfirm = cfg.sessionMessagesConfirm;
                     }
-                    if (!arg.length && agent.messaging.messagesOn)
-                        foreach (s; agent.site)
-                            foreach (l; imported!"nano.remotes".statusLines(s)) reply ~= "\n  " ~ l;
+                    if (!arg.length)
+                    {
+                        import nano.outbox : waitingLines;
+                        import nano.peers : peersDir;
+                        string[] lines = agent.messaging.messagesOn && agent.site.isSome ? null : waitingLines(peersDir());
+                        if (agent.messaging.messagesOn)
+                            foreach (s; agent.site) lines = imported!"nano.remotes".statusLines(s);
+                        foreach (l; lines) reply ~= "\n  " ~ l;
+                    }
                     writeln(reply);
                     continue;
                 }

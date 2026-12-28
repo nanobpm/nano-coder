@@ -595,6 +595,10 @@ struct Config
     /// The most messages one session may send another per hour
     /// (`session_messages_max_per_hour`, default 10, 0: no cap; issue #350).
     uint sessionMessagesMaxPerHour = 10;
+    /// How many hours a message waits for a linked machine that can't be
+    /// reached (`session_messages_queue_hours`, default 24, at most 720; 0:
+    /// not at all, the send fails; issue #664).
+    uint sessionMessagesQueueHours = 24;
     /// Inter-session messages for `--acp` sessions (`acp_session_messages`,
     /// default false; issue #347). ACP ignores `session_messages`: a worker
     /// runs unattended, so it joins the registry only when opted in here or
@@ -790,6 +794,8 @@ struct Config
             c.sessionMessagesMaxHops = clamp(v.integer, 1, 1000).to!uint;
         if (auto v = "session_messages_max_per_hour" in doc)
             c.sessionMessagesMaxPerHour = clamp(v.integer, 0, 100_000).to!uint;
+        if (auto v = "session_messages_queue_hours" in doc)
+            c.sessionMessagesQueueHours = clamp(v.integer, 0, 720).to!uint;
         if (auto v = "session_dir" in doc) c.sessionDir = v.str;
         if (auto v = "session_compress_after_days" in doc) c.sessionCompressAfterDays = v.integer;
         if (auto v = "session_retention_days" in doc) c.sessionRetentionDays = v.integer;

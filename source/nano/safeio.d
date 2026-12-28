@@ -541,15 +541,19 @@ int openLogAppendNoFollow(string path) nothrow
 /// user owns with a single link (and, with `chmod600`, made 0600 by fd).
 private int openOwnRegularNoFollow(string path, int flags, bool chmod600) @trusted nothrow
 {
-    import core.sys.posix.fcntl : openat, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.fcntl : openat, O_CREAT, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, fchmod, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
-    import core.stdc.errno : errno, EINVAL;
+    import core.stdc.errno : errno, EINVAL, ENOENT;
     import std.string : toStringz;
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf);
     if (dfd < 0) return -1;
-    immutable fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
+    int fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
+    // On macOS the loser of two calls that create one file at once can get
+    // ENOENT, though the directory is there: the file is, a moment later.
+    for (int tries = 0; fd < 0 && errno == ENOENT && (flags & O_CREAT) && tries < 100; tries++)
+        fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
     close(dfd);
     if (fd < 0) return -1;
     setCloexec(fd);

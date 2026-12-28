@@ -69,6 +69,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("session_messages_confirm", "boolean", "true", "Ask before an incoming session message is queued or run"),
     ConfigKey("session_messages_max_hops", "integer", "6", "Loop guard: refuse sends beyond this many hops in a message thread"),
     ConfigKey("session_messages_max_per_hour", "integer", "10", "Loop guard: most messages to one session per hour (0 = no cap)"),
+    ConfigKey("session_messages_queue_hours", "integer", "24", "How long a message waits for a linked machine that is offline (at most 720; 0 = don't keep it, the send fails)"),
     ConfigKey("acp_session_messages", "boolean", "false", "Let `--acp` sessions send and receive messages"),
     ConfigKey("session_machine_name", "string", "", "This machine's name to linked machines (default: its short host name)"),
     ConfigKey("session_remotes[].name", "string", "", "A machine to exchange session messages with; used in addresses (`perf@build-server`)"),
