@@ -234,6 +234,13 @@ struct StreamOptions
     /// Stop (as if `sink` returned false) once this many bytes of the file
     /// have been read; 0 is no limit. The read that crosses it still counts.
     ulong maxFileBytes;
+    /// Likewise for the bytes of log text seen, which an archive can make
+    /// far more than its file has.
+    ulong maxTextBytes;
+    /// The log may have been planted by a sandboxed command: read only a
+    /// plain file of this user, with no link in its path, and don't wait to
+    /// open it. Anything else throws a `FileException`.
+    bool planted;
 }
 
 /// What a `streamLogLinesWith` pass did.
@@ -245,7 +252,7 @@ struct StreamStats
     ulong textBytes;
     /// Lines skipped for exceeding the per-line cap.
     size_t oversized;
-    /// True when `maxFileBytes` stopped the pass before the end of the log.
+    /// True when `maxFileBytes` or `maxTextBytes` stopped the pass before the end of the log.
     bool truncated;
 }
 
@@ -271,7 +278,7 @@ StreamStats streamLogLinesWith(string path, scope bool delegate(const(char)[] li
     bool skipping;
     size_t dropped;
     auto st = streamLogChunks(path, (const(ubyte)[] got) =>
-        feedChunk(carry, skipping, dropped, got, sink, o.keep, o.oversized, o.maxLine), o.maxFileBytes);
+        feedChunk(carry, skipping, dropped, got, sink, o.keep, o.oversized, o.maxLine), o.maxFileBytes, o.maxTextBytes, o.planted);
     st.oversized = dropped;
     return st;
 }
@@ -279,18 +286,18 @@ StreamStats streamLogLinesWith(string path, scope bool delegate(const(char)[] li
 /// The log at `path` (plain or compressed) as raw text chunks for `sink`,
 /// through one fixed 64 KiB buffer: a chunk is valid only during its call.
 /// `sink` returns false to stop. `maxFileBytes` (0: none) caps the file
-/// bytes read, as in `StreamOptions`. Used where a line can't be buffered
+/// bytes read, as in `StreamOptions`, which has the others too. Used where a line can't be buffered
 /// whole (issue #460: a fork copies records of any size).
 StreamStats streamLogChunks(string path, scope bool delegate(const(ubyte)[] chunk) @safe sink,
-    ulong maxFileBytes = 0)
+    ulong maxFileBytes = 0, ulong maxTextBytes = 0, bool planted = false)
 {
     import std.stdio : File;
-    auto f = File(path, "rb");
+    auto f = planted ? openPlanted(path) : File(path, "rb");
     scope (exit) f.close();
     StreamStats st;
     bool budgetLeft()
     {
-        if (maxFileBytes && st.fileBytes >= maxFileBytes)
+        if ((maxFileBytes && st.fileBytes >= maxFileBytes) || (maxTextBytes && st.textBytes >= maxTextBytes))
         {
             st.truncated = true;
             return false;
@@ -327,6 +334,17 @@ StreamStats streamLogChunks(string path, scope bool delegate(const(ubyte)[] chun
         }
     }
     return st;
+}
+
+/// Open `path` as `StreamOptions.planted` says. The checks are made on what
+/// was opened, so nothing can be swapped in after them.
+private File openPlanted(string path)
+{
+    import nano.safeio : fileFromFd, openOwnRegularNoFollow;
+    ulong size;
+    immutable fd = openOwnRegularNoFollow(path, size, true); // a session directory need not be private
+    if (fd < 0) throw new FileException(path, "not a plain file of this user");
+    return fileFromFd(fd, "rb");
 }
 
 /// The bytes of a line's start that a `keep` predicate sees.
@@ -2234,29 +2252,80 @@ Option!CompletedTurn findCompletedTurn(string path, string inputId)
     return found;
 }
 
+/// Most log text that `logHasTaken` reads: more than a session writes, and
+/// read in seconds.
+private enum ulong maxTakenScan = 1024 * 1024 * 1024;
+
 /// Whether the log of session `id` in `dir` has the message that was kept
-/// under `token` (see `SessionLog.append`). False when it can't be read.
-bool logHasTaken(string dir, string id, string token)
+/// under `token` (see `SessionLog.append`). False when it can't be read. A
+/// sandboxed command may have chosen `dir` and what is there, so nothing in it
+/// is waited on, followed or read without end.
+bool logHasTaken(string dir, string id, string token, ulong most = maxTakenScan)
 {
+    import nano.safeio : realPath;
     import std.exception : ErrnoException;
-    import std.file : isFile;
     bool found;
-    foreach (path; [buildPath(dir, id ~ ".jsonl"), buildPath(dir, id ~ compressedExtension)])
+    StreamOptions o;
+    o.planted = true;
+    o.maxTextBytes = most;
+    o.keep = (const(char)[] head) {
+        auto t = skimType(head);
+        return t is null || t == "message";
+    };
+    immutable real_ = realPath(dir); // the user's own directory may be a link
+    if (!real_.length) return false;
+    foreach (ext; [".jsonl", compressedExtension])
         try
         {
-            // Nothing planted there is waited on.
-            if (found || !path.exists || !path.isFile) continue;
-            eachLogLineUntil(path, (const(char)[] line, ulong) {
+            if (found) break;
+            streamLogLinesWith(buildPath(real_, id ~ ext), (const(char)[] line) {
                 found = skimType(line) == "message" && skimString(skimField(line, "data"), "taken") == token;
                 return !found;
-            }, false, (const(char)[] head) {
-                auto t = skimType(head);
-                return t is null || t == "message";
-            });
+            }, o);
         }
-        catch (FileException) {} // unreadable: as if it had no such message
+        catch (FileException) {} // none, or unreadable: as if it had no such message
         catch (ErrnoException) {} // likewise
     return found;
+}
+
+unittest // logHasTaken reads a plain log wherever the user keeps it, and waits on nothing planted
+{
+    import std.array : replicate;
+    import std.process : execute;
+    immutable root = buildPath(tempDir, "nano-log-taken-" ~ thisProcessID.to!string);
+    if (root.exists) rmdirRecurse(root);
+    mkdir(root);
+    scope (exit) rmdirRecurse(root);
+    immutable real_ = buildPath(root, "real"), log = buildPath(real_, "s.jsonl");
+    mkdir(real_);
+    symlink(real_, buildPath(root, "link"));
+    immutable text = `{"type":"input","data":{"taken":"other"}}` ~ "\n" ~ `{"type":"message","data":{"role":"user","taken":"tok"}}` ~ "\n";
+    assert(!logHasTaken(real_, "s", "tok") && !logHasTaken(buildPath(root, "none"), "s", "tok"));
+    std.file.write(log, text);
+    foreach (dir; [real_, buildPath(root, "link")]) // not a private directory
+        assert(logHasTaken(dir, "s", "tok") && !logHasTaken(dir, "s", "other"));
+    // A log without end, plain or inflated from a small archive, is given up.
+    immutable zeros = "\0".replicate(1_000_000) ~ "\n" ~ text;
+    std.file.write(log, zeros);
+    assert(logHasTaken(real_, "s", "tok") && !logHasTaken(real_, "s", "tok", 500_000));
+    remove(log);
+    std.file.write(buildPath(real_, "s" ~ compressedExtension), gzipLog(zeros));
+    assert(logHasTaken(real_, "s", "tok") && !logHasTaken(real_, "s", "tok", 500_000));
+    remove(buildPath(real_, "s" ~ compressedExtension));
+    // Opened without a check before it, as if it had been swapped in after one.
+    assert(execute(["mkfifo", log]).status == 0);
+    StreamOptions o;
+    o.planted = true;
+    foreach (how; ["fifo", "link"])
+    {
+        bool refused;
+        try streamLogLinesWith(log, (line) => true, o);
+        catch (FileException) refused = true;
+        assert(refused && !logHasTaken(real_, "s", "tok"), how);
+        remove(log);
+        std.file.write(buildPath(root, "elsewhere"), text);
+        symlink(buildPath(root, "elsewhere"), log);
+    }
 }
 
 unittest // findCompletedTurn skips large non-turn_end records unassembled

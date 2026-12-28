@@ -267,7 +267,9 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
 /// sandboxed command that can write its parent (the temp directory of a
 /// `--no-session` run) and swapped in a directory of its own is refused
 /// (EPERM), never read, rotated or chmodded through (issue #503).
-private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
+/// `anyDir` skips that last check, for a file the user keeps in a directory of
+/// their own choice.
+private int parentFdNoFollow(string path, out string leaf, bool anyDir = false) @trusted nothrow
 {
     import core.sys.posix.sys.stat : fstat, stat_t;
     import core.sys.posix.unistd : close, getuid;
@@ -281,7 +283,7 @@ private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
     immutable fd = openDirChainNoFollow(i == 0 ? "/" : path[0 .. i], false);
     if (fd < 0) return -1;
     stat_t st;
-    if (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & octal!77) != 0)
+    if (!anyDir && (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & octal!77) != 0))
     {
         close(fd);
         errno = EPERM;
@@ -386,8 +388,9 @@ version (linux) unittest
 /// single link, so a sandboxed command that can write the log directory can't
 /// swap in a symlink or a hard link to a file it may not read itself. The fd
 /// is close-on-exec and non-blocking (a planted FIFO can't hang the open);
-/// `size` is its size. Returns the fd, or -1 with errno set.
-int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
+/// `size` is its size. The directory must be private to this user, unless
+/// `anyDir`. Returns the fd, or -1 with errno set.
+int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
@@ -395,7 +398,7 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
     import core.stdc.errno : errno, EINVAL;
     import std.string : toStringz;
     string leaf;
-    immutable dfd = parentFdNoFollow(path, leaf);
+    immutable dfd = parentFdNoFollow(path, leaf, anyDir);
     if (dfd < 0) return -1;
     immutable fd = openat(dfd, leaf.toStringz, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     close(dfd);

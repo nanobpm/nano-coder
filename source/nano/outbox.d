@@ -32,7 +32,7 @@
 module nano.outbox;
 @safe:
 
-import std.algorithm : any, canFind, count, map, sum;
+import std.algorithm : any, canFind, count, map, min, sum;
 import std.format : format;
 import std.json;
 
@@ -740,7 +740,7 @@ private void dropUncommitted(string peersDir, const Receipt[string] known)
     bool[string] tokens;
     foreach (e; known) tokens[e.token] = true;
     foreach (t; takenIn(peersDir))
-        if (t.until > now && t.token !in tokens && !t.machine.length) forget(takenName(peersDir, t));
+        if (t.until > now && t.token !in tokens && !t.machine.length) removeTaken(peersDir, t);
 }
 
 /// A name for the next input that `session` takes, after all that are kept
@@ -756,7 +756,7 @@ private Option!Taken newTaken(string peersDir, long until, string session, strin
     try
         if (File("/dev/urandom", "rb").rawRead(buf[]).length != buf.length) return Option!Taken(none);
     catch (ErrnoException) return Option!Taken(none); // the caller refuses
-    return some(Taken(toHexString!(LetterCase.lower)(buf).idup, there.length ? there[$ - 1].seq + 1 : 1, until, session, machine));
+    return some(Taken(toHexString!(LetterCase.lower)(buf).idup, there.length ? min(there[$ - 1].seq, long.max - 1) + 1 : 1, until, session, machine));
 }
 
 private bool writeTaken(string peersDir, const Taken t, const JSONValue content)
@@ -778,10 +778,13 @@ struct Taken
         machine.length ? "." ~ machine ~ ".report" : ".taken");
 }
 
-/// The inputs that sessions here took and have not read, in that order.
+/// The inputs that sessions here took and have not read, in that order. Only
+/// files named just as we name them: a sandboxed command may be able to plant
+/// others here, and what is done to a `Taken` is done to the file of its name.
 Taken[] takenIn(string peersDir)
 {
-    import std.algorithm : findSplit, sort;
+    import std.algorithm : all, findSplit, sort;
+    import std.ascii : isDigit;
     import std.conv : ConvException, to;
     import std.file : FileException, SpanMode, dirEntries, exists;
     import std.path : baseName, extension, stripExtension;
@@ -802,8 +805,12 @@ Taken[] takenIn(string peersDir)
                 const token = stem.findSplit("-");
                 const seq = token[2].findSplit("-");
                 const until = seq[2].findSplit("-");
-                if (token[0].length != 16 || !plausibleId(until[2])) continue;
-                try r ~= Taken(token[0], seq[0].to!long, until[0].to!long, until[2], machine);
+                if (token[0].length != 16 || !token[0].all!(c => c.isDigit || (c >= 'a' && c <= 'f')) || !plausibleId(until[2])) continue;
+                try
+                {
+                    const t = Taken(token[0], seq[0].to!long, until[0].to!long, until[2], machine);
+                    if (t.name == e.name.baseName) r ~= t;
+                }
                 catch (ConvException) continue; // not a file of ours
             }
     catch (FileException) {} // an unreadable directory has none we could use
@@ -893,13 +900,19 @@ bool editTaken(string taken, string text)
 /// session's log, or its user withdrew them.
 void forget(string taken)
 {
-    import nano.safeio : unlinkLogNoFollow;
-    import std.file : FileException, SpanMode, dirEntries;
     import std.path : baseName, dirName;
     if (!taken.length) return;
-    try
-        foreach (e; dirEntries(taken.dirName, taken.baseName ~ "-*.{taken,report}", SpanMode.shallow)) unlinkLogNoFollow(e.name);
-    catch (FileException) {} // nothing left to remove
+    immutable peersDir = taken.dirName.dirName;
+    foreach (t; takenIn(peersDir))
+        if (t.token == taken.baseName) removeTaken(peersDir, t);
+}
+
+/// Remove the file of `t`, and no other: its name may be planted, with the
+/// token of another.
+void removeTaken(string peersDir, const Taken t)
+{
+    import nano.safeio : unlinkLogNoFollow;
+    unlinkLogNoFollow(fileIn(peersDir, t.name));
 }
 
 /// Whether `t` is in its session's log already: a crash came between that and
@@ -957,13 +970,13 @@ bool giveUpTaken(string peersDir, const Taken t)
     if (!retiring.held || !takenIn(peersDir).canFind(t)) return false;
     auto k = loadTaken(peersDir, t);
     if (!finishReport(peersDir, k)) return false; // the next round tries again
-    if (wasRead(peersDir, t)) { forget(takenName(peersDir, t)); return true; }
+    if (wasRead(peersDir, t)) { removeTaken(peersDir, t); return true; }
     auto lost = k.outcomes;
     foreach (m; k.messages)
         lost ~= Undelivered(m.senderId, t.session, "the session ended before reading it, and was not resumed in time",
             preview(m.text, 80), m.thread, m.hop, now - m.age, now);
     if (lost.length && !logOutcomes(peersDir, lost)) return false;
-    forget(takenName(peersDir, t));
+    removeTaken(peersDir, t);
     return true;
 }
 
@@ -1521,6 +1534,37 @@ unittest // a report's owner is told by its name: no other unread input is read 
 version (unittest) private void retire(string dir, immutable(Taken)[] all)
 {
     foreach (t; all) giveUpTaken(dir, t);
+}
+
+unittest // a planted file is removed alone, whatever its name says, and can't hide a new one
+{
+    auto dir = scratch("names");
+    scope (exit) remove(dir);
+    auto clock = clockAt();
+    PeerMessage taken(string id)
+    {
+        auto m = message("sess-a@laptop", id);
+        m.keep = day;
+        return m;
+    }
+    string file, other;
+    assert(remember(dir, [taken("m1")], "sess-t", file).isSome);
+    const mine = takenIn(dir)[0];
+    void plant(string name) { assert(replaceOwnSmall(fileIn(dir, name), "{}")); }
+    // A pattern for a token, the token of another file, and numbers that are
+    // not written as we write them.
+    foreach (token; ["****************", "????????????????", "[0-9a-f]*[0-9a-f]", "0123456789ABCDEF", mine.token])
+        plant(token ~ "-3-1-sess-z.evil.report");
+    plant("0123456789abcdef-+3-01-sess-z.evil.report");
+    assert(takenIn(dir).length == 2, "only the one with a token");
+    assert(!tend(dir, "sess-y", (string) => false));
+    assert(takenIn(dir) == [mine] && !loadTaken(dir, mine).empty, "the message is still there");
+    // One that claims the last place leaves room for the next.
+    plant(Taken("0123456789abcdef", long.max, now + day, "sess-z", "evil").name);
+    assert(remember(dir, [taken("m2")], "sess-t", other).isSome);
+    assert(takenIn(dir).length == 3 && takenIn(dir).any!(t => takenName(dir, t) == other && !loadTaken(dir, t).empty));
+    forget(file);
+    assert(takenIn(dir).length == 2 && !takenIn(dir).canFind(mine));
 }
 
 unittest // two sessions that give up the same reports at once log each of them once

@@ -1737,7 +1737,7 @@ struct PeerRouter
     /// session's sandboxed commands may be able to write the registry.
     private void takeUnread(PeerRequest req, ref imported!"nano.queue".MessageQueue queue)
     {
-        import nano.outbox : finishReport, forget, giveUpTaken, loadTaken, takenIn, takenName, unixNow, wasRead;
+        import nano.outbox : finishReport, giveUpTaken, loadTaken, removeTaken, takenIn, takenName, unixNow, wasRead;
         import std.algorithm : any, canFind;
         foreach (t; takenIn(req.dir))
         {
@@ -1745,7 +1745,7 @@ struct PeerRouter
             if (t.session != req.pm.senderId || inHand.get.canFind(file)) continue;
             if (t.until <= unixNow) { giveUpTaken(req.dir, t); continue; }
             auto kept = loadTaken(req.dir, t);
-            if (kept.empty) { forget(file); continue; } // it is sent again
+            if (kept.empty) { removeTaken(req.dir, t); continue; } // it is sent again
             if (!finishReport(req.dir, kept)) continue;
             immutable report = kept.outcomes.length > 0;
             immutable confirm = this.confirm || kept.messages.any!(m => m.confirm);
@@ -1754,14 +1754,14 @@ struct PeerRouter
                 if (!report) continue;
                 auto notice = withheld(req.dir, t.session);
                 if (!hasRoom(midTurn, notice)) break;
-                if (wasRead(req.dir, t)) { forget(file); continue; }
+                if (wasRead(req.dir, t)) { removeTaken(req.dir, t); continue; }
                 if (giveUpTaken(req.dir, t)) put(sameThread(notice, kept.outcomes), false, Shared!ReplyCell.make, queue);
                 continue;
             }
             auto one = report ? reportOf(kept.outcomes, t.session) : merged(kept.messages);
             if (kept.edited.length) one.labelled = one.pm.text = kept.edited;
             if (!hasRoom(midTurn && !confirm, one)) break; // the next would overtake it
-            if (wasRead(req.dir, t)) { forget(file); continue; } // a crash kept it from being removed
+            if (wasRead(req.dir, t)) { removeTaken(req.dir, t); continue; } // a crash kept it from being removed
             hold(req.dir, one, file);
             put(one, confirm, Shared!ReplyCell.make, queue);
         }
