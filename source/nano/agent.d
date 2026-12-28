@@ -727,14 +727,19 @@ class Agent
         return r;
     }
 
-    void push(Message m)
+    /// Add `m` to the conversation and the log. `taken` names the file that
+    /// kept its text until now (`outbox.remember`), if any: the record names
+    /// it too, so that a crash before it is removed can't bring `m` back.
+    void push(Message m, string taken = null)
     {
+        import std.path : baseName;
         import nano.session : nowStamp;
         if (!m.timestamp.length) m.timestamp = nowStamp();
         // Only the log copy is masked: the live history keeps the reply as
         // produced, so the provider sees it unchanged on the next call.
         auto logged = loggedCopy(m);
-        log.ifSome((SessionLog l) { m.logLine = l.append(logged); });
+        log.ifSome((SessionLog l) { m.logLine = l.append(logged, taken.baseName); });
+        imported!"nano.outbox".forget(taken);
         messages ~= m;
     }
 
@@ -792,8 +797,8 @@ class Agent
                 }
             }
         }
-        // This input's only: should logging it fail, the next one must not
-        // have the message forgotten.
+        // This input's only: should it fail before it is logged, the next one
+        // must not have the message forgotten.
         immutable kept = takenInput;
         takenInput = null;
         // Every input carries an id; the log pairs it with a turn_end record,
@@ -814,7 +819,9 @@ class Agent
                     break;
                 }
         if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, messaging.inputSender); });
-        imported!"nano.outbox".forget(kept); // it is in the log now
+        // A resumed turn has its message in the log. Any other has it kept
+        // until then: the input record alone doesn't bring it back.
+        if (resuming) imported!"nano.outbox".forget(kept);
         turnHistoryCalls = 0;
         turnSerial++;
         outcomeSecrets = null;
@@ -823,7 +830,7 @@ class Agent
         // Esc Esc stops background sub-agents too (issue #266), wherever
         // in the turn it landed.
         scope (exit) if (control.isCancelled && subagentsActive) finishSubagents();
-        try response = runTurn(input, ev, resetControl, automatic, inputId, resuming);
+        try response = runTurn(input, ev, resetControl, automatic, inputId, resuming, kept);
         catch (Exception e)
         {
             log.ifSome((SessionLog l) {
@@ -999,7 +1006,7 @@ class Agent
         ~ "no trailing period.";
 
     private string runTurn(string input, AgentEvents ev, bool resetControl, bool automatic = false,
-        string inputId = null, bool resuming = false)
+        string inputId = null, bool resuming = false, string kept = null)
     {
         if (resetControl) control.startTurn();
         stopBlocks = 0;
@@ -1094,7 +1101,7 @@ class Agent
                 pending = PendingInput(inputId, typed, messages.length);
                 auto bm = Message.user(input);
                 bm.fromSession = messaging.inputSender;
-                push(bm);
+                push(bm, kept);
                 auto reason = o.blockReason.strip.length ? o.blockReason : "Your message was blocked by a UserPromptSubmit hook.";
                 push(Message.assistant(reason, null));
                 ev.text(false, reason);
@@ -1120,7 +1127,7 @@ class Agent
             um.fromSession = messaging.inputSender;
             hasPending = true;
             pending = PendingInput(inputId, typed, messages.length);
-            push(um);
+            push(um, kept);
         }
         string last;
         // Output-limit continuations: the cut-off chunks so far, and how many.
@@ -1266,8 +1273,7 @@ class Agent
             auto sm = Message.user(s.text);
             sm.steered = true;
             sm.fromSession = s.sender;
-            push(sm);
-            imported!"nano.outbox".forget(s.taken); // it is in the log now
+            push(sm, s.taken);
             echoSender = s.fromPeer ? s.sender : null;
             ev.userMessage(s.text);
             echoSender = null;

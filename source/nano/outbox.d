@@ -14,7 +14,8 @@
 ///     written to, and the lock for this and the next.
 ///   - `<token>-<seq>-<until>-<session>.taken`: an input that session took and
 ///     has not read yet: messages from another machine. It is gone once the
-///     input is in the session's log.
+///     input is in the session's log, whose record of it has the token too: a
+///     file that a crash left behind is recognized by that (`wasRead`).
 ///   - `<token>-<seq>-<until>-<session>.<name>.report`: likewise, what became
 ///     of messages it sent to machine `<name>`.
 ///   - `retire.guard`: held while such a file is given up or changes hands.
@@ -901,6 +902,17 @@ void forget(string taken)
     catch (FileException) {} // nothing left to remove
 }
 
+/// Whether `t` is in its session's log already: a crash came between that and
+/// `forget`. This reads the log, so ask only about a file that is to be told
+/// or given up.
+bool wasRead(string peersDir, const Taken t)
+{
+    import nano.peers : listenerSessionDir;
+    import nano.session : logHasTaken, sessionDir;
+    immutable recorded = listenerSessionDir(peersDir, t.session);
+    return logHasTaken(recorded.length ? recorded : sessionDir(), t.session, t.token);
+}
+
 /// The name `forget` knows `t` by.
 string takenName(string peersDir, const Taken t) => fileIn(peersDir, t.token);
 
@@ -945,6 +957,7 @@ bool giveUpTaken(string peersDir, const Taken t)
     if (!retiring.held || !takenIn(peersDir).canFind(t)) return false;
     auto k = loadTaken(peersDir, t);
     if (!finishReport(peersDir, k)) return false; // the next round tries again
+    if (wasRead(peersDir, t)) { forget(takenName(peersDir, t)); return true; }
     auto lost = k.outcomes;
     foreach (m; k.messages)
         lost ~= Undelivered(m.senderId, t.session, "the session ended before reading it, and was not resumed in time",

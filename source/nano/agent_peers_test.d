@@ -615,3 +615,74 @@ unittest
     t.agent.run("send", new NullEvents);
     assert(waitingFor(t.peers, "gone") == 0);
 }
+
+// A crash between logging a message and removing the file that kept it: the
+// resumed session doesn't get it again, and it isn't logged as undelivered. A
+// message that only the input record names was never in the conversation: that
+// one comes back.
+unittest
+{
+    import nano.clock : FakeClock, wallNow;
+    import nano.outbox : giveUpTaken, remember, takenIn, takenName;
+    import nano.peers : PeerMessage, PeerRequest, ReplyCell, readOwnSmall, replaceRegistryFile;
+    import nano.safeio : Shared;
+    import core.atomic : atomicLoad;
+    import core.time : hours;
+    import std.file : SpanMode, dirEntries, readText, write;
+    auto root = buildPath(tempDir, "nd-ap-crash"), peers = buildPath(root, "peers"), sessions = buildPath(root, "sessions");
+    if (root.exists) rmdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    assert(ensureDir(peers));
+    mkdirRecurse(sessions);
+    assert(replaceRegistryFile(peers, buildPath(peers, "sess-t.dir"), sessions ~ "\n"));
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, "sys");
+    auto log = new SessionLog(sessions, "mock/m", root, "sess-t");
+    agent.log = some(log);
+    scope (exit) log.close();
+
+    // The file of a new message, and where it is.
+    string take(string id, out string path)
+    {
+        auto pm = PeerMessage("s@laptop", "t", "text " ~ id, id);
+        pm.keep = 7200;
+        string file;
+        assert(!remember(peers, [pm], "sess-t", file).isNone);
+        foreach (e; dirEntries(buildPath(peers, "remotes"), "*.taken", SpanMode.shallow)) path = e.name;
+        return file;
+    }
+    // Whether a resumed session gets what is left.
+    bool comesBack()
+    {
+        auto router = PeerRouter.make(atomicLoad(new shared TurnControl));
+        router.confirm(false);
+        auto req = PeerRequest(PeerMessage("sess-t"), Shared!ReplyCell.make, null, peers);
+        req.unread = true;
+        router.requests.put(req);
+        auto queue = MessageQueue.make;
+        router.routePending(queue);
+        Inbound got;
+        return router.takeWaiting(got);
+    }
+
+    foreach (steered; [false, true])
+    {
+        string path;
+        immutable file = take(steered ? "m2" : "m1", path), content = readText(path);
+        if (steered) agent.control.steerWithId("[from session x] steer", 7, true, "s@laptop", 1, null, file);
+        else agent.takenInput = file;
+        agent.run("[from session x] go", new NullEvents, false, null, !steered, steered ? null : "s@laptop");
+        assert(!path.exists, "removed once it is logged");
+        write(path, content); // the crash came first
+        assert(!comesBack() && !path.exists, "it was read");
+        write(path, content);
+        auto clock = FakeClock.install(wallNow);
+        clock.advance(3.hours); // nobody resumed it in time
+        assert(giveUpTaken(peers, takenIn(peers)[0]) && !path.exists);
+        assert(!buildPath(peers, "remotes", "undelivered.log").exists, "it did arrive");
+    }
+
+    string path;
+    take("m3", path);
+    log.input("in-x", "text m3", "s@laptop");
+    assert(comesBack() && path.exists);
+}

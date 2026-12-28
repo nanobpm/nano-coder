@@ -238,7 +238,8 @@ be running to hold the link).
   than a message can wait, so it runs once. A message that a session took but hasn't read
   is kept on that machine too (in `<peers dir>/remotes/`, mode 0600): if the session
   ends first, it gets the message when it is resumed, in the order they came and with your
-  `/queue edit` applied. If it isn't resumed while the sender
+  `/queue edit` applied. The session's log says which it has read, so none comes back
+  after a crash. If it isn't resumed while the sender
   could still send the message again, that is added to `undelivered.log` there.
 - **If it doesn't arrive**, because it expired, was refused or discarded, or its session isn't
   running there, the sending session is told once, by an input that starts with

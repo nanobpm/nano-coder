@@ -885,6 +885,7 @@ Message messageFromRecord(JSONValue j) pure
         // The removed `wait_for` tool's figures (issues #489, #586): an old
         // log still loads, and the record is dropped rather than kept as extra.
         case "wait": break;
+        case "taken": break; // only `logHasTaken` reads it
         case "reminders":
             m.remindersTagged = v.type == JSONType.array;
             if (v.type == JSONType.array)
@@ -1339,10 +1340,12 @@ class SessionLog
         }
     }
 
-    /// Log a message; returns its physical line (its `#N` ID).
-    ulong append(const ref Message m)
+    /// Log a message; returns its physical line (its `#N` ID). `taken`: the
+    /// token of the file that kept it until now, for `logHasTaken`.
+    ulong append(const ref Message m, string taken = null)
     {
         auto j = messageRecord(m);
+        if (taken.length) j["taken"] = taken;
         if ("log_line" in j) j.objectNoRef.remove("log_line"); // a direct record's ID is its line
         write_(record("message", j));
         return lines;
@@ -2228,6 +2231,31 @@ Option!CompletedTurn findCompletedTurn(string path, string inputId)
         auto t = skimType(head);
         return t is null || t == "turn_end";
     });
+    return found;
+}
+
+/// Whether the log of session `id` in `dir` has the message that was kept
+/// under `token` (see `SessionLog.append`). False when it can't be read.
+bool logHasTaken(string dir, string id, string token)
+{
+    import std.exception : ErrnoException;
+    import std.file : isFile;
+    bool found;
+    foreach (path; [buildPath(dir, id ~ ".jsonl"), buildPath(dir, id ~ compressedExtension)])
+        try
+        {
+            // Nothing planted there is waited on.
+            if (found || !path.exists || !path.isFile) continue;
+            eachLogLineUntil(path, (const(char)[] line, ulong) {
+                found = skimType(line) == "message" && skimString(skimField(line, "data"), "taken") == token;
+                return !found;
+            }, false, (const(char)[] head) {
+                auto t = skimType(head);
+                return t is null || t == "message";
+            });
+        }
+        catch (FileException) {} // unreadable: as if it had no such message
+        catch (ErrnoException) {} // likewise
     return found;
 }
 
