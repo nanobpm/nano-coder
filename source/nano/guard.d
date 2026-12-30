@@ -308,7 +308,14 @@ struct Guard
         case "mv":
             splitFlags(args, flags, targets);
             const(Word)[] sources = targets;
-            auto dest = mvTargetDir(args).match!((Word dir) => [dir], () {
+            auto dest = mvTargetDir(args).match!((Word dir) {
+                if (!dir.glob) return [dir];
+                // The path as text too, as `resolve` does for a value: the
+                // wildcard's parent hides what follows the wildcard.
+                auto written = copyWord(dir);
+                written.glob = false;
+                return [dir, written];
+            }, () {
                 if (!targets.length) return null;
                 sources = targets[0 .. $ - 1];
                 return [copyWord(targets[$ - 1])];
@@ -632,8 +639,16 @@ struct Guard
         foreach (way; splittings(word))
         {
             if (!way.fields.length) out_ ~= Resolution(Res.none);
-            immutable glob = word.glob || way.whole.globs; // scans the whole text: once, not per word
-            foreach (field; way.fields) out_ ~= resolveText(field, glob);
+            // Scans the whole text: once, not per word.
+            immutable globs = !word.glob && way.whole.globs;
+            foreach (field; way.fields)
+            {
+                out_ ~= resolveText(field, word.glob);
+                // A wildcard from a value adds the parent it empties. The path
+                // as text stays checked: the parent alone would hide what
+                // follows the wildcard (`build/*/../../.git`).
+                if (globs) out_ ~= resolveText(field, true);
+            }
         }
         return out_;
     }
