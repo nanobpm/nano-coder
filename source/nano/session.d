@@ -1613,6 +1613,7 @@ class SessionLog
             d["pending_position"] = pending.position;
             if (pending.hasContinuation) d["continuation"] = JSONValue([JSONValue(pending.answer), JSONValue(pending.count)]);
             if (pending.recallNotes) d["pending_recall_notes"] = pending.recallNotes;
+            if (pending.recallAside) d["pending_recall_aside"] = pending.recallAside;
         }
         if (folded.length || foldedBase.isSome)
         {
@@ -1842,6 +1843,9 @@ struct PendingInput
     size_t base;
     /// Recall notes already attached for this input.
     size_t recallNotes;
+    /// Muted or entity-only memories already logged as `shadow` events for
+    /// this input (their own budget, issue #672).
+    size_t recallAside;
 }
 
 /// The session's runtime settings as a `settings` record logs them (issue
@@ -2618,7 +2622,7 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
                     r.pending.count = 0;
                     r.pending.hasBase = true;
                     r.pending.base = skimmedLen;
-                    r.pending.recallNotes = 0;
+                    r.pending.recallNotes = r.pending.recallAside = 0;
                 }
                 else
                 {
@@ -2797,9 +2801,14 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
                     }
                     r.pending.hasBase = true;
                     r.pending.base = r.conversation.length;
-                    auto rn = "pending_recall_notes" in data;
-                    ulong rnn;
-                    r.pending.recallNotes = rn !is null && jsonUnsigned(*rn, rnn) ? toSize(rnn) : 0;
+                    size_t pendingCount(string key)
+                    {
+                        ulong n;
+                        auto v = key in data;
+                        return v !is null && jsonUnsigned(*v, n) ? toSize(n) : 0;
+                    }
+                    r.pending.recallNotes = pendingCount("pending_recall_notes");
+                    r.pending.recallAside = pendingCount("pending_recall_aside");
                 }
                 else
                 {
@@ -4322,12 +4331,14 @@ unittest
     p.answer = "half";
     p.count = 2;
     p.recallNotes = 3;
+    p.recallAside = 2;
     log2.replace([Message.user("work")], 0, 0, null, null, null, &p);
     auto r2 = restore(log2.path);
     assert(r2.hasPending && r2.pending.position == 1, "pending_position reads back");
     assert(r2.pending.hasContinuation && r2.pending.answer == "half" && r2.pending.count == 2,
         "the continuation snapshot reads back");
     assert(r2.pending.recallNotes == 3, "pending_recall_notes reads back");
+    assert(r2.pending.recallAside == 2, "pending_recall_aside reads back");
 
     // A `uinteger`-tagged base in the log itself: parseJSON tags a number
     // above long.max `uinteger` on every Phobos, so this exercises the

@@ -286,30 +286,116 @@ unittest // the choice is per session and id, stable within the session and acro
     scope (exit) if (dir.exists) rmdirRecurse(dir);
     auto store = storeIn(dir);
     auto fact = workerFact(store);
-    bool[2] seen;
-    foreach (i; 0 .. 12)
+    // Memory ids are random, so pick the sessions by the arm they fall in:
+    // both are exercised every time, and the few fires stay below the mute
+    // threshold.
+    enum perArm = 3;
+    static assert(perArm * 2 < mem.recallMuteAfterFires);
+    foreach (held; [false, true])
+        foreach (id; sessionsWhere(perArm, (string id) => heldOut(id, fact.id, 0.5) == held))
+        {
+            auto log = new SessionLog(dir, "mock/m", "/w", id);
+            auto sys = Message.system("sys");
+            log.append(sys);
+            auto first = agentWith(new MockClient([call("c1", "probe", matching), LLMResponse("done")]), store, 0.5);
+            first.log = some(log);
+            const before = events(store).length;
+            first.run("look", new NullEvents);
+            auto r = restore(log.path);
+            auto second = agentWith(new MockClient([call("c2", "probe", matching), LLMResponse("done")]), store, 0.5);
+            assert(second.loadRestored(r, some(new SessionLog(log.path))).length == 0);
+            // Out of the recall window, so the memory is eligible once more.
+            second.recallState = mem.Recall.init;
+            second.run("look again", new NullEvents);
+            auto got = events(store)[before .. $].filter!(e => e["event"].str != "used").array;
+            assert(got.length == 2 && got.all!(e => e["session"].str == id
+                && e["event"].str == (held ? "shadow" : "fired")), got.to!string);
+        }
+}
+
+/// The first `n` session ids that satisfy `pred`.
+string[] sessionsWhere(size_t n, scope bool delegate(string) @safe pred)
+{
+    string[] r;
+    for (size_t i = 0; r.length < n; i++)
     {
         const id = "holdout-session-" ~ i.to!string;
-        const held = heldOut(id, fact.id, 0.5);
-        seen[held] = true;
+        if (pred(id)) r ~= id;
+    }
+    return r;
+}
+
+unittest // a log recovered under a new id mid-session, and its resume, keep the session's choices
+{
+    import std.algorithm : endsWith;
+    import std.file : remove, write;
+    foreach (held; [false, true])
+    {
+        auto dir = freshDir("recovered");
+        scope (exit) if (dir.exists) rmdirRecurse(dir);
+        auto store = storeIn(dir);
+        auto fact = workerFact(store);
+        // A session whose recovery id, hashed as it is, would switch arms.
+        const id = sessionsWhere(1, (string id) => heldOut(id, fact.id, 0.5) == held
+            && heldOut(id ~ ".recovered-1", fact.id, 0.5) != held)[0];
         auto log = new SessionLog(dir, "mock/m", "/w", id);
+        log.warn = (string) {};
         auto sys = Message.system("sys");
         log.append(sys);
-        auto first = agentWith(new MockClient([call("c1", "probe", matching), LLMResponse("done")]), store, 0.5);
-        first.log = some(log);
-        const before = events(store).length;
-        first.run("look", new NullEvents);
+        auto agent = agentWith(new MockClient([call("c1", "probe", matching), LLMResponse("done"),
+            call("c2", "probe", matching), LLMResponse("done")]), store, 0.5);
+        agent.log = some(log);
+        agent.run("look", new NullEvents);
+        // Something else takes the log's path: the next write recovers.
+        remove(log.path);
+        write(log.path, "{\"type\":\"session\",\"data\":{}}\n");
+        agent.recallState = mem.Recall.init;
+        agent.run("look again", new NullEvents);
+        assert(log.id.endsWith(".recovered-1"), log.id);
         auto r = restore(log.path);
-        auto second = agentWith(new MockClient([call("c2", "probe", matching), LLMResponse("done")]), store, 0.5);
-        assert(second.loadRestored(r, some(new SessionLog(log.path))).length == 0);
-        // Out of the recall window, so the memory is eligible once more.
-        second.recallState = mem.Recall.init;
-        second.run("look again", new NullEvents);
-        auto got = events(store)[before .. $].filter!(e => e["event"].str != "used").array;
-        assert(got.length == 2 && got.all!(e => e["session"].str == id
-            && e["event"].str == (held ? "shadow" : "fired")), got.to!string);
+        auto resumed = agentWith(new MockClient([call("c3", "probe", matching), LLMResponse("done")]), store, 0.5);
+        assert(resumed.loadRestored(r, some(new SessionLog(log.path))).length == 0);
+        resumed.recallState = mem.Recall.init;
+        resumed.run("once more", new NullEvents);
+        auto got = events(store).filter!(e => e["event"].str != "used").array;
+        assert(got.length == 3 && got.all!(e => e["event"].str == (held ? "shadow" : "fired")), got.to!string);
     }
-    assert(seen[0] && seen[1], "both outcomes were exercised");
+}
+
+unittest // an interrupted input keeps its shadow budget across a compacted log's resume
+{
+    import std.exception : assertThrown;
+    foreach (mode; [mem.RecallMode.entity, mem.RecallMode.anchor])
+    {
+        auto dir = freshDir("resume-budget");
+        scope (exit) if (dir.exists) rmdirRecurse(dir);
+        auto store = storeIn(dir);
+        mem.SaveOptions o;
+        o.distinct = true;
+        foreach (i; 0 .. mem.recallNotesPerTurn * 3)
+        {
+            auto e = store.saveFact(mem.Scope.user, format("noisy fact number %s", i), null, null, null, ["worker.log"], true, o).entry;
+            foreach (_; 0 .. mem.recallMuteAfterFires) mem.logRecall(store, "fired", e.id, "probe", "old");
+        }
+        auto first = agentWith(new MockClient([call("c1", "probe", matching), LLMResponse("!error:interrupted")]), store);
+        first.memoryRecallMode = mode;
+        assertThrown(first.run("look", new NullEvents, true, "in-1"));
+        assert(events(store, "shadow").length == mem.recallNotesPerTurn);
+        // What a mid-turn compaction logs before the process dies.
+        auto log = new SessionLog(dir, "mock/m", "/w");
+        log.input("in-1", "look");
+        log.replace(first.messages, 0, 0, "standard", null, null, &first.pending);
+        auto second = agentWith(new MockClient([call("c2", "probe", matching), LLMResponse("done")]), store);
+        second.memoryRecallMode = mode;
+        auto r = restore(log.path);
+        assert(second.loadRestored(r, some(new SessionLog(log.path))).length == 0);
+        assert(second.run("look", new NullEvents, true, "in-1") == "done");
+        assert(events(store, "shadow").length == mem.recallNotesPerTurn, "the resumed input has no budget left");
+        // The next input has its own.
+        second.client = new MockClient([call("c3", "probe", matching), LLMResponse("done")]);
+        second.run("look again", new NullEvents);
+        assert(events(store, "shadow").length == mem.recallNotesPerTurn * 2);
+    }
 }
 
 unittest // a resume inside the recall window logs no second shadow, and the kind tags survive it

@@ -1018,7 +1018,7 @@ class Agent
         reminders.outcomeTool = outcomeTool;
         reminders.startTurn();
         recallTurnNotes = resuming ? pending.recallNotes : 0;
-        recallTurnAside = 0;
+        recallTurnAside = resuming ? pending.recallAside : 0;
         // Re-read the recall counts each input: other sessions' fires and
         // uses change muting, and forgotten ids drop out.
         // Load them now, before any tool of this input runs: a
@@ -2014,12 +2014,13 @@ class Agent
     }
 
     /// The session whose holdout choices apply: the parent's for a sub-agent,
-    /// else the log's id, which a resume keeps. Without a log there is
-    /// nothing to resume, so a random id stands in.
+    /// else the log's id, which a resume keeps, without the suffix a recovery
+    /// log adds (`recoverReplaced`). Without a log there is nothing to
+    /// resume, so a random id stands in.
     private string holdoutSession()
     {
         if (holdoutParent.length) return holdoutParent;
-        return log.match!(l => l.id, () {
+        return log.match!(l => recoveryStem(l.id), () {
             if (!unloggedSession.length) unloggedSession = imported!"nano.session".newSessionId();
             return unloggedSession;
         });
@@ -5016,7 +5017,11 @@ class Agent
             recallState.watchUse(n.id, n.specifics, haystack);
             texts ~= n.text;
         }
-        if (hasPending) pending.recallNotes = recallTurnNotes;
+        if (hasPending)
+        {
+            pending.recallNotes = recallTurnNotes;
+            pending.recallAside = recallTurnAside;
+        }
         return texts;
     }
 
