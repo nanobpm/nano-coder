@@ -459,14 +459,14 @@ struct Guard
     /// refused too; with it, the sandbox confines the write (issue #617).
     void deviceWrite(const Word target)
     {
+        immutable loose = looseWrite(target);
         // As one word: `sh` may not split a redirect target.
-        foreach (e; expansions(target)) deviceWriteTo(target.text, e);
+        foreach (e; expansions(target)) deviceWriteTo(target.text, e, loose);
         if (sandboxed && separatorsUnknown) return;
         // `bash` splits it, which drops blanks around a path. Several words
         // are an error there, so only a single one names a file.
         foreach (way; splittings(target))
-            if (way.fields.length == 1) deviceWriteTo(target.text, Expanded(way.fields[0], way.whole.known));
-        looseWrite(target);
+            if (way.fields.length == 1) deviceWriteTo(target.text, Expanded(way.fields[0], way.whole.known), loose);
     }
 
     /// `deviceWrite` for an operand, which the shell may split into several:
@@ -474,38 +474,34 @@ struct Guard
     private void deviceOperand(const Word word, string prefix = null)
     {
         auto target = word.text[prefix.length .. $];
+        immutable loose = looseWrite(prefix.length ? sliceWord(word, prefix.length) : word);
         foreach (way; splittings(word))
         {
             // Judged before the split: a computed text may leave no words.
-            if (!way.whole.known) deviceWriteTo(target, way.whole);
+            if (!way.whole.known) deviceWriteTo(target, way.whole, loose);
             else foreach (field; way.fields)
-                if (field.startsWith(prefix)) deviceWriteTo(target, Expanded(field[prefix.length .. $], true));
+                if (field.startsWith(prefix)) deviceWriteTo(target, Expanded(field[prefix.length .. $], true), loose);
         }
-        looseWrite(prefix.length ? sliceWord(word, prefix.length) : word);
     }
 
-    /// Without the sandbox, `"$d"etc` and `'a$b'` are written only when their
-    /// real path is certain and harmless. The flat text, which reads a
-    /// variable that isn't there (`$detc`), otherwise decides: that refuses a
-    /// `$d` that may be unset, and `/etc/passwd` named this way.
-    private void looseWrite(const Word target)
+    /// Whether `target` is a path like `"$d"etc` or `'a$b'` that is written
+    /// without the sandbox: every path it may name must then be harmless, not
+    /// only no device. Unless its values are certain, the flat text, which
+    /// reads a variable that isn't there (`$detc`), must be known as well: that
+    /// refuses a `$d` that may be unset.
+    private bool looseWrite(const Word target)
     {
-        if (sandboxed) return;
+        if (sandboxed) return false;
+        bool loose = false;
         foreach (flat; flatReading(target))
         {
-            auto misread = expansions(flat);
-            if (!exact(target))
-                foreach (e; misread) deviceWriteTo(target.text, e);
-            else if (misread.any!(e => !e.known))
-                foreach (e; expansions(target))
-                {
-                    auto path = resolveTarget(e.text, base is null ? cwd : base);
-                    auto what = danger(path, false);
-                    if (what !is null)
-                        throw new Blocked(format("it writes to `%s`, which is %s (%s)", target.text, what, path),
-                            "Write inside the workspace, or name the path without a variable or a quoted `$`");
-                }
+            loose = true;
+            if (exact(target)) continue;
+            // Without a choice: one with several values is not known.
+            deviceWriteTo(target.text, expand(flat, null));
+            foreach (e; expansions(flat)) deviceWriteTo(target.text, e);
         }
+        return loose;
     }
 
     /// `word` as its text alone reads when that differs from what the shell
@@ -524,10 +520,12 @@ struct Guard
         return some(flat);
     }
 
-    /// Whether every value `word` may expand to is known and surely in force.
+    /// Whether the texts `word` may expand to are known, surely in force and
+    /// the very paths it names: the shell expands no wildcard and splits
+    /// nothing in them.
     private bool exact(const Word word) const pure
     {
-        if (word.text.canFind('`')) return false;
+        if (word.glob || word.text.canFind('`')) return false;
         if (!word.expansionDollars.length) return true;
         return !varsUnknown && !envUntrusted && word.expansionDollars.all!((at) {
             auto rest = word.text[at + 1 .. $];
@@ -535,12 +533,15 @@ struct Guard
             auto name = !rest.startsWith("{") ? bareName(word, at, null) : close > 0 ? rest[1 .. close] : null;
             if (name !in settled || name in loopBound) return false;
             auto a = name in assigned;
-            return a !is null && a.values.length && !a.computed && !a.truncated;
+            if (a is null || !a.values.length || a.computed || a.truncated) return false;
+            return word.quotedDollars.canFind(at) || ("IFS" !in assigned
+                && a.values.all!(v => !v.any!(c => (defaultIfs ~ "*?[").canFind(c))));
         });
     }
 
-    /// `deviceWrite` for one text `target` may expand to.
-    private void deviceWriteTo(string target, Expanded expanded)
+    /// `deviceWrite` for one text `target` may expand to. With `loose` it must
+    /// not name a dangerous path either.
+    private void deviceWriteTo(string target, Expanded expanded, bool loose = false)
     {
         auto t = expanded.text;
         if (!expanded.known)
@@ -560,6 +561,12 @@ struct Guard
             b = base;
         }
         deviceWriteAt(t, b);
+        if (!loose) return;
+        auto path = resolveTarget(t, b);
+        auto what = danger(path, false);
+        if (what !is null)
+            throw new Blocked(format("it writes to `%s`, which is %s (%s)", target, what, path),
+                "Write inside the workspace, or name the path without a variable or a quoted `$`");
     }
 
     /// Refuse to delete, move or recursively re-permission a catastrophic path.

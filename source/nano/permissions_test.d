@@ -1552,6 +1552,25 @@ unittest
     foreach (c; [`d=x; bash -c 'find "$d"etc -delete'`, `d=x; bash -c 'echo y > "$d"out'`, `find "$d"'$e' -delete`])
         blocked(c);
 
+    // Whether the misread `$detc` has a value of its own makes no difference.
+    foreach (own; ["detc=x; ", "detc=x; detc=y; ", "detc=x; detc=x; ", "detc=$(x); "])
+        foreach (set; ["d=/; ", "d=x; d=/; ", "[ -e y ] && d=/; ", "(d=/); "])
+            foreach (use; [`echo y > "$d"etc/passwd`, `echo y >> "$d"etc/passwd`, `dd if=y of="$d"etc/passwd`,
+                `shred "$d"etc/passwd`])
+            {
+                blocked(set ~ own ~ use);
+                blocked(own ~ set ~ use);
+            }
+    // Nor may the real path be known only until the shell splits it or expands
+    // its wildcards.
+    foreach (c; [`d=' /'; echo y > $d"etc"/passwd`, `d='x /'; shred $d"etc"/passwd`, `d='x of=/'; dd of=$d"etc"/passwd`,
+        `d='/et*/'; shred $d"ssl"/a`, `d='/et*/'; dd of=$d"ssl"/a`, `d='/et*/'; echo y > $d"ssl"/a`,
+        `d=/et; shred "$d"c*/ssl/a`, `d='/et*/ssl/'; find $d"a" -delete`, `d=/et; find "$d"c*/ssl/a -delete`,
+        `d=' /'; cd $d"etc"; rm -rf x`, `d='/et*/'; cd $d"ssl"; rm -rf x`, `IFS=x; d=x/; shred $d"etc"/passwd`])
+        blocked(c);
+    foreach (c; [`d=x; echo y > $d"out"`, `d=x; shred $d"out"`, `d=x; dout=y; dout=z; echo y > "$d"out`])
+        allowed(c);
+
     // The sandbox confines such a write, as for any computed target.
     import nano.sandbox : SandboxMode;
     Policy p;
