@@ -19,7 +19,7 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, map, filter;
 import std.array : join, split, array;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex;
-import std.string : indexOf, lastIndexOf, stripLeft;
+import std.string : indexOf, lastIndexOf, stripLeft, stripRight;
 import nano.shell;
 import nano.result : orThrow, toOption, unwrap;
 
@@ -410,17 +410,20 @@ bool isAssignment(string text) pure
 /// assignment word: each one before a `=` or `+=`. `Word.text` has lost the
 /// quotes and an expansion may hold brackets of its own (`a[${b[0]=[}]=c`), so
 /// callers check each candidate instead of guessing one. An index of digits
-/// only is certain: nothing after it is looked at.
+/// only, with or without blanks around it, is certain: nothing after it is looked at.
 size_t[] subscriptEnds(string text, size_t open) pure
 {
     size_t[] ends;
-    foreach (i; open + 1 .. text.length)
+    size_t start = open + 1;
+    while (start < text.length && " \t\r\n".canFind(text[start])) ++start;
+    foreach (i; start .. text.length)
     {
         if (text[i] != ']') continue;
         auto rest = text[i + 1 .. $];
         if (!rest.startsWith("=") && !rest.startsWith("+=")) continue;
         ends ~= i;
-        if (i > open + 1 && allDigits(text[open + 1 .. i])) break;
+        auto index = text[start .. i].stripRight;
+        if (index.length && allDigits(index)) break;
     }
     return ends;
 }
@@ -428,6 +431,7 @@ size_t[] subscriptEnds(string text, size_t open) pure
 unittest
 {
     assert(subscriptEnds("a[0]=b[1]=c", 1) == [3]);
+    assert(subscriptEnds("a[ 1\t]=b[0]=c", 1) == [5] && subscriptEnds("a[ ]=b[0]=c", 1) == [3, 8]);
     assert(subscriptEnds("a[b[0]]=c", 1) == [6]);
     assert(subscriptEnds("a[${b[0]=[}]=c", 1) == [7, 11]);
     assert(subscriptEnds("a[]=", 1) == [2]);
@@ -919,6 +923,8 @@ Word copyWord(const Word w) pure
     r.elements = w.elements;
     r.spaced = w.spaced;
     r.fragment = w.fragment;
+    r.indexed = w.indexed;
+    r.braces = w.braces;
     return r;
 }
 

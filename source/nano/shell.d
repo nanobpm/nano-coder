@@ -81,6 +81,12 @@ struct Word
     immutable(Word)[] spaced;
     /// One of the other words of such an assignment.
     bool fragment;
+    /// In `elements`: the shell reads it as `[subscript]=value`. A quoted
+    /// `"[0]=x"` has the same `text` but is an ordinary value.
+    bool indexed;
+    /// Byte offsets in `text` of every unquoted `{`, `,` and `}` that may take
+    /// part in a brace expansion.
+    immutable(size_t)[] braces;
 }
 
 /// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be
@@ -767,7 +773,7 @@ private struct Parser
         try
         {
             split = reader.subscriptText(w);
-            assigns = reader.peek() == '=' || (reader.peek() == '+' && reader.peekAt(1) == '=');
+            assigns = reader.atAssignOperator();
             if (assigns) reader.wordRest(w);
         }
         catch (ShellParseError)
@@ -785,6 +791,16 @@ private struct Parser
         return true;
     }
 
+    /// Whether a `=` or `+=` starts at `pos`, also one that a joined line splits.
+    bool atAssignOperator() const pure nothrow
+    {
+        size_t i = pos;
+        void skipJoins() { while (i + 1 < chars.length && chars[i] == '\\' && chars[i + 1] == '\n') i += 2; }
+        skipJoins();
+        if (i < chars.length && chars[i] == '+') { ++i; skipJoins(); }
+        return i < chars.length && chars[i] == '=';
+    }
+
     /// Add a subscript up to its `]` to `word`, whose `[` was just consumed.
     /// Returns whether an unquoted blank or operator in it splits it into words.
     bool subscriptText(ref Word word) pure
@@ -795,6 +811,7 @@ private struct Parser
         {
             if (quotedOrDynamic(word)) continue;
             auto c = chars[pos++];
+            if (c == '{' || c == ',' || c == '}') word.braces ~= word.text.length;
             word.text ~= c;
             if (c == '[') ++level;
             else if (c == ']' && --level == 0) return split;
@@ -842,8 +859,13 @@ private struct Parser
             else if (isOperator(c)) fail("operator in an array");
             else if (eat('['))
             {
+                // The shell reads up to the `]`, blanks included, whether or not
+                // an assignment follows. Without one it is a glob, which may
+                // match nothing.
                 w.text = "[";
                 subscriptText(w);
+                w.indexed = atAssignOperator();
+                if (!w.indexed) w.glob = w.splits = true;
             }
             wordRest(w);
             list ~= w;
@@ -1441,6 +1463,7 @@ private struct Parser
     /// lexer handlers so quotes and substitutions inside keep their metadata.
     void braceWord(ref Word word) pure
     {
+        word.braces ~= word.text.length;
         word.text ~= '{';
         ++pos;
         size_t depth = 1;
@@ -1454,17 +1477,20 @@ private struct Parser
             {
             case '{':
                 ++depth;
+                word.braces ~= word.text.length;
                 word.text ~= c;
                 ++pos;
                 break;
             case '}':
                 if (depth > 0) --depth;
+                word.braces ~= word.text.length;
                 word.text ~= c;
                 ++pos;
                 if (depth == 0) goto done;
                 break;
             case ',':
                 hasComma = true;
+                word.braces ~= word.text.length;
                 word.text ~= c;
                 ++pos;
                 break;
@@ -1886,6 +1912,14 @@ unittest // an array assignment keeps its elements, next to the words as before
     assert(elements("d=(/etc 'a b')") == ["/etc", "a b"]);
     assert(elements("d+=( # it's\n\t/etc # (\n b#c )") == ["/etc", "b#c"]);
     assert(elements("d=([ 0 ]=/etc [a[1] + 1]=\"$x\" [a-c]*)") == ["[ 0 ]=/etc", "[a[1] + 1]=$x", "[a-c]*"]);
+    static Word element(string source) { return wordAt(source, 0, 0).elements[0]; }
+    foreach (c; ["d=([0]=x)", "d=([ 0 ]+='x')", "d=([0]\\\n=x)", "d=([0]+\\\n=x)"]) assert(element(c).indexed, c);
+    foreach (c; [`d=("[0]=x")`, `d=(\[0]=x)`, `d=([0]"="x)`, `d=([0]\=x)`, "d=([0]x=y)", "d=([0])", "d=(x[0]=y)"])
+        assert(!element(c).indexed, c);
+    // Without an assignment it is a glob, blanks and all.
+    foreach (c; ["d=([x] y)", "d=([ x ]z y)"]) assert(element(c).glob && element(c).splits, c);
+    assert(!element("d=([0]=x)").glob);
+    assert(element(`d=(a{b,"{,}",$x}\{,)`).braces == [1, 3, 7, 10]);
     assert(elements("d=($(x) <(y) `z`)") == ["$(...)", "/dev/fd/63", "$(...)"]);
     assert(elements("d=()") == [] && elements("d= (a)") == [] && elements("d=(a;b)") == [] && elements("'d'=(a)") == []);
     assert(wordAt("[[ x =~ d=(a) ]]", 0, 3).elements.length == 0);

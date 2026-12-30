@@ -16,7 +16,7 @@ module nano.guardvalues;
 @safe:
 
 import std.algorithm : all, any, canFind, countUntil, filter, startsWith, endsWith;
-import std.array : array;
+import std.array : array, replicate;
 import std.conv : to;
 import std.format : format;
 import std.regex : ctRegex, matchFirst;
@@ -126,6 +126,152 @@ private Word prefixed(string prefix, const Word w) pure
     return r;
 }
 
+/// One of the words that brace expansion makes of a word.
+private struct Alternative
+{
+    string text;
+    immutable(size_t)[] dollars; /// offsets in `text` where an expansion starts
+
+    Alternative opBinary(string op : "~")(const Alternative next) const pure
+    {
+        immutable(size_t)[] moved = dollars;
+        foreach (at; next.dollars) moved ~= at + text.length;
+        return Alternative(text ~ next.text, moved);
+    }
+}
+
+/// Expands the braces of a word as the shell does, in order. Unlike
+/// `braceExpand` it knows which braces and commas were quoted, and handles
+/// nested braces and expansions among the alternatives.
+private struct BraceExpander
+{
+    private enum maxDepth = 32;
+    private enum maxBytes = 1 << 16; // of text built for one word
+    private const Word word;
+    private size_t[] closing; // for each of `word.braces`, the index of its `}`, or 0
+    private size_t built;
+    /// Only the first `maxKnownValues` alternatives are there.
+    bool cut;
+    /// Too complex to expand: the alternatives mean nothing.
+    bool failed;
+
+    this(const Word word) pure
+    {
+        this.word = word;
+        closing = new size_t[word.braces.length];
+        size_t[] open;
+        foreach (i, at; word.braces)
+        {
+            if (word.text[at] == '{') open ~= i;
+            else if (word.text[at] == '}' && open.length)
+            {
+                closing[open[$ - 1]] = i;
+                open = open[0 .. $ - 1];
+            }
+        }
+    }
+
+    Alternative[] all() pure => span(0, word.text.length, 0, word.braces.length, 0);
+
+    private Alternative slice(size_t from, size_t to) const pure
+    {
+        immutable(size_t)[] dollars;
+        foreach (at; word.expansionDollars)
+            if (at >= from && at < to) dollars ~= at - from;
+        return Alternative(word.text[from .. to], dollars);
+    }
+
+    /// Each of `heads` before each of `tails`.
+    private Alternative[] product(const Alternative[] heads, const Alternative[] tails) pure
+    {
+        Alternative[] out_;
+        foreach (h; heads)
+            foreach (t; tails)
+            {
+                if (out_.length >= maxKnownValues) { cut = true; return out_; }
+                built += h.text.length + t.text.length;
+                if (built > maxBytes) { failed = true; return null; }
+                out_ ~= h ~ t;
+            }
+        return out_;
+    }
+
+    /// The alternatives of the text `[from, to)`, whose braces are those at
+    /// `[first, last)` in `word.braces`.
+    private Alternative[] span(size_t from, size_t to, size_t first, size_t last, size_t depth) pure
+    {
+        if (depth > maxDepth) failed = true;
+        auto out_ = [Alternative.init];
+        size_t done = from; // up to here the text is in `out_`
+        for (size_t i = first; i < last && !failed;)
+        {
+            immutable end = closing[i];
+            auto items = end ? group(i, end, depth) : null;
+            if (!items.length) { ++i; continue; } // a literal character
+            out_ = product(product(out_, [slice(done, word.braces[i])]), items);
+            done = word.braces[end] + 1;
+            i = end + 1;
+        }
+        return failed ? null : product(out_, [slice(done, to)]);
+    }
+
+    /// What the braces at `open` and `end` in `word.braces` expand to; none
+    /// when they are literal (`{x}`).
+    private Alternative[] group(size_t open, size_t end, size_t depth) pure
+    {
+        Alternative[] items;
+        size_t from = word.braces[open] + 1, first = open + 1;
+        void item(size_t at)
+        {
+            if (items.length >= maxKnownValues) { cut = true; return; }
+            items ~= span(from, word.braces[at], first, at, depth + 1);
+            from = word.braces[at] + 1;
+            first = at + 1;
+        }
+        for (size_t i = open + 1; i < end && !failed; ++i)
+        {
+            if (closing[i]) i = closing[i];
+            else if (word.text[word.braces[i]] == ',') item(i);
+        }
+        if (first > open + 1) { item(end); return items; }
+        auto whole = slice(word.braces[open], word.braces[end] + 1);
+        string[] range; // `{1..3}`
+        if (end == open + 1 && !whole.dollars.length && whole.text.canFind("..") && braceExpand(whole.text, range))
+            foreach (r; range) items ~= Alternative(r);
+        return items;
+    }
+}
+
+unittest
+{
+    import nano.option : unwrap;
+    import nano.result : toOption;
+    static BraceExpander of(string element)
+    {
+        return BraceExpander(parse("d=(" ~ element ~ ")").toOption.unwrap("test line parses")[0].words[0].elements[0]);
+    }
+    static string[] texts(string element)
+    {
+        string[] out_;
+        foreach (a; of(element).all) out_ ~= a.text;
+        return out_;
+    }
+    assert(texts("a{b,,c}d") == ["abd", "ad", "acd"] && texts("{a,b}{c,d}") == ["ac", "ad", "bc", "bd"]);
+    assert(texts("{,{/etc,x}}") == ["", "/etc", "x"] && texts("{{a,b}}") == ["{a}", "{b}"]);
+    assert(texts(`{"a,b",c}`) == ["a,b", "c"] && texts(`{a,b\}`) == ["{a,b}"] && texts(`{"{,",c}`) == ["{,", "c"]);
+    assert(texts("{a{,/etc}") == ["{a", "{a/etc"] && texts("{x}{a,b}}") == ["{x}a}", "{x}b}"]);
+    assert(texts("{1..3}x") == ["1x", "2x", "3x"] && texts("x") == ["x"]);
+    assert(of("a{$x,b$y}").all == [Alternative("a$x", [1]), Alternative("ab$y", [2])]);
+    // Large ones are cut or given up on, not worked out.
+    auto many = of("{a,b}".replicate(12));
+    assert(many.all.length == maxKnownValues && many.cut && !many.failed);
+    foreach (big; ["{a,b}".replicate(5_000), "{a,".replicate(5_000) ~ "}".replicate(5_000)])
+    {
+        auto expander = of(big);
+        assert(!expander.all.length && expander.failed);
+    }
+}
+
 /// Add what the array assignment `w` (`d=(a b)`) may set to `out_`. `$d` is the
 /// element at index 0: the first one, or one with a subscript that may be 0.
 private void collectElements(const Word w, ref Values[string] out_)
@@ -134,33 +280,55 @@ private void collectElements(const Word w, ref Values[string] out_)
     // `d+=(x)` sets it only when `d` had no elements: it may keep what it held.
     auto prefix = w.text.endsWith("+=") ? name ~ "[0]=" : name ~ "=";
     bool atZero = true; // the next element may be the first
-    bool set; // `$d` certainly is one of the elements
+    bool mayBeEmpty; // an element that may be the first may be ""
+    bool certain; // one of them certainly is there and may be the first
     foreach (e; w.elements)
     {
-        if (e.text.startsWith("[") && subscriptEnds(e.text, 0).length)
+        if (e.indexed)
         {
-            atZero = false;
             collectAssignment(prefixed(name, e), out_, true);
-            continue;
+            // With braces to expand (`[0]={a,b}`) `bash` takes it for an
+            // ordinary word instead, a glob that may match nothing.
+            if (!e.braces.length || BraceExpander(e).all.length == 1) atZero = false;
         }
-        if (!atZero) continue;
-        string[] alternatives;
-        // `d=({/etc,x})`: unlike in a plain assignment, the braces expand.
-        if (e.splits && !e.quoted && !e.expansionDollars.length && braceExpand(e.text, alternatives)
-            && alternatives.length > 1)
-        {
-            Word first;
-            first.text = alternatives[0];
-            first.glob = e.glob;
-            collectAssignment(prefixed(prefix, first), out_);
-        }
-        else collectAssignment(prefixed(prefix, e), out_);
-        // An element such as `$x` may expand to nothing.
-        if (!e.splits) { atZero = false; set = true; }
+        if (atZero && collectFirst(prefix, e, out_, mayBeEmpty)) { atZero = false; certain = true; }
     }
-    if (!set) collectAssignment(w, out_); // as `d=`: it may be empty
+    if (!certain || mayBeEmpty) collectAssignment(w, out_); // as `d=`
     // The words an `$IFS` splits into are no copy of it.
     if (auto known = name in out_) known.savesIfs = false;
+}
+
+/// Add what `prefix` (`d=`) gets when the element `e` is the first of its
+/// array. Returns whether `e` certainly leaves an element, so that no later one
+/// is the first. Sets `mayBeEmpty` when that element may be the empty string.
+private bool collectFirst(string prefix, const Word e, ref Values[string] out_, ref bool mayBeEmpty)
+{
+    if (!e.braces.length)
+    {
+        collectAssignment(prefixed(prefix, e), out_);
+        // `$x` may expand to nothing, `"$x"` and `$x""` to an empty element.
+        if (e.dynamic && e.quoted) mayBeEmpty = true;
+        return !e.splits;
+    }
+    // Unlike in a plain assignment, the braces expand (`d=({/etc,x})`).
+    auto expander = BraceExpander(e);
+    auto alternatives = expander.all;
+    foreach (a; alternatives)
+    {
+        // An alternative without any text is dropped, unless it has quotes
+        // (`{"",x}`). Which one has them isn't known.
+        if (!a.text.length && !e.quoted) continue;
+        Word word;
+        word.text = a.text;
+        word.expansionDollars = a.dollars;
+        word.dynamic = a.dollars.length > 0;
+        word.glob = (e.glob || e.indexed) && a.text.any!(c => "*?[".canFind(c));
+        collectAssignment(prefixed(prefix, word), out_);
+        if (a.text.length && !word.dynamic && !word.glob) return true;
+        if (word.dynamic && e.quoted) mayBeEmpty = true;
+    }
+    if (expander.cut || expander.failed) out_.require(assignedName(prefix)).truncated = true;
+    return false;
 }
 
 /// Add what the assignments of `cmd` itself may set to `out_`.
@@ -732,6 +900,15 @@ unittest
     assert(d("d=(/ x)") == Values(["/"]) && d("d=('/' x) y") == Values(["/"]) && d("d=()") == Values([""]));
     assert(d("d=x; d=(/ y)") == Values(["x", "/"]) && d("d=x; d=([1]=/)") == Values(["x", ""]));
     assert(d("d=($x / y)") == Values(["/"], true) && d("d=({/,x})").values.canFind("/"));
+    // An alternative that may vanish leaves the next one first; a literal one ends the search.
+    foreach (e; ["{,/}", "{,{/,x}}", "{,}/", "{,/} y"]) assert(d("d=(" ~ e ~ ")") == Values(["/"]), e);
+    assert(d("d=({$x,/} y)") == Values(["/"], true) && d("d=({x*,/} y)") == Values(["x*", "/"], true));
+    assert(d(`d=({"",/})`) == Values(["", "/"]) && d(`d=({,"/"})`) == Values(["", "/"]));
+    assert(d("d=({a,b} /)") == Values(["a"]) && d("d=({{,/})") == Values(["{"]));
+    assert(d(`d=("$x" /)`) == Values([""], true) && d(`d=("[0]=/")`) == Values(["[0]=/"]));
+    assert(d("d=([x] /)") == Values(["[x]", "/"], true) && d("d=x; d[ 1 ]=a[0]=/").known);
+    assert(d("d=([1]=a[0]=/)") == Values([""]) && d("d=([ 0 ]=a[1]=/)").values.canFind("a[1]=/"));
+    assert(d("d=(" ~ "{,}".replicate(7) ~ " /)").truncated);
     assert(d("d=x; d+=(/)") == Values(["x", "/"], true));
     assert(d("d=y; d=([ 0 ]+=/)") == Values(["y", "y/", "/", ""], true));
     assert(d("d=x; d[ 0 ]=/") == Values(["x", "/"], true) && d("d=x; d[ 1 ]=/").known);
