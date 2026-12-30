@@ -1133,6 +1133,14 @@ final class AcpServer : AgentEvents
     /// with nothing changed, or null.
     private string applyCwd(JSONValue params)
     {
+        // The current directory may be gone: the client can choose another.
+        string why;
+        if (auto e = failure({ why = enterCwd(params); })) return "cannot use the working directory: " ~ e;
+        return why;
+    }
+
+    private string enterCwd(JSONValue params)
+    {
         import std.file : exists, isDir, chdir;
         import std.path : isAbsolute;
         import std.file : getcwd;
@@ -1304,8 +1312,9 @@ final class AcpServer : AgentEvents
             s.mode = mname(AgentMode.plan);
             agent.log.ifSome((SessionLog l) { l.settings(s); });
         }
+        // Recorded by the first turn's guarded setup (`runTurn`): a failed
+        // write here would leave the adopted session half set up.
         lastLoggedStyle = null;
-        logStyleIfChanged();
         if (host.loadHooks !is null) agent.useHooks(host.loadHooks(cwd), false);
         if (host.name.length)
         {
@@ -1350,9 +1359,9 @@ final class AcpServer : AgentEvents
             agent.syncModePrompt((bool plan) => host.modeSystemPrompt(dir, plan));
         }
         sessionId = log.id;
-        // The style comes from the flag or config here, never from the log.
+        // The style comes from the flag or config here, never from the log; a
+        // different one is recorded by the first turn, as in `newSession`.
         lastLoggedStyle = restored.settings.outputStyle;
-        logStyleIfChanged();
         // The restored handle (issue #300), or `--name`'s, goes in the prompt.
         // Always re-render: the prompt was built before the load and may
         // still carry the previous session's handle.
@@ -1937,6 +1946,56 @@ unittest // an unknown `--output-style` is refused before the workspace or sessi
     assert(lines.length == 3 && lines.count!(l => parseJSON(l)["error"]["message"].str.canFind("nope")) == 3,
         format("%s", lines));
     assert(checked == [dir, dir, was] && getcwd() == was);
+}
+
+unittest // starting or loading a session writes no style record that could leave it half set up (issue #90)
+{
+    import std.algorithm : count;
+    import std.file : exists, readText, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-setup");
+    if (exists(dir)) rmdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, null);
+    string[] lines;
+    string style = "concise";
+    bool fail = true;
+    auto host = Host((string cwd) => "sys", null, dir, "test");
+    host.outputStyle = () => style;
+    // Called once the session's log is adopted: the disk is full from here.
+    host.sessionWindowReset = () { if (fail) agent.log.ifSome((SessionLog l) { l.failNextWrite = true; }); };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    void request(string method, string params)
+    {
+        srv.handle(parseJSON(format(`{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}`, method, params)));
+    }
+    enum prompt = `{"prompt":[{"type":"text","text":"hi"}]}`;
+    request("session/new", `{}`);
+    assert("result" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    // The first turn's record fails that request only; the next one writes it.
+    request("session/prompt", prompt);
+    assert("error" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    request("session/prompt", prompt);
+    assert(lines[$ - 1].canFind(`"response":"one"`), lines[$ - 1]);
+    string path, id;
+    agent.log.ifSome((SessionLog l) { path = l.path; id = l.id; });
+    assert(readText(path).count(`"output_style":"concise"`) == 1);
+    // Loaded under another style, after another session.
+    fail = false;
+    request("session/new", `{}`);
+    fail = true;
+    style = "explanatory";
+    request("session/load", `{"sessionId":"` ~ id ~ `"}`);
+    assert("result" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    request("session/prompt", prompt);
+    assert("error" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    request("session/prompt", prompt);
+    assert(lines[$ - 1].canFind(`"response":"two"`), lines[$ - 1]);
+    assert(readText(path).count(`"output_style":"explanatory"`) == 1);
+    agent.log.ifSome((SessionLog l) { l.close(); });
 }
 
 unittest // a failed style record fails its request before the input is logged, and the server goes on (issue #90)

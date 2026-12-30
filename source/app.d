@@ -5102,7 +5102,8 @@ int runMain(string[] args)
         return format("no output style named %s (available: %s)%s", oneLine(name), styles.names,
             styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
     }
-    void resolveStyle(string dir)
+    // Reads the style files; what it found, for a caller that lists them.
+    imported!"nano.output_style".Styles resolveStyle(string dir)
     {
         styleProblem = null;
         activeStyle = OutputStyle.init;
@@ -5110,10 +5111,11 @@ int runMain(string[] args)
         if (wantedStyle.length)
             styles.find(wantedStyle).match!((s) { activeStyle = s; }, () { styleProblem = noStyle(wantedStyle, styles); });
         foreach (a; built) a.outputStyle = activeStyle;
+        return styles;
     }
-    string systemFor(string dir, bool plan)
+    // The system prompt with the style last read (`systemFor` reads it first).
+    string promptFor(string dir, bool plan)
     {
-        resolveStyle(dir);
         indexShown = null;
         // `built` is empty only on the first call: the agent is built from this prompt.
         auto index = memory.match!(m => m.indexWithRendered(memoryWritable && !plan, indexShown), () => string.init);
@@ -5128,26 +5130,31 @@ int runMain(string[] args)
             instructions.match!(pi => pi.render, () => string.init),
             built.match!(a => a.name, () => string.init), activeStyle.section);
     }
+    string systemFor(string dir, bool plan)
+    {
+        resolveStyle(dir);
+        return promptFor(dir, plan);
+    }
     // Re-read the style so an edited, new or deleted file applies from the
-    // next turn; a notice when that changed the prompt.
-    string reloadStyle(string dir, bool plan)
+    // next turn: the turn's one read, with what it found in `styles`. A notice
+    // when the style changed; the caller then installs `promptFor`.
+    string reloadStyle(string dir, out imported!"nano.output_style".Styles styles)
     {
         const was = activeStyle;
-        resolveStyle(dir);
+        styles = resolveStyle(dir);
         if (activeStyle == was) return null;
-        foreach (a; built) a.installSystem(systemFor(dir, plan), indexShown);
         return "output style: " ~ (styleProblem.length ? styleProblem ~ "; using default" : activeStyle.name ~ " changed");
     }
     // An ACP session has its own directory: its styles are checked there.
+    resolveStyle(cwd);
     if (!o.acp)
     {
-        resolveStyle(cwd);
         if (styleProblem.length && o.outputStyle.length) die("--output-style: " ~ styleProblem);
         if (styleProblem.length) stdErr.writeln("nano-coder: output_style: ", styleProblem, "; using default");
     }
     auto questions = QuestionBroker.make;
     tools.register(questionDefinition, (JSONValue a) => questions.run(a));
-    Agent agent = new Agent(client, tools, policy, systemFor(cwd, o.plan));
+    Agent agent = new Agent(client, tools, policy, promptFor(cwd, o.plan));
     agent.site = some(imported!"nano.remotes".siteOf(cfg, sessionDir, packageVersion));
     agent.harnessVersion = packageVersion;
     agent.outputStyle = activeStyle;
@@ -5376,13 +5383,15 @@ int runMain(string[] args)
             return prompt;
         };
         host.beforePrompt = () {
-            auto style = reloadStyle(skillsDir, agent.control.mode == AgentMode.plan);
+            imported!"nano.output_style".Styles styles;
+            auto style = reloadStyle(skillsDir, styles);
             auto change = refreshSkills();
-            if (!change.length) return style;
+            if (!change.length && !style.length) return null;
             // The live mode, not the startup `--plan`: a loaded session may
             // have restored another one.
-            agent.installSystem(systemFor(skillsDir, agent.control.mode == AgentMode.plan), indexShown);
+            agent.installSystem(promptFor(skillsDir, agent.control.mode == AgentMode.plan), indexShown);
             // Published to the ACP client as a `_nano/notice`, not the model.
+            if (!change.length) return style;
             return "skills: " ~ change ~ (style.length ? "\n" ~ style : "");
         };
         host.outputStyle = () => activeStyle.name;
@@ -5883,7 +5892,7 @@ int runMain(string[] args)
     imported!"nano.commands".outputStyleSource = () => styleChoices.dup;
     void syncMode()
     {
-        agent.syncModePrompt((bool plan) => systemFor(cwd, plan));
+        agent.syncModePrompt((bool plan) => promptFor(cwd, plan));
         logModeIfChanged();
     }
     void syncRuntimeSettings()
@@ -6160,7 +6169,7 @@ int runMain(string[] args)
         instructions = fresh;
         agent.instructions = fresh;
         if (!r.rebuild) return null;
-        agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+        agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
         if (!r.changes.length) return null;
         // Record the reload (paths and change kinds, no contents) so a
         // notice can be explained from the session log afterwards.
@@ -6320,15 +6329,15 @@ int runMain(string[] args)
         string peerThread = null) @safe
     {
         auto skillChange = refreshSkills();
-        if (skillChange.length)
-        {
-            stdErr.writeln(console.dim("skills: " ~ skillChange));
-            agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-        }
-        auto styleChange = reloadStyle(cwd, agent.promptPlan);
+        if (skillChange.length) stdErr.writeln(console.dim("skills: " ~ skillChange));
+        imported!"nano.output_style".Styles styles;
+        auto styleChange = reloadStyle(cwd, styles);
+        if (skillChange.length || styleChange.length)
+            agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
         if (styleChange.length) stdErr.writeln(console.dim(escapeMarks(sanitizeBlock(styleChange))));
         logStyleIfChanged();
-        view.set("/output-style", sanitizeBlock(readStyles(cwd).listing(activeStyle.name)));
+        // Only a terminal can ask for the listing during the turn.
+        if (!headless) view.set("/output-style", sanitizeBlock(styles.listing(activeStyle.name)));
         auto reloaded = reloadInstructions();
         if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
@@ -7080,7 +7089,7 @@ int runMain(string[] args)
                     // session, and the exec'd process reports at its first idle.
                     auto err = execProgram(exe, [exe] ~ relaunchArgv(withCurrentSettings(args[1 .. $],
                         agent.client.providerName ~ "/" ~ agent.client.modelName, nano.ui.name(verbosity()),
-                        agent.control.mode == AgentMode.plan, headless ? activeStyle.name : null), id));
+                        agent.control.mode == AgentMode.plan, headless ? o.outputStyle : null), id));
                     enterKeyMode(0);
                     if (gFrame) gFrame.resume();
                     nano.progstatus.resend();

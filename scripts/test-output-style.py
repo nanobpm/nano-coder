@@ -4,7 +4,7 @@
 Runs nano-coder with the offline mock model, in a scratch HOME and repository,
 and reads the system prompt and settings from the session logs it writes.
 """
-import fcntl, json, os, pty, select, shutil, struct, subprocess, sys, tempfile, termios, time
+import fcntl, json, os, pty, select, shutil, struct, subprocess, sys, tempfile, termios, threading, time
 
 binary = os.path.abspath(sys.argv[1])
 root = os.path.realpath(tempfile.mkdtemp(prefix="nano-style-"))
@@ -166,7 +166,9 @@ try:
                          capture_output=True, timeout=60, input="".join(json.dumps(m) + "\n" for m in (
                              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}},
                              {"jsonrpc": "2.0", "id": 2, "method": "session/new",
-                              "params": {"cwd": repo, "mcpServers": []}})))
+                              "params": {"cwd": repo, "mcpServers": []}},
+                             {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                              "params": {"prompt": [{"type": "text", "text": "hello"}]}})))
     assert '"outputStyle":"concise"' in acp.stdout.replace("\\/", "/"), (acp.stdout, acp.stderr)
     system, names = recorded(newest())
     assert "# Output style: concise" in system and names == ["concise"], names
@@ -182,6 +184,36 @@ try:
     set_config('output_style = "nope"\n')
     assert "nope" in new_session()["result"]["_meta"]["outputStyleWarning"]
 
+    # A deleted working directory fails the request, not the server.
+    set_config()
+    gone = os.path.join(root, "gone")
+    os.makedirs(gone)
+    p = subprocess.Popen([binary, "--acp", "--sandbox", "off"], cwd=gone, env=env, text=True, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = threading.Timer(60, p.kill)
+    deadline.start()
+    try:
+        def ask(method, params):
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": method, "method": method, "params": params}) + "\n")
+            p.stdin.flush()
+            for line in p.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == method:
+                    return reply
+            raise AssertionError("the server ended on %s: %s" % (method, p.stderr.read()))
+        ask("initialize", {"protocolVersion": 1})
+        os.rmdir(gone)
+        hello = {"prompt": [{"type": "text", "text": "hello"}]}
+        for method, params in (("session/new", {}), ("session/load", {"sessionId": "x"}), ("session/prompt", hello)):
+            assert "working directory" in ask(method, params)["error"]["message"], method
+        assert "result" in ask("session/new", {"cwd": repo, "mcpServers": []})
+        assert "result" in ask("session/prompt", hello)
+        p.communicate(timeout=30)
+    finally:
+        deadline.cancel()
+        p.kill()
+        p.wait()
+
     # Piped commands: only the flag or config sets the style, and /resume and /relaunch keep it.
     set_config()
     run()
@@ -194,6 +226,31 @@ try:
     assert "needs an interactive terminal" in out and "Resumed session" in out, out
     assert out.count("* concise") == 3, out
     assert recorded(other)[1] == ["default", "concise"], recorded(other)[1]
+
+    # A config style whose file is gone stays a warning over a piped /relaunch.
+    brief = os.path.join(styles, "brief.md")
+    write(brief, "Be brief.\n")
+    set_config('output_style = "brief"\n')
+    p = subprocess.Popen([binary, "--sandbox", "off"], cwd=repo, env=env, text=True, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        p.stdin.write("hello\n")
+        p.stdin.flush()
+        # Its output is buffered while it runs; its log shows that it started with the style and answered.
+        end = time.monotonic() + 30
+        while True:
+            with open(newest()) as f:
+                text = f.read()
+            if '"output_style":"brief"' in text and '"turn_end"' in text:
+                break
+            assert time.monotonic() < end and p.poll() is None, "no turn with the style"
+            time.sleep(0.05)
+        os.remove(brief)
+        out = p.communicate("/relaunch\n", timeout=30)[0]
+        assert p.returncode == 0 and "no output style named brief" in out and "Relaunch" in out, out
+    finally:
+        p.kill()
+        p.wait()
 
     # Interactive: list, switch, use, then resume with the style restored.
     set_config()

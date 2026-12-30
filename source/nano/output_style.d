@@ -258,13 +258,18 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
         }
         // Its path has no links left, so one that turns up now was swapped in
         // since the check: the open follows none, never blocks, and the read is
-        // of the file it checked.
+        // of the file it checked. A hard link has no path to check, so a
+        // confined file must have no other name.
         ulong size;
-        immutable fd = openOwnRegularNoFollow(real_, size, true, true);
+        immutable fd = openOwnRegularNoFollow(real_, size, true, true, confine is null);
         if (fd < 0)
         {
-            import core.stdc.errno : EINVAL, errno;
-            if (errno != EINVAL) skip("can't be read"); // EINVAL: a directory or a pipe, not a style
+            import core.stdc.errno : EINVAL, EMLINK, errno;
+            immutable why = errno;
+            if (why == EMLINK)
+                skip("has other hard links, maybe outside the repository (set instruction_imports_outside_project = "
+                    ~ "true to allow)");
+            else if (why != EINVAL) skip("can't be read"); // EINVAL: a directory or a pipe, not a style
             continue;
         }
         const(ubyte)[] raw;
@@ -387,6 +392,25 @@ unittest // a repository's style can't link outside it unless that is allowed
     symlink(buildPath(t.base, "secret.md"), buildPath(t.dirs.project, "x.md"));
     auto s = discoverStyles(t.dirs);
     assert(s.find("x").isNone && s.warnings.length == 1 && s.warnings[0].canFind("outside the repository"));
+    t.dirs.linksOutside = true;
+    assert(discoverStyles(t.dirs).find("x").unwrap("allowed").text == "outside");
+}
+
+unittest // nor be a hard link, whose other name may be outside it; your own styles may
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : write;
+    import std.path : buildPath;
+    import std.process : execute;
+    auto t = Tree("hardlink");
+    auto secret = buildPath(t.base, "secret.md");
+    write(secret, "outside");
+    assert(execute(["ln", secret, buildPath(t.dirs.project, "x.md")]).status == 0);
+    assert(execute(["ln", secret, buildPath(t.dirs.user, "mine.md")]).status == 0);
+    auto s = discoverStyles(t.dirs);
+    assert(s.find("x").isNone && s.warnings.length == 1 && s.warnings[0].canFind("hard links"), format("%s", s.warnings));
+    assert(s.find("mine").unwrap("yours").text == "outside");
     t.dirs.linksOutside = true;
     assert(discoverStyles(t.dirs).find("x").unwrap("allowed").text == "outside");
 }

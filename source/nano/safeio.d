@@ -394,14 +394,16 @@ version (linux) unittest
 /// swap in a symlink or a hard link to a file it may not read itself. The fd
 /// is close-on-exec and non-blocking (a planted FIFO can't hang the open);
 /// `size` is its size. The directory must be private to this user, unless
-/// `anyDir`. With `anyFile` the file may be another user's or have more links.
-/// Returns the fd, or -1 with errno set (EINVAL: not such a file).
-int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false, bool anyFile = false) @trusted nothrow
+/// `anyDir`. With `anyOwner` the file may be another user's, and with
+/// `anyLinks` it may have more links. Returns the fd, or -1 with errno set
+/// (EMLINK: more links; EINVAL: otherwise not such a file).
+int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false, bool anyOwner = false,
+    bool anyLinks = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
-    import core.stdc.errno : errno, EINVAL;
+    import core.stdc.errno : errno, EINVAL, EMLINK;
     import std.string : toStringz;
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf, anyDir);
@@ -412,10 +414,16 @@ int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false, boo
     setCloexec(fd);
     stat_t st;
     if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG
-        || (!anyFile && (st.st_nlink != 1 || st.st_uid != getuid())))
+        || (!anyOwner && st.st_uid != getuid()))
     {
         close(fd);
         errno = EINVAL;
+        return -1;
+    }
+    if (!anyLinks && st.st_nlink != 1)
+    {
+        close(fd);
+        errno = EMLINK;
         return -1;
     }
     size = st.st_size;

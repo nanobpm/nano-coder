@@ -149,8 +149,8 @@ model and enforces nothing: use [hooks](hooks.md) or [permissions](permissions-s
 must always happen.
 
 A repository's style files are untrusted text, like its `AGENTS.md`. They are ignored with
-`project_instructions = false`, a link that leads outside the repository is refused unless
-`instruction_imports_outside_project` is set, and a file over 32 KiB is skipped. At most 64 styles and
+`project_instructions = false`, a link that leads outside the repository, or a file with more than one
+hard link, is refused unless `instruction_imports_outside_project` is set, and a file over 32 KiB is skipped. At most 64 styles and
 1024 directory entries are read from each directory. `/output-style` says which files were skipped and why.
 
 The session log and `--trajectory` record the style in use, and an interactive `--resume` restores it.

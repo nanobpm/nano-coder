@@ -1108,7 +1108,8 @@ string[] relaunchArgv(const string[] argv, string session) pure
 /// of the stale startup flags overriding the session's settings (issue #297).
 /// `--output-style` is dropped when `outputStyle` is empty: an interactive
 /// resume restores the style the session log records. A headless one ignores
-/// the log's, so it is given the style in use.
+/// the log's, so it is given the name its own flag had; a style from the
+/// config stays the config's, whose missing file is only a warning.
 string[] withCurrentSettings(const string[] argv, string model, string verbosity, bool plan,
     string outputStyle = null) pure
 {
