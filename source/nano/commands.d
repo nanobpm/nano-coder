@@ -28,6 +28,7 @@ immutable Command[] commands = [
     Command("/context", "", "Show context-window use and token totals"),
     Command("/settings", "", "View/edit settings"),
     Command("/verbosity", "[quiet|normal|verbose|debug]", "Show or set output detail"),
+    Command("/output-style", "[NAME]", "List the output styles, or switch the tone, length and format of replies"),
     Command("/plan", "", "Show the agent's task plan with notes"),
     Command("/timers", "", "List the timers the agent set for itself"),
     Command("/processes", "[stop ID|all]", "List the session's background processes (the process tool), or stop one or all"),
@@ -171,6 +172,9 @@ Suggestion[] delegate() @safe modelSuggestionSource;
 /// `/subagents show|stop` completion; set by the app, which has the agent.
 Suggestion[] delegate() @safe subagentIdSource;
 
+/// The output styles for `/output-style` completion (set by the app).
+Suggestion[] delegate() @safe outputStyleSource;
+
 /// The line as `command` + the start of its first argument; null past it.
 /// `/subagents` takes its subcommand and id as one argument (`stop sub-2`).
 string[2] splitCommand(string line, out bool ok) pure
@@ -265,6 +269,9 @@ Suggestion[] suggestions(string line)
                 foreach (v; allVerbosities) all ~= Suggestion(v.vname, v.vdescribe);
                 break;
             }
+        case "/output-style":
+            if (outputStyleSource !is null) all = outputStyleSource();
+            break;
         case "/tweet":
             all = [Suggestion("on", "hold messages to 140 characters"), Suggestion("off", "no limit")];
             break;
@@ -297,7 +304,7 @@ bool hasArgumentMenu(string line) pure
 {
     bool ok;
     auto parts = splitCommand(line, ok);
-    return ok && ["/model", "/mode", "/verbosity", "/thinking", "/subagents", "/tweet"].canFind(parts[0]);
+    return ok && ["/model", "/mode", "/verbosity", "/output-style", "/thinking", "/subagents", "/tweet"].canFind(parts[0]);
 }
 
 /// What Tab turns the line into: a `/command` completes like `complete`; its
@@ -538,6 +545,16 @@ string replicateStr(string s, size_t n) pure nothrow { string r; foreach (_; 0 .
 
 // rust: commands.rs::suggestions_narrow_on_the_argument_prefix
 // rust: commands.rs::complete_line_handles_arguments
+unittest // `/output-style` completes the styles the app found (issue #90)
+{
+    auto saved = outputStyleSource;
+    scope (exit) outputStyleSource = saved;
+    outputStyleSource = () => [Suggestion("default", "adds nothing"), Suggestion("concise", "short")];
+    assert(hasArgumentMenu("/output-style ") && completeLine("/output-style c") == "/output-style concise");
+    outputStyleSource = null;
+    assert(suggestions("/output-style c") is null);
+}
+
 unittest // argument type-ahead (Rust suggestions / complete_line / suggestion_menu)
 {
     import std.algorithm : map, equal;

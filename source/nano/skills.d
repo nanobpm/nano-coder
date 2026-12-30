@@ -617,7 +617,7 @@ private bool gitBelow(string path, string root) pure
 }
 
 /// `path` canonicalized, if it exists and stays inside `root` (already canonical) and outside `.git`.
-private string within(string root, string path)
+package string within(string root, string path)
 {
     int err;
     return within(root, path, err);

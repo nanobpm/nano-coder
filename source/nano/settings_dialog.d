@@ -52,6 +52,10 @@ struct SettingsHost
     string[] delegate() @safe recents;
     /// Switches the session's model (recording it in recents); an error or null.
     string delegate(string spec) @safe switchModel;
+    /// The output styles to choose from, and switching to one: returns what to
+    /// tell the user (null: the entry does nothing).
+    imported!"nano.output_style".OutputStyle[] delegate() @safe outputStyles;
+    string delegate(string name) @safe switchStyle;
     /// The provider's model IDs (throws on failure).
     string[] delegate(string provider) @safe listModels;
     /// Rebuilds the system prompt after `system_prompt` changed.
@@ -180,11 +184,12 @@ string[] runSettings(SettingsUi ui, ref SettingsHost h)
             format("Session messages %s", messagesSummary(stateOf(h.messagesOn, cfg.sessionMessages),
                 stateOf(h.messagesConfirm, cfg.sessionMessagesConfirm))),
             format("Web fetch        %s", fetchPermissionLabel(cfg.web.fetchPermission)),
+            "Output style     " ~ cfg.outputStyle,
             format("Save to config file%s", changes.any ? " (unsaved changes)" : ""),
             "Done",
         ];
         auto sel = ui.select("Select setting", items, 0);
-        if (sel < 0 || sel == 13)
+        if (sel < 0 || sel == 14)
         {
             if (changes.any && confirm(ui, format("Save changes to %s?", h.configPath), true))
                 saveAndReport(ui, h, changes, notices);
@@ -240,10 +245,31 @@ string[] runSettings(SettingsUi ui, ref SettingsHost h)
             case 9: editSubagents(ui, h, changes); break;
             case 10: editMessages(ui, h, changes); break;
             case 11: if (editWebFetch(ui, cfg)) changes.webFetchPermission = true; break;
-            case 12: saveAndReport(ui, h, changes, notices); break;
+            case 12: editOutputStyle(ui, h, changes); break;
+            case 13: saveAndReport(ui, h, changes, notices); break;
             default: break;
         }
     }
+}
+
+/// Pick an output style (issue #90): it applies to this session at once and is
+/// saved like the other keys.
+private void editOutputStyle(SettingsUi ui, ref SettingsHost h, ref Changes changes)
+{
+    if (h.outputStyles is null || h.switchStyle is null) return;
+    auto styles = h.outputStyles();
+    string[] labels;
+    size_t cur;
+    foreach (i, ref s; styles)
+    {
+        labels ~= format("%-12s %s (%s)", s.name, s.description, s.origin);
+        if (s.name == h.cfg.outputStyle) cur = i;
+    }
+    auto i = ui.select("Output style", labels, cur);
+    if (i < 0) return;
+    ui.say(h.switchStyle(styles[i].name));
+    h.cfg.outputStyle = styles[i].name;
+    changes.outputStyle = true;
 }
 
 /// Applies a verbosity picked in the dialog (set by the app).

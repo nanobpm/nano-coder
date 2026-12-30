@@ -122,6 +122,8 @@ events c8ctl-nano's transcript producer records into the engine's AgentInstance 
 **Project instructions.** `session/new` and `session/load` results include
 `_meta.projectInstructions`: the absolute paths of the instruction files that were added to
 the system prompt for the session's `cwd` (see [Project Instructions](instructions-skills.md#project-instructions)).
+`_meta.outputStyle` names the [output style](interactive.md#output-styles) in use, and
+`_meta.outputStyleWarning` (when present) says why the configured one is not.
 `_meta.skills` lists the skills found for it, and `_meta.skillWarnings` (when present) explains
 any that could not be loaded (see [Skills](instructions-skills.md#skills)).
 

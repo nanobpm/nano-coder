@@ -33,6 +33,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("system_prompt", "string", "", "Replace the built-in system prompt"),
     ConfigKey("batch_tool_calls_hint", "boolean", "true", "Ask the model to make independent tool calls in the same reply (kept with a custom `system_prompt`)"),
     ConfigKey("timestamps", "boolean", "true", "Prefix CLI messages with the local time (HH:MM:SS)"),
+    ConfigKey("output_style", "string", `"default"`, "Tone, length and format of replies: default | concise | explanatory | a style file's name (or `--output-style`)"),
     ConfigKey("verbosity", "string", `"normal"`, "quiet | normal | verbose | debug (or `--verbosity`)"),
     ConfigKey("renderer", "string", "", "Retired: only `\"frame\"` remains; any other value prints a warning"),
     ConfigKey("api_key", "string", "", "Legacy: API key for the default provider (prefer `[providers.<name>]`)"),

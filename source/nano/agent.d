@@ -5533,6 +5533,8 @@ class Agent
         }
     }
 
+    /// The output style in the system prompt (issue #90), for `/context`.
+    imported!"nano.output_style".OutputStyle outputStyle;
     /// Read the session's verbosity (the UI owns it; null: not settable here).
     string delegate() verbosityNow;
     /// Set the session's verbosity by name (the UI logs the change).

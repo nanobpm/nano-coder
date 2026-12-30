@@ -42,7 +42,7 @@ be withdrawn or rewritten before the agent's next step. A queued message is neve
 asking for input (the `question` tool's picker owns the terminal until you answer).
 Slash commands work mid-turn too, where it is safe:
 - **Right away:** read-only ones (`/help`, `/tools`, `/skills`, `/providers`, `/session`, `/plan`,
-  `/context`, `/trajectory` (`--json`/`--markdown`), and `/mode` or `/verbosity` without an
+  `/context`, `/trajectory` (`--json`/`--markdown`), and `/mode`, `/verbosity` or `/output-style` without an
   argument) show the current state. `/plan` shows the plan as the agent updates it.
 - **From the agent's next step:** `/mode NAME` applies when the agent takes its next step.
 - **From the next model call:** `/model provider/model` switches model mid-turn — even in
@@ -51,7 +51,7 @@ Slash commands work mid-turn too, where it is safe:
 - **Right away (for the rest of the turn):** `/verbosity LEVEL` changes the output level
   immediately, so it affects the remaining events streamed by the current turn.
 - **After the turn:** commands that change the conversation or take over the keyboard
-  (`/compact`, `/restart`, `/settings`, the bare `/model` picker, `/exit`) wait for the
+  (`/compact`, `/restart`, `/settings`, `/output-style NAME`, the bare `/model` picker, `/exit`) wait for the
   turn to finish.
 
 **Esc Esc** (twice within a second) or **Ctrl-C** cancels
@@ -112,6 +112,49 @@ text stays in the editor so you can shorten it. Characters are counted as you se
 an accented letter or an emoji counts as one. Slash commands are never limited, so
 `/tweet off` always works, and neither are the value prompts in `/settings` or your answers to the agent's questions. `/tweet` typed
 during a turn takes effect at once, so the next steer or queued message sees the new limit.
+
+## Output styles
+
+An output style changes how the model writes its replies: their tone, length and format. (`/verbosity`
+only changes what the terminal shows.) Three are built in:
+
+| Style | Replies |
+|-------|---------|
+| `default` | Adds no instructions |
+| `concise` | The result first, without lead-ins, narration or a closing recap. The work stays as thorough, and errors, failing test output, security warnings, confirmations before destructive actions and anything you ask to have explained are written in full |
+| `explanatory` | Adds short "Insight" notes on why it made the choices it made |
+
+`/output-style` lists the styles and marks the current one; `/output-style NAME` switches from the
+next request. Start with one using `--output-style NAME`, or set `output_style` in the config or
+`/settings`. `/context` shows the style in use and where it comes from. Switching changes the system
+prompt, so the provider's prompt cache is rebuilt once.
+
+To write your own, add a Markdown file:
+
+```markdown
+---
+name: Reviewer
+description: Findings first, most serious at the top
+---
+List the findings first, each with its file and line. ...
+```
+
+Styles are read from `<repo>/.nano-coder/output-styles/*.md`, then from `output-styles/*.md` next to
+your config file (`~/.config/nano-coder/output-styles/`), then the built-in ones. The first style of a
+name wins, ignoring case; `default` can't be redefined. Without a `name`, a style is called after its
+file. An edited file applies from the next turn.
+
+The text is added to the system prompt in its own section and replaces none of it. It guides the
+model and enforces nothing: use [hooks](hooks.md) or [permissions](permissions-sandbox.md) for what
+must always happen.
+
+A repository's style files are untrusted text, like its `AGENTS.md`. They are ignored with
+`project_instructions = false`, a link that leads outside the repository is refused unless
+`instruction_imports_outside_project` is set, and a file over 32 KiB is skipped. `/output-style` says
+which files were skipped and why.
+
+The session log and `--trajectory` record the style in use, and an interactive `--resume` restores it.
+A headless run or an ACP session uses only the flag or the config.
 
 ## Output and Verbosity
 

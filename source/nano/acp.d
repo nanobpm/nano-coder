@@ -332,6 +332,9 @@ struct Host
     /// Returns a notice for the client (sent as `_nano/notice`, outside the
     /// model's context), or null when nothing changed.
     string delegate() beforePrompt;
+    /// The output style in use (issue #90), recorded in each session's log.
+    /// Null: none is recorded.
+    string delegate() outputStyle;
     /// `--name` (issue #300): the handle a new or loaded session takes.
     string name;
 }
@@ -899,6 +902,7 @@ final class AcpServer : AgentEvents
             subCalls = null;
             terminalCalls = null;
             if (host.beforePrompt !is null) sendNotice(host.beforePrompt());
+            logStyleIfChanged();
             runTurn(id, text, inputId(params));
             subCalls = null;
             terminalCalls = null;
@@ -1226,6 +1230,21 @@ final class AcpServer : AgentEvents
         }
     }
 
+    /// The output style the session's log records last.
+    private string lastLoggedStyle;
+
+    /// Record the output style in use, so runs can be compared (issue #90).
+    private void logStyleIfChanged()
+    {
+        if (host.outputStyle is null) return;
+        auto style = host.outputStyle();
+        if (style == lastLoggedStyle) return;
+        SessionSettings s;
+        s.outputStyle = style;
+        agent.log.ifSome((SessionLog l) { l.settings(s); });
+        lastLoggedStyle = style; // only after the write
+    }
+
     private void newSession()
     {
         import std.file : getcwd;
@@ -1267,6 +1286,8 @@ final class AcpServer : AgentEvents
             s.mode = mname(AgentMode.plan);
             agent.log.ifSome((SessionLog l) { l.settings(s); });
         }
+        lastLoggedStyle = null;
+        logStyleIfChanged();
         if (host.loadHooks !is null) agent.useHooks(host.loadHooks(cwd), false);
         if (host.name.length)
         {
@@ -1311,6 +1332,9 @@ final class AcpServer : AgentEvents
             agent.syncModePrompt((bool plan) => host.modeSystemPrompt(dir, plan));
         }
         sessionId = log.id;
+        // The style comes from the flag or config here, never from the log.
+        lastLoggedStyle = restored.settings.outputStyle;
+        logStyleIfChanged();
         // The restored handle (issue #300), or `--name`'s, goes in the prompt.
         // Always re-render: the prompt was built before the load and may
         // still carry the previous session's handle.

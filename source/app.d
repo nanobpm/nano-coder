@@ -66,7 +66,7 @@ enum string versionString = "nano-coder " ~ packageVersion;
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
                     [--resume [SESSION|last] | --fork SESSION|last [--at N]] [--name HANDLE] [--plan] [--sandbox off|workspace|read-only]
                     [--allow RULE]... [--deny RULE]... [--deny-read PATH]...
-                    [--no-session] [--no-hooks] [--yolo] [--web|--no-web] [--wait-timers] [--verbosity quiet|normal|verbose|debug] [--acp [--session-messages]]
+                    [--no-session] [--no-hooks] [--yolo] [--web|--no-web] [--wait-timers] [--verbosity quiet|normal|verbose|debug] [--output-style NAME] [--acp [--session-messages]]
        nano-coder --list-sessions [--all] [--json]
        nano-coder --trajectory SESSION_ID [--json|--markdown]
        nano-coder stats reminders [--json]   (or --stats reminders)
@@ -87,7 +87,7 @@ session_messages; acp_session_messages = true in the config does the same).
 --web offers web_search/web_fetch in an --acp session (off there by default) and, with
 [web] fetch_permission = "ask", approves web_fetch in headless runs; --no-web never offers them.
 web_fetch is allowed by default; configure it under [web] in the config.
-REPL commands: /help lists them (/model, /mode, /verbosity, /providers, /restart, /resume, ...)
+REPL commands: /help lists them (/model, /mode, /verbosity, /output-style, /providers, /restart, /resume, ...)
 Ctrl-C cancels a running turn; a line typed during a turn steers it.
 A repository's own skills and .claude/settings*.json hooks load only once you trust it: an
 interactive start asks "Trust this repo?" and remembers a yes; -p and piped runs skip them.
@@ -138,6 +138,7 @@ immutable Flag[] flags = [
     Flag("--no-web", [], "", "Never offer the web tools"),
     Flag("--wait-timers", [], "", "With `-p`: wait for the timers the agent set, running each as it fires"),
     Flag("--verbosity", [], "quiet|normal|verbose|debug", "Output detail"),
+    Flag("--output-style", [], "NAME", "Tone, length and format of replies: `default`, `concise`, `explanatory` or a style file's name (overrides `output_style`)"),
     Flag("--verbose", ["-v"], "", "Same as `--verbosity verbose`"),
     Flag("--acp", [], "", "Serve the Agent Client Protocol (JSON-RPC 2.0, one message per line) on stdin/stdout"),
     Flag("--session-messages", [], "", "Let an `--acp` session send and receive inter-session messages"),
@@ -191,7 +192,7 @@ unittest
 
 struct Options
 {
-    string model, configPath, prompt, resume, listModels, sandbox, login, trajectory, verbosity;
+    string model, configPath, prompt, resume, listModels, sandbox, login, trajectory, verbosity, outputStyle;
     /// `--name`: the session's handle (issue #300).
     string name;
     /// `--fork`: the session to copy into a new one (issue #460); null when not given.
@@ -319,6 +320,7 @@ Options parseArgs(string[] args)
             case "--yolo": o.yolo = true; break;
             case "--verbose": o.verbosity = "verbose"; break;
             case "--verbosity": o.verbosity = value(); break;
+            case "--output-style": o.outputStyle = value(); break;
             case "--fork":
                 o.fork = value();
                 if (!o.fork.length) fail("--fork needs a session");
@@ -2383,12 +2385,13 @@ struct RuntimeDefaults
     long contextWindow; /// top-level `context_window` (0: none)
     bool sessionMessages; /// `session_messages`
     bool sessionMessagesConfirm = true; /// `session_messages_confirm`
+    string outputStyle; /// `output_style`
 
     /// The defaults `c` holds.
     static RuntimeDefaults of(const ref Config c) pure nothrow @nogc
     {
         return RuntimeDefaults(c.verbosity, c.subagents, c.compactionMode, c.autoCompact,
-            c.autoCompactThreshold, c.contextWindow, c.sessionMessages, c.sessionMessagesConfirm);
+            c.autoCompactThreshold, c.contextWindow, c.sessionMessages, c.sessionMessagesConfirm, c.outputStyle);
     }
 
     /// These defaults with only the fields a save wrote (`ch`) taken from
@@ -2398,6 +2401,7 @@ struct RuntimeDefaults
     {
         RuntimeDefaults r = this;
         if (ch.verbosity) r.verbosity = c.verbosity;
+        if (ch.outputStyle) r.outputStyle = c.outputStyle;
         if (ch.subagents) r.subagents = c.subagents;
         if (ch.sessionMessages) r.sessionMessages = c.sessionMessages;
         if (ch.sessionMessagesConfirm) r.sessionMessagesConfirm = c.sessionMessagesConfirm;
@@ -3657,12 +3661,39 @@ string[] settingWarnings(Agent agent)
     return w;
 }
 
+/// Whether a repository's instruction files are used at all.
+private bool usesProjectInstructions(const ref Config c)
+{
+    import std.process : environment;
+    return c.projectInstructions && environment.get("AGENTIC_NO_PROJECT_INSTRUCTIONS") is null;
+}
+
+/// The output styles for a session in `dir` (issue #90). A repository's follow
+/// the switches of its other instruction files; yours sit next to your config.
+imported!"nano.output_style".Styles stylesFor(const ref Config c, string dir)
+{
+    import nano.gitroot : gitRoot;
+    import nano.output_style : discoverStyles, StyleDirs;
+    import nano.safeio : realPath;
+    import std.path : buildPath, dirName;
+    StyleDirs d;
+    if (usesProjectInstructions(c))
+    {
+        auto at = realPath(dir);
+        if (at is null) at = dir;
+        auto root = gitRoot(at);
+        d.projectRoot = root is null ? at : root;
+    }
+    d.user = buildPath(Config.defaultPath.dirName, "output-styles");
+    d.linksOutside = c.instructionImportsOutsideProject;
+    return discoverStyles(d);
+}
+
 /// The instruction files for `dir`, or null when disabled (config
 /// `project_instructions`, env `AGENTIC_NO_PROJECT_INSTRUCTIONS`).
 Option!ProjectInstructions discoverInstructions(const ref Config c, string dir)
 {
-    import std.process : environment;
-    if (!c.projectInstructions || environment.get("AGENTIC_NO_PROJECT_INSTRUCTIONS") !is null) return typeof(return).init;
+    if (!usesProjectInstructions(c)) return typeof(return).init;
     InstructionOptions o;
     o.names = c.projectInstructionFiles.dup;
     foreach (f; c.userInstructionFiles) o.userFiles ~= expandHome(f);
@@ -4377,6 +4408,7 @@ string contextReport(Agent agent)
         out_ ~= "Instructions: none (no AGENTS.md, CLAUDE.md or .github/copilot-instructions.md found)";
     else out_ ~= "Instructions: " ~ loaded.join(", ");
     if (onDemand.length) out_ ~= "On-demand rules: " ~ onDemand.join(", ");
+    out_ ~= format("Output style: %s (%s)", agent.outputStyle.name, agent.outputStyle.origin);
     out_ ~= format("Session:      %s input, %s output tokens", agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens);
     if (agent.meter.hasSessionAic) out_ ~= format("AI Credits:   %.2f used this session", agent.meter.sessionAic);
     out_ ~= agent.budget.autoCompact
@@ -5037,8 +5069,31 @@ int runMain(string[] args)
     // Every caller installs the prompt it builds at once, so the ids its
     // memory index renders in full go straight to the agent (recall skips them).
     bool[string] indexShown;
+    // The output style (issue #90): the name asked for, and the style that
+    // resolved to. A name with no style falls back to the default, and
+    // `styleProblem` says why.
+    import nano.output_style : OutputStyle;
+    string wantedStyle = o.outputStyle.length ? o.outputStyle : cfg.outputStyle;
+    OutputStyle activeStyle;
+    string styleProblem;
+    void resolveStyle(string dir)
+    {
+        import std.array : join;
+        styleProblem = null;
+        activeStyle = OutputStyle.init;
+        if (wantedStyle.length)
+        {
+            auto styles = stylesFor(cfg, dir);
+            styles.find(wantedStyle).match!((s) { activeStyle = s; }, () {
+                styleProblem = format("no output style named %s (available: %s)%s", oneLine(wantedStyle), styles.names,
+                    styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
+            });
+        }
+        foreach (a; built) a.outputStyle = activeStyle;
+    }
     string systemFor(string dir, bool plan)
     {
+        resolveStyle(dir);
         indexShown = null;
         // `built` is empty only on the first call: the agent is built from this prompt.
         auto index = memory.match!(m => m.indexWithRendered(memoryWritable && !plan, indexShown), () => string.init);
@@ -5051,13 +5106,31 @@ int runMain(string[] args)
         }
         return buildSystemPrompt(cfg, dir, wallNow.toISOExtString[0 .. 10], plan, skills, index,
             instructions.match!(pi => pi.render, () => string.init),
-            built.match!(a => a.name, () => string.init));
+            built.match!(a => a.name, () => string.init), activeStyle.section);
+    }
+    // Re-read the style so an edited, new or deleted file applies from the
+    // next turn; a notice when that changed the prompt.
+    string reloadStyle(string dir, bool plan)
+    {
+        const was = activeStyle;
+        resolveStyle(dir);
+        if (activeStyle == was) return null;
+        foreach (a; built) a.installSystem(systemFor(dir, plan), indexShown);
+        return "output style: " ~ (styleProblem.length ? styleProblem ~ "; using default" : activeStyle.name ~ " changed");
+    }
+    // An ACP session has its own directory: its styles are checked there.
+    if (!o.acp)
+    {
+        resolveStyle(cwd);
+        if (styleProblem.length && o.outputStyle.length) die("--output-style: " ~ styleProblem);
+        if (styleProblem.length) stdErr.writeln("nano-coder: output_style: ", styleProblem, "; using default");
     }
     auto questions = QuestionBroker.make;
     tools.register(questionDefinition, (JSONValue a) => questions.run(a));
     Agent agent = new Agent(client, tools, policy, systemFor(cwd, o.plan));
     agent.site = some(imported!"nano.remotes".siteOf(cfg, sessionDir, packageVersion));
     agent.harnessVersion = packageVersion;
+    agent.outputStyle = activeStyle;
     // `session_settings set verbosity` (issue #361): the live verbosity is
     // the UI's; the step sync logs the change.
     // ACP has no terminal UI, and returns before the step sync that logs
@@ -5277,17 +5350,21 @@ int runMain(string[] args)
             // facts; still resolved once per session, not per tool call.
             auto key = projectKey(dir);
             agent.recallRepo = key is null ? null : repoNameOf(key);
-            return systemFor(dir, plan);
+            auto prompt = systemFor(dir, plan);
+            if (styleProblem.length) stdErr.writeln("nano-coder: output style: ", styleProblem, "; using default");
+            return prompt;
         };
         host.beforePrompt = () {
+            auto style = reloadStyle(skillsDir, agent.control.mode == AgentMode.plan);
             auto change = refreshSkills();
-            if (!change.length) return null;
+            if (!change.length) return style;
             // The live mode, not the startup `--plan`: a loaded session may
             // have restored another one.
             agent.installSystem(systemFor(skillsDir, agent.control.mode == AgentMode.plan), indexShown);
             // Published to the ACP client as a `_nano/notice`, not the model.
-            return "skills: " ~ change;
+            return "skills: " ~ change ~ (style.length ? "\n" ~ style : "");
         };
+        host.outputStyle = () => activeStyle.name;
         host.makeClient = (string s) {
             // A provider switched to over ACP (`/model`, a restored session)
             // has its key masked in tool output too (issue #463).
@@ -5350,6 +5427,8 @@ int runMain(string[] args)
                 if (auto od = pi.onDemandPaths) meta["projectInstructionsOnDemand"] = od;
                 if (pi.warnings.length) meta["instructionWarnings"] = pi.warnings;
             }
+            meta["outputStyle"] = activeStyle.name;
+            if (styleProblem.length) meta["outputStyleWarning"] = styleProblem;
             if (skills.warnings.length) meta["skillWarnings"] = skills.warnings;
             return meta;
         };
@@ -5751,6 +5830,34 @@ int runMain(string[] args)
         // Only after the write: a failed one is retried on the next sync.
         lastLoggedVerbosity = v;
     }
+    string lastLoggedStyle;
+    // Always recorded, the default too, so sessions can be compared.
+    void logStyleIfChanged()
+    {
+        if (activeStyle.name == lastLoggedStyle) return;
+        SessionSettings s;
+        s.outputStyle = activeStyle.name;
+        logSessionSettings(s);
+        // Only after the write: a failed one is retried on the next sync.
+        lastLoggedStyle = activeStyle.name;
+    }
+    /// Switch to the style `name` from the next request; what to tell the user.
+    string switchStyle(string name)
+    {
+        auto styles = stylesFor(cfg, cwd);
+        return styles.find(name).match!((s) {
+            wantedStyle = s.name;
+            agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+            logStyleIfChanged();
+            return format("Output style set to %s (%s), from the next request (the system prompt changes, so the "
+                ~ "provider's prompt cache is rebuilt once); /settings saves it", s.name, s.origin);
+        }, () => format("No output style named %s (available: %s)", oneLine(name), styles.names));
+    }
+    imported!"nano.commands".outputStyleSource = () {
+        Suggestion[] all;
+        foreach (ref s; stylesFor(cfg, cwd).all) all ~= Suggestion(s.name, s.description);
+        return all;
+    };
     void syncMode()
     {
         agent.syncModePrompt((bool plan) => systemFor(cwd, plan));
@@ -5893,6 +6000,18 @@ int runMain(string[] args)
             if (found.length) setVerbosity(found[0]);
             else notes ~= "the saved verbosity is unknown: " ~ st.verbosity;
         }
+        // The style (issue #90): only an interactive session takes the log's;
+        // a headless run keeps the flag's or the config's.
+        if (!explicitFlags) wantedStyle = runtimeDefaults.outputStyle;
+        if (st.outputStyle.length && !headless && !(explicitFlags && o.outputStyle.length))
+        {
+            if (stylesFor(cfg, cwd).find(st.outputStyle).isSome) wantedStyle = st.outputStyle;
+            else notes ~= format("the session's output style %s is not available; using %s", oneLine(st.outputStyle),
+                wantedStyle.length ? wantedStyle : "default");
+        }
+        agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+        lastLoggedStyle = st.outputStyle;
+        logStyleIfChanged();
         if (st.thinking.length)
         {
             auto setting = sessionSetting(st.thinking);
@@ -5994,6 +6113,7 @@ int runMain(string[] args)
         if (o.verbosity.length) explicitSettings.verbosity = nano.ui.name(verbosity);
         if (explicitSettings.model.length || explicitSettings.mode.length || explicitSettings.verbosity.length)
             logSessionSettings(explicitSettings);
+        logStyleIfChanged();
     }
 
 
@@ -6034,6 +6154,8 @@ int runMain(string[] args)
             try { switchModel(spec); return string.init; }
             catch (Exception e) return e.msg;
         };
+        h.outputStyles = () => stylesFor(cfg, cwd).all;
+        h.switchStyle = &switchStyle;
         h.listModels = (string name) => makeClient(resolve(cfg, name)).listModels();
         h.refreshSystem = () { agent.messages[0].content = systemFor(cwd, agent.promptPlan); };
         h.refreshClient = (string name) {
@@ -6177,6 +6299,10 @@ int runMain(string[] args)
             stdErr.writeln(console.dim("skills: " ~ skillChange));
             agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
         }
+        auto styleChange = reloadStyle(cwd, agent.promptPlan);
+        if (styleChange.length) stdErr.writeln(console.dim(escapeMarks(sanitizeBlock(styleChange))));
+        logStyleIfChanged();
+        view.set("/output-style", sanitizeBlock(stylesFor(cfg, cwd).listing(activeStyle.name)));
         auto reloaded = reloadInstructions();
         if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
@@ -6840,6 +6966,9 @@ int runMain(string[] args)
                     }
                     lastLoggedMode = agent.control.mode;
                     lastLoggedVerbosity = verbosity;
+                    // `/restart` keeps the output style too.
+                    lastLoggedStyle = null;
+                    logStyleIfChanged();
                     updateStatus((ref Stats s) { s.historySearches = s.historyReads = 0; });
                     agent.useHooks(loadHooks(cwd), false);
                     rebindPeerListener();
@@ -6948,6 +7077,10 @@ int runMain(string[] args)
                         }
                         catch (Exception e) writeln(e.msg);
                     }
+                    continue;
+                case "/output-style":
+                    writeln(escapeMarks(sanitizeBlock(arg.length ? switchStyle(arg)
+                        : stylesFor(cfg, cwd).listing(activeStyle.name))));
                     continue;
                 case "/compact":
                 {
