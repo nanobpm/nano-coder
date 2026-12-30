@@ -126,6 +126,10 @@ struct Guard
     /// or an expansion assigns a variable it computes (`${!ref:=/}`): every
     /// variable is then unknown to the guard (issue #617).
     bool varsUnknown;
+    /// Every word this guard is given is already what the shell makes of it, so
+    /// a `$` in it is just a character. Set only on the copy `ValueGuard`
+    /// judges with, never on the one that checks the line as written.
+    bool literal;
 
     void check(string raw, const Simple[] commands)
     {
@@ -380,8 +384,8 @@ struct Guard
     /// refused too; with it, the sandbox confines the write (issue #617).
     void deviceWrite(string target)
     {
-        bool known = !target.canFind('`') && !(varsUnknown && target.canFind('$'));
-        auto t = known && target.canFind('$') ? substitute(target, known) : target;
+        bool known = literal || (!target.canFind('`') && !(varsUnknown && target.canFind('$')));
+        auto t = known && !literal && target.canFind('$') ? substitute(target, known) : target;
         if (!known)
         {
             if (sandboxed) return;

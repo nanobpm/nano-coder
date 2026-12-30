@@ -406,6 +406,49 @@ bool isAssignment(string text) pure
     return isShellIdentifier(name.endsWith("+") ? name[0 .. $ - 1] : name);
 }
 
+/// Offsets of every `]` that may close the subscript opened at `open` in an
+/// assignment word: each one before a `=` or `+=`. `Word.text` has lost the
+/// quotes and an expansion may hold brackets of its own (`a[${b[0]=[}]=c`), so
+/// callers check each candidate instead of guessing one. An index of digits
+/// only is certain: nothing after it is looked at.
+size_t[] subscriptEnds(string text, size_t open) pure
+{
+    size_t[] ends;
+    foreach (i; open + 1 .. text.length)
+    {
+        if (text[i] != ']') continue;
+        auto rest = text[i + 1 .. $];
+        if (!rest.startsWith("=") && !rest.startsWith("+=")) continue;
+        ends ~= i;
+        if (i > open + 1 && allDigits(text[open + 1 .. i])) break;
+    }
+    return ends;
+}
+
+unittest
+{
+    assert(subscriptEnds("a[0]=b[1]=c", 1) == [3]);
+    assert(subscriptEnds("a[b[0]]=c", 1) == [6]);
+    assert(subscriptEnds("a[${b[0]=[}]=c", 1) == [7, 11]);
+    assert(subscriptEnds("a[]=", 1) == [2]);
+    assert(subscriptEnds("a[0", 1) == []);
+}
+
+/// Whether `text` may be an assignment word. Wider than `isAssignment`, which
+/// doesn't recognise a nested subscript (`d[a[0]]=x`): use this only to add a
+/// refusal.
+bool mayAssign(string text) pure
+{
+    immutable open = text.indexOf('[');
+    return isAssignment(text) || (open > 0 && isShellIdentifier(text[0 .. open]) && subscriptEnds(text, open).length);
+}
+
+unittest
+{
+    foreach (t; ["a=b", "a[0]=b", "a[b[0]]=c", "a[b[0]=1]+=c", "a[${b[0]}]=c", "a[[]=c", "a[]]=c"]) assert(mayAssign(t), t);
+    foreach (t; ["a", "=b", "a[0=b", "[0]=b", "a[b[0]]c", "a-b[0]=c"]) assert(!mayAssign(t), t);
+}
+
 unittest
 {
     foreach (t; ["a=", "_a1=b=c", "a+=b", "a[0]=b", "a[i=1]+=b", "a[]=", "a=[", "a=b]"]) assert(isAssignment(t), t);
@@ -870,8 +913,66 @@ Word copyWord(const Word w) pure
     r.assignedVars = w.assignedVars;
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
+    r.quotedDollars = w.quotedDollars;
     r.expansionSpans = w.expansionSpans;
+    r.moved = w.moved;
     return r;
+}
+
+/// `w` with its `$` offsets matching its text, also after a loop value was put
+/// in it. Only `nano.guardvalues` asks for this (see `Word.moved`).
+Word withMovedDollars(const Word w) pure
+{
+    auto r = copyWord(w);
+    foreach (d; w.moved)
+    {
+        r.literalDollars = d.literal;
+        r.expansionDollars = d.expansion;
+        r.quotedDollars = d.quoted;
+        r.expansionSpans = d.spans;
+    }
+    r.moved = null;
+    return r;
+}
+
+/// The `$` offsets of `word` after its text changed: `moved` maps the old
+/// offset of each `$` that is still there to its new one.
+private immutable(Dollars) moveDollars(const Word word, const size_t[size_t] moved) pure
+{
+    auto w = withMovedDollars(word);
+    immutable(size_t)[] move(const size_t[] offsets)
+    {
+        immutable(size_t)[] out_;
+        foreach (at; offsets)
+            if (auto to = at in moved) out_ ~= *to;
+        return out_;
+    }
+    immutable(size_t[2])[] spans;
+    foreach (span; w.expansionSpans)
+        if (auto to = span[0] in moved)
+        {
+            immutable size_t[2] next = [*to, *to + (span[1] - span[0])];
+            spans ~= next;
+        }
+    return immutable Dollars(move(w.literalDollars), move(w.expansionDollars), move(w.quotedDollars), spans);
+}
+
+unittest
+{
+    import nano.option : unwrap;
+    Word w(string c) { return parse(c).toOption.unwrap("test line parses")[$ - 1].words[0]; }
+    // A loop value put in place of a variable moves the ones after it, but not
+    // in the offsets the guard itself reads.
+    auto source = w(`"$x"'$b'"$c"d`);
+    Word unrolled, again;
+    assert(substituteWord(source, "x", "long", null, unrolled));
+    assert(withMovedDollars(unrolled) == w(`long'$b'"$c"d`), unrolled.text);
+    assert(unrolled.literalDollars == source.literalDollars && unrolled.expansionSpans == source.expansionSpans);
+    // A second loop moves them on from there.
+    source = w(`"$x"'$b'"$yy""$c"d`);
+    assert(substituteWord(source, "x", "long", null, unrolled));
+    assert(substituteWord(unrolled, "yy", "z", null, again));
+    assert(withMovedDollars(again) == w(`long'$b'z"$c"d`), again.text);
 }
 
 /// Index of the `done` closing the loop whose header is `parsed[start]`, or -1.
@@ -1058,13 +1159,15 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
     }
     auto text = word.text;
     string out_;
+    size_t[size_t] moved; // see `moveDollars`
     bool replaced = false;
     size_t i = 0;
     while (i < text.length)
     {
         if (text[i] != '$') { out_ ~= text[i]; ++i; continue; }
+        moved[i] = out_.length;
         auto rest = text[i + 1 .. $];
-        if (rest.startsWith("$")) { out_ ~= "$$"; i += 2; continue; }
+        if (rest.startsWith("$")) { moved[i + 1] = out_.length + 1; out_ ~= "$$"; i += 2; continue; }
         // Trust the lexer's real span over the flat text (`"$d"etc` is `$d`).
         bool spanIsName = word.expansionSpans.any!(sp => sp[0] == i && sp[1] == i + 1 + name.length);
         bool spanKnown = word.expansionSpans.any!(sp => sp[0] == i);
@@ -1075,7 +1178,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
             {
                 // A literal `$name` (single-quoted, escaped) stays in place.
                 if (word.literalDollars.canFind(i)) out_ ~= "$" ~ name;
-                else { out_ ~= value; replaced = true; }
+                else { out_ ~= value; replaced = true; moved.remove(i); }
                 i += 1 + name.length;
                 continue;
             }
@@ -1086,7 +1189,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
             if (inner.startsWith(name) && inner[name.length .. $].startsWith("}"))
             {
                 if (word.literalDollars.canFind(i)) out_ ~= "${" ~ name ~ "}";
-                else { out_ ~= value; replaced = true; }
+                else { out_ ~= value; replaced = true; moved.remove(i); }
                 i += 3 + name.length;
                 continue;
             }
@@ -1130,6 +1233,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
     if (out_.canFind('{') || out_.canFind('}')) return false;
     result = copyWord(word);
     result.text = out_;
+    result.moved = [moveDollars(word, moved)];
     result.dynamic = out_.canFind('$') || out_.canFind('`');
     result.splits = result.dynamic ? word.splits : word.glob;
     return true;
@@ -1356,6 +1460,14 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
     {
         if (dangerousLoopAssignments.canFind(name))
             throw loopBlocked(fail(format("assigns `%s`, which can change what the loop's commands run", name)));
+    }
+    // On top of the checks below: a nested subscript can end at any `]=`.
+    foreach (w; cmd.words)
+    {
+        if (!mayAssign(w.text)) break;
+        immutable open = w.text.indexOf('[');
+        if (open > 0 && subscriptEnds(w.text, open).any!(close => arithmeticAssigns(w.text[open + 1 .. close])))
+            throw loopBlocked(fail(format("assigns a shell variable through the arithmetic array subscript of `%s`", w.text)));
     }
     size_t i = 0;
     while (i < cmd.words.length && isAssignment(cmd.words[i].text))
@@ -2373,7 +2485,8 @@ string[] nestedScripts(const Simple simple, bool childProcesses = true) pure
     return scripts;
 }
 
-private immutable string[] declBuiltins = ["export", "local", "declare", "typeset", "readonly"];
+/// Builtins whose arguments are assignments.
+immutable string[] declBuiltins = ["export", "local", "declare", "typeset", "readonly"];
 
 /// The assignment dataflow of `commands` (the guard's original source, loop
 /// headers and assignment words intact), recursing into nested scripts
@@ -2470,7 +2583,8 @@ void collectLoopBoundVars(const Simple[] commands, size_t depth, size_t enclosin
     }
 }
 
-private string assignedName(string text) pure
+/// The variable an assignment word sets, without `+` and subscript.
+string assignedName(string text) pure
 {
     auto name = text[0 .. (text.indexOf('=') < 0 ? text.length : text.indexOf('='))];
     while (name.endsWith("+")) name = name[0 .. $ - 1];
