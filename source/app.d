@@ -3686,6 +3686,14 @@ private bool usesProjectInstructions(const ref Config c)
     return c.projectInstructions && environment.get("AGENTIC_NO_PROJECT_INSTRUCTIONS") is null;
 }
 
+/// Why there is no output style called `name`.
+private string noStyle(string name, const imported!"nano.output_style".Styles styles)
+{
+    import std.array : join;
+    return format("no output style named %s (available: %s)%s", oneLine(name), styles.names,
+        styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
+}
+
 /// The output styles for a session in `dir` (issue #90). A repository's follow
 /// the switches of its other instruction files; yours sit next to your config.
 imported!"nano.output_style".Styles stylesFor(const ref Config c, string dir)
@@ -4476,16 +4484,13 @@ int appMain(string[] args)
         imported!"nano.procreap".dieOfSignal(sig);
     }
     import core.time : dur;
-    if (mainAgent.match!(a => !a.settleTitles(dur!"seconds"(3)), () => false))
-    {
-        // A title request is still running: druntime teardown would race the
-        // thread, so leave without it (Rust likewise drops pending tasks).
-        import core.sys.posix.unistd : _exit;
-        stdOut.flush();
-        stdErr.flush();
-        _exit(rc);
-    }
-    return rc;
+    mainAgent.ifSome((Agent a) { a.settleTitles(dur!"seconds"(3)); });
+    // Daemon threads (a title request, the update check, peers) can still be
+    // allocating, and druntime's teardown frees the GC under them: a crash
+    // after the work is done. Leave without it.
+    stdOut.flush();
+    stdErr.flush();
+    quickExitProcess(rc);
 }
 
 /// Forget a `--resume`d session's model that startup already found
@@ -4617,6 +4622,16 @@ int runMain(string[] args)
     if (o.stats !is null) return printReminderStats(sessionDir, o.json);
     if (o.fork !is null && o.noSession)
         die("--fork writes a new session, but persist_sessions = false saves none");
+    // Read before a fork is made, which a mistyped `--output-style` must not
+    // leave behind; the prompt is built from the same read.
+    Option!(imported!"nano.output_style".Styles) forkStyles;
+    if (o.fork !is null && o.outputStyle.length && !o.acp)
+    {
+        import nano.output_style : neededStyles = stylesFor;
+        auto styles = neededStyles(o.outputStyle, () => stylesFor(cfg, getcwd()));
+        if (styles.find(o.outputStyle).isNone) die("--output-style: " ~ noStyle(o.outputStyle, styles));
+        forkStyles = some(styles);
+    }
     if (o.fork !is null)
     {
         // A fork is a new session resumed from its copied log (issue #460).
@@ -5100,18 +5115,16 @@ int runMain(string[] args)
     // What `/output-style` completion offers: the names and descriptions of the
     // last read, so a keypress reads no files.
     immutable(Suggestion)[] styleChoices;
+    void offerStyles(const imported!"nano.output_style".Styles styles)
+    {
+        styleChoices = null;
+        foreach (ref s; styles.all) styleChoices ~= immutable Suggestion(s.name, s.description);
+    }
     imported!"nano.output_style".Styles readStyles(string dir)
     {
         auto styles = stylesFor(cfg, dir);
-        styleChoices = null;
-        foreach (ref s; styles.all) styleChoices ~= immutable Suggestion(s.name, s.description);
+        offerStyles(styles);
         return styles;
-    }
-    static string noStyle(string name, const imported!"nano.output_style".Styles styles)
-    {
-        import std.array : join;
-        return format("no output style named %s (available: %s)%s", oneLine(name), styles.names,
-            styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
     }
     void useStyle(OutputStyle s, string problem = null)
     {
@@ -5119,14 +5132,18 @@ int runMain(string[] args)
         styleProblem = problem;
         foreach (a; built) a.outputStyle = activeStyle;
     }
+    void pickStyle(const imported!"nano.output_style".Styles styles)
+    {
+        styles.find(wantedStyle.length ? wantedStyle : imported!"nano.output_style".defaultStyle)
+            .match!((s) { useStyle(s); }, () { useStyle(OutputStyle.init, noStyle(wantedStyle, styles)); });
+    }
     // Reads the style files; what it found, for a caller that lists them (a
     // headless session doesn't, and skips the read where it can).
     imported!"nano.output_style".Styles resolveStyle(string dir)
     {
         import nano.output_style : neededStyles = stylesFor;
         auto styles = headless ? neededStyles(wantedStyle, () => readStyles(dir)) : readStyles(dir);
-        styles.find(wantedStyle.length ? wantedStyle : imported!"nano.output_style".defaultStyle)
-            .match!((s) { useStyle(s); }, () { useStyle(OutputStyle.init, noStyle(wantedStyle, styles)); });
+        pickStyle(styles);
         return styles;
     }
     // The system prompt with the style last read.
@@ -5157,7 +5174,7 @@ int runMain(string[] args)
         return "output style: " ~ (styleProblem.length ? styleProblem ~ "; using default" : activeStyle.name ~ " changed");
     }
     // An ACP session has its own directory: its styles are checked there.
-    resolveStyle(cwd);
+    forkStyles.match!((s) { offerStyles(s); pickStyle(s); }, () { resolveStyle(cwd); });
     if (!o.acp)
     {
         if (styleProblem.length && o.outputStyle.length) die("--output-style: " ~ styleProblem);
@@ -5405,6 +5422,25 @@ int runMain(string[] args)
             // Published to the ACP client as a `_nano/notice`, not the model.
             if (!change.length) return style;
             return "skills: " ~ change ~ (style.length ? "\n" ~ style : "");
+        };
+        host.keepPromptState = () {
+            auto oldSkills = skills;
+            auto oldSkillsDir = skillsDir, oldRepo = agent.recallRepo, oldProblem = styleProblem;
+            auto oldStyle = activeStyle;
+            auto oldInstructions = instructions;
+            auto oldInstructionsDir = instructionsDir;
+            auto oldShown = agent.indexShown;
+            return () {
+                skills = oldSkills;
+                skillsDir = oldSkillsDir;
+                agent.recallRepo = oldRepo;
+                useStyle(oldStyle, oldProblem);
+                instructions = oldInstructions;
+                instructionsDir = oldInstructionsDir;
+                agent.instructions = instructions;
+                indexShown = oldShown;
+                agent.indexShown = oldShown;
+            };
         };
         host.outputStyle = () => activeStyle.name;
         // Only the flag: an unknown `output_style` in the config is a warning.
@@ -7102,13 +7138,21 @@ int runMain(string[] args)
                     // there is nothing to confirm discarding.
                     import nano.update : launchExe, relaunchArgv, withCurrentSettings;
                     import nano.safeio : execProgram;
-                    auto id = agent.log.match!(l => l.id, () => string.init);
-                    if (!id.length)
+                    if (!agent.log.match!(l => l.id.length > 0, () => false))
                     {
                         writeln("This session isn't saved (--no-session), so a relaunch cannot resume it. "
                             ~ "Use /restart for a fresh session.");
                         continue;
                     }
+                    // The new process takes an interactive session's style from the log.
+                    if (!headless)
+                        if (auto why = styleLogProblem())
+                        {
+                            writeln("Not relaunched: ", why);
+                            continue;
+                        }
+                    // After the write: recovering the log can give it a new id.
+                    auto id = agent.log.match!(l => l.id, () => string.init);
                     // The recorded binary may be gone (install moved, issue #418):
                     // fall back to the launcher on PATH, or say how to resume by hand.
                     import nano.safeio : isExecutableFile;
@@ -7429,6 +7473,7 @@ int runMain(string[] args)
                     // write, the held log recovers to a path holding its records.
                     if (auto e = collectException({
                             string from;
+                            logStyleIfChanged(); // a switch it couldn't record: the fork takes its style from the log
                             agent.log.ifSome((SessionLog l) { l.revalidate(); from = l.path; });
                             forked = forkSession(from, sessionDir, at.unwrap("checked above"));
                         }()))

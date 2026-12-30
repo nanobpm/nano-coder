@@ -176,7 +176,8 @@ Suggestion[] delegate() @safe subagentIdSource;
 Suggestion[] delegate() @safe outputStyleSource;
 
 /// The line as `command` + the start of its first argument; null past it.
-/// `/subagents` takes its subcommand and id as one argument (`stop sub-2`).
+/// `/subagents` takes its subcommand and id as one argument (`stop sub-2`),
+/// and `/output-style` a name that can hold spaces.
 string[2] splitCommand(string line, out bool ok) pure
 {
     ok = false;
@@ -194,7 +195,7 @@ string[2] splitCommand(string line, out bool ok) pure
         ok = true;
         return [line[0 .. i], w.join(" ")];
     }
-    if (rest.any!isWhite) return typeof(return).init;
+    if (rest.any!isWhite && line[0 .. i] != "/output-style") return typeof(return).init;
     ok = true;
     return [line[0 .. i], rest];
 }
@@ -551,6 +552,13 @@ unittest // `/output-style` completes the styles the app found (issue #90)
     scope (exit) outputStyleSource = saved;
     outputStyleSource = () => [Suggestion("default", "adds nothing"), Suggestion("concise", "short")];
     assert(hasArgumentMenu("/output-style ") && completeLine("/output-style c") == "/output-style concise");
+    // A name with spaces, typed past one.
+    outputStyleSource = () => [Suggestion("Review Notes", ""), Suggestion("Review Notes Long", ""), Suggestion("Review", "")];
+    assert(hasArgumentMenu("/output-style Review ") && suggestions("/output-style Review ").length == 2);
+    assert(completeLine("/output-style Review ") == "/output-style Review Notes");
+    assert(completeLine("/output-style Review Notes L") == "/output-style Review Notes Long");
+    assert(menu("/output-style Review N", 80, 5).length == 2);
+    assert(!hasArgumentMenu("/verbosity a b"));
     outputStyleSource = null;
     assert(suggestions("/output-style c") is null);
 }

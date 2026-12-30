@@ -3500,7 +3500,7 @@ private File openExistingForAppend(string path) { return openLog(path, false); }
 private File openLog(string path, bool create) @trusted
 {
     import core.sys.posix.fcntl : open, fcntl, O_RDWR, O_APPEND, O_CREAT, O_EXCL, F_SETFD, FD_CLOEXEC;
-    import nano.safeio : fchmodFd;
+    import nano.safeio : fchmodFd, fileFromFd;
     import std.string : toStringz;
     import core.stdc.errno : errno, ENOENT;
     import std.exception : ErrnoException;
@@ -3522,9 +3522,7 @@ private File openLog(string path, bool create) @trusted
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC); // also where O_CLOEXEC is unknown
     if (create) fchmodFd(fd, octal!600); // never wider, whatever the umask
-    File f;
-    f.fdopen(fd, "a+");
-    return f;
+    return fileFromFd(fd, "a+");
 }
 
 @("openExistingForAppend distinguishes a missing log from an access failure")

@@ -140,6 +140,16 @@ try:
     assert system.startswith(plain) and "exactly as thoroughly" in system and names == ["concise"], names
     assert "available: default, concise, explanatory" in run("--output-style", "nope", ok=False).stderr
 
+    # A mistyped name leaves no fork behind; a good one is used by it.
+    source = newest()
+    sid = json.loads(open(source).readline())["data"]["id"]
+    def logs():
+        return sorted(f for _, _, fs in os.walk(os.path.join(root, "sessions")) for f in fs if not f.startswith("."))
+    before = logs()
+    assert "nope" in run("--fork", sid, "--output-style", "nope", ok=False).stderr and logs() == before, logs()
+    run("--fork", sid, "--output-style", "explanatory")
+    assert newest() != source and recorded(newest())[1][-1] == "explanatory", recorded(newest())[1]
+
     # An empty name is an error, not "no flag".
     for bad in (["--output-style="], ["--output-style", ""]):
         assert "needs a style name" in run(*bad, ok=False).stderr
@@ -274,7 +284,7 @@ try:
             time.sleep(0.05)
         os.remove(brief)
         out = p.communicate("/relaunch\n", timeout=30)[0]
-        assert p.returncode == 0 and "no output style named brief" in out and "Relaunch" in out, out
+        assert p.returncode == 0 and "no output style named brief" in out and "Relaunch" in out, (p.returncode, out)
     finally:
         p.kill()
         p.wait()
@@ -320,6 +330,13 @@ try:
     with open(log) as f:
         text = f.read()
     assert "kept message" in text and "lost message" not in text, text
+    # Nor does /relaunch or /fork drop the switch: refused until it is recorded, then it carries over.
+    interactive([], [(None, "mock"), ("hello", "hello"), (break_log, None),
+                     ("/output-style concise", "could not record the output style"),
+                     ("/relaunch", "Not relaunched: could not record"), ("/fork", "Can't fork"), (mend_log, None),
+                     ("/relaunch", "resumed sess-"),
+                     ("/context", "Output style: concise")])
+    assert recorded(newest())[1] == ["default", "concise"], recorded(newest())[1]
     print("ok")
 finally:
     shutil.rmtree(root)

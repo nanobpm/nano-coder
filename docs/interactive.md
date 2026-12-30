@@ -159,7 +159,8 @@ lists the styles but doesn't switch. A piped `/relaunch` is refused when the fil
 name is gone.
 
 If the session log can't be written (a full disk), a switch still applies and says the style wasn't
-recorded. A turn records it first, so the next message isn't sent until the log can be written.
+recorded. A turn records it first, so the next message isn't sent until the log can be written. `/relaunch`
+and `/fork`, which carry the style over in the log, are refused until then too.
 
 ## Output and Verbosity
 

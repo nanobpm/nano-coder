@@ -609,13 +609,29 @@ private int openOwnRegularNoFollow(string path, int flags, bool chmod600) @trust
 }
 
 /// Wrap an open fd (from `openLogAppendNoFollow`) in a `File` that owns it.
+/// Takes the fd either way: it is closed when wrapping it throws.
 imported!"std.stdio".File fileFromFd(int fd, string mode) @trusted
 {
     import std.stdio : File;
     File f;
+    scope (failure) closeFd(fd);
     // fdopen takes ownership of a valid fd we just opened; nothing else holds it.
     f.fdopen(fd, mode);
     return f;
+}
+
+unittest // an fd that can't be wrapped is closed, not leaked
+{
+    import std.exception : assertThrown, ErrnoException;
+    int[2] fds;
+    assert(pipeFds(fds) == 0);
+    scope (exit) closeFd(fds[1]);
+    assertThrown!ErrnoException(fileFromFd(fds[0], "not a mode"));
+    // Its read end is gone, so the pipe has no reader. (Asked of the pipe: another
+    // test's thread may already have reused the number.)
+    import core.sys.posix.poll : pollfd, POLLERR, POLLHUP, POLLOUT;
+    auto p = [pollfd(fds[1], POLLOUT)];
+    assert(pollFds(p, 0) == 1 && (p[0].revents & (POLLERR | POLLHUP)) != 0);
 }
 
 private enum uint octal600 = 384; // 0600
@@ -3054,10 +3070,8 @@ File createScratch(string dir, string base, out string path) @trusted
             throw new FileException(tmp, errno);
         }
         fchmodFd(fd, octal!600); // never wider, whatever the umask
-        File f;
-        f.fdopen(fd, "wb");
         path = tmp;
-        return f;
+        return fileFromFd(fd, "wb");
     }
     throw new FileException(dir, "could not create a unique scratch file");
 }
