@@ -126,7 +126,9 @@ whenever confinement matters.
   or its top-level folders, the working directory or its parents, top-level and system
   directories, and `.git`. `rm -rf *` counts as the working directory. An unset variable counts
   as empty, so `rm -rf "$DIR/"*` is blocked unless written `"${DIR:?}/"*`. Paths follow a `cd` and
-  variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked).
+  variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked). After a
+  `cd` to a directory nano-coder can't determine (`cd "$UNSET"`, `cd "$(cmd)"`, `cd -`, `popd`, or
+  one that doesn't exist yet), a relative path or `$PWD` is blocked: use an absolute path.
   Two checks run, and either can block. The first reads the line simply: a variable assigned once
   has that value, one assigned again (even to the same value) is unknown, and quotes don't end a
   variable's name (`"$d"etc` reads as `$detc`). So `d=a; d=b; rm -rf "$d/.."` is blocked and,

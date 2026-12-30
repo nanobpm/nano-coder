@@ -352,9 +352,11 @@ struct Guard
             foreach (st; kept)
             {
                 Resolved r;
-                if (resolve(st, r) == Res.err)
+                if (resolve(st, r) != Res.err) continue;
+                if (st.dynamic && referencesVars(st.text, loopBound))
                     throw loopBlocked(format("`find -delete` start path `%s` expands a loop variable whose value cannot be "
                         ~ "determined", st.text));
+                protect(st, true, "find -delete"); // always refuses, saying why the path is unknown
             }
             foreach (st; kept)
             {
@@ -532,6 +534,9 @@ struct Guard
         // An inherited value a builtin may have rebound is unknown, not
         // empty: the path fails closed (issue #617).
         if (word.dynamic && envUntrusted && referencesInherited(word.text)) return Res.err;
+        // After a `cd` nano-coder can't follow, `$PWD` is an unknown directory,
+        // not empty: a `cd` that went nowhere leaves the workspace (issue #673).
+        if (word.dynamic && base is null && "PWD" !in assigned && referencesVars(word.text, ["PWD": true])) return Res.err;
         bool known = true;
         string text = word.dynamic ? substitute(word.text, known) : word.text;
         text = expandHome(text);

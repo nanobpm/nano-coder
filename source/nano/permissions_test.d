@@ -782,6 +782,46 @@ unittest // follows_cd_and_assignments_in_the_command
     }
 }
 
+// Issue #673: after a `cd` to a directory nano-coder can't determine, `$PWD`
+// is unknown, not empty: the shell may never have left the workspace.
+unittest
+{
+    foreach (cd; [`cd "$UNSET_NANO_VAR"; `, `cd "$(cat dir)"; `, "cd -; ", "popd; ", "cd missing; "])
+    {
+        foreach (c; [`rm -rf "$PWD"`, `rm -rf $PWD`, `rm -rf "${PWD}"`, `rm -rf "$PWD/"`, `rm -rf "$PWD/build"`,
+            `rm -rf "$PWD"/*`, `rm -rf "${PWD:?}"`, `rm -rf "${PWD:-/tmp/scratch}"`, `rm -rf "${PWD:+$PWD}"`,
+            `rm -rf "${PWD%/*}"`, `rm -rf "$PWD"etc`, `mv "$PWD" /tmp/x`, `mv /tmp/x "$PWD"`, `mv -t "$PWD" /tmp/x`,
+            `chmod -R 700 "$PWD"`, `find "$PWD" -delete`, `find "$PWD" -name x -delete`, `find -L "$PWD" -delete`,
+            `find /tmp/scratch "$PWD" -delete`, `bash -c 'rm -rf "$PWD"'`])
+            blocked(cd ~ c);
+        foreach (c; [`rm -f "$PWD/x"`, `ls "$PWD"`, `rm -rf /tmp/scratch`, `rm -rf "$UNSET_NANO_VAR"`,
+            `find /tmp/scratch -newer "$PWD/x" -delete`, `chmod -R --reference="$PWD/x" /tmp/scratch`])
+            allowed(cd ~ c);
+        foreach (c; [`rm -rf "$PWD"`, `find "$PWD" -name x -delete`])
+        {
+            immutable why = blocked(cd ~ c);
+            assert(why.canFind("a directory nano-coder can't determine") && !why.canFind("loop"), why);
+        }
+    }
+    blocked(`for f in a; do cd "$UNSET_NANO_VAR"; done; rm -rf "$PWD"`);
+    // A directory that is known, or an assigned `PWD`, is still followed.
+    foreach (c; [`rm -rf "$PWD/build"`, `cd /tmp; rm -rf "$PWD/scratch"`, `PWD=build; cd "$UNSET_NANO_VAR"; rm -rf "/tmp/$PWD"`])
+        allowed(c);
+    blocked(`rm -rf "$PWD"`);
+
+    // Only the second check knows that the `$` is literal and the `cd` fails.
+    auto dir = tmpDir("nano-perm-unknown-pwd");
+    scope (exit) rmrf(dir);
+    mkdirRecurse(joinPath(dir, "build/sub"));
+    bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), dir).isOk; }
+    foreach (c; [`rm -rf "$PWD"`, `rm -rf $PWD`, `find "$PWD" -name x -delete`, `mv "$PWD" /tmp/x`])
+    {
+        assert(!ok("d=build/sub; cd '$d'; " ~ c), c);
+        if (!c.canFind("find")) assert(ok(`d=build/sub; cd "$d"; ` ~ c), c);
+    }
+    assert(ok(`d=build/sub; cd '$d'; rm -f "$PWD/x"`));
+}
+
 // Issue #668: a second assignment, or one in a child shell, doesn't hide the
 // first; every literal value the variable may hold is checked.
 unittest

@@ -576,7 +576,14 @@ struct ValueGuard
                 else if (a.known) value = a.values[0];
                 else { k = false; value = "__" ~ name ~ "__"; }
             }
-            else if (name == "PWD") { value = judge.base; have = value !is null; }
+            else if (name == "PWD")
+            {
+                // Unknown, not empty, after a `cd` that can't be followed. The
+                // placeholder is a relative path, which is refused there (issue #673).
+                have = true;
+                if (judge.base !is null) value = judge.base;
+                else { k = false; value = "__PWD__"; }
+            }
             else if (name == "HOME") { value = judge.home; have = value !is null; }
             else
             {
