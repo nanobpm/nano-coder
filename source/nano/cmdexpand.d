@@ -2504,12 +2504,23 @@ Known[string] assignments(const Simple[] commands)
 /// The variables that surely hold a value `assignments` finds wherever `line`
 /// uses them: those that plain assignments at its very start set, before any
 /// other command, branch or subshell. None when something later may unset one,
-/// or runs a script in a shell that may not inherit them.
-bool[string] settledVars(string line, const Simple[] commands)
+/// runs a script in a shell that may not inherit them, or has a computed name:
+/// `${u}set d` may be any builtin. `expanded` are the commands without their
+/// wrappers (`command ${u}set d`).
+bool[string] settledVars(string line, const Simple[] commands, const Simple[] expanded = null)
 {
     import std.string : strip;
     static assignment = ctRegex!("^([A-Za-z_][A-Za-z0-9_]*)=(?:\"[^\"\\\\`(]*\"|'[^']*'|[^\\s;&|()<>\"'\\\\`])*[ \\t]*(?:;|\\n|&&)");
-    if (line.canFind("unset") || commands.any!(c => nestedCommands(c, 0).length)) return null;
+    static bool mayUnset(const Simple c) pure
+    {
+        if (c.words.any!(w => w.text.canFind("unset"))) return true; // also `un\set`
+        if (!c.words.length || isAssignment(c.words[0].text)) return false;
+        auto name = c.words[0];
+        if (name.text == "[" || name.text == "[[") return false; // reads as a wildcard
+        return name.dynamic || name.glob || name.text == "trap"; // its script runs later
+    }
+    if (line.canFind("unset") || commands.any!mayUnset || expanded.any!mayUnset
+        || commands.any!(c => nestedCommands(c, 0).length)) return null;
     bool[string] names;
     auto rest = line.strip;
     while (true)
@@ -2534,7 +2545,8 @@ unittest
     assert(s("d=/; echo") == ["d"] && s("d=x && e='a b'\nf=\"$d y\"; echo") == ["d", "e", "f"]);
     assert(s("d=x; [ -e y ] && e=z; echo") == ["d"]);
     foreach (c; ["(d=x); echo", "d=x true; echo", "d=x | cat; echo", "d=x & echo", "d=x || e=y; echo", "true && d=x; echo",
-        "d=$(x); echo", "d=x; unset d; echo", "bash -c 'd=x'; echo", "d=x; bash -c 'echo'", "d=x; eval echo", "echo"])
+        "d=$(x); echo", "d=x; unset d; echo", "bash -c 'd=x'; echo", "d=x; bash -c 'echo'", "d=x; eval echo", "echo",
+        "d=x; u=un; ${u}set d; echo", "d=x; un\\set d; echo", "d=x; $c d; echo", "d=x; trap \"${u}set d\" DEBUG; echo", "d=x; `c` d; echo"])
         assert(s(c) == [], c);
 }
 

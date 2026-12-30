@@ -220,7 +220,7 @@ struct Guard
             if (first.dynamic && !first.glob)
             {
                 bool known;
-                auto resolved = substitute(first, known).strip;
+                auto resolved = commandName(first, known);
                 if (!known) throw new Blocked(format("`%s` runs a command computed at run time", first.text), programHint(first.text));
                 if (resolved != first.text)
                 {
@@ -261,6 +261,20 @@ struct Guard
             auto m = matchFirst(raw, destructiveSql());
             if (!m.empty) throw new Blocked(format("it runs destructive database statements (`%s`)", m.hit.strip), destructiveHint);
         }
+    }
+
+    /// The program a computed command name runs. Unlike a path it must read the
+    /// same with and without its quotes: `u=un; "$u"set d` changes `d`, and what
+    /// a resolved command does to variables isn't tracked (issue #668).
+    private string commandName(const Word word, out bool known)
+    {
+        auto name = substitute(word, known).strip;
+        foreach (flat; flatReading(word))
+        {
+            auto misread = expand(flat, null);
+            known = known && misread.known && misread.text.strip == name;
+        }
+        return name;
     }
 
     void changeDir(const Word[] args)

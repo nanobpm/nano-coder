@@ -1579,6 +1579,28 @@ unittest
     assert(check(p, `d=/; echo y > "$d"dev/sda`).canFind("device"));
 }
 
+// A command name read from a variable may be a builtin that changes one, which
+// isn't tracked: it gets no benefit from exact quoting, and no variable counts
+// as certain on such a line (issue #668).
+unittest
+{
+    foreach (c; [`d=build/sub; u=un; "$u"set d; find "$d/.." -delete`, `d=build/sub; r=re; "$r"ad d; rm -rf "$d/.."`,
+        `u=un; d=build/sub; command "$u"set d; find "$d/.." -delete`, `u=r; "$u"m -rf build`, `u=r; "$u"m -rf /`,
+        `u=un; uset=echo; "$u"set d; find "$d/.." -delete`, `uset=echo; u=un; "$u"set d; ls`])
+        blocked(c);
+    foreach (name; [`${u}set`, `"${u}"set`, `$u's'et`, `$u"$s"`, `$u$s`, `command ${u}set`, `builtin ${u}set`, `un\set`,
+        `"un"set`, `X=1 ${u}set`, `if true; then ${u}set d; fi; :`])
+        foreach (use; [`find "$d"etc -delete`, `echo y > "$d"out`, `shred "$d"out`, `cd "$d"etc; rm -rf x`])
+            blocked(`d=x; u=un; s=set; ` ~ name ~ ` d; ` ~ use);
+    foreach (c; [`r=re; d=x; ${r}ad d; find "$d"etc -delete`, `d=x; $NANO_UNSET_VAR d; find "$d"etc -delete`,
+        `d=x; u=un; trap "${u}set d" DEBUG; find "$d"etc -delete`])
+        blocked(c);
+    foreach (c; [`c=ls; $c build`, `c=ls; "$c" build; rm -rf build`, `b=node_modules/.bin; "$b/eslint" .`,
+        `c=l; ${c}s build`, `u=l; us=ls; "$u"s; d=x; rm -rf "$d"`, `c=ls; d=build; $c; rm -rf "$d"`,
+        `d=x; ls "$d"; echo y > "$d"out`, `d=x; [ -e y ]; echo y > "$d"out`, `d=x; [[ -e y ]]; echo y > "$d"out`])
+        allowed(c);
+}
+
 // A quoted `$d` names a file: a symlink of that name is followed, and the
 // variable `d` has no part in it (issue #668).
 unittest

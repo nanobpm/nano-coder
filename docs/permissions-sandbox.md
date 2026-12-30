@@ -139,10 +139,11 @@ whenever confinement matters.
   `IFS` (`OLDIFS=$IFS; ...; IFS=$OLDIFS`) is fine.
   Quotes end a variable's name: `d=x; find "$d"etc -delete` is checked as `xetc`. When the
   variable may be unset or computed there, is not assigned at the start of the command, or brings an
-  unquoted blank or wildcard, the path is also read as `$detc`, so `find "$d"etc -delete` alone is
-  blocked. Without the sandbox, a write
+  unquoted blank or wildcard, or when the line runs a command named by a variable (`$c`) or a `trap`,
+  the path is also read as `$detc`, so `find "$d"etc -delete` alone is blocked. Without the sandbox, a write
   to a path spelled like this, or holding a quoted `$`, is blocked in a system directory too
-  (`d=/; echo y > "$d"etc/passwd`)
+  (`d=/; echo y > "$d"etc/passwd`). A command name spelled like this (`u=un; "$u"set d`) is
+  blocked, unless it reads the same without the quotes.
   A value computed at run time (`d=$(mktemp -d)`) is not checked
 - `mkfs`, `fdisk`, `wipefs`, destructive `diskutil`, `dd of=/dev/...` and redirects to
   devices, fork bombs, `shutdown`/`reboot`
