@@ -892,6 +892,13 @@ unittest
         `dd if=y of=$(printf /dev/sda)`,
         `dd if=y of="$(printf /dev/sda)"`,
         `echo y > $(printf /dev/sda)`,
+        // Also where only the second check sees that it is computed, or that
+        // splitting makes it an output.
+        `dout=y; d=$(x); dd if=y of="$d"out`,
+        `dout=y; d=$(x); shred "$d"out`,
+        `d="y of="; dd if=$d$(x)`,
+        `d="y of=/dev/sda"; dd if=$(x)$d`,
+        `d="y of=/dev/sda"; dd bs=$d`,
         // An element is assigned: `$d` may still be what `read` gave it.
         `read d; d[$i]=x; rm -rf "$d"`,
         `read d; d[0]=x; rm -rf "$d"`,
@@ -925,6 +932,16 @@ unittest
         `d="build /"; rm -rf "$d"`,
         `d="build /"; e=x; rm -rf "$d"$e`,
         `d="build /"; shred "$d"`,
+        // A computed operand that isn't written to: inputs, sizes and flags.
+        `src=$(mktemp); dd if="$src" of=copy.bin`,
+        `src=$(mktemp); dd if=$src of=copy.bin`,
+        `dd if=$(ls *.img) of=copy.bin`,
+        `dd if="$NANO_UNSET_VAR" of=copy.bin`,
+        `src=a; src=$(mktemp); dd if="$src" of=copy.bin`,
+        `n=$(nproc); dd if=y of=copy.bin bs="$n" count=$n skip=$((n * 2)) conv=$(x)`,
+        `shred -n$(nproc) y`,
+        `n=$(nproc); shred --iterations="$n" y`,
+        `blkdiscard --offset=$(x) y`,
         `d="build out"; rm -rf $d`,
         `d=build/*; rm -rf $d`,
         `d='build/*/../x'; rm -rf $d`,
@@ -1604,6 +1621,8 @@ unittest
         `IFS=/; IFS=:; d="build:/etc"; rm -rf "$d"`,
         `d='build build build'; rm -rf $d`,
         `rm -rf build/*/../../.git`,
+        `src=$(mktemp); dd if="$src" of=copy.bin`,
+        `n=$(x); dd if=y of=copy.bin bs="$n" count=$n`,
     ];
 
     auto dir = tmpDir("nano-perm-threads");

@@ -251,6 +251,21 @@ private immutable string[] pathPrograms = ["rm", "mv", "chmod", "chown", "chgrp"
 /// unless the sandbox confines it.
 private immutable string[] devicePrograms = ["dd", "shred", "blkdiscard"];
 
+/// Whether `program`, one of `devicePrograms`, writes to an operand among the
+/// words `fields`: `dd` only to `of=`, the others to all but their flags. (What
+/// follows a `--` is for the first check, which sees the whole line.)
+private bool writesOperand(string program, const string[] fields) pure
+{
+    if (program == "dd") return fields.any!(f => f.startsWith("of="));
+    return !fields.length || fields.any!(f => !f.startsWith("-"));
+}
+
+unittest
+{
+    assert(writesOperand("dd", ["if=y", "of="]) && !writesOperand("dd", ["if="]) && !writesOperand("dd", null));
+    assert(writesOperand("shred", ["-n3", "x"]) && writesOperand("shred", null) && !writesOperand("shred", ["-n"]));
+}
+
 /// Whether the guard judges the operands of `program` when `arg` is one of its
 /// arguments: `rm`, `chmod` and `find` matter only with a flag.
 private bool makesDangerous(string program, string arg) pure
@@ -381,12 +396,11 @@ struct ValueGuard
     /// its own, only its position depends on the rest.
     private void pathCommand(string program, const Word[] args)
     {
-        immutable device = devicePrograms.canFind(program);
         const(Word)[][][] ways;
         Option!Blocked undecided;
         foreach (a; args)
         {
-            try ways ~= wordWays(a, device);
+            try ways ~= wordWays(program, a);
             catch (Blocked rule)
             {
                 undecided = some(rule);
@@ -415,13 +429,15 @@ struct ValueGuard
             if (way.length > 1) foreach (w; way) judgeWith(i, w);
     }
 
-    /// The literal words each way of expanding `word` leaves; never empty.
-    private const(Word)[][] wordWays(const Word word, bool device)
+    /// The literal words each way of expanding `word`, an argument of
+    /// `program`, leaves; never empty. Refuses a device write to a computed target.
+    private const(Word)[][] wordWays(string program, const Word word)
     {
+        immutable device = devicePrograms.canFind(program);
         const(Word)[][] out_;
         foreach (way; splittings(word))
         {
-            if (device && !way.whole.known) { refuseComputed(word); continue; }
+            if (device && !way.whole.known && writesOperand(program, way.fields)) { refuseComputed(word); continue; }
             const(Word)[] words;
             foreach (field; way.fields) words ~= literalWord(word, field, word.glob);
             if (!words.length && (word.quoted && !word.splits)) words ~= literalWord(word, "", false);
