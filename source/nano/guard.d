@@ -346,23 +346,21 @@ struct Guard
         }
         if (s > args.length) s = args.length;
         Word[] starts;
+        // Every start path may expand to nothing. Asked of each operand as
+        // written: `followSymlink` splits one into its alternatives.
+        bool mayVanish = true;
         foreach (a; args[s .. $])
         {
             if (a.text.startsWith("-") || a.text == "(" || a.text == "!") break;
+            if (!resolve(a).any!(r => r.kind == Res.none)) mayVanish = false;
             starts ~= follow ? followSymlink(a) : [Word(a.text, a.dynamic, a.glob, a.quoted, a.splits, a.assigns)];
         }
         Word implicit;
         implicit.text = ".";
-        if (!starts.length) starts = follow ? followSymlink(implicit) : [implicit];
         Word[] kept;
-        bool mayVanish = true; // every start path may expand to nothing
         foreach (w; starts)
-        {
-            auto found = resolve(w);
-            if (found.any!(r => r.kind != Res.none)) kept ~= w;
-            if (!found.any!(r => r.kind == Res.none)) mayVanish = false;
-        }
-        if (mayVanish) kept ~= implicit;
+            if (resolve(w).any!(r => r.kind != Res.none)) kept ~= w;
+        if (mayVanish) kept ~= follow ? followSymlink(implicit) : [implicit];
         if (narrowed)
         {
             foreach (st; kept)

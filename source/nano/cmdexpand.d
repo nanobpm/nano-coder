@@ -397,19 +397,43 @@ bool isAssignment(string text) pure
     if (open >= 0)
     {
         if (!isShellIdentifier(text[0 .. open])) return false;
-        immutable close = text.indexOf(']');
-        if (close < open) return false;
-        auto rest = text[close + 1 .. $];
-        return rest.startsWith("=") || rest.startsWith("+=");
+        return subscriptEnd(text, open) >= 0;
     }
     auto name = text[0 .. eq];
     return isShellIdentifier(name.endsWith("+") ? name[0 .. $ - 1] : name);
 }
 
+/// Offset of the `]` that closes the subscript opened at `open` in an
+/// assignment word, or -1 when no `=` or `+=` follows one. Brackets nest
+/// (`a[b[0]]=c`); when they don't balance, as with a quoted one (`a["["]=c`,
+/// whose quotes `Word.text` has lost), it is the first `]` before a `=`.
+private ptrdiff_t subscriptEnd(string text, size_t open) pure
+{
+    bool assigns(size_t close)
+    {
+        auto rest = text[close + 1 .. $];
+        return rest.startsWith("=") || rest.startsWith("+=");
+    }
+    size_t level;
+    foreach (i; open .. text.length)
+    {
+        if (text[i] == '[') ++level;
+        else if (text[i] == ']' && --level == 0)
+        {
+            if (assigns(i)) return i;
+            break;
+        }
+    }
+    foreach (i; open .. text.length)
+        if (text[i] == ']' && assigns(i)) return i;
+    return -1;
+}
+
 unittest
 {
-    foreach (t; ["a=", "_a1=b=c", "a+=b", "a[0]=b", "a[i=1]+=b", "a[]=", "a=[", "a=b]"]) assert(isAssignment(t), t);
-    foreach (t; ["", "a", "=b", "1a=b", "a++=b", "a-b=c", "a[0=b", "a[0]b=c", "[0]=b", "a]=b", "a[b[0]]=c", "+=b", "--a=b"])
+    foreach (t; ["a=", "_a1=b=c", "a+=b", "a[0]=b", "a[i=1]+=b", "a[]=", "a=[", "a=b]",
+        "a[b[0]]=c", "a[b[0]=1]+=c", "a[${b[0]}]=c", "a[[]=c", "a[]]=c"]) assert(isAssignment(t), t);
+    foreach (t; ["", "a", "=b", "1a=b", "a++=b", "a-b=c", "a[0=b", "a[0]b=c", "[0]=b", "a]=b", "a[b[0]]c", "+=b", "--a=b"])
         assert(!isAssignment(t), t);
 }
 
@@ -1347,8 +1371,8 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
             ++idLen;
         if (idLen < text.length && text[idLen] == '[')
         {
-            auto close = text[idLen + 1 .. $].indexOf(']');
-            if (close >= 0 && arithmeticAssigns(text[idLen + 1 .. idLen + 1 + close]))
+            immutable close = subscriptEnd(text, idLen);
+            if (close >= 0 && arithmeticAssigns(text[idLen + 1 .. close]))
                 throw loopBlocked(fail(format("assigns a shell variable through the arithmetic array subscript of `%s`", text)));
         }
     }
@@ -2438,22 +2462,23 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
         immutable subscripted = rest.startsWith("[");
         if (subscripted)
         {
-            immutable close = rest.indexOf(']');
+            immutable close = subscriptEnd(rest, 0);
             auto index = rest[1 .. close];
             if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
             rest = rest[close + 1 .. $];
         }
         immutable append = rest.startsWith("+");
         auto value = rest[(append ? 2 : 1) .. $];
-        // The `[` of a subscript marks the word as a glob; only the value counts.
-        immutable glob = w.glob && (!subscripted || value.any!(c => "*?[".canFind(c)));
-        immutable literal = !w.dynamic && !glob;
+        // Only an expansion in the value itself hides the value: one in the
+        // subscript doesn't, and an assignment never expands a glob.
+        immutable valueAt = w.text.length - value.length;
+        immutable literal = !w.expansionDollars.any!(at => at >= valueAt);
         // `d+=x` extends any value `d` may hold: one from this line, else the
         // inherited one (empty when unset).
         auto prior = name in out_;
         auto held = prior !is null ? prior.values.dup : append || subscripted ? [environment.get(name, "")] : null;
         auto known = &out_.require(name);
-        if (!literal || append || subscripted) known.computed = true;
+        if (w.dynamic || w.glob || append || subscripted) known.computed = true;
         // A subscript may name another element: `d` may keep what it held.
         if (subscripted) foreach (v; held) known.add(v);
         if (!literal) continue;
@@ -2765,6 +2790,12 @@ unittest
     assert(d("d=$(mktemp -d); d+=/") == Known(null, true));
     assert(d("d=x; d[0]=/") == Known(["x", "/"], true) && d("d=x; d[1]=/").known);
     assert(d("d=x; d[i=0]+=/") == Known(["x", "x/"], true));
+    // An expansion in the subscript, or a glob, doesn't hide a literal value.
+    foreach (index; ["$i", "${a[0]}", "a[0]", "$(echo 0)", "`echo 0`", "$((0))", "\"$i\"", "b[0]=0"])
+        assert(d("d=x; d[" ~ index ~ "]=/") == Known(["x", "/"], true), index);
+    assert(d("d=x; d[$i]+=/") == Known(["x", "x/"], true));
+    assert(d("d=x; d[$i]=$y") == Known(["x"], true));
+    assert(d("d=x; d=/*") == Known(["x", "/*"], true));
     string many;
     foreach (i; 0 .. maxKnownValues + 1) many ~= "d=" ~ i.to!string ~ "; ";
     assert(d(many).truncated && d(many).values.length == maxKnownValues);

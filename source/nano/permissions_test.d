@@ -798,6 +798,14 @@ unittest
         `d=x; export d=/; rm -rf "${d}"`,
         `d=; d=x; rm -rf "$d"/*`,
         `d=x; d[0]=/; rm -rf "$d"`,
+        `i=0; d=build; d[$i]=/etc; rm -rf "$d"`,
+        `d=build; d[${a[0]}]=/etc; rm -rf "$d"`,
+        `d=build; d[a[0]]=/etc; rm -rf "$d"`,
+        `d=build; d[$(echo 0)]+=/etc; d[$i]=/etc; rm -rf "$d"`,
+        `d=build; d=/*; rm -rf $d`,
+        `a[b[0]]=c rm -rf /`,
+        `a["["]=c rm -rf /`,
+        `for x in a; do d[b[PATH=0]]=1; done`,
         `d=/u; d+=sr; rm -rf "$d"`,
         `NANO_UNSET_VAR+=/; rm -rf "$NANO_UNSET_VAR"`,
         // Several variables: every combination.
@@ -823,6 +831,7 @@ unittest
         `d=$(mktemp -d); d+=/; rm -rf "$d"`,
         `d=x; d=$(mktemp -d); rm -rf "$d"/*`,
         `d=/; d=x; rm -rf build`,
+        `d=x; d[$i]=build; rm -rf "$d"`,
         `d=x; d=y; echo z > "$d"`,
         `d=x; d=/tmp/y; find "$d" -delete`,
     ])
@@ -1389,6 +1398,24 @@ unittest // find_follow_and_mv_symlink_dest_are_resolved
     assert(find_blocked);
     assert(mv_blocked);
     assert(find_default_ok);
+}
+
+// `find` deletes from the working directory when every start path expands to
+// nothing; a value that names a symlink must not hide that (issue #668).
+unittest
+{
+    auto dir = tmpDir("nano-perm-vanish");
+    scope (exit) rmrf(dir);
+    mkdirRecurse(joinPath(dir, "build"));
+    symlink(joinPath(dir, "build"), joinPath(dir, "link"));
+    bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), dir).isOk; }
+    foreach (flag; ["-L", "-H", "-P"])
+    {
+        assert(!ok("d=link; d=; find " ~ flag ~ " $d -delete"), flag);
+        assert(!ok("d=; d=link; find " ~ flag ~ " $d $d -delete"), flag);
+        assert(ok("d=link; d=build; find " ~ flag ~ " $d -delete"), flag);
+        assert(ok("d=link; d=; find " ~ flag ~ " build $d -delete"), flag);
+    }
 }
 
 // rust: permissions.rs::shred_normalizes_device_paths
