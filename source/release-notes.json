@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.83.0", "date": "2026-12-30", "items": [
+      {"type":"feat","scope":"reminders","title":"log suppressed reminders and add a randomized holdout","pr":678}
+    ]},
     {"version": "1.82.0", "date": "2026-12-30", "items": [
       {"type":"feat","scope":"messages","title":"keep messages for an offline machine and deliver them once","pr":669}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.39.1", "date": "2026-11-29", "items": [
       {"type":"fix","scope":"test","title":"make dub test pass in sandboxed worker checkouts","pr":407}
-    ]},
-    {"version": "1.39.0", "date": "2026-11-28", "items": [
-      {"type":"feat","scope":"config","title":"per-provider and per-model max_tokens and per-model context_window","pr":404}
     ]}
   ]
 }
