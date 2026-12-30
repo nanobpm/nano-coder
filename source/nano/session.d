@@ -833,6 +833,7 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.secretsUsed.length) j["secrets_used"] = JSONValue(m.secretsUsed);
     if (m.declaredSecretMasked) j["declared_secret_masked"] = m.declaredSecretMasked;
     if (m.reminders.length || m.remindersTagged) j["reminders"] = m.reminders.length ? JSONValue(m.reminders) : JSONValue(JSONValue[].init);
+    if (m.shadows.length) j["shadows"] = JSONValue(m.shadows);
     return j;
 }
 
@@ -909,6 +910,10 @@ Message messageFromRecord(JSONValue j) pure
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.reminders ~= r.str;
             break;
+        case "shadows":
+            if (v.type == JSONType.array)
+                foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.shadows ~= r.str;
+            break;
         case "redactions":
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.redactions ~= r.str;
@@ -954,6 +959,9 @@ unittest // a tool result's reminder kinds round-trip through the log record (is
     m.reminders = ["plan_nudge", "memory_recall"];
     auto back = messageFromRecord(messageRecord(m));
     assert(back.reminders == ["plan_nudge", "memory_recall"]);
+    assert(("shadows" in messageRecord(m)) is null, "written only when a reminder was suppressed");
+    m.shadows = ["plan_suggest/holdout"];
+    assert(messageFromRecord(messageRecord(m)).shadows == ["plan_suggest/holdout"]);
     m.redactions = ["key_name/token"];
     assert(messageFromRecord(messageRecord(m)).redactions == ["key_name/token"]);
     // Per-tag counts round-trip only when some tag stands for several copies.
@@ -1606,6 +1614,7 @@ class SessionLog
             d["pending_position"] = pending.position;
             if (pending.hasContinuation) d["continuation"] = JSONValue([JSONValue(pending.answer), JSONValue(pending.count)]);
             if (pending.recallNotes) d["pending_recall_notes"] = pending.recallNotes;
+            if (pending.recallAside) d["pending_recall_aside"] = pending.recallAside;
         }
         if (folded.length || foldedBase.isSome)
         {
@@ -1835,6 +1844,9 @@ struct PendingInput
     size_t base;
     /// Recall notes already attached for this input.
     size_t recallNotes;
+    /// Muted or entity-only memories already logged as `shadow` events for
+    /// this input (their own budget, issue #672).
+    size_t recallAside;
 }
 
 /// The session's runtime settings as a `settings` record logs them (issue
@@ -2613,7 +2625,7 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
                     r.pending.count = 0;
                     r.pending.hasBase = true;
                     r.pending.base = skimmedLen;
-                    r.pending.recallNotes = 0;
+                    r.pending.recallNotes = r.pending.recallAside = 0;
                 }
                 else
                 {
@@ -2792,9 +2804,14 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
                     }
                     r.pending.hasBase = true;
                     r.pending.base = r.conversation.length;
-                    auto rn = "pending_recall_notes" in data;
-                    ulong rnn;
-                    r.pending.recallNotes = rn !is null && jsonUnsigned(*rn, rnn) ? toSize(rnn) : 0;
+                    size_t pendingCount(string key)
+                    {
+                        ulong n;
+                        auto v = key in data;
+                        return v !is null && jsonUnsigned(*v, n) ? toSize(n) : 0;
+                    }
+                    r.pending.recallNotes = pendingCount("pending_recall_notes");
+                    r.pending.recallAside = pendingCount("pending_recall_aside");
                 }
                 else
                 {
@@ -4321,12 +4338,14 @@ unittest
     p.answer = "half";
     p.count = 2;
     p.recallNotes = 3;
+    p.recallAside = 2;
     log2.replace([Message.user("work")], 0, 0, null, null, null, &p);
     auto r2 = restore(log2.path);
     assert(r2.hasPending && r2.pending.position == 1, "pending_position reads back");
     assert(r2.pending.hasContinuation && r2.pending.answer == "half" && r2.pending.count == 2,
         "the continuation snapshot reads back");
     assert(r2.pending.recallNotes == 3, "pending_recall_notes reads back");
+    assert(r2.pending.recallAside == 2, "pending_recall_aside reads back");
 
     // A `uinteger`-tagged base in the log itself: parseJSON tags a number
     // above long.max `uinteger` on every Phobos, so this exercises the

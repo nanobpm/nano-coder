@@ -110,6 +110,23 @@ tool calls when it was not already in the call that recalled it, or when `memory
 entity that triggered it (`📌 host:merlin — …`), and `/memory entities` lists each entity's
 facts. Set `memory_recall = "anchor"` to compare or roll back to the pre-entity substring match.
 
+**Shadow events.** `recall.jsonl` gets one line per event: `fired` when a memory is recalled,
+`used` when the recall is acted on, and `shadow` when a memory matched a call but was held back,
+so that the harm of not showing it can be measured. A `shadow` line carries the memory's id, the
+tool, the session and a `reason`, never the call's arguments or output:
+
+| Reason | The memory was not shown because |
+|---|---|
+| `muted` | it was recalled 20 times and never used |
+| `disabled` | `reminders.memory_recall` (or `reminders`) is off |
+| `holdout` | it was held back at random ([`reminders.holdout`](configuration.md)) |
+| `entity_only` | only its entity matched, and `memory_recall = "anchor"` ignores entities |
+
+Shadow events count as neither fired nor used, so they change no mute. A suppressed memory is
+logged as often as it would have been shown: once per recall window, within the per-input limit
+on recalled notes. With `reminders.holdout` above 0, the choice is made per session and memory
+and stays the same after a resume; a sub-agent follows its parent's. Rules are never held out.
+
 **Migrating existing memories.** Memories saved before entities existed have no entities or
 `fact_kind`, and may include duplicates and facts a later note contradicts. `/memory migrate`
 (or `nano-coder --memory-migrate` from a shell) tidies them with the model's help:

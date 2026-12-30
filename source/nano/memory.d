@@ -36,6 +36,8 @@ import std.string : strip, indexOf, toLower, splitLines, lineSplitter, lastIndex
 import std.utf : byDchar, validate;
 import nano.llm : ToolDefinition;
 import nano.memsecret;
+import nano.option : Option, some, none;
+import nano.shadow : ShadowReason, heldOut, reasonName;
 
 enum saveTool = "memory_save";
 enum searchTool = "memory_search";
@@ -1644,7 +1646,7 @@ enum recallEntityCooldownCalls = 8;
 enum maxAnchors = 12;
 private enum maxAnchorChars = 120;
 private enum minAnchorChars = 3;
-/// Append-only `fired`/`used` event log beside the scope files.
+/// Append-only `fired`/`used`/`shadow` event log beside the scope files.
 enum recallLog = "recall.jsonl";
 
 /// Very common commands and words: never anchors on their own.
@@ -2265,6 +2267,15 @@ enum recallWindowCalls = 200;
 /// ditto, by time: whichever of the two passes first reopens the hint.
 enum recallWindowTime = 4.hours;
 
+/// When a suppressed memory was last logged as a `shadow` event, and whether
+/// that was in this context: the counterpart of `Recall.shown` and
+/// `Recall.seen` for a note the model never got.
+struct Shadowed
+{
+    Shown at;
+    bool inContext;
+}
+
 /// Which memories' full text is already in this context, and when each was
 /// last shown in this session. Persisted in the session log (`recall`
 /// records); a compaction clears `seen` but keeps `shown`, so a hint comes
@@ -2294,7 +2305,12 @@ struct Recall
     /// ditto
     size_t[string] useCallsLeft;
 
-    bool empty() pure const { return !seen.length && !fired.length && !shown.length; }
+    /// Memory id -> its last `shadow` event. Kept apart from `shown`, so a
+    /// suppressed memory is logged as often as it would have been shown but
+    /// never counts as shown. Bounded by the store's ids.
+    Shadowed[string] shadowed;
+
+    bool empty() pure const { return !seen.length && !fired.length && !shown.length && !shadowed.length; }
 
     /// Count one tool call (the window's call clock).
     void tick() pure nothrow @nogc { calls++; }
@@ -2308,6 +2324,18 @@ struct Recall
             return saturatingSub(calls, s.call) < recallWindowCalls && now - s.at < recallWindowTime;
         return false;
     }
+
+    /// `quiet` for a suppressed memory: whether its `shadow` event was
+    /// already logged where a note would have been shown.
+    bool shadowQuiet(string id, SysTime now) pure const
+    {
+        if (auto s = id in shadowed)
+            return s.inContext || (saturatingSub(calls, s.at.call) < recallWindowCalls && now - s.at.at < recallWindowTime);
+        return false;
+    }
+
+    /// Record that `id` would have been shown now.
+    void markShadowed(string id, SysTime now) pure { shadowed[id] = Shadowed(Shown(calls, now), true); }
 
     /// How often (in calls) a live recall window's call counter is persisted.
     enum size_t recallCallsCheckpoint = 16;
@@ -2334,6 +2362,13 @@ struct Recall
         foreach (id, s; shown)
             if (saturatingSub(calls, s.call) >= recallWindowCalls || now - s.at >= recallWindowTime) old ~= id;
         foreach (id; old) shown.remove(id);
+        old = null;
+        foreach (id, ref s; shadowed)
+        {
+            s.inContext = false;
+            if (!shadowQuiet(id, now)) old ~= id;
+        }
+        foreach (id; old) shadowed.remove(id);
     }
 
     /// Start watching the next `recallUseWindowCalls` calls for `specifics`
@@ -2379,7 +2414,8 @@ struct Recall
         // every `recallCallsCheckpoint` calls, so a resume after a
         // compaction cannot restore a stale counter that keeps a hint quiet
         // past its window (by more than one checkpoint).
-        if (shown.length && calls / recallCallsCheckpoint != o.calls / recallCallsCheckpoint) return false;
+        if ((shown.length || shadowed.length) && calls / recallCallsCheckpoint != o.calls / recallCallsCheckpoint) return false;
+        if (shadowed != o.shadowed) return false;
         if (shown.length != o.shown.length) return false;
         foreach (k, v; shown) if (auto w = k in o.shown) { if (*w != v) return false; } else return false;
         return sortedKeys(seen) == sortedKeys(o.seen) && sortedKeys(fired) == sortedKeys(o.fired);
@@ -2413,6 +2449,7 @@ struct Recall
         foreach (k, v; entityCooldown) r.entityCooldown[k] = v;
         foreach (k, v; useSpecifics) r.useSpecifics[k] = v.dup;
         foreach (k, v; useCallsLeft) r.useCallsLeft[k] = v;
+        foreach (k, v; shadowed) r.shadowed[k] = v;
         return r;
     }
 
@@ -2445,7 +2482,8 @@ struct Recall
     }
 
     /// `{"seen":[...],"fired":[...],"calls":N,"shown":{id:[call,unix]}}`,
-    /// sorted (Rust `BTreeSet`).
+    /// sorted (Rust `BTreeSet`), plus `"shadowed":{id:[call,unix,in context]}`
+    /// when a memory was suppressed.
     JSONValue toJSON() pure const
     {
         JSONValue j = ["seen": JSONValue(sortedKeys(seen)), "fired": JSONValue(sortedKeys(fired))];
@@ -2453,6 +2491,13 @@ struct Recall
         JSONValue sh = JSONValue.emptyObject;
         foreach (k, v; shown) sh[k] = JSONValue([JSONValue(v.call), JSONValue(v.at.toUnixTime)]);
         j["shown"] = sh;
+        if (shadowed.length)
+        {
+            JSONValue s = JSONValue.emptyObject;
+            foreach (k, v; shadowed)
+                s[k] = JSONValue([JSONValue(v.at.call), JSONValue(v.at.at.toUnixTime), JSONValue(v.inContext)]);
+            j["shadowed"] = s;
+        }
         return j;
     }
 
@@ -2470,6 +2515,13 @@ struct Recall
                 ulong c, t;
                 if (x.type == JSONType.array && x.arrayNoRef.length == 2 && jsonCount(x.arrayNoRef[0], c) && jsonCount(x.arrayNoRef[1], t))
                     r.shown[k] = Shown(c, SysTime.fromUnixTime(t.to!long));
+            }
+        if (auto v = "shadowed" in j) if (v.type == JSONType.object)
+            foreach (k, x; v.objectNoRef)
+            {
+                ulong c, t;
+                if (x.type == JSONType.array && x.arrayNoRef.length == 3 && jsonCount(x.arrayNoRef[0], c) && jsonCount(x.arrayNoRef[1], t))
+                    r.shadowed[k] = Shadowed(Shown(c, SysTime.fromUnixTime(t.to!long)), x.arrayNoRef[2].type == JSONType.true_);
             }
         return r;
     }
@@ -2497,58 +2549,56 @@ struct RecallNote
     string entity;
     /// The memory's distinctive strings (`recallSpecifics`), to detect use.
     string[] specifics;
+    /// Why the model must not get this note (issue #672): log a `shadow`
+    /// event instead. Absent: show it.
+    Option!ShadowReason suppressed;
 }
 
-/// The notes for a tool call: memories whose anchors appear in its arguments,
-/// rules first, at most `budget`. A hint already `seen` (or rendered in full
-/// by the installed index, `shown`) is skipped; a rule fires on every match.
-/// Marks each returned memory seen and fired.
-RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall state, const bool[string] shown, size_t budget,
-    bool headless = false)
+/// What suppresses a matching memory (issue #672). The matching itself is
+/// the same either way; `init` suppresses nothing.
+struct RecallGate
 {
-    if (budget == 0 || isMemoryTool(tool)) return null;
-    // No empty-argument early return: the tool and the working directory's
-    // repo resolve even for an argumentless call (`plan_show`); the haystack
-    // only feeds the legacy anchor fallback, which can't match when empty.
-    auto haystack = argumentText(args);
-    Store.Scoped[] all_ = store.allForRecall();
-    auto now = wallNow;
-    auto byScope = headless ? store.entitiesByScope() : null;
-    Store.Scoped[] matched;
-    foreach (x; all_)
-        if ((x.e.isRule || (!state.quiet(x.e.id, now) && x.e.id !in shown))
-                && !(headless && hostElsewhere(x, byScope, haystack))
-                && anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
-            matched ~= x;
-    import std.algorithm : SwapStrategy;
-    matched.sort!((a, b) => a.e.isRule && !b.e.isRule, SwapStrategy.stable);
-    RecallNote[] notes;
-    foreach (x; matched[0 .. matched.length < budget ? $ : budget])
+    /// Memories recalled often and never used (`mutedIds`).
+    const(bool[string]) muted;
+    /// Memory recall is switched off.
+    bool disabled;
+    /// `reminders.holdout`, and the session whose choice it is.
+    double holdout = 0;
+    string session; /// ditto
+    /// Notes set `aside` already logged this input: they fill a budget of
+    /// their own, so they never take a shown memory's place.
+    size_t asideNotes;
+
+    /// Why `e` is suppressed, if it is. A muted memory stays `muted` when
+    /// recall is off too: switching recall on would not bring it back. Rules
+    /// are safeguards, never muted or held out.
+    Option!ShadowReason reason(const Entry e) const pure
     {
-        state.markShown(x.e.id, now);
-        notes ~= RecallNote(x.e.id, recallNoteText(x.s, x.e, now), null, recallSpecifics(x.e));
+        if (!e.isRule && e.id in muted) return some(ShadowReason.muted);
+        if (disabled) return some(ShadowReason.disabled);
+        if (!e.isRule && heldOut(session, e.id, holdout)) return some(ShadowReason.holdout);
+        return Option!ShadowReason(none);
     }
-    return notes;
 }
 
-/// Entity-mode recall (issue #280): the notes for a tool call, resolved from
-/// the entities it touches, ranked and capped at `recallEntityMaxFacts` facts
-/// within `recallEntityByteBudget` bytes. Entries with no entities (not yet
-/// migrated) keep the anchor match, so nothing regresses before migration.
-/// `repoName` is the working directory's repository (`owner/repo`, empty:
-/// none), resolved once per session by the caller. Marks each returned
-/// memory seen and fired, and its entity recalled (cooldown).
-RecallNote[] recallEntities(Store store, string tool, const JSONValue args, string repoName,
-    ref Recall state, const bool[string] shown, size_t budget, bool headless = false)
+/// Whether a note suppressed for `why` was never a candidate before shadow
+/// events existed (muted, or matched only by entity in `anchor` mode), so
+/// logging it must not change which other notes are chosen.
+bool aside(const Option!ShadowReason why) pure
 {
-    if (budget == 0 || isMemoryTool(tool)) return null;
-    // No empty-argument early return: the tool and the working directory's
-    // repo resolve even for an argumentless call (`plan_show`); the haystack
-    // only feeds the legacy anchor fallback, which can't match when empty.
-    auto haystack = argumentText(args);
-    Store.Scoped[] all_ = store.allForRecall();
-    // Resolve per scope: each registry's aliases apply to its own entries.
-    auto byScope = store.entitiesByScope();
+    return why == some(ShadowReason.muted) || why == some(ShadowReason.entityOnly);
+}
+
+/// The key of `id`'s `Recall.shadowed` entry. An entity-only match keeps its
+/// own, so it can't hide a later anchor match held back for another reason.
+private string shadowKey(string id, const Option!ShadowReason why) pure
+{
+    return why == some(ShadowReason.entityOnly) ? id ~ "/entity_only" : id;
+}
+
+/// Per scope, the resolved entities a call names, without the broad ones.
+private string[][Scope] touchedEntities(const EntityRecord[][Scope] byScope, string tool, const JSONValue args, string repoName)
+{
     // Only entities the call names explicitly trigger (issue #448): the tool
     // it runs (`tool:gh`) and the repository (`repo:…`, from `-R` or the
     // working directory) match nearly every call, so facts tagged only with
@@ -2559,22 +2609,114 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
     // must not bring back the broad entities filtered out above.
     foreach (s, recs; byScope)
         resolvedIn[s] = resolveCallEntities(recs, callEntities).filter!(e => !isBroadEntity(e)).array;
+    return resolvedIn;
+}
+
+/// The notes for a tool call: memories whose anchors appear in its arguments,
+/// rules first, at most `budget`. A hint already `seen` (or rendered in full
+/// by the installed index, `shown`) is skipped; a rule fires on every match.
+/// Marks each returned memory seen and fired. Memories `gate` suppresses are
+/// returned as suppressed notes, marked only as shadowed.
+RecallNote[] recall(Store store, string tool, const JSONValue args, ref Recall state, const bool[string] shown, size_t budget,
+    bool headless = false, const RecallGate gate = RecallGate.init)
+{
+    if (budget == 0 || isMemoryTool(tool)) return null;
+    // No empty-argument early return: the tool and the working directory's
+    // repo resolve even for an argumentless call (`plan_show`); the haystack
+    // only feeds the legacy anchor fallback, which can't match when empty.
+    auto haystack = argumentText(args);
+    Store.Scoped[] all_ = store.allForRecall();
+    auto now = wallNow;
+    auto byScope = store.entitiesByScope();
+    auto resolvedIn = touchedEntities(byScope, tool, args, null);
+    static struct Match { Store.Scoped x; Option!ShadowReason why; }
+    Match[] matched;
+    foreach (x; all_)
+    {
+        if (!x.e.isRule && (state.quiet(x.e.id, now) || x.e.id in shown)) continue;
+        if (headless && hostElsewhere(x, byScope, haystack)) continue;
+        auto why = gate.reason(x.e);
+        if (!anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
+        {
+            // Entity mode would have recalled it (issue #672).
+            if (firstEntity(byScope.get(x.s, null), x.e.entities, resolvedIn.get(x.s, null)) is null) continue;
+            why = some(ShadowReason.entityOnly);
+        }
+        // An entity-only rule is logged once too: it does not fire here.
+        if (why.isSome && (!x.e.isRule || why == some(ShadowReason.entityOnly))
+            && state.shadowQuiet(shadowKey(x.e.id, why), now)) continue;
+        matched ~= Match(x, why);
+    }
+    import std.algorithm : SwapStrategy;
+    matched.sort!((a, b) => a.x.e.isRule && !b.x.e.isRule, SwapStrategy.stable);
+    RecallNote[] notes;
+    size_t chosen, setAside = gate.asideNotes;
+    foreach (m; matched)
+    {
+        if (chosen >= budget) break;
+        const isAside = aside(m.why);
+        // Not suppressed, it would have competed with the notes before it.
+        if (isAside && chosen + setAside >= budget) continue;
+        if (isAside) setAside++;
+        else chosen++;
+        notes ~= takeNote(m.x, now, null, m.why, state);
+    }
+    return notes;
+}
+
+/// The note for the chosen memory `x`: marked shown, or only shadowed (and
+/// without its text) when `why` suppresses it.
+private RecallNote takeNote(Store.Scoped x, SysTime now, string entity, Option!ShadowReason why, ref Recall state)
+{
+    if (why.isSome)
+    {
+        state.markShadowed(shadowKey(x.e.id, why), now);
+        return RecallNote(x.e.id, null, entity, null, why);
+    }
+    state.markShown(x.e.id, now);
+    return RecallNote(x.e.id, recallNoteText(x.s, x.e, now, entity), entity, recallSpecifics(x.e));
+}
+
+/// Entity-mode recall (issue #280): the notes for a tool call, resolved from
+/// the entities it touches, ranked and capped at `recallEntityMaxFacts` facts
+/// within `recallEntityByteBudget` bytes. Entries with no entities (not yet
+/// migrated) keep the anchor match, so nothing regresses before migration.
+/// `repoName` is the working directory's repository (`owner/repo`, empty:
+/// none), resolved once per session by the caller. Marks each returned
+/// memory seen and fired, and its entity recalled (cooldown). Memories
+/// `gate` suppresses are returned as suppressed notes, marked only as
+/// shadowed.
+RecallNote[] recallEntities(Store store, string tool, const JSONValue args, string repoName,
+    ref Recall state, const bool[string] shown, size_t budget, bool headless = false,
+    const RecallGate gate = RecallGate.init)
+{
+    if (budget == 0 || isMemoryTool(tool)) return null;
+    // No empty-argument early return: the tool and the working directory's
+    // repo resolve even for an argumentless call (`plan_show`); the haystack
+    // only feeds the legacy anchor fallback, which can't match when empty.
+    auto haystack = argumentText(args);
+    Store.Scoped[] all_ = store.allForRecall();
+    // Resolve per scope: each registry's aliases apply to its own entries.
+    auto byScope = store.entitiesByScope();
+    auto resolvedIn = touchedEntities(byScope, tool, args, repoName);
     auto now = wallNow;
     // Age every entity cooldown by one call.
     foreach (k, ref v; state.entityCooldown) if (v > 0) v--;
     // Candidates: entity-tagged entries about a resolved entity, plus
     // untagged entries whose anchors match (fallback). Skip what is already
     // in context unless it is a rule.
-    struct Cand { Store.Scoped x; string entity; }
+    struct Cand { Store.Scoped x; string entity; Option!ShadowReason why; }
     Cand[] cands;
     foreach (x; all_)
     {
-        if (!x.e.isRule && (state.quiet(x.e.id, now) || x.e.id in shown)) continue;
+        const why = gate.reason(x.e);
+        if (!x.e.isRule && (state.quiet(x.e.id, now) || x.e.id in shown
+                || (why.isSome && state.shadowQuiet(x.e.id, now)))) continue;
         if (headless && hostElsewhere(x, byScope, haystack)) continue;
         // A memory's own anchors recall it whether or not it is tagged.
         if (anchorsOf(x.e).any!(a => containsAnchor(haystack, a)))
         {
-            cands ~= Cand(x, firstEntity(byScope.get(x.s, null), x.e.entities, resolvedIn.get(x.s, null)));
+            cands ~= Cand(x, firstEntity(byScope.get(x.s, null), x.e.entities, resolvedIn.get(x.s, null)), why);
             continue;
         }
         if (x.e.entities.length)
@@ -2594,7 +2736,7 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
                     auto left = state.entityCooldown.get(id, 0);
                     if (left > 0 && state.entityFired.get(id, null).canFind(x.e.id)) break;
                 }
-                cands ~= Cand(x, id);
+                cands ~= Cand(x, id, why);
                 break;
             }
         }
@@ -2611,14 +2753,28 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
         return a.x.e.lastUsedTime > b.x.e.lastUsedTime;
     }, SwapStrategy.stable);
     RecallNote[] notes;
-    size_t bytes;
+    size_t bytes, mutedBytes, chosen, mutedChosen;
     foreach (c; cands)
     {
-        if (notes.length >= budget || notes.length >= recallEntityMaxFacts) break;
-        auto text = recallNoteText(c.x.s, c.x.e, now, c.entity);
-        if (bytes + text.length > recallEntityByteBudget) continue; // skip over-long, keep smaller ones
-        bytes += text.length;
-        state.markShown(c.x.e.id, now);
+        if (chosen >= budget || chosen >= recallEntityMaxFacts) break;
+        const size = recallNoteText(c.x.s, c.x.e, now, c.entity).length;
+        if (bytes + size > recallEntityByteBudget) continue; // skip over-long, keep smaller ones
+        if (aside(c.why))
+        {
+            // Unmuted, it would have competed with the notes ranked before
+            // it; muted, it takes nothing from the others (nor starts its
+            // entity's cooldown).
+            if (chosen + mutedChosen + gate.asideNotes >= budget || chosen + mutedChosen >= recallEntityMaxFacts
+                || bytes + mutedBytes + size > recallEntityByteBudget) continue;
+            mutedChosen++;
+            mutedBytes += size;
+            notes ~= takeNote(c.x, now, c.entity, c.why, state);
+            continue;
+        }
+        chosen++;
+        bytes += size;
+        // A note held out or switched off still takes its place here, so the
+        // rest of the selection is what it would have been.
         if (c.entity !is null)
         {
             // Once per entity/fact pair: a rule fires again and again, and
@@ -2627,7 +2783,7 @@ RecallNote[] recallEntities(Store store, string tool, const JSONValue args, stri
                 state.entityFired[c.entity] ~= c.x.e.id;
             state.entityCooldown[c.entity] = recallEntityCooldownCalls;
         }
-        notes ~= RecallNote(c.x.e.id, text, c.entity, recallSpecifics(c.x.e));
+        notes ~= takeNote(c.x, now, c.entity, c.why, state);
     }
     return notes;
 }
@@ -2817,10 +2973,17 @@ private int kindWeight(string factKind, bool exec) pure
     }
 }
 
-/// Append a `fired`/`used` event to `recall.jsonl`. Best-effort: statistics
-/// never fail a tool call. One `write` per record, so concurrent sessions'
-/// appends never interleave.
-void logRecall(Store store, string event, string id, string tool, string session) nothrow
+/// Append a `shadow` event to `recall.jsonl`: `id` was eligible for this call
+/// but suppressed (issue #672). Not counted by `recallStats`.
+void logShadow(Store store, string id, string tool, string session, ShadowReason why) nothrow
+{
+    logRecall(store, "shadow", id, tool, session, reasonName(why));
+}
+
+/// Append a `fired`/`used` event to `recall.jsonl` (`shadow`: `logShadow`,
+/// with its `reason`). Best-effort: statistics never fail a tool call. One
+/// `write` per record, so concurrent sessions' appends never interleave.
+void logRecall(Store store, string event, string id, string tool, string session, string reason = null) nothrow
 {
     import core.sys.posix.fcntl : O_WRONLY, O_CREAT, O_APPEND;
     import core.sys.posix.unistd : close;
@@ -2830,6 +2993,7 @@ void logRecall(Store store, string event, string id, string tool, string session
         // Keys sorted, as serde_json's `json!` map writes them.
         JSONValue j = ["at": JSONValue(stamp(wallNow)), "event": JSONValue(event), "id": JSONValue(id),
             "session": session !is null ? JSONValue(session) : JSONValue(null), "tool": JSONValue(tool)];
+        if (reason.length) j["reason"] = reason;
         auto line = (j.jsonText(JSONOptions.doNotEscapeSlashes) ~ "\n").representation;
         auto fd = openPath(buildPath(store.root, recallLog), O_WRONLY | O_CREAT | O_APPEND, octal!600);
         if (fd < 0) return;
@@ -2904,10 +3068,12 @@ private void foldNewRecallLines(Store store, ref RecallTally t)
         if (!tryParseJson(line.idup, v) || v.type != JSONType.object) continue;
         auto id = "id" in v, event = "event" in v;
         if (id is null || event is null || id.type != JSONType.string || event.type != JSONType.string) continue;
+        // A `shadow` event is neither: it must not even add an empty count.
+        if (event.str != "fired" && event.str != "used") continue;
         auto slot = id.str in t.counts;
         if (slot is null) { t.counts[id.str] = [0, 0]; slot = id.str in t.counts; }
         if (event.str == "fired") (*slot)[0]++;
-        else if (event.str == "used") (*slot)[1]++;
+        else (*slot)[1]++;
     }
 }
 
@@ -2947,7 +3113,6 @@ private string recallNoteText(Scope s, const Entry e, SysTime now, string entity
 
 /// The id after `forget`, which must end at a token boundary (`forgetful`
 /// is not a forget); "" for a bare `forget`, `none` for anything else.
-import nano.option : Option, none;
 Option!string parseForgetId(string arg) pure
 {
     import std.string : startsWith, strip;

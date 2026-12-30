@@ -60,7 +60,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.82.0";
+enum string packageVersion = "1.83.0";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -5234,6 +5234,7 @@ int runMain(string[] args)
     agent.outcomeTool = cfg.outcomeTool;
     agent.remindersEnabled = cfg.reminders;
     agent.reminderKinds = cfg.reminderKinds;
+    agent.reminderHoldout = cfg.reminderHoldout;
     {
         import std.process : environment;
         agent.secretMask = cfg.maskOptions(environment.toAA);

@@ -357,13 +357,27 @@ unittest // reminders: a boolean, or a table of per-kind switches (issue #449)
     bool all = true;
     ReminderSwitches kinds;
     string[] warnings;
-    Config.parseReminders(parseJSON(`false`), all, kinds, warnings);
+    double holdout = 0;
+    Config.parseReminders(parseJSON(`false`), all, kinds, holdout, warnings);
     assert(!all && kinds.on(ReminderKind.planNudge));
     all = true;
-    Config.parseReminders(parseJSON(`{"history_hint": false, "plan_nudge": true, "bogus": false}`), all, kinds, warnings);
+    Config.parseReminders(parseJSON(`{"history_hint": false, "plan_nudge": true, "bogus": false}`), all, kinds, holdout, warnings);
     assert(all && !kinds.on(ReminderKind.historyHint) && kinds.on(ReminderKind.planNudge));
     import std.algorithm : canFind;
     assert(warnings.length == 1 && warnings[0].canFind("bogus"));
+    // The holdout probability (issue #672): 0 to 1, anything else is ignored.
+    assert(holdout == 0);
+    warnings = null;
+    Config.parseReminders(parseJSON(`{"holdout": 0.25}`), all, kinds, holdout, warnings);
+    assert(holdout == 0.25 && all && !warnings.length);
+    Config.parseReminders(parseJSON(`{"holdout": 1}`), all, kinds, holdout, warnings);
+    assert(holdout == 1 && !warnings.length);
+    foreach (bad; [`{"holdout": 1.5}`, `{"holdout": -0.1}`, `{"holdout": true}`, `{"holdout": "0.2"}`])
+    {
+        warnings = null;
+        Config.parseReminders(parseJSON(bad), all, kinds, holdout, warnings);
+        assert(holdout == 1 && warnings.length == 1 && warnings[0].canFind("reminders.holdout"), bad);
+    }
 }
 
 unittest // max_tokens and context_window: model > provider > top level > default
@@ -546,6 +560,9 @@ struct Config
     bool reminders = true;
     /// Per-kind reminder switches (`reminders` as a table, issue #449).
     imported!"nano.reminders".ReminderSwitches reminderKinds;
+    /// Probability of holding an eligible reminder back (`reminders.holdout`,
+    /// issue #672); 0: never.
+    double reminderHoldout = 0;
     /// Compact automatically at `autoCompactThreshold` of the context window.
     bool autoCompact = true;
     /// Check for a newer release in the background (interactive sessions).
@@ -701,9 +718,10 @@ struct Config
 
     /// `reminders`: a boolean (all kinds and the loop detector on or off) or a
     /// table of kind = boolean, e.g. `{ history_hint = false }`; unlisted
-    /// kinds stay on. An unknown kind is a warning, not an error.
+    /// kinds stay on. `holdout` is a probability instead (issue #672). An
+    /// unknown kind or a probability outside 0 to 1 is a warning, not an error.
     static void parseReminders(JSONValue v, ref bool all, ref imported!"nano.reminders".ReminderSwitches kinds,
-            ref string[] warnings)
+            ref double holdout, ref string[] warnings)
     {
         import nano.reminders : ReminderKind, parseKind;
         if (v.type != JSONType.object)
@@ -713,6 +731,13 @@ struct Config
         }
         foreach (k, x; v.objectNoRef)
         {
+            if (k == "holdout")
+            {
+                const p = x.type == JSONType.integer ? double(x.integer) : x.type == JSONType.float_ ? x.floating : double.nan;
+                if (p >= 0 && p <= 1) holdout = p;
+                else warnings ~= "Note: reminders.holdout must be a number from 0 to 1 (ignored)";
+                continue;
+            }
             ReminderKind kind;
             if (!parseKind(k, kind)) warnings ~= "Note: unknown reminder kind reminders." ~ k ~ " (ignored)";
             else kinds.set(kind, x.boolean);
@@ -756,7 +781,7 @@ struct Config
         if (auto v = "bash_memory_sample_ms" in doc) c.bashMemorySampleMs = v.integer;
         if (auto v = "plan_tools" in doc) c.planTools = v.boolean;
         if (auto v = "outcome_tool" in doc) c.outcomeTool = v.boolean;
-        if (auto v = "reminders" in doc) parseReminders(*v, c.reminders, c.reminderKinds, c.warnings);
+        if (auto v = "reminders" in doc) parseReminders(*v, c.reminders, c.reminderKinds, c.reminderHoldout, c.warnings);
         if (auto v = "auto_compact" in doc) c.autoCompact = v.boolean;
         if (auto v = "check_updates" in doc) c.checkUpdates = v.boolean;
         if (auto v = "show_release_notes" in doc) c.showReleaseNotes = v.boolean;

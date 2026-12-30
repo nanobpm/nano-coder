@@ -54,6 +54,7 @@ immutable ConfigKey[] configKeys = [
     ConfigKey("reminders.verify_before_complete", "boolean", "true", "Bounce report_outcome(completed) once after unchecked edits"),
     ConfigKey("reminders.background_hint", "boolean", "true", "Point a bash command that backgrounds a process (`&`, `nohup`) at the process tool"),
     ConfigKey("reminders.setuid_blocked", "boolean", "true", "On macOS, say when the sandbox refused a setuid program (ps, sudo)"),
+    ConfigKey("reminders.holdout", "float", "0", "Probability (0 to 1) that a session holds a given reminder back and logs it as a `shadow` event, to measure what reminders are worth (see Shadow events); 0 = off"),
     ConfigKey("verify_before_complete", "boolean", "true", "Remind the agent to verify edits before it finishes"),
     ConfigKey("check_updates", "boolean", "true", "Check for a newer release at startup"),
     ConfigKey("banner_art", "boolean", "true", "Show the ASCII-art logo above the banner of a new interactive session"),
