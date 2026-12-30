@@ -206,9 +206,10 @@ struct Guard
     /// The variables whose values on the line are surely in force wherever it
     /// uses them (`settledVars`).
     bool[string] settled;
-    /// The directory the flat readings of the line's `cd`s lead to (see
-    /// `flatReading`). Used only while `base` is unknown, to keep the refusals
-    /// that rest on it: `detc=/dev; cd "$d"etc; echo y > sda`.
+    /// The directory the flat readings of all the line's `cd`s lead to (see
+    /// `flatReading`), tracked apart from `base`; null once unknown. Used only
+    /// while `base` is unknown, to keep the refusals that rest on it:
+    /// `detc=/dev; cd "$d"etc; echo y > sda`.
     string flatBase;
 
     void check(string raw, const Simple[] commands)
@@ -294,7 +295,7 @@ struct Guard
             else dir = resolveDir(args[ti], flat);
             return dir !is null && isDir(dir) ? dir : null;
         }
-        auto flatFrom = base is null ? flatBase : base;
+        auto flatFrom = flatBase;
         flatBase = null; // no stand-in for `$PWD` in the directory itself
         auto actual = next(false);
         base = flatFrom;
@@ -303,17 +304,22 @@ struct Guard
     }
 
     /// The directory `word` names from `base`, or null when that isn't
-    /// certain; with `flat`, the one its flat reading names.
+    /// certain; with `flat`, the one its flat reading names. A wholly literal
+    /// word (`cd '$d'`) has no other reading: when that directory is missing,
+    /// the `cd` fails and `$d` says nothing about where the line goes on.
     private string resolveDir(const Word word, bool flat)
     {
         bool known = true;
         string text = word.text;
-        if (word.dynamic) text = substitute(word, known);
-        if (flat) foreach (misread; flatReading(word))
+        if (word.dynamic)
         {
-            auto e = expand(misread, null);
-            text = e.text;
-            known = e.known;
+            text = substitute(word, known);
+            if (flat) foreach (misread; flatReading(word))
+            {
+                auto e = expand(misread, null);
+                text = e.text;
+                known = e.known;
+            }
         }
         if (!known || word.glob) return null;
         text = expandHome(text);

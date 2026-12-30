@@ -629,6 +629,7 @@ struct Policy
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
                 sandbox.active, rebindsVariables(e.guardSource ~ e.commands),
                 e.loopRebinds || (anyVariable in loopBound) !is null, settledVars(command, e.guardSource, e.commands));
+            guard.flatBase = guard.base;
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target);

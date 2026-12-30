@@ -1622,6 +1622,38 @@ unittest
     }
 }
 
+// A failed `cd` leaves the directory unknown. What a wholly literal `$` would
+// expand to is no stand-in for it, nor is a directory only the exact quoting
+// led to: `$PWD` and the branch a push names must not come from there (issue #668).
+unittest
+{
+    import nano.sandbox : SandboxMode;
+    auto dir = tmpDir("nano-perm-literal-cd");
+    scope (exit) rmrf(dir);
+    // Repositories laid out by hand, without a `git init` each.
+    foreach (repo; ["", "build/sub/", "build/etc/sub/"])
+    {
+        foreach (d; ["objects", "refs"]) mkdirRecurse(joinPath(dir, repo ~ ".git/" ~ d));
+        write(joinPath(dir, repo ~ ".git/HEAD"), "ref: refs/heads/" ~ (repo.length ? "feature" : "main") ~ "\n");
+    }
+    foreach (mode; [SandboxMode.off, SandboxMode.workspace])
+    {
+        Policy p;
+        p.sandbox.mode = mode;
+        bool refused(string c) { return p.checkIn("bash", cmdArgs(c), dir).isErr; }
+        enum uses = [`find "$PWD/.." -delete`, `rm -rf "$PWD/.."`, "git push --force", "git push -f origin HEAD"];
+        foreach (use; uses)
+        {
+            foreach (cd; [`cd '$d'; `, `cd \$d; `, `pushd '$d'; `, `cd -P '$d'; `, `cd "\$d"; `, `cd '${d}'; `, `cd '$d'; cd .; `])
+                assert(refused("d=build/sub; " ~ cd ~ use), cd ~ use);
+            assert(refused(`d=build/; esub=sub; cd "$d"etc; cd "$e"sub; ` ~ use), use);
+        }
+        foreach (c; [`d=build/sub; cd "$d"; git push --force`, `d=build/; cd "$d"sub; git push --force`,
+            `d=build/sub; cd "$d"; find "$PWD/.." -delete`])
+            assert(!refused(c), c);
+    }
+}
+
 // A command name read from a variable may be a builtin that changes one, which
 // isn't tracked: it gets no benefit from exact quoting, and no variable counts
 // as certain on such a line (issue #668).
