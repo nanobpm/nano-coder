@@ -129,6 +129,14 @@ private struct Expanded
     /// Whether an unquoted expansion left text for the shell to split.
     bool splits() const pure nothrow => open.any!(s => s[1] > s[0]);
 
+    /// Whether all text the shell may split is an ordinary path, without a
+    /// character a line would plausibly put in `IFS`.
+    bool plain() const pure
+    {
+        import std.ascii : isAlphaNum;
+        return open.all!(s => text[s[0] .. s[1]].all!(c => c.isAlphaNum || c > 0x7F || "._-/~*?[]".canFind(c)));
+    }
+
     /// The words the shell splits it into at `separators`; none when it is blank.
     string[] fields(string separators) const pure
     {
@@ -149,6 +157,8 @@ unittest
     assert(e.fields(" ") == ["a b", "c d"] && !e.globs);
     assert(Expanded("a b", true).fields(" ") == ["a b"]);
     assert(Expanded(" ", true, [[0, 1]]).fields(" ") == []);
+    assert(Expanded("a b/c-1.o", true, [[2, 9]]).plain && !Expanded("a b", true, [[0, 3]]).plain);
+    assert(!Expanded("a:/etc", true, [[0, 6]]).plain);
     assert(Expanded("*/*", true, [[2, 3]]).globs && !Expanded("*/x", true, [[2, 3]]).globs);
 }
 
@@ -639,7 +649,8 @@ struct Guard
     /// its `expansions`, split at the default separators and at each value the
     /// line gives `IFS`. One value at a time: `IFS=/` splits `x:/etc` into
     /// harmless words that hide the `/etc` that `IFS=:` leaves. Throws
-    /// `Blocked` when the separators aren't known, or there are too many ways.
+    /// `Blocked` when there are too many ways, or the separators aren't known
+    /// and the text holds more than an ordinary path.
     private Splitting[] splittings(const Word word)
     {
         auto wholes = expansions(word);
@@ -647,7 +658,7 @@ struct Guard
         string[] separators = [defaultIfs];
         if (ifs !is null && wholes.any!(e => e.splits))
         {
-            if (separatorsUnknown)
+            if (separatorsUnknown && !wholes.all!(e => e.plain))
                 throw new Blocked(format("the shell splits `%s` at the characters in IFS, which nano-coder can't determine",
                     word.text), "Quote the variable, or set IFS to one literal value");
             separators ~= ifs.values.filter!(v => v != defaultIfs).array;
@@ -691,10 +702,18 @@ struct Guard
     }
 
     /// Whether `word` references a variable whose value would come from the
-    /// inherited environment (not assigned on the line, not PWD or HOME).
+    /// inherited environment (not assigned on the line, not PWD or HOME). In
+    /// `"$d"etc` the flat text's `$detc` counts as well as `$d`: a builtin may
+    /// have rebound `d`, and this keeps such a word refused.
     bool referencesInherited(const Word word)
     {
-        return referencedVarNames(word).any!(name => name !in assigned && name != "PWD" && name != "HOME");
+        bool inherited(string name)
+        {
+            if (name == "PWD" || name == "HOME") return false;
+            auto known = name in assigned;
+            return known is null || known.elementsOnly;
+        }
+        return referencedVarNames(word).any!inherited || referencedVarNames(Word(word.text)).any!inherited;
     }
 
     /// Every text `word` may expand to: `substitute` for each combination of

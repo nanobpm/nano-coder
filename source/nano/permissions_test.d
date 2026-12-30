@@ -875,6 +875,14 @@ unittest
         `dd if=y of=$(printf /dev/sda)`,
         `dd if=y of="$(printf /dev/sda)"`,
         `echo y > $(printf /dev/sda)`,
+        // An element is assigned: `$d` may still be what `read` gave it.
+        `read d; d[$i]=x; rm -rf "$d"`,
+        `read d; d[0]=x; rm -rf "$d"`,
+        `d[$i]=build; eval "rm -rf $d"`,
+        `d=x; read d; rm -rf "$d"etc`,
+        // A saved `IFS` put back doesn't hide the value in between.
+        `o=$IFS; IFS=:; d=build:/etc; rm -rf $d; IFS=$o`,
+        `o=$IFS; o=$x; IFS=$o; d=build:/etc; rm -rf $d`,
     ])
         blocked(command);
     assert(blocked(`d=x; d=/; rm -rf "$d"`).canFind("filesystem root"));
@@ -911,6 +919,15 @@ unittest
         `d=x; d='y /dev/sda'; echo z > $d`, // an error in the shell
         `d=x; d=' /dev/null '; echo z > $d`,
         `IFS=$(x); d=out; echo y > "$d"`,
+        // Saving and restoring `IFS`, and a computed one with ordinary paths.
+        `OLDIFS=$IFS; IFS=,; for x in $y; do echo $x; done; IFS=$OLDIFS; d=build; rm -rf $d`,
+        `o="$IFS"; IFS=:; echo $x; IFS="${o}"; d="a b"; rm -f $d`,
+        `o="$IFS"; IFS=,; echo $x; IFS="$o"; f=out.txt; echo hi > $f`,
+        `IFS=$(printf '\n\t'); d=/tmp/x; rm -rf $d/y`,
+        `IFS="$sep" read -r a b < f; d=build; rm -rf $d`,
+        `IFS=$sep; f=a.txt; mv $f b.txt`,
+        `d=x; read y; d[$i]=build; rm -rf "$d"`,
+        `d[$i]=build; read y; d=x; rm -rf "$d"`,
     ])
         allowed(command);
 

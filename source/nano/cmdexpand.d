@@ -2348,6 +2348,11 @@ struct Known
     bool computed;
     /// It has more than `maxKnownValues` literal values; the rest are missing.
     bool truncated;
+    /// Only elements of it are assigned (`d[$i]=x`), so `$d` may still be the
+    /// value it had before the line, or the one a builtin gave it.
+    bool elementsOnly;
+    /// It only ever holds a copy of `IFS` (`OLDIFS=$IFS`).
+    bool savesIfs;
 
     /// Whether it surely holds `values[0]`.
     bool known() const pure nothrow => values.length == 1 && !computed && !truncated;
@@ -2506,6 +2511,16 @@ void collectAssignments(const Simple[] commands, size_t depth, ref Known[string]
     }
 }
 
+/// The variable whose expansion is all there is in `w` from `from` on (`$d`,
+/// `"${d}"`), or null.
+private string soleVariable(const Word w, size_t from) pure
+{
+    if (!w.expansionDollars.canFind(from)) return null;
+    auto name = w.text[from + 1 .. $];
+    if (name.startsWith("{") && name.endsWith("}")) name = name[1 .. $ - 1];
+    return isShellIdentifier(name) && bareName(w, from, name) == name ? name : null;
+}
+
 /// Add what the assignments of `cmd` itself may set to `out_`.
 void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
 {
@@ -2513,7 +2528,12 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
     auto offset = loopCommandOffset(cmd.words);
     auto words = cmd.words[offset .. $];
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
-    foreach (name; expansionAssigned(cmd)) out_.require(name).computed = true;
+    foreach (name; expansionAssigned(cmd))
+    {
+        auto known = &out_.require(name);
+        known.computed = true;
+        known.elementsOnly = known.savesIfs = false;
+    }
     foreach (i, w; words)
     {
         if (!isAssignment(w.text))
@@ -2524,6 +2544,8 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
             bool[string] written;
             if (w.text != "unset") collectLoopBodyWrites(words[i .. $], written);
             if ("IFS" in written) out_.require("IFS").computed = true;
+            foreach (name, _; written)
+                if (auto known = name in out_) known.savesIfs = false;
             break;
         }
         auto name = assignedName(w.text);
@@ -2538,12 +2560,21 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
             operators ~= close + 1;
         }
         if (!operators.length) continue;
+        auto copied = subscripted ? null : soleVariable(w, name.length + 1);
+        // `IFS=$OLDIFS` restores a value `IFS` had, which already counts.
+        if (name == "IFS" && copied.length)
+            if (auto saved = copied in out_)
+                if (saved.savesIfs) continue;
         immutable appends = operators.any!(at => w.text[at] == '+');
         // `d+=x` extends any value `d` may hold: one from this line, else the
         // inherited one (empty when unset). The shell ignores an inherited `IFS`.
         auto prior = name in out_;
         auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
+        immutable elementsOnly = subscripted && (prior is null || prior.elementsOnly);
+        immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
         auto known = &out_.require(name);
+        known.elementsOnly = elementsOnly;
+        known.savesIfs = savesIfs;
         if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
         // A subscript may name another element: `d` may keep what it held.
         if (subscripted) foreach (v; held) known.add(v);
@@ -2884,6 +2915,15 @@ unittest
     assert(ifs("IFS+=:") == Known([defaultIfs ~ ":"], true));
     foreach (c; ["read -r IFS", "printf -v IFS :", "command read a IFS"]) assert(ifs(c) == Known(null, true), c);
     assert(ifs("unset IFS") == Known() && ifs("echo IFS") == Known());
+    // Putting a saved `IFS` back adds no value, unless the copy may have changed.
+    foreach (c; ["o=$IFS; IFS=:; IFS=$o", `o="$IFS"; IFS=:; IFS="${o}"`, "local o=$IFS; IFS=:; local IFS=$o"])
+        assert(ifs(c) == Known([":"]), c);
+    foreach (c; ["o=$IFS; o=$x; IFS=$o", "o=$x; o=$IFS; IFS=$o", "o=$IFS; read o; IFS=$o", "o=$IFS; o+=x; IFS=$o",
+        "o=$IFS; o[$i]=x; IFS=$o", "o=$IFS; echo ${o:=$x}; IFS=$o", "o=$IFS; IFS=$o$x", "o=$IFSx; IFS=$o",
+        `o=$IFS; IFS="$o"x`, "IFS=$o"])
+        assert(ifs(c).computed, c);
+    assert(d("d[$i]=x").elementsOnly && d("d[0]=x; d[$i]=y").elementsOnly);
+    foreach (c; ["d=x; d[$i]=y", "d[$i]=y; d=x", "d[$i]=y; d+=x"]) assert(!d(c).elementsOnly, c);
     string many;
     foreach (i; 0 .. maxKnownValues + 1) many ~= "d=" ~ i.to!string ~ "; ";
     assert(d(many).truncated && d(many).values.length == maxKnownValues);
