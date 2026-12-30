@@ -172,6 +172,12 @@ try:
     assert "Talk like a pirate." in system and names == ["Pirate"], names
     set_config("project_instructions = false\n")
     run("--output-style", "pirate", ok=False)
+    # Nor does a config kept in the repository bring them back as your own files.
+    inside = os.path.join(repo, ".nano-coder", "config.toml")
+    shutil.copy(env["NANO_CODER_CONFIG"], inside)
+    for path in (inside, ".nano-coder/config.toml"):
+        assert "project_instructions" in run("--config", path, "--output-style", "pirate", ok=False).stderr, path
+    os.remove(inside)
 
     set_config()
     # ACP: from the flag or config, recorded in the session's log.

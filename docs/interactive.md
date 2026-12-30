@@ -152,6 +152,8 @@ A repository's style files are untrusted text, like its `AGENTS.md`. They are ig
 `project_instructions = false`, a link that leads outside the repository, or a file with more than one
 hard link, is refused unless `instruction_imports_outside_project` is set, and a file over 32 KiB is skipped. At most 64 styles and
 1024 directory entries are read from each directory. `/output-style` says which files were skipped and why.
+These rules also hold when the config file in use is itself in `<repo>/.nano-coder/`: the styles
+beside it are the repository's, not yours.
 
 The session log and `--trajectory` record the style in use, and an interactive `--resume` restores it.
 A headless run or an ACP session uses only the flag or the config; with piped input, `/output-style`

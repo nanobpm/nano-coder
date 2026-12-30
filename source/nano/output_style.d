@@ -104,6 +104,9 @@ struct StyleDirs
     string user;
     /// Whether a repository's style may link outside the repository.
     bool linksOutside;
+    /// The repository's styles are switched off. Its root is still needed:
+    /// `user` can be the same directory, which must stay off too.
+    bool projectOff;
 
     /// The repository's style directory.
     string project() const pure
@@ -207,12 +210,26 @@ private string oneLine(string s, size_t max) pure
 Styles discoverStyles(const StyleDirs dirs)
 {
     Styles r;
-    if (dirs.projectRoot.length)
+    if (dirs.projectRoot.length && !dirs.projectOff)
         addDir(r, dirs.project, StyleSource.project, dirs.linksOutside ? null : dirs.projectRoot);
-    if (dirs.user.length) addDir(r, dirs.user, StyleSource.user, null);
+    // With a config in the repository's .nano-coder, or a link, your directory
+    // is the repository's: only the scan above, with its checks, may read it.
+    if (dirs.user.length && !sameDir(dirs.project, dirs.user)) addDir(r, dirs.user, StyleSource.user, null);
+    else if (dirs.user.length && dirs.projectOff)
+        r.warnings ~= format("skipped %s: these are the repository's styles, and its instructions are off "
+            ~ "(project_instructions)", oneLine(dirs.user, size_t.max));
     foreach (ref b; builtinStyles)
         if (r.find(b.name).isNone) r.all ~= b;
     return r;
+}
+
+/// Whether both paths lead to the same existing directory, links followed.
+private bool sameDir(string a, string b)
+{
+    import nano.safeio : realPath;
+    if (!a.length || !b.length) return false;
+    auto real_ = realPath(a);
+    return real_ !is null && real_ == realPath(b);
 }
 
 /// Add the style files in `dir`; with `confine`, only those whose real path is
@@ -446,6 +463,48 @@ unittest // a style directory that is itself a link out of the repository is ref
     t.dirs.user = null;
     auto s = discoverStyles(t.dirs);
     assert(s.find("y").isNone && s.warnings.length == 1);
+}
+
+unittest // your directory can be the repository's own, which stays under the repository's rules
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : remove, rename, symlink, write;
+    import std.path : buildPath;
+    auto t = Tree("same");
+    write(buildPath(t.base, "secret.md"), "outside");
+    symlink(buildPath(t.base, "secret.md"), buildPath(t.dirs.project, "x.md"));
+    t.repo("y.md", "inside");
+    auto alias_ = buildPath(t.base, "alias");
+    symlink(t.dirs.project, alias_);
+    void check(string user, bool dirInside)
+    {
+        t.dirs.user = user;
+        t.dirs.projectOff = false;
+        auto on = discoverStyles(t.dirs);
+        assert(on.find("x").isNone, user);
+        assert(on.find("y").isSome == dirInside, user);
+        if (dirInside) assert(on.find("y").unwrap("inside").source == StyleSource.project, user);
+        t.dirs.projectOff = true;
+        auto off = discoverStyles(t.dirs);
+        assert(off.names == "default, concise, explanatory", user ~ ": " ~ off.names);
+        assert(off.warnings.length == 1 && off.warnings[0].canFind("project_instructions"), format("%s", off.warnings));
+    }
+    check(t.dirs.project, true);
+    check(alias_, true);
+    // The same when the repository's directory is itself a link out of it.
+    auto moved = buildPath(t.base, "moved");
+    rename(t.dirs.project, moved);
+    symlink(moved, t.dirs.project);
+    check(t.dirs.project, false);
+    check(alias_, false);
+    // A separate directory of yours is read whatever the repository's switch.
+    t.dirs.user = buildPath(t.base, "user");
+    t.user("mine.md", "mine");
+    assert(discoverStyles(t.dirs).find("mine").unwrap("yours").source == StyleSource.user);
+    // As it is in a repository without styles.
+    remove(t.dirs.project);
+    assert(discoverStyles(t.dirs).find("mine").isSome);
 }
 
 unittest // the size limit, empty files and duplicates are skipped with a reason

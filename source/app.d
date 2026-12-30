@@ -3703,13 +3703,11 @@ imported!"nano.output_style".Styles stylesFor(const ref Config c, string dir)
     import nano.safeio : realPath;
     import std.path : buildPath, dirName;
     StyleDirs d;
-    if (usesProjectInstructions(c))
-    {
-        auto at = realPath(dir);
-        if (at is null) at = dir;
-        auto root = gitRoot(at);
-        d.projectRoot = root is null ? at : root;
-    }
+    auto at = realPath(dir);
+    if (at is null) at = dir;
+    auto root = gitRoot(at);
+    d.projectRoot = root is null ? at : root;
+    d.projectOff = !usesProjectInstructions(c);
     if (c.path.length) d.user = buildPath(c.path.dirName, "output-styles");
     d.linksOutside = c.instructionImportsOutsideProject;
     return discoverStyles(d);
