@@ -825,6 +825,22 @@ unittest
         `d="build /"; chmod -R 777 $d`,
         `d="y /dev/sda"; shred $d`,
         `IFS=:; d=build:/; rm -rf $d`,
+        // Each `IFS` value splits on its own.
+        `IFS=/; IFS=:; d="build:/etc"; rm -rf $d`,
+        `IFS=:; IFS=/; d="build:/etc"; rm -rf $d`,
+        `IFS=/; IFS=; d=/etc; rm -rf $d`,
+        `IFS=/; d="build /etc"; rm -rf $d`,
+        `IFS=/; IFS=:; d="y:/dev/sda"; shred $d`,
+        `IFS=/; IFS=:; d="y:of=/dev/sda"; dd if=y of=$d`,
+        `IFS=/; IFS=:; d="build:/etc"; mv -t $d y`,
+        `IFS+=:; d="build:/etc"; rm -rf $d`,
+        `d="y of=/dev/sda"; dd if=y of=$d`,
+        // The name of an expansion ends where its quotes do.
+        `d=/; rm -rf "$d"etc`,
+        `d=x; d=/; rm -rf "$d"etc`,
+        `d=/dev/; echo y > "$d"sda`,
+        `d=/; mv --target-directory="$d"etc y`,
+        `d=/; for x in a; do rm -rf "$d"etc"$x"/..; done`,
         `d="build /"; for x in a b; do rm -rf "$x"$d; done`,
         `d=x; d=/etc; mv --target-directory="$d" y`,
         `for x in a; do d[b[PATH=0]]=1; done`,
@@ -864,8 +880,24 @@ unittest
         `d="build out"; rm -rf $d`,
         `d=build/*; rm -rf $d`,
         `d=x; d[1]=/etc; rm -rf "$d"`,
+        `d="build /etc"; mv --target-directory="$d" y`,
+        `d="build /etc"; mv -t"$d" y`,
+        `IFS=/; IFS=:; d="build:/etc"; rm -rf "$d"`,
+        `IFS=:; d=build; rm -rf $d`,
+        `unset IFS; d=build; rm -rf $d`,
+        // A single-quoted `$` is no expansion.
+        `d=/; rm -rf '$d'`,
+        `d=/; e=x; rm -rf "$e"'$d'`,
+        `d=/dev/sda; echo y > '$d'`,
     ])
         allowed(command);
+
+    // Unknown separators, or too many: refused unless quoted.
+    foreach (set; ["IFS=$(x)", "read -r IFS", "printf -v IFS %s :", "for IFS in $x; do :; done"])
+    {
+        assert(blocked(set ~ `; d="build:/etc"; rm -rf $d`).canFind("IFS"), set);
+        allowed(set ~ `; d="build:/etc"; rm -rf "$d"`);
+    }
 
     // The sandbox confines a write to a computed target, but a device it may
     // name is still refused.
@@ -1428,6 +1460,24 @@ unittest // find_follow_and_mv_symlink_dest_are_resolved
     assert(find_blocked);
     assert(mv_blocked);
     assert(find_default_ok);
+}
+
+// A quoted `$d` names a file: a symlink of that name is followed, and the
+// variable `d` has no part in it (issue #668).
+unittest
+{
+    auto dir = tmpDir("nano-perm-literal-dollar");
+    scope (exit) rmrf(dir);
+    mkdirRecurse(dir);
+    symlink("/etc", joinPath(dir, "$d"));
+    symlink("/etc", joinPath(dir, "a$d"));
+    symlink("/dev/sda", joinPath(dir, "$e"));
+    bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), dir).isOk; }
+    foreach (c; [`mv --target-directory='$d' file`, `mv -t'$d' file`, `mv -t '$d' file`, `mv -t \$d file`,
+        `mv file '$d'`, `x=a; mv --target-directory="$x"'$d' file`, `for x in a; do mv -t"$x"'$d' file; done`,
+        `find -L '$d' -delete`, `echo y > '$e'`, `dd if=y of='$e'`, `shred '$e'`])
+        assert(!ok("d=build; e=build; " ~ c), c);
+    assert(ok(`d=build; mv --target-directory="$d" file`));
 }
 
 // `find` deletes from the working directory when every start path expands to

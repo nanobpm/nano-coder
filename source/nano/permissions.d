@@ -631,11 +631,11 @@ struct Policy
                 e.loopRebinds || (anyVariable in loopBound) !is null);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (writesFile(r)) guard.deviceWrite(r.target.text);
+                    if (writesFile(r)) guard.deviceWrite(r.target);
             // A loop's closing redirect is not in `commands`: check it too,
             // or a construct that sends the line to a prompt would skip the
             // hard device-write denial (issue #605).
-            foreach (t; e.loopWrites) guard.deviceWrite(t.text);
+            foreach (t; e.loopWrites) guard.deviceWrite(t);
         }
         // An allow rule matching a loop command's placeholder text can't
         // cover every value the loop binds: such a line still faces the

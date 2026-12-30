@@ -901,6 +901,63 @@ Word copyWord(const Word w) pure
     return r;
 }
 
+/// The part of `w` from byte `from` on (a path attached to an option:
+/// `--target-directory="$d"`). What the lexer recorded about its `$`s moves
+/// along; the text alone can't tell `"$d"` from `'$d'`.
+Word sliceWord(const Word w, size_t from) pure
+{
+    auto r = copyWord(w);
+    r.text = w.text[from .. $];
+    size_t[size_t] moved;
+    foreach (i; from .. w.text.length)
+        if (w.text[i] == '$') moved[i] = i - from;
+    moveDollars(r, moved);
+    return r;
+}
+
+/// Rewrite the `$` offsets of `w` after its text changed: `moved` maps the old
+/// offset of each `$` that is still there to its new one.
+private void moveDollars(ref Word w, const size_t[size_t] moved) pure
+{
+    immutable(size_t)[] move(const size_t[] offsets)
+    {
+        immutable(size_t)[] out_;
+        foreach (at; offsets)
+            if (auto to = at in moved) out_ ~= *to;
+        return out_;
+    }
+    w.literalDollars = move(w.literalDollars);
+    w.expansionDollars = move(w.expansionDollars);
+    w.quotedDollars = move(w.quotedDollars);
+    immutable(size_t[2])[] spans;
+    foreach (span; w.expansionSpans)
+        if (auto to = span[0] in moved)
+        {
+            immutable size_t[2] next = [*to, *to + (span[1] - span[0])];
+            spans ~= next;
+        }
+    w.expansionSpans = spans;
+}
+
+unittest
+{
+    import nano.option : unwrap;
+    Word w(string c) { return parse(c).toOption.unwrap("test line parses")[$ - 1].words[0]; }
+    foreach (rest; [`'$d'`, `"$d"etc`, `$d`, `a'$b'"$c"$d`, `"${d}"'$'`, "`x`$d"])
+    {
+        auto direct = w(rest), sliced = sliceWord(w(`-t` ~ rest), 2);
+        direct.quoted = sliced.quoted;
+        direct.dynamic = sliced.dynamic;
+        assert(sliced == direct, rest);
+    }
+    assert(sliceWord(w(`$a'$b'`), 2).literalDollars == [0] && !sliceWord(w(`$a'$b'`), 2).expansionDollars.length);
+    // A loop value put in place of a variable moves the ones after it.
+    Word unrolled;
+    assert(substituteWord(w(`"$x"'$b'"$c"d`), "x", "long", null, unrolled));
+    auto written = w(`long'$b'"$c"d`);
+    assert(unrolled == written, unrolled.text);
+}
+
 /// Index of the `done` closing the loop whose header is `parsed[start]`, or -1.
 ptrdiff_t matchingDone(const Simple[] parsed, size_t start) pure
 {
@@ -1085,15 +1142,15 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
     }
     auto text = word.text;
     string out_;
-    immutable(size_t)[] quotedDollars;
+    size_t[size_t] moved; // see `moveDollars`
     bool replaced = false;
     size_t i = 0;
     while (i < text.length)
     {
         if (text[i] != '$') { out_ ~= text[i]; ++i; continue; }
-        if (word.quotedDollars.canFind(i)) quotedDollars ~= out_.length; // moves with the text
+        moved[i] = out_.length;
         auto rest = text[i + 1 .. $];
-        if (rest.startsWith("$")) { out_ ~= "$$"; i += 2; continue; }
+        if (rest.startsWith("$")) { moved[i + 1] = out_.length + 1; out_ ~= "$$"; i += 2; continue; }
         // Trust the lexer's real span over the flat text (`"$d"etc` is `$d`).
         bool spanIsName = word.expansionSpans.any!(sp => sp[0] == i && sp[1] == i + 1 + name.length);
         bool spanKnown = word.expansionSpans.any!(sp => sp[0] == i);
@@ -1104,7 +1161,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
             {
                 // A literal `$name` (single-quoted, escaped) stays in place.
                 if (word.literalDollars.canFind(i)) out_ ~= "$" ~ name;
-                else { out_ ~= value; replaced = true; }
+                else { out_ ~= value; replaced = true; moved.remove(i); }
                 i += 1 + name.length;
                 continue;
             }
@@ -1115,7 +1172,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
             if (inner.startsWith(name) && inner[name.length .. $].startsWith("}"))
             {
                 if (word.literalDollars.canFind(i)) out_ ~= "${" ~ name ~ "}";
-                else { out_ ~= value; replaced = true; }
+                else { out_ ~= value; replaced = true; moved.remove(i); }
                 i += 3 + name.length;
                 continue;
             }
@@ -1159,7 +1216,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
     if (out_.canFind('{') || out_.canFind('}')) return false;
     result = copyWord(word);
     result.text = out_;
-    result.quotedDollars = quotedDollars;
+    moveDollars(result, moved);
     result.dynamic = out_.canFind('$') || out_.canFind('`');
     result.splits = result.dynamic ? word.splits : word.glob;
     return true;
@@ -2276,6 +2333,9 @@ void inspectHeredocs(const Simple simple, size_t depth, ref Simple[] out_, ref E
 /// guard refuses a destructive use of the variable rather than miss one.
 enum maxKnownValues = 64;
 
+/// The characters the shell splits unquoted expansions at unless `IFS` is set.
+enum string defaultIfs = " \t\n";
+
 /// What a variable of a command line may hold, as far as static analysis
 /// knows. The analysis doesn't follow branches, subshells or child shells, so
 /// a later assignment never replaces an earlier one: any of them may be the
@@ -2454,11 +2514,16 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
     auto words = cmd.words[offset .. $];
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
     foreach (name; expansionAssigned(cmd)) out_.require(name).computed = true;
-    foreach (w; words)
+    foreach (i, w; words)
     {
         if (!isAssignment(w.text))
         {
             if (w.text.startsWith("-")) continue;
+            // `read IFS`, `printf -v IFS`: how values split is then unknown.
+            // (`unset IFS` restores the default, which is always checked.)
+            bool[string] written;
+            if (w.text != "unset") collectLoopBodyWrites(words[i .. $], written);
+            if ("IFS" in written) out_.require("IFS").computed = true;
             break;
         }
         auto name = assignedName(w.text);
@@ -2475,9 +2540,9 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
         if (!operators.length) continue;
         immutable appends = operators.any!(at => w.text[at] == '+');
         // `d+=x` extends any value `d` may hold: one from this line, else the
-        // inherited one (empty when unset).
+        // inherited one (empty when unset). The shell ignores an inherited `IFS`.
         auto prior = name in out_;
-        auto held = prior !is null ? prior.values.dup : appends || subscripted ? [environment.get(name, "")] : null;
+        auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
         auto known = &out_.require(name);
         if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
         // A subscript may name another element: `d` may keep what it held.
@@ -2558,7 +2623,7 @@ private string assignedName(string text) pure
 
 private void insertReferenced(const Word w, ref bool[string] out_)
 {
-    foreach (n; referencedVarNames(w.text)) insertVarName(n, out_);
+    foreach (n; referencedVarNames(w)) insertVarName(n, out_);
 }
 
 /// Record every variable a loop-body command writes: assignments (including a
@@ -2746,26 +2811,31 @@ void insertVarName(string text, ref bool[string] out_) pure
     if (isShellIdentifier(b)) out_[b] = true;
 }
 
-/// Every variable name `text` expands (`$d`, `${d}`, `${d:-x}`), used to
-/// fail closed on a computed write destination (`declare "$d=/etc"`).
-string[] referencedVarNames(string text)
+/// Every variable name `word` may expand (`$d`, `${d}`, `${d:-x}`), used to
+/// fail closed on a computed write destination (`declare "$d=/etc"`). A literal
+/// `$d` counts too.
+string[] referencedVarNames(const Word word)
 {
     import std.regex : matchAll;
     static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
     string[] names;
-    foreach (m; matchAll(text, re)) names ~= m[1];
+    foreach (m; matchAll(word.text, re)) names ~= bareName(word, m.pre.length, m[1]);
     return names;
 }
 
-/// Whether `text` expands any of `names` (`$d`, `${d}`, `${d:-x}`).
-bool referencesVars(string text, const bool[string] names)
+/// The variable that the `$` at `at` of `word` expands: the lexer's name for a
+/// bare `$name`, since the flat text of `"$d"etc` reads `$detc`; else `name`.
+string bareName(const Word word, size_t at, string name) pure
 {
-    import std.regex : matchAll;
-    if (!names.length) return false;
-    static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
-    foreach (m; matchAll(text, re))
-        if (m[1] in names) return true;
-    return false;
+    foreach (span; word.expansionSpans)
+        if (span[0] == at) return word.text[at + 1 .. span[1]];
+    return name;
+}
+
+/// Whether `word` may expand any of `names`.
+bool referencesVars(const Word word, const bool[string] names)
+{
+    return names.length && referencedVarNames(word).any!(name => name in names);
 }
 
 /// An assignment in a script another process runs (`ssh HOST`, `watch`,
@@ -2809,6 +2879,11 @@ unittest
     assert(d("d=x; d[$i]+=/") == Known(["x", "x/"], true));
     assert(d("d=x; d[$i]=$y") == Known(["x"], true));
     assert(d("d=x; d=/*") == Known(["x", "/*"], true));
+    Known ifs(string c) { return assignments(parse(c).toOption.unwrap("test line parses")).get("IFS", Known()); }
+    assert(ifs("IFS=:; IFS=/") == Known([":", "/"]) && ifs("IFS= read -r d") == Known([""]));
+    assert(ifs("IFS+=:") == Known([defaultIfs ~ ":"], true));
+    foreach (c; ["read -r IFS", "printf -v IFS :", "command read a IFS"]) assert(ifs(c) == Known(null, true), c);
+    assert(ifs("unset IFS") == Known() && ifs("echo IFS") == Known());
     string many;
     foreach (i; 0 .. maxKnownValues + 1) many ~= "d=" ~ i.to!string ~ "; ";
     assert(d(many).truncated && d(many).values.length == maxKnownValues);
