@@ -124,6 +124,8 @@ events c8ctl-nano's transcript producer records into the engine's AgentInstance 
 the system prompt for the session's `cwd` (see [Project Instructions](instructions-skills.md#project-instructions)).
 `_meta.outputStyle` names the [output style](interactive.md#output-styles) in use, and
 `_meta.outputStyleWarning` (when present) says why the configured one is not.
+A name given with `--output-style` that the session's directory doesn't have fails `session/new` and
+`session/load` instead, and changes nothing.
 `_meta.skills` lists the skills found for it, and `_meta.skillWarnings` (when present) explains
 any that could not be loaded (see [Skills](instructions-skills.md#skills)).
 

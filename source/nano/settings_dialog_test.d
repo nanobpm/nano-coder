@@ -8,6 +8,7 @@ version (unittest):
 import std.algorithm : canFind;
 import std.conv : to;
 import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir, write;
+import std.format : format;
 import std.path : buildPath;
 import nano.agent : Agent;
 import nano.config : Config, ProviderConfig, ProviderKind, SubagentModel;
@@ -22,6 +23,8 @@ import nano.tools : ToolRegistry;
 private final class ScriptedUi : SettingsUi
 {
     string[] script, said, prompts;
+    /// Every label offered, and `prompt=index` of each preselected one.
+    string[] shown, preselected;
     this(string[] script) { this.script = script; }
     private string next(string prompt)
     {
@@ -33,6 +36,8 @@ private final class ScriptedUi : SettingsUi
     }
     ptrdiff_t select(string prompt, const string[] labels, size_t initial)
     {
+        shown ~= labels;
+        preselected ~= format("%s=%s", prompt, initial);
         auto s = next(prompt);
         if (s == "esc") return -1;
         auto i = s.to!ptrdiff_t;
@@ -259,11 +264,26 @@ unittest // the output style (issue #90) switches at once and is saved
     auto h = host(f, path);
     string[] switched;
     h.outputStyles = () => discoverStyles(StyleDirs.init).all;
-    h.switchStyle = (string name) { switched ~= name; return "set"; };
+    bool gone;
+    h.switchStyle = (string name) {
+        switched ~= name;
+        if (!gone) f.agent.outputStyle.name = name;
+        return "set";
+    };
     // Output style(12) → Esc; again → concise(1) → Save(13) → Done(14)
     runSettings(new ScriptedUi(["12", "esc", "12", "1", "13", "14"]), h);
     assert(switched == ["concise"] && f.cfg.outputStyle == "concise");
     assert(readText(path).canFind(`output_style = "concise"`), readText(path));
     assert(Config.load(path).outputStyle == "concise");
+    // The session's style is shown and preselected, not the config's.
+    f.agent.outputStyle.name = "explanatory";
+    auto ui = new ScriptedUi(["12", "esc", "14"]);
+    runSettings(ui, h);
+    assert(ui.shown.canFind("Output style     explanatory"), ui.shown.to!string);
+    assert(ui.preselected.canFind("Output style=2"), ui.preselected.to!string);
+    // A style deleted since it was listed is not saved.
+    gone = true;
+    runSettings(new ScriptedUi(["12", "0", "14"]), h);
+    assert(f.cfg.outputStyle == "concise");
     rmdirRecurse(dir);
 }

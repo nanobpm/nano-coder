@@ -320,7 +320,10 @@ Options parseArgs(string[] args)
             case "--yolo": o.yolo = true; break;
             case "--verbose": o.verbosity = "verbose"; break;
             case "--verbosity": o.verbosity = value(); break;
-            case "--output-style": o.outputStyle = value(); break;
+            case "--output-style":
+                o.outputStyle = value();
+                if (!o.outputStyle.strip.length) fail("--output-style needs a style name");
+                break;
             case "--fork":
                 o.fork = value();
                 if (!o.fork.length) fail("--fork needs a session");
@@ -423,6 +426,10 @@ unittest
     assert(ok("--acp", "--resume", "sess-1"));
     assert(ok("--acp", "--session-messages") && !ok("--session-messages"));
     assert(parseArgs(["nano-coder", "--acp", "--session-messages"]).sessionMessages);
+    // An empty style name must not read as "no flag" and take the config's.
+    assert(parseArgs(["nano-coder", "--output-style=concise"]).outputStyle == "concise");
+    foreach (bad; [["--output-style="], ["--output-style", ""], ["--output-style", " "]])
+        assert(!ok(bad));
     {
         import nano.tools.web : WebFlag;
         assert(parseArgs(["nano-coder", "--acp", "--web"]).web == WebFlag.on);
@@ -3684,7 +3691,7 @@ imported!"nano.output_style".Styles stylesFor(const ref Config c, string dir)
         auto root = gitRoot(at);
         d.projectRoot = root is null ? at : root;
     }
-    d.user = buildPath(Config.defaultPath.dirName, "output-styles");
+    if (c.path.length) d.user = buildPath(c.path.dirName, "output-styles");
     d.linksOutside = c.instructionImportsOutsideProject;
     return discoverStyles(d);
 }
@@ -4560,7 +4567,9 @@ int runMain(string[] args)
         writeln(referenceJson().toPrettyString(JSONOptions.doNotEscapeSlashes));
         return 0;
     }
-    auto cfgPath = o.configPath.length ? o.configPath : Config.defaultPath;
+    // Absolute: an ACP session changes the directory, and files next to the
+    // config (its output styles) are looked up later.
+    auto cfgPath = imported!"std.path".absolutePath(o.configPath.length ? o.configPath : Config.defaultPath);
     Config cfg;
     JSONValue rawConfig = JSONValue(string[string].init);
     if (o.login.length) return runLogin(o.login, cfgPath);
@@ -5072,23 +5081,34 @@ int runMain(string[] args)
     // The output style (issue #90): the name asked for, and the style that
     // resolved to. A name with no style falls back to the default, and
     // `styleProblem` says why.
+    import nano.commands : Suggestion;
     import nano.output_style : OutputStyle;
     string wantedStyle = o.outputStyle.length ? o.outputStyle : cfg.outputStyle;
     OutputStyle activeStyle;
     string styleProblem;
-    void resolveStyle(string dir)
+    // What `/output-style` completion offers: the names and descriptions of the
+    // last read, so a keypress reads no files.
+    Suggestion[] styleChoices;
+    imported!"nano.output_style".Styles readStyles(string dir)
+    {
+        auto styles = stylesFor(cfg, dir);
+        styleChoices = null;
+        foreach (ref s; styles.all) styleChoices ~= Suggestion(s.name, s.description);
+        return styles;
+    }
+    static string noStyle(string name, const imported!"nano.output_style".Styles styles)
     {
         import std.array : join;
+        return format("no output style named %s (available: %s)%s", oneLine(name), styles.names,
+            styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
+    }
+    void resolveStyle(string dir)
+    {
         styleProblem = null;
         activeStyle = OutputStyle.init;
+        auto styles = readStyles(dir);
         if (wantedStyle.length)
-        {
-            auto styles = stylesFor(cfg, dir);
-            styles.find(wantedStyle).match!((s) { activeStyle = s; }, () {
-                styleProblem = format("no output style named %s (available: %s)%s", oneLine(wantedStyle), styles.names,
-                    styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
-            });
-        }
+            styles.find(wantedStyle).match!((s) { activeStyle = s; }, () { styleProblem = noStyle(wantedStyle, styles); });
         foreach (a; built) a.outputStyle = activeStyle;
     }
     string systemFor(string dir, bool plan)
@@ -5365,6 +5385,12 @@ int runMain(string[] args)
             return "skills: " ~ change ~ (style.length ? "\n" ~ style : "");
         };
         host.outputStyle = () => activeStyle.name;
+        // Only the flag: an unknown `output_style` in the config is a warning.
+        host.checkOutputStyle = (string dir) {
+            if (!o.outputStyle.length) return null;
+            auto styles = stylesFor(cfg, dir);
+            return styles.find(o.outputStyle).isSome ? null : "--output-style: " ~ noStyle(o.outputStyle, styles);
+        };
         host.makeClient = (string s) {
             // A provider switched to over ACP (`/model`, a restored session)
             // has its key masked in tool output too (issue #463).
@@ -5709,7 +5735,7 @@ int runMain(string[] args)
     // on the agent's thread before each prompt and whenever a sub-agent
     // changes: the key reader of a turn runs on
     // its own thread and must not touch the agent.
-    import nano.commands : subagentIdSource, Suggestion;
+    import nano.commands : subagentIdSource;
     auto subIds = notNull(new shared Locked!(immutable(Suggestion)[]));
     void snapshotSubagentIds()
     {
@@ -5844,7 +5870,7 @@ int runMain(string[] args)
     /// Switch to the style `name` from the next request; what to tell the user.
     string switchStyle(string name)
     {
-        auto styles = stylesFor(cfg, cwd);
+        auto styles = readStyles(cwd);
         return styles.find(name).match!((s) {
             wantedStyle = s.name;
             agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
@@ -5853,11 +5879,7 @@ int runMain(string[] args)
                 ~ "provider's prompt cache is rebuilt once); /settings saves it", s.name, s.origin);
         }, () => format("No output style named %s (available: %s)", oneLine(name), styles.names));
     }
-    imported!"nano.commands".outputStyleSource = () {
-        Suggestion[] all;
-        foreach (ref s; stylesFor(cfg, cwd).all) all ~= Suggestion(s.name, s.description);
-        return all;
-    };
+    imported!"nano.commands".outputStyleSource = () => styleChoices.dup;
     void syncMode()
     {
         agent.syncModePrompt((bool plan) => systemFor(cwd, plan));
@@ -6002,10 +6024,13 @@ int runMain(string[] args)
         }
         // The style (issue #90): only an interactive session takes the log's;
         // a headless run keeps the flag's or the config's.
-        if (!explicitFlags) wantedStyle = runtimeDefaults.outputStyle;
+        // (`/resume` in a piped session: the flag still holds, as nothing else
+        // may set the style there.)
+        if (!explicitFlags)
+            wantedStyle = headless && o.outputStyle.length ? o.outputStyle : runtimeDefaults.outputStyle;
         if (st.outputStyle.length && !headless && !(explicitFlags && o.outputStyle.length))
         {
-            if (stylesFor(cfg, cwd).find(st.outputStyle).isSome) wantedStyle = st.outputStyle;
+            if (readStyles(cwd).find(st.outputStyle).isSome) wantedStyle = st.outputStyle;
             else notes ~= format("the session's output style %s is not available; using %s", oneLine(st.outputStyle),
                 wantedStyle.length ? wantedStyle : "default");
         }
@@ -6154,7 +6179,7 @@ int runMain(string[] args)
             try { switchModel(spec); return string.init; }
             catch (Exception e) return e.msg;
         };
-        h.outputStyles = () => stylesFor(cfg, cwd).all;
+        h.outputStyles = () => readStyles(cwd).all;
         h.switchStyle = &switchStyle;
         h.listModels = (string name) => makeClient(resolve(cfg, name)).listModels();
         h.refreshSystem = () { agent.messages[0].content = systemFor(cwd, agent.promptPlan); };
@@ -6302,7 +6327,7 @@ int runMain(string[] args)
         auto styleChange = reloadStyle(cwd, agent.promptPlan);
         if (styleChange.length) stdErr.writeln(console.dim(escapeMarks(sanitizeBlock(styleChange))));
         logStyleIfChanged();
-        view.set("/output-style", sanitizeBlock(stylesFor(cfg, cwd).listing(activeStyle.name)));
+        view.set("/output-style", sanitizeBlock(readStyles(cwd).listing(activeStyle.name)));
         auto reloaded = reloadInstructions();
         if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
@@ -7054,7 +7079,7 @@ int runMain(string[] args)
                     // session, and the exec'd process reports at its first idle.
                     auto err = execProgram(exe, [exe] ~ relaunchArgv(withCurrentSettings(args[1 .. $],
                         agent.client.providerName ~ "/" ~ agent.client.modelName, nano.ui.name(verbosity()),
-                        agent.control.mode == AgentMode.plan), id));
+                        agent.control.mode == AgentMode.plan, headless ? activeStyle.name : null), id));
                     enterKeyMode(0);
                     if (gFrame) gFrame.resume();
                     nano.progstatus.resend();
@@ -7079,8 +7104,14 @@ int runMain(string[] args)
                     }
                     continue;
                 case "/output-style":
+                    if (arg.length && headless)
+                    {
+                        writeln("/output-style NAME needs an interactive terminal: start with --output-style NAME, "
+                            ~ "or set output_style in the config");
+                        continue;
+                    }
                     writeln(escapeMarks(sanitizeBlock(arg.length ? switchStyle(arg)
-                        : stylesFor(cfg, cwd).listing(activeStyle.name))));
+                        : readStyles(cwd).listing(activeStyle.name))));
                     continue;
                 case "/compact":
                 {

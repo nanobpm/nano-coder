@@ -25,6 +25,9 @@ enum defaultStyle = "default";
 enum size_t maxStyleBytes = 32 * 1024;
 /// Style files read from one directory; the rest are skipped with a warning.
 enum size_t maxStyleFiles = 64;
+/// Entries looked at in one directory, style files or not: it is read again
+/// for every turn. The rest are skipped with a warning.
+enum size_t maxDirEntries = 1024;
 private enum size_t maxNameChars = 64;
 private enum size_t maxDescriptionChars = 200;
 
@@ -205,11 +208,11 @@ Styles discoverStyles(const StyleDirs dirs)
 /// inside it.
 private void addDir(ref Styles r, string dir, StyleSource source, string confine)
 {
-    import nano.safeio : listDir, readCapped, realPath;
+    import nano.safeio : eachDirEntry, fileFromFd, openOwnRegularNoFollow, readCapped, realPath;
     import nano.skills : within;
     import std.algorithm : endsWith, sort;
     import std.exception : ErrnoException;
-    import std.file : exists, FileException, isFile, SpanMode;
+    import std.file : DirEntry, exists, FileException;
     import std.path : baseName;
     import std.stdio : StdioException;
     if (!exists(dir)) return;
@@ -220,14 +223,20 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
         return;
     }
     string[] files;
+    size_t seen;
     try
-        foreach (e; listDir(dir, SpanMode.shallow))
+        eachDirEntry(dir, (ref DirEntry e) {
+            if (++seen > maxDirEntries) return false;
             if (e.name.endsWith(".md") && e.name.baseName[0] != '.') files ~= e.name;
+            return true;
+        });
     catch (FileException e)
     {
         r.warnings ~= "skipped " ~ oneLine(e.msg, size_t.max);
         return;
     }
+    if (seen > maxDirEntries)
+        r.warnings ~= format("read only the first %s entries of %s", maxDirEntries, oneLine(dir, size_t.max));
     files.sort();
     foreach (i, f; files)
     {
@@ -247,19 +256,25 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
                 : "links outside the repository (set instruction_imports_outside_project = true to allow)");
             continue;
         }
-        const(ubyte)[] raw;
-        try
+        // Its path has no links left, so one that turns up now was swapped in
+        // since the check: the open follows none, never blocks, and the read is
+        // of the file it checked.
+        ulong size;
+        immutable fd = openOwnRegularNoFollow(real_, size, true, true);
+        if (fd < 0)
         {
-            if (!real_.isFile) continue; // a directory or a pipe, not a style
-            raw = readCapped(real_, maxStyleBytes);
+            import core.stdc.errno : EINVAL, errno;
+            if (errno != EINVAL) skip("can't be read"); // EINVAL: a directory or a pipe, not a style
+            continue;
         }
-        catch (FileException e) { skip("can't be read"); continue; }
+        const(ubyte)[] raw;
+        try raw = readCapped(fileFromFd(fd, "rb"), maxStyleBytes);
         catch (ErrnoException e) { skip("can't be read"); continue; }
         catch (StdioException e) { skip("can't be read"); continue; }
         if (raw is null)
         {
             // Null is too large, or an empty file.
-            skip(emptyFile(real_) ? "it has no instructions" : format("larger than %s bytes", maxStyleBytes));
+            skip(size == 0 ? "it has no instructions" : format("larger than %s bytes", maxStyleBytes));
             continue;
         }
         import nano.tools : lossyUtf8;
@@ -269,14 +284,6 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
         else if (auto why = clash(r, s)) skip(why);
         else if (r.find(s.name).isNone) r.all ~= s;
     }
-}
-
-/// Whether `path` is an empty file.
-private bool emptyFile(string path)
-{
-    import std.file : FileException, getSize;
-    try return path.getSize == 0;
-    catch (FileException) return false; // gone since it was read
 }
 
 /// Why `s` can't be added next to a style of the same source, or null. A
@@ -412,6 +419,42 @@ unittest // the size limit, empty files and duplicates are skipped with a reason
     assert(s.warnings.length == 4, format("%s", s.warnings));
     assert(s.warnings[0].canFind("larger than") && s.warnings[1].canFind("no instructions")
         && s.warnings[2].canFind("no instructions") && s.warnings[3].canFind("already defines"));
+}
+
+unittest // a huge directory is not read to its end
+{
+    import std.algorithm : canFind;
+    import std.conv : to;
+    auto t = Tree("many");
+    foreach (i; 0 .. maxDirEntries + 1) t.repo(i.to!string ~ ".txt", "");
+    auto s = discoverStyles(t.dirs);
+    assert(s.warnings.length == 1 && s.warnings[0].canFind("only the first"), format("%s", s.warnings));
+}
+
+unittest // the open follows no link swapped in after the check, and takes only regular files
+{
+    import nano.safeio : closeFd, openOwnRegularNoFollow;
+    import std.file : mkdir, rename, symlink;
+    import std.path : buildPath;
+    auto t = Tree("swap");
+    t.repo("a.md", "inside");
+    t.user("a.md", "outside");
+    ulong size;
+    auto path = buildPath(t.dirs.project, "a.md");
+    immutable fd = openOwnRegularNoFollow(path, size, true, true);
+    assert(fd >= 0 && size == 6);
+    closeFd(fd);
+    // The directory becomes a link to one outside, then the file does.
+    rename(t.dirs.project, t.dirs.project ~ ".old");
+    symlink(t.dirs.user, t.dirs.project);
+    assert(openOwnRegularNoFollow(path, size, true, true) < 0);
+    auto link = buildPath(t.base, "link.md");
+    symlink(buildPath(t.dirs.user, "a.md"), link);
+    assert(openOwnRegularNoFollow(link, size, true, true) < 0);
+    mkdir(buildPath(t.dirs.user, "dir.md"));
+    assert(openOwnRegularNoFollow(buildPath(t.dirs.user, "dir.md"), size, true, true) < 0);
+    t.dirs.projectRoot = null;
+    assert(!discoverStyles(t.dirs).warnings.length, "a directory is not a style, and no problem");
 }
 
 unittest // names and descriptions can't carry terminal escapes or extra lines

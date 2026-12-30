@@ -140,9 +140,9 @@ List the findings first, each with its file and line. ...
 ```
 
 Styles are read from `<repo>/.nano-coder/output-styles/*.md`, then from `output-styles/*.md` next to
-your config file (`~/.config/nano-coder/output-styles/`), then the built-in ones. The first style of a
-name wins, ignoring case; `default` can't be redefined. Without a `name`, a style is called after its
-file. An edited file applies from the next turn.
+the config file in use (`~/.config/nano-coder/output-styles/`, or beside the `--config` file), then
+the built-in ones. The first style of a name wins, ignoring case; `default` can't be redefined.
+Without a `name`, a style is called after its file. An edited file applies from the next turn.
 
 The text is added to the system prompt in its own section and replaces none of it. It guides the
 model and enforces nothing: use [hooks](hooks.md) or [permissions](permissions-sandbox.md) for what
@@ -150,11 +150,12 @@ must always happen.
 
 A repository's style files are untrusted text, like its `AGENTS.md`. They are ignored with
 `project_instructions = false`, a link that leads outside the repository is refused unless
-`instruction_imports_outside_project` is set, and a file over 32 KiB is skipped. `/output-style` says
-which files were skipped and why.
+`instruction_imports_outside_project` is set, and a file over 32 KiB is skipped. At most 64 styles and
+1024 directory entries are read from each directory. `/output-style` says which files were skipped and why.
 
 The session log and `--trajectory` record the style in use, and an interactive `--resume` restores it.
-A headless run or an ACP session uses only the flag or the config.
+A headless run or an ACP session uses only the flag or the config; with piped input, `/output-style`
+lists the styles but doesn't switch.
 
 ## Output and Verbosity
 

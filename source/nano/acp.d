@@ -335,6 +335,9 @@ struct Host
     /// The output style in use (issue #90), recorded in each session's log.
     /// Null: none is recorded.
     string delegate() outputStyle;
+    /// Why a session in this directory can't start, when `--output-style`
+    /// names a style it doesn't have, or null. Asked before anything changes.
+    string delegate(string cwd) checkOutputStyle;
     /// `--name` (issue #300): the handle a new or loaded session takes.
     string name;
 }
@@ -869,8 +872,7 @@ final class AcpServer : AgentEvents
             else if (n.type != JSONType.null_) { reply(rpcError(id, -32602, "params.name must be a string or null")); return; }
             string why;
             // A backstop: a failed rename is an error reply, never a dead server.
-            try why = renameSession(handle);
-            catch (Exception e) { reply(rpcError(id, -32603, e.msg)); return; }
+            if (auto e = failure({ why = renameSession(handle); })) { reply(rpcError(id, -32603, e)); return; }
             if (why !is null) { reply(rpcError(id, -32602, why)); return; }
             reply(rpcResult(id, JSONValue(["sessionId": JSONValue(sessionId),
                 "name": agent.name.length ? JSONValue(agent.name) : JSONValue(null)])));
@@ -888,7 +890,11 @@ final class AcpServer : AgentEvents
                     debugQuote(requested), sessionId is null ? "none" : sessionId)));
                 return;
             }
-            if (sessionId is null) newSession();
+            if (sessionId is null)
+            {
+                if (auto e = applyCwd(JSONValue.init)) { reply(rpcError(id, -32602, e)); return; }
+                if (auto e = failure(&newSession)) { reply(rpcError(id, -32603, e)); return; }
+            }
             auto text = promptText(params);
             auto r = command(text.strip, id);
             if (r.type != JSONType.null_) { reply(r); return; }
@@ -901,8 +907,6 @@ final class AcpServer : AgentEvents
             // calls; release the previous turn's.
             subCalls = null;
             terminalCalls = null;
-            if (host.beforePrompt !is null) sendNotice(host.beforePrompt());
-            logStyleIfChanged();
             runTurn(id, text, inputId(params));
             subCalls = null;
             terminalCalls = null;
@@ -1116,14 +1120,28 @@ final class AcpServer : AgentEvents
         return JSONValue.init;
     }
 
+    /// Run `step`: null, or why it failed, for a request that reports it and
+    /// leaves the server running.
+    private static string failure(scope void delegate() @safe step)
+    {
+        try step();
+        catch (Exception e) return e.msg.length ? e.msg : "unknown error";
+        return null;
+    }
+
+    /// Check `params.cwd` and the output style there, then enter it; why not,
+    /// with nothing changed, or null.
     private string applyCwd(JSONValue params)
     {
         import std.file : exists, isDir, chdir;
         import std.path : isAbsolute;
+        import std.file : getcwd;
         auto cwd = getStr(params, "cwd");
-        if (!cwd.length) return null;
-        if (!cwd.isAbsolute || !cwd.exists || !cwd.isDir)
+        if (cwd.length && (!cwd.isAbsolute || !cwd.exists || !cwd.isDir))
             return format("cwd %s must be an existing absolute directory", debugQuote(cwd));
+        if (host.checkOutputStyle !is null)
+            if (auto e = host.checkOutputStyle(cwd.length ? cwd : getcwd())) return e;
+        if (!cwd.length) return null;
         try chdir(cwd);
         catch (Exception e) return format("cannot enter cwd %s: %s", debugQuote(cwd), e.msg);
         return null;
@@ -1517,6 +1535,22 @@ final class AcpServer : AgentEvents
     private void runTurn(JSONValue id, string text, string givenId = null, bool fromPeer = false,
         string peerSender = null, uint peerHop = 1, string peerThread = null)
     {
+        // Between-turn changes, for a peer's message too. A failure (a full
+        // disk) fails this request before its input is recorded, not the server.
+        if (auto why = failure({
+            if (host.beforePrompt !is null) sendNotice(host.beforePrompt());
+            logStyleIfChanged();
+        }))
+        {
+            agent.takenInput = null; // not the next input's: its file stays for a later start
+            if (id.type != JSONType.null_) send(rpcError(id, -32603, why));
+            else
+            {
+                stdErr.writeln("nano-coder: ACP: could not start the turn: ", why);
+                sendNotice("The message was not answered: " ~ why);
+            }
+            return;
+        }
         router.startTurn();
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);
@@ -1874,6 +1908,87 @@ unittest
     assert(path.length && exists(path));
     assert(readText(path).canFind(`"sys"`), "the adopted log kept its records");
     agent.log.ifSome((SessionLog l) { assert(l.isOpenForWrite, "the adopted log was not closed"); });
+}
+
+unittest // an unknown `--output-style` is refused before the workspace or session changes (issue #90)
+{
+    import std.algorithm : count;
+    import std.file : exists, getcwd, mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-check");
+    if (exists(dir)) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("ok")]), new ToolRegistry, Policy.init, null);
+    string[] lines, checked;
+    auto host = Host(delegate string(string cwd) { assert(0, "no session is started"); }, null, dir, "test");
+    host.checkOutputStyle = (string cwd) { checked ~= cwd; return "no output style named nope"; };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    immutable was = getcwd();
+    auto cwd = JSONValue(dir).toString;
+    srv.receive(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` ~ cwd ~ `}}`);
+    srv.receive(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"x","cwd":` ~ cwd ~ `}}`);
+    srv.receive(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"hi"}]}}`);
+    srv.close();
+    assert(srv.run());
+    assert(lines.length == 3 && lines.count!(l => parseJSON(l)["error"]["message"].str.canFind("nope")) == 3,
+        format("%s", lines));
+    assert(checked == [dir, dir, was] && getcwd() == was);
+}
+
+unittest // a failed style record fails its request before the input is logged, and the server goes on (issue #90)
+{
+    import std.algorithm : count;
+    import std.file : exists, readText, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-log");
+    if (exists(dir)) rmdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, null);
+    string[] lines;
+    string style = "default";
+    size_t refreshed;
+    auto host = Host((string cwd) => "sys", null, dir, "test");
+    host.outputStyle = () => style;
+    host.beforePrompt = () {
+        // The first prompt picks up a changed style, whose record can't be written.
+        if (++refreshed == 1)
+        {
+            style = "concise";
+            agent.log.ifSome((SessionLog l) { l.failNextWrite = true; });
+        }
+        return string.init;
+    };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    string path;
+    srv.newSession();
+    agent.log.ifSome((SessionLog l) { path = l.path; });
+    void prompt(int id, string text)
+    {
+        srv.handle(parseJSON(format(`{"jsonrpc":"2.0","id":%s,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"%s"}]}}`,
+            id, text)));
+    }
+    prompt(1, "first");
+    assert(parseJSON(lines[$ - 1])["id"].integer == 1 && "error" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    assert(!readText(path).canFind(`"first"`));
+    prompt(2, "second");
+    assert(lines.canFind!(l => l.canFind(`"response":"one"`)), format("%s", lines));
+    // A peer's message is refreshed too, and its failure has no request to fail.
+    style = "explanatory";
+    srv.runTurn(JSONValue.init, "from a peer", null, true, "peer");
+    assert(refreshed == 3 && readText(path).count(`"output_style":"explanatory"`) == 1, readText(path));
+    style = "default";
+    agent.takenInput = "/nowhere/message";
+    agent.log.ifSome((SessionLog l) { l.failNextWrite = true; });
+    srv.runTurn(JSONValue.init, "lost", null, true, "peer");
+    assert(agent.takenInput is null && lines[$ - 1].canFind("not answered"), lines[$ - 1]);
+    agent.log.ifSome((SessionLog l) { l.close(); });
 }
 
 // rust: acp.rs::escaped_prompts_steer_mid_turn_while_commands_defer

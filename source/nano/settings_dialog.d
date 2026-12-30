@@ -184,7 +184,7 @@ string[] runSettings(SettingsUi ui, ref SettingsHost h)
             format("Session messages %s", messagesSummary(stateOf(h.messagesOn, cfg.sessionMessages),
                 stateOf(h.messagesConfirm, cfg.sessionMessagesConfirm))),
             format("Web fetch        %s", fetchPermissionLabel(cfg.web.fetchPermission)),
-            "Output style     " ~ cfg.outputStyle,
+            "Output style     " ~ a.outputStyle.name,
             format("Save to config file%s", changes.any ? " (unsaved changes)" : ""),
             "Done",
         ];
@@ -263,11 +263,12 @@ private void editOutputStyle(SettingsUi ui, ref SettingsHost h, ref Changes chan
     foreach (i, ref s; styles)
     {
         labels ~= format("%-12s %s (%s)", s.name, s.description, s.origin);
-        if (s.name == h.cfg.outputStyle) cur = i;
+        if (s.name == h.agent.outputStyle.name) cur = i;
     }
     auto i = ui.select("Output style", labels, cur);
     if (i < 0) return;
     ui.say(h.switchStyle(styles[i].name));
+    if (h.agent.outputStyle.name != styles[i].name) return; // gone since it was listed: nothing to save
     h.cfg.outputStyle = styles[i].name;
     changes.outputStyle = true;
 }

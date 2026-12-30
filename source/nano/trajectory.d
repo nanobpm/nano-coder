@@ -196,6 +196,8 @@ struct Trajectory
                 break;
             case "turn_end":
                 current.response = str(data, "response", "");
+                // A turn retried under another style: the reply is the retry's.
+                if (current.input !is null) current.outputStyle = style;
                 if (auto o = "outcome" in data)
                     if (o.type == JSONType.object)
                     {
@@ -1392,12 +1394,16 @@ unittest // each turn carries the output style it ran with (issue #90)
         `{"type":"settings","data":{"output_style":"concise"}}`,
         `{"type":"settings","data":{"mode":"plan"}}`,
         `{"type":"input","data":{"id":"i2","text":"two"}}`,
+        `{"type":"input","data":{"id":"i3","text":"interrupted, then retried"}}`,
+        `{"type":"settings","data":{"output_style":"explanatory"}}`,
+        `{"type":"turn_end","data":{"id":"i3","response":"done"}}`,
     ];
     JSONValue[] parsed;
     ulong[] lines;
     foreach (i, l; recs) { parsed ~= parseJSON(l); lines ~= i + 1; }
     auto t = Trajectory.fromRecords(parsed, lines, recs);
     auto turns = parseJSON(t.toJson)["turns"].arrayNoRef;
+    assert(turns[3]["output_style"].str == "explanatory", "the style the reply was written with");
     assert("output_style" !in turns[0] && turns[1]["output_style"].str == "default" && turns[2]["output_style"].str == "concise");
     assert(t.toPlain.canFind("style concise") && !t.toPlain.canFind("style default"));
 }

@@ -1106,9 +1106,11 @@ string[] relaunchArgv(const string[] argv, string session) pure
 /// `-v`/`--verbose`, `--plan`) replaced by the session's current values, so a
 /// `/relaunch` keeps a model, verbosity or mode switched mid-session instead
 /// of the stale startup flags overriding the session's settings (issue #297).
-/// `--output-style` is dropped: the session log always records the style in
-/// use, and the resume restores it.
-string[] withCurrentSettings(const string[] argv, string model, string verbosity, bool plan) pure
+/// `--output-style` is dropped when `outputStyle` is empty: an interactive
+/// resume restores the style the session log records. A headless one ignores
+/// the log's, so it is given the style in use.
+string[] withCurrentSettings(const string[] argv, string model, string verbosity, bool plan,
+    string outputStyle = null) pure
 {
     string[] out_;
     for (size_t i = 0; i < argv.length; ++i)
@@ -1127,6 +1129,7 @@ string[] withCurrentSettings(const string[] argv, string model, string verbosity
     if (model.length) out_ ~= "--model=" ~ model;
     if (verbosity.length) out_ ~= "--verbosity=" ~ verbosity;
     if (plan) out_ ~= "--plan";
+    if (outputStyle.length) out_ ~= "--output-style=" ~ outputStyle;
     return out_;
 }
 
@@ -1137,6 +1140,8 @@ unittest
     assert(withCurrentSettings(["--model=a/x", "--verbosity", "quiet"], "a/x", "verbose", true)
         == ["--model=a/x", "--verbosity=verbose", "--plan"]);
     assert(withCurrentSettings(["--output-style", "concise", "--output-style=x", "--yolo"], "", "", false) == ["--yolo"]);
+    assert(withCurrentSettings(["--output-style", "x", "--yolo"], "", "", false, "concise")
+        == ["--yolo", "--output-style=concise"]);
     assert(withCurrentSettings([], "", "", false) == []);
 }
 

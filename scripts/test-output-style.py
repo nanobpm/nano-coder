@@ -51,6 +51,29 @@ def run(*args, ok=True):
     return p
 
 
+def piped(args, before, marker, after):
+    """The output of a session fed the lines `before`, then, once `marker` shows, the lines `after`."""
+    p = subprocess.Popen([binary, "--sandbox", "off", *args], cwd=repo, env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        out = b""
+        p.stdin.write("".join(line + "\n" for line in before).encode())
+        p.stdin.flush()
+        end = time.monotonic() + 30
+        while marker.encode() not in out:
+            assert time.monotonic() < end, "no %r in %r" % (marker, out)
+            if select.select([p.stdout], [], [], 0.2)[0]:
+                data = os.read(p.stdout.fileno(), 65536)
+                assert data, "ended without %r: %r" % (marker, out)
+                out += data
+        rest = p.communicate("".join(line + "\n" for line in after).encode(), timeout=30)[0]
+        assert p.returncode == 0, out + rest
+        return (out + rest).decode()
+    finally:
+        p.kill()
+        p.wait()
+
+
 def interactive(args, steps):
     """Type each line of `steps` once the text before it shows; the screen's text."""
     pid, fd = pty.fork()
@@ -114,6 +137,21 @@ try:
     assert system.startswith(plain) and "exactly as thoroughly" in system and names == ["concise"], names
     assert "available: default, concise, explanatory" in run("--output-style", "nope", ok=False).stderr
 
+    # An empty name is an error, not "no flag".
+    for bad in (["--output-style="], ["--output-style", ""]):
+        assert "needs a style name" in run(*bad, ok=False).stderr
+
+    # Your styles sit next to the config in use, relative or not.
+    profile = os.path.join(root, "profile")
+    os.makedirs(os.path.join(profile, "output-styles"))
+    shutil.copy(env["NANO_CODER_CONFIG"], os.path.join(profile, "config.toml"))
+    write(os.path.join(profile, "output-styles", "mine.md"), "Profile text.\n")
+    os.makedirs(os.path.join(config, "output-styles"))
+    write(os.path.join(config, "output-styles", "mine.md"), "Default text.\n")
+    for path in (os.path.join(profile, "config.toml"), "../profile/config.toml"):
+        run("--config", path, "--output-style", "mine")
+        assert "Profile text." in recorded(newest())[0], path
+
     # The repository's style, and the switch that turns its instructions off.
     write(os.path.join(styles, "pirate.md"), "---\nname: Pirate\ndescription: Arr\n---\nTalk like a pirate.\n")
     run("--output-style", "pirate")
@@ -132,6 +170,30 @@ try:
     assert '"outputStyle":"concise"' in acp.stdout.replace("\\/", "/"), (acp.stdout, acp.stderr)
     system, names = recorded(newest())
     assert "# Output style: concise" in system and names == ["concise"], names
+
+    # An unknown flag value is refused; an unknown config value is a warning.
+    def new_session(*args):
+        p = subprocess.run([binary, "--acp", "--sandbox", "off", *args], cwd=root, env=env, text=True, capture_output=True,
+                           timeout=60, input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                                                         "params": {"cwd": repo, "mcpServers": []}}) + "\n")
+        return next(r for r in map(json.loads, p.stdout.splitlines()) if r.get("id") == 1)
+    assert "nope" in new_session("--output-style", "nope")["error"]["message"]
+    assert new_session("--output-style", "pirate")["result"]["_meta"]["outputStyle"] == "Pirate"
+    set_config('output_style = "nope"\n')
+    assert "nope" in new_session()["result"]["_meta"]["outputStyleWarning"]
+
+    # Piped commands: only the flag or config sets the style, and /resume and /relaunch keep it.
+    set_config()
+    run()
+    other = newest()
+    other_id = json.loads(open(other).readline())["data"]["id"]
+    out = piped(["--output-style", "concise"],
+                ["/output-style explanatory", "/output-style", "/resume " + other_id, "/output-style", "/relaunch"],
+                # The relaunched process's first line: the one before it may still read input until then.
+                "--resume %s)\nresumed " % other_id, ["/output-style"])
+    assert "needs an interactive terminal" in out and "Resumed session" in out, out
+    assert out.count("* concise") == 3, out
+    assert recorded(other)[1] == ["default", "concise"], recorded(other)[1]
 
     # Interactive: list, switch, use, then resume with the style restored.
     set_config()
