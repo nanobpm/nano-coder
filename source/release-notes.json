@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.83.1", "date": "2026-12-31", "items": [
+      {"type":"fix","scope":"guard","title":"check every literal value a variable may hold","pr":675}
+    ]},
     {"version": "1.83.0", "date": "2026-12-30", "items": [
       {"type":"feat","scope":"reminders","title":"log suppressed reminders and add a randomized holdout","pr":678}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.39.2", "date": "2026-11-29", "items": [
       {"type":"fix","scope":"headless","title":"fail a worker job started in an empty, unprovisioned workspace","pr":409}
-    ]},
-    {"version": "1.39.1", "date": "2026-11-29", "items": [
-      {"type":"fix","scope":"test","title":"make dub test pass in sandboxed worker checkouts","pr":407}
     ]}
   ]
 }
