@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.82.0", "date": "2026-12-30", "items": [
+      {"type":"feat","scope":"messages","title":"keep messages for an offline machine and deliver them once","pr":669}
+    ]},
     {"version": "1.81.0", "date": "2026-12-28", "items": [
       {"type":"feat","scope":"tools","title":"state in the bash description that commands must be inspectable","pr":671}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.39.0", "date": "2026-11-28", "items": [
       {"type":"feat","scope":"config","title":"per-provider and per-model max_tokens and per-model context_window","pr":404}
-    ]},
-    {"version": "1.38.0", "date": "2026-11-28", "items": [
-      {"type":"feat","scope":"web","title":"allow web_fetch by default; [web] fetch_permission = allow|ask|deny","pr":405}
     ]}
   ]
 }
