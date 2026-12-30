@@ -121,6 +121,13 @@ unittest
     assert(!s.on(ReminderKind.historyHint) && s.on(ReminderKind.planNudge));
 }
 
+/// Whether kind `k` is a safeguard rather than a hint: `reminders.holdout`
+/// never holds it back (issue #672).
+bool isSafeguard(ReminderKind k) pure nothrow @nogc
+{
+    return k == ReminderKind.loopHardStop || k == ReminderKind.verifyBeforeComplete;
+}
+
 /// One reminder note and its kind.
 struct Note
 {
@@ -183,16 +190,14 @@ struct Reminders
         repeatCmd = null;
     }
 
-    /// Count a (non-plan) tool call and return any reminders for its result.
-    /// Kinds switched off in `switches` are counted but never returned.
-    Note[] afterToolCall(const ref Plan plan, bool memoryWritable, ReminderSwitches switches = ReminderSwitches.init) pure
+    /// Count a (non-plan) tool call and return the reminders eligible for its
+    /// result. The caller drops, and logs, those it suppresses (issue #672).
+    Note[] afterToolCall(const ref Plan plan, bool memoryWritable) pure
     {
         ++sincePlanChange;
         ++thisTurn;
         ++sinceMemorySave;
         Note[] notes;
-        if (!switches.on(ReminderKind.memorySave)) suggestedMemory = true;
-        if (!switches.on(ReminderKind.planSuggest)) suggestedPlan = true;
         if (memoryWritable && !suggestedMemory && sinceMemorySave >= suggestMemoryAfter)
         {
             suggestedMemory = true;
@@ -220,7 +225,7 @@ struct Reminders
             }
             if (active >= 0) focus = format(`#%s "%s" is still in progress`, plan.items[active].id, plan.items[active].title);
             else if (next >= 0) focus = format(`no item is in progress; next is #%s "%s"`, plan.items[next].id, plan.items[next].title);
-            if (focus.length && switches.on(ReminderKind.planNudge))
+            if (focus.length)
                 notes ~= Note(ReminderKind.planNudge, format("Your plan has not changed in %s tool calls and %s. Use plan_update to mark finished "
                         ~ "items done and to note findings you will need later.", sincePlanChange, focus));
         }
@@ -595,25 +600,6 @@ unittest // nudges a stale plan until it changes
     assert(note.canFind(`next is #2 "fix"`), note);
     plan.apply("plan_update", parseJSON(`{"id": 2, "status": "done"}`)).unwrap("valid");
     foreach (_; 0 .. planStaleAfter * 2) assert(!r.afterToolCall(plan, false).length);
-}
-
-unittest // a kind switched off is never returned
-{
-    Plan plan;
-    ReminderSwitches off;
-    off.set(ReminderKind.planSuggest, false);
-    off.set(ReminderKind.memorySave, false);
-    Reminders r;
-    foreach (_; 0 .. suggestMemoryAfter * 2) assert(!r.afterToolCall(plan, true, off).length);
-    plan.apply("plan_add", parseJSON(`{"items": ["read"]}`)).unwrap("valid");
-    ReminderSwitches noNudge;
-    noNudge.set(ReminderKind.planNudge, false);
-    Reminders q;
-    foreach (_; 0 .. planStaleAfter * 2) assert(!q.afterToolCall(plan, false, noNudge).length);
-    Reminders on;
-    Note[] got;
-    foreach (_; 0 .. planStaleAfter) got ~= on.afterToolCall(plan, false);
-    assert(got.length == 1 && got[0].kind == ReminderKind.planNudge);
 }
 
 // rust: reminders.rs::caps_the_warning_then_hard_stops

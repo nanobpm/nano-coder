@@ -100,6 +100,7 @@ static import nano.session_index;
 static import nano.cross_session;
 static import nano.settings;
 static import nano.settings_dialog;
+static import nano.shadow;
 static import nano.shell;
 static import nano.skills;
 static import nano.status;
@@ -224,6 +225,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.cross_session,
     nano.settings,
     nano.settings_dialog,
+    nano.shadow,
     nano.shell,
     nano.skills,
     nano.status,

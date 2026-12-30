@@ -1695,6 +1695,23 @@ unittest // refreshRecallTally reads only appended lines and skips a partial rec
     assert(t.counts[a.id] == [1, 2]);
 }
 
+unittest // shadow events change no count and no mute (issue #672)
+{
+    import nano.shadow : ShadowReason;
+    auto s = store(tmp("recall-shadow-stats"));
+    auto a = s.save(Scope.user, "a shadowed fact", null, null);
+    foreach (why; [ShadowReason.muted, ShadowReason.disabled, ShadowReason.holdout, ShadowReason.entityOnly])
+        foreach (_; 0 .. recallMuteAfterFires) logShadow(s, a.id, "bash", "sess", why);
+    assert(!recallStats(s).length, "not even an empty count");
+    RecallTally t;
+    refreshRecallTally(s, t);
+    assert(!t.counts.length && !mutedIds(t.counts).length);
+    foreach (_; 1 .. recallMuteAfterFires) logRecall(s, "fired", a.id, "bash", "sess");
+    logShadow(s, a.id, "bash", "sess", ShadowReason.holdout);
+    refreshRecallTally(s, t);
+    assert(t.counts[a.id] == [recallMuteAfterFires - 1, 0] && !isMuted(t.counts[a.id]));
+}
+
 unittest // refreshRecallTally prunes a forgotten id with no new log line, and clears all when the store is empty
 {
     auto s = store(tmp("recall-tally-prune"));
