@@ -130,6 +130,8 @@ whenever confinement matters.
   command assigns a variable more than once, in a branch or a child shell (`bash -c 'd=x'`) too,
   every literal value it is given is checked, whichever comes last: both `d=x; d=/; rm -rf "$d"` and
   `d=/; d=x; rm -rf "$d"` are blocked. Use a second variable name if an earlier value gets in the way.
+  The path is also checked as if that variable had no known value, so `d=a; d=b; rm -rf "$d/.."` is
+  blocked.
   Without quotes, a value is also split into words and its wildcards count: `d=./*; rm -rf $d` and
   `d="build /"; rm -rf $d` are blocked, `rm -rf "$d"` is not. The value is split at spaces and at
   each value the command gives `IFS`; if `IFS` is computed or read, an unquoted variable is refused

@@ -112,6 +112,8 @@ private struct Resolution
 {
     Res kind;
     Resolved at;
+    /// Its variables with several values were left undetermined.
+    bool undetermined;
 }
 
 /// One text a word may expand to; `known` as in `Guard.substitute`.
@@ -618,6 +620,8 @@ struct Guard
         {
             auto canon = r.kind == Res.some && !r.at.glob && isSymlink(r.at.path) ? canonicalize(r.at.path) : null;
             if (canon !is null) out_ ~= Word(canon);
+            // Not as the word itself: that would name the symlinks again.
+            else if (r.undetermined && r.kind == Res.some && !r.at.glob) out_ ~= Word(r.at.path);
             else other = true;
         }
         if (other) out_ ~= copyWord(word);
@@ -625,8 +629,8 @@ struct Guard
     }
 
     /// Everything a path word may resolve to (never empty): one entry for each
-    /// combination of values its variables may hold (issue #668), and for each
-    /// word an unquoted one splits into.
+    /// combination of values its variables may hold (issue #668), for each word
+    /// an unquoted one splits into, and with those variables undetermined.
     private Resolution[] resolve(const Word word)
     {
         if (!word.dynamic) return [resolveText(word.text, word.glob)];
@@ -650,7 +654,28 @@ struct Guard
                 if (globs) out_ ~= resolveText(field, true);
             }
         }
+        // The values are checked on top of the path with such a variable
+        // undetermined, never instead of it: an assignment in a child shell may
+        // not reach this word, and `$d/..` is `/..` when `d` is then unset.
+        const undetermined = undeterminedPick(word);
+        if (undetermined.length)
+        {
+            auto r = resolveText(expand(word, undetermined).text, word.glob);
+            r.undetermined = true;
+            out_ ~= r;
+        }
         return out_;
+    }
+
+    /// The `pick` for `expand` that leaves every variable of `word` with
+    /// several literal values undetermined; empty when there is none.
+    private size_t[string] undeterminedPick(const Word word)
+    {
+        size_t[string] pick;
+        foreach (name; referencedVarNames(word))
+            if (auto a = name in assigned)
+                if (a.values.length > 1) pick[name] = a.values.length;
+        return pick;
     }
 
     /// Whether the line gives `IFS` a value nano-coder can't determine.

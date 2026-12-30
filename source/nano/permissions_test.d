@@ -1541,6 +1541,34 @@ unittest
     assert(ok(`d=build; mv --target-directory="$d" file`));
 }
 
+// The values a line assigns are checked on top of the path with the variable
+// undetermined: an assignment in a child shell may never reach it (issue #668).
+unittest
+{
+    foreach (set; ["unset d; bash -c 'd=build/a; d=build/b'; ", "(d=build/a; d=build/b); ",
+        "bash <<'EOF'\nd=build/a; d=build/b\nEOF\n", "d=build/a true; d=build/b true; ", "d=build/a; d=build/b; "])
+    {
+        foreach (c; [`find "$d/.." -delete`, `find "$d/.." -name x -delete; rm -rf "$d/.."`, `find -L "$d/.." -delete`,
+            `rm -rf "$d/.."`, `rm -rf $d/..`, `rm -rf "$d/../"*`, `mv "$d/.." x`, `rm -rf "$d/../.git"`,
+            `mv x "$d/../.git"`, `mv -t "$d/../.git" x`, `chmod -R 700 "$d/../.git"`, `e=x; e=y; rm -rf "$d/$e/../.."`])
+            blocked(set ~ c);
+        foreach (c; [`find "$d" -delete`, `rm -rf "$d"`, `rm -rf "$d"/*`, `rm -rf $d/x`, `mv "$d" x`, `mv x "$d"`,
+            `chmod -R 700 "$d"`, `rm -rf "$d/../x"`])
+            allowed(set ~ c);
+    }
+
+    // A symlink among the values is followed, not checked by its own name.
+    auto dir = tmpDir("nano-perm-undetermined");
+    scope (exit) rmrf(dir);
+    mkdirRecurse(joinPath(dir, "ws/build/sub"));
+    mkdirRecurse(joinPath(dir, ".git"));
+    auto ws = joinPath(dir, "ws");
+    foreach (l; ["l1", "l2"]) symlink(joinPath(ws, "build"), joinPath(dir, ".git/" ~ l));
+    bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), ws).isOk; }
+    assert(ok("d=../.git/l1; d=../.git/l2; mv x $d"));
+    assert(!ok("d=../.git/l1; d=../.git/l2; rm -rf $d"));
+}
+
 // `find` deletes from the working directory when every start path expands to
 // nothing; a value that names a symlink must not hide that (issue #668).
 unittest
