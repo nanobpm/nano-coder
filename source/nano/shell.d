@@ -72,6 +72,10 @@ struct Word
     /// The variables its expansions may assign (see `assigns`), at any level:
     /// `"${x:-${d:=/}}"` assigns `d`. `anyVariable` stands for all of them.
     immutable(string)[] assignedVars;
+    /// The parser never sets this. `nano.guardvalues` sets it on a word it
+    /// expanded from `$PWD` while the directory was unknown: `text` holds a
+    /// placeholder, so no path in it can be judged, absolute or not (issue #673).
+    bool unknownDir;
 }
 
 /// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be

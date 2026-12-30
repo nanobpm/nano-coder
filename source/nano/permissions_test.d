@@ -820,6 +820,23 @@ unittest
         if (!c.canFind("find")) assert(ok(`d=build/sub; cd "$d"; ` ~ c), c);
     }
     assert(ok(`d=build/sub; cd '$d'; rm -f "$PWD/x"`));
+
+    // Nor does text around `$PWD`, or an operator on it, make the path known.
+    mkdirRecurse(joinPath(dir, ".git"));
+    foreach (c; [`find "/$PWD" -path '*/.git/HEAD' -delete`, `find -L "/$PWD" -name HEAD -delete`,
+        `find /$PWD -name HEAD -delete`, `find "/$PWD"/* -name HEAD -delete`, `find /tmp/scratch "/$PWD" -name HEAD -delete`,
+        `find "/${PWD%/*}" -name HEAD -delete`, `find "/${UNSET_NANO_VAR:-$PWD}" -name HEAD -delete`,
+        `rm -rf "/$PWD/a/b/c"`, `rm -rf "/tmp/../$PWD/a/b/c"`, `chmod -R 700 "/$PWD/a/b/c"`, `mv "/$PWD/a/b/c" /tmp/x`,
+        `mv /tmp/x "/$PWD/a/b/c"`, `mv -t "/$PWD/a/b/c" /tmp/x`, `mv -t"/$PWD/a/b/c" /tmp/x`,
+        `mv --target-directory="/$PWD/a/b/c" /tmp/x`])
+    {
+        auto r = Policy.init.checkIn("bash", cmdArgs(`d=build/sub; cd '$d'; ` ~ c), dir);
+        assert(!r.isOk, c);
+    }
+    foreach (c; [`ls "/$PWD"`, `rm -f "/$PWD/x"`, `find /tmp/scratch -newer "/$PWD/x" -delete`,
+        `find /tmp/scratch -path "/$PWD/x" -delete`, `find "/$PWD" -name HEAD`, `chmod -R --reference="/$PWD/x" /tmp/scratch`,
+        `rm -rf '/tmp/scratch/$PWD'`])
+        assert(ok(`d=build/sub; cd '$d'; ` ~ c), c);
 }
 
 // Issue #668: a second assignment, or one in a child shell, doesn't hide the

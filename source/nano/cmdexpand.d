@@ -916,6 +916,7 @@ Word copyWord(const Word w) pure
     r.quotedDollars = w.quotedDollars;
     r.expansionSpans = w.expansionSpans;
     r.moved = w.moved;
+    r.unknownDir = w.unknownDir;
     return r;
 }
 

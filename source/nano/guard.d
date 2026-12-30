@@ -66,18 +66,26 @@ void splitFlags(const Word[] args, out string[] flags, out const(Word)[] operand
     }
 }
 
-/// The `mv`/`cp` destination given via `-t DIR`, `-tDIR` or `--target-directory[=]DIR`.
-string mvTargetDir(const Word[] args) pure nothrow
+/// The `mv`/`cp` destination given via `-t DIR`, `-tDIR` or `--target-directory[=]DIR`,
+/// as a literal word; its text is null when there is none.
+Word mvTargetDir(const Word[] args) pure nothrow
 {
+    static Word dir(const Word from, string text) pure nothrow
+    {
+        Word w;
+        w.text = text;
+        w.unknownDir = from.unknownDir;
+        return w;
+    }
     foreach (i, arg; args)
     {
         auto t = arg.text;
         if (t == "--") break;
-        if (t.startsWith("--target-directory=")) return t["--target-directory=".length .. $];
-        if (t == "--target-directory" || t == "-t") return i + 1 < args.length ? args[i + 1].text : null;
-        if (t.length > 2 && t.startsWith("-t") && !t.startsWith("--")) return t[2 .. $];
+        if (t.startsWith("--target-directory=")) return dir(arg, t["--target-directory=".length .. $]);
+        if (t == "--target-directory" || t == "-t") return i + 1 < args.length ? dir(args[i + 1], args[i + 1].text) : Word.init;
+        if (t.length > 2 && t.startsWith("-t") && !t.startsWith("--")) return dir(arg, t[2 .. $]);
     }
-    return null;
+    return Word.init;
 }
 
 /// The checked-out branch in `dir`, or null.
@@ -236,12 +244,10 @@ struct Guard
             break;
         case "mv":
             splitFlags(args, flags, targets);
-            auto dir = mvTargetDir(args);
-            if (dir !is null)
+            auto dest = mvTargetDir(args);
+            if (dest.text !is null)
             {
                 foreach (s; targets) protect(s, true, "mv");
-                Word dest;
-                dest.text = dir;
                 protect(followSymlink(dest), false, "mv");
             }
             else if (targets.length)
@@ -335,7 +341,7 @@ struct Guard
         foreach (a; args[s .. $])
         {
             if (a.text.startsWith("-") || a.text == "(" || a.text == "!") break;
-            starts ~= follow ? followSymlink(a) : Word(a.text, a.dynamic, a.glob, a.quoted, a.splits, a.assigns);
+            starts ~= follow ? followSymlink(a) : copyWord(a);
         }
         Word implicit;
         implicit.text = ".";
@@ -522,13 +528,14 @@ struct Guard
                 return w;
             }
         }
-        return Word(word.text, word.dynamic, word.glob, word.quoted, word.splits, word.assigns);
+        return copyWord(word);
     }
 
     /// Resolve a path word: known variables and `~` substituted, unknown ones
     /// empty; a trailing all-wildcard component is a glob over its parent.
     private Res resolve(const Word word, out Resolved r)
     {
+        if (word.unknownDir) return Res.err;
         if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
         if (word.dynamic && varsUnknown && word.text.canFind('$')) return Res.err;
         // An inherited value a builtin may have rebound is unknown, not
