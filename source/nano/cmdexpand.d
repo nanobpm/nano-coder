@@ -2501,6 +2501,43 @@ Known[string] assignments(const Simple[] commands)
     return out_;
 }
 
+/// The variables that surely hold a value `assignments` finds wherever `line`
+/// uses them: those that plain assignments at its very start set, before any
+/// other command, branch or subshell. None when something later may unset one,
+/// or runs a script in a shell that may not inherit them.
+bool[string] settledVars(string line, const Simple[] commands)
+{
+    import std.string : strip;
+    static assignment = ctRegex!("^([A-Za-z_][A-Za-z0-9_]*)=(?:\"[^\"\\\\`(]*\"|'[^']*'|[^\\s;&|()<>\"'\\\\`])*[ \\t]*(?:;|\\n|&&)");
+    if (line.canFind("unset") || commands.any!(c => nestedCommands(c, 0).length)) return null;
+    bool[string] names;
+    auto rest = line.strip;
+    while (true)
+    {
+        auto m = matchFirst(rest, assignment);
+        if (m.empty) return names;
+        names[m[1]] = true;
+        rest = m.post.strip;
+    }
+}
+
+unittest
+{
+    import nano.option : unwrap;
+    string[] s(string c)
+    {
+        import std.algorithm : sort;
+        auto names = settledVars(c, parse(c).toOption.unwrap("test line parses")).keys;
+        sort(names);
+        return names;
+    }
+    assert(s("d=/; echo") == ["d"] && s("d=x && e='a b'\nf=\"$d y\"; echo") == ["d", "e", "f"]);
+    assert(s("d=x; [ -e y ] && e=z; echo") == ["d"]);
+    foreach (c; ["(d=x); echo", "d=x true; echo", "d=x | cat; echo", "d=x & echo", "d=x || e=y; echo", "true && d=x; echo",
+        "d=$(x); echo", "d=x; unset d; echo", "bash -c 'd=x'; echo", "d=x; bash -c 'echo'", "d=x; eval echo", "echo"])
+        assert(s(c) == [], c);
+}
+
 void collectAssignments(const Simple[] commands, size_t depth, ref Known[string] out_)
 {
     foreach (cmd; commands)

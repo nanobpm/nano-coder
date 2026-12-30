@@ -203,6 +203,9 @@ struct Guard
     /// or an expansion assigns a variable it computes (`${!ref:=/}`): every
     /// variable is then unknown to the guard (issue #617).
     bool varsUnknown;
+    /// The variables whose values on the line are surely in force wherever it
+    /// uses them (`settledVars`).
+    bool[string] settled;
 
     void check(string raw, const Simple[] commands)
     {
@@ -463,6 +466,7 @@ struct Guard
         // are an error there, so only a single one names a file.
         foreach (way; splittings(target))
             if (way.fields.length == 1) deviceWriteTo(target.text, Expanded(way.fields[0], way.whole.known));
+        looseWrite(target);
     }
 
     /// `deviceWrite` for an operand, which the shell may split into several:
@@ -477,6 +481,62 @@ struct Guard
             else foreach (field; way.fields)
                 if (field.startsWith(prefix)) deviceWriteTo(target, Expanded(field[prefix.length .. $], true));
         }
+        looseWrite(prefix.length ? sliceWord(word, prefix.length) : word);
+    }
+
+    /// Without the sandbox, `"$d"etc` and `'a$b'` are written only when their
+    /// real path is certain and harmless. The flat text, which reads a
+    /// variable that isn't there (`$detc`), otherwise decides: that refuses a
+    /// `$d` that may be unset, and `/etc/passwd` named this way.
+    private void looseWrite(const Word target)
+    {
+        if (sandboxed) return;
+        foreach (flat; flatReading(target))
+        {
+            auto misread = expansions(flat);
+            if (!exact(target))
+                foreach (e; misread) deviceWriteTo(target.text, e);
+            else if (misread.any!(e => !e.known))
+                foreach (e; expansions(target))
+                {
+                    auto path = resolveTarget(e.text, base is null ? cwd : base);
+                    auto what = danger(path, false);
+                    if (what !is null)
+                        throw new Blocked(format("it writes to `%s`, which is %s (%s)", target.text, what, path),
+                            "Write inside the workspace, or name the path without a variable or a quoted `$`");
+                }
+        }
+    }
+
+    /// `word` as its text alone reads when that differs from what the shell
+    /// does: `"$d"etc` as `$detc`, and `'$d'` as an expansion.
+    private static Option!Word flatReading(const Word word) pure
+    {
+        import std.ascii : isAlphaNum;
+        immutable differs = word.literalDollars.length || word.expansionSpans.any!(span => span[1] < word.text.length
+            && (word.text[span[1]].isAlphaNum || word.text[span[1]] == '_'));
+        if (!differs) return Option!Word.init;
+        auto flat = copyWord(word);
+        flat.quotedDollars ~= flat.literalDollars; // a value is not split here
+        flat.literalDollars = null;
+        flat.expansionSpans = null;
+        flat.dynamic = true;
+        return some(flat);
+    }
+
+    /// Whether every value `word` may expand to is known and surely in force.
+    private bool exact(const Word word) const pure
+    {
+        if (word.text.canFind('`')) return false;
+        if (!word.expansionDollars.length) return true;
+        return !varsUnknown && !envUntrusted && word.expansionDollars.all!((at) {
+            auto rest = word.text[at + 1 .. $];
+            immutable close = rest.indexOf('}');
+            auto name = !rest.startsWith("{") ? bareName(word, at, null) : close > 0 ? rest[1 .. close] : null;
+            if (name !in settled || name in loopBound) return false;
+            auto a = name in assigned;
+            return a !is null && a.values.length && !a.computed && !a.truncated;
+        });
     }
 
     /// `deviceWrite` for one text `target` may expand to.
@@ -622,6 +682,7 @@ struct Guard
             if (canon !is null) out_ ~= Word(canon);
             // Not as the word itself: that would name the symlinks again.
             else if (r.undetermined && r.kind == Res.some && !r.at.glob) out_ ~= Word(r.at.path);
+            else if (r.undetermined && r.kind == Res.none) continue; // names nothing
             else other = true;
         }
         if (other) out_ ~= copyWord(word);
@@ -664,6 +725,15 @@ struct Guard
             r.undetermined = true;
             out_ ~= r;
         }
+        // Likewise the flat text's path, unless the real one is certain: `find
+        // "$d"etc -delete` is refused while `d` may be unset.
+        if (!exact(word))
+            foreach (flat; flatReading(word))
+                foreach (r; resolve(flat))
+                {
+                    r.undetermined = true;
+                    out_ ~= r;
+                }
         return out_;
     }
 
@@ -790,11 +860,14 @@ struct Guard
     }
 
     /// Substitute variables; `known` is false when a value is not known
-    /// (unset ones become empty, as the shell would make them).
+    /// (unset ones become empty, as the shell would make them), or when the
+    /// flat text has an unknown one and the real value isn't certain.
     string substitute(const Word word, out bool known)
     {
         auto e = expand(word, null);
         known = e.known;
+        if (known && !exact(word))
+            foreach (flat; flatReading(word)) known = expand(flat, null).known;
         return e.text;
     }
 

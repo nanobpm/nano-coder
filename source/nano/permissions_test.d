@@ -1523,6 +1523,43 @@ unittest // find_follow_and_mv_symlink_dest_are_resolved
     assert(find_default_ok);
 }
 
+// The shell ends the name in `"$d"etc` at the quote, and `'a$b'` holds no
+// variable. Such a path passes when it is certain and harmless; a dangerous one,
+// or a variable that may be unset or unknown, is refused (issue #668).
+unittest
+{
+    foreach (c; [`echo y > 'a$b'`, `d=x; echo y > "$d"out`, `d=x; echo y >> "$d"out`, `d=x; find "$d"etc -delete`,
+        `d=x; find -L "$d"etc -delete`, `d=/tmp/; echo y > "$d"out`, `d=x; dd if=y of="$d"out`, `d=x; shred "$d"out`,
+        `d=x; e=y; echo z > "$d"a"$e"b`, `d=x && echo y > "$d"out`, `find 'a$b' -delete`, `d=x; d=y; echo z > "$d"out`])
+        allowed(c);
+
+    // A dangerous real path.
+    foreach (set; ["d=/; ", "d=x; d=/; ", "d=/; d=x; "])
+        foreach (use; [`find "$d"etc -delete`, `find "$d"etc -name x -delete`, `find -L "$d"etc -delete`,
+            `rm -rf "$d"etc`, `mv "$d"etc x`, `mv x "$d"etc`, `chmod -R 777 "$d"etc`, `echo y > "$d"etc/passwd`,
+            `echo y >> "$d"etc/passwd`, `echo y > "$d"dev/sda`, `dd if=y of="$d"etc/passwd`, `shred "$d"etc/passwd`])
+            blocked(set ~ use);
+    foreach (c; [`echo y > '/etc/$b'`, `shred '/etc/$b'`, `d=.git/; echo y > "$d"config`, `d=x/../; find "$d".git -delete`,
+        `d=~/; echo y > "$d"etc`, `d=/etc; echo y > "$d"'/$b'`])
+        blocked(c);
+
+    // Unset, computed, or assigned where the value may not reach the use.
+    foreach (set; ["", "unset d; ", "read d; ", "d=$(x); ", "d=x; d=$(x); ", "d=x; read d; ", "d=x; unset d; ", "(d=x); ",
+        "bash -c 'd=x'; ", "d=x true; ", "d=x; . ./f; ", "[ -e y ] && d=x; ", "d=x | cat; ", "d=x & "])
+        foreach (use; [`find "$d"etc -delete`, `find -L "$d"etc -delete`, `echo y > "$d"etc/passwd`, `echo y > "$d"out`,
+            `echo y > "$d"dev/sda`, `dd if=y of="$d"etc/passwd`, `shred "$d"out`, `rm -rf "$d"etc/..`, `cd "$d"etc; rm -rf x`])
+            blocked(set ~ use);
+    foreach (c; [`d=x; bash -c 'find "$d"etc -delete'`, `d=x; bash -c 'echo y > "$d"out'`, `find "$d"'$e' -delete`])
+        blocked(c);
+
+    // The sandbox confines such a write, as for any computed target.
+    import nano.sandbox : SandboxMode;
+    Policy p;
+    p.sandbox.mode = SandboxMode.workspace;
+    foreach (c; [`d=/; echo y > "$d"etc/passwd`, `echo y > "$d"out`]) assert(check(p, c).isOk, c);
+    assert(check(p, `d=/; echo y > "$d"dev/sda`).canFind("device"));
+}
+
 // A quoted `$d` names a file: a symlink of that name is followed, and the
 // variable `d` has no part in it (issue #668).
 unittest

@@ -628,7 +628,7 @@ struct Policy
             foreach (name, _; loopBound) assigned.require(name).computed = true;
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
                 sandbox.active, rebindsVariables(e.guardSource ~ e.commands),
-                e.loopRebinds || (anyVariable in loopBound) !is null);
+                e.loopRebinds || (anyVariable in loopBound) !is null, settledVars(command, e.guardSource));
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
                     if (writesFile(r)) guard.deviceWrite(r.target);
