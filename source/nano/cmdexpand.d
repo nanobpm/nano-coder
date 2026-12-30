@@ -397,36 +397,38 @@ bool isAssignment(string text) pure
     if (open >= 0)
     {
         if (!isShellIdentifier(text[0 .. open])) return false;
-        return subscriptEnd(text, open) >= 0;
+        return subscriptEnds(text, open).length > 0;
     }
     auto name = text[0 .. eq];
     return isShellIdentifier(name.endsWith("+") ? name[0 .. $ - 1] : name);
 }
 
-/// Offset of the `]` that closes the subscript opened at `open` in an
-/// assignment word, or -1 when no `=` or `+=` follows one. Brackets nest
-/// (`a[b[0]]=c`); when they don't balance, as with a quoted one (`a["["]=c`,
-/// whose quotes `Word.text` has lost), it is the first `]` before a `=`.
-private ptrdiff_t subscriptEnd(string text, size_t open) pure
+/// Offsets of every `]` that may close the subscript opened at `open` in an
+/// assignment word: each one before a `=` or `+=`. `Word.text` has lost the
+/// quotes and an expansion may hold brackets of its own (`a[${b[0]=[}]=c`), so
+/// callers check each candidate instead of guessing one. An index of digits
+/// only is certain: nothing after it is looked at.
+private size_t[] subscriptEnds(string text, size_t open) pure
 {
-    bool assigns(size_t close)
+    size_t[] ends;
+    foreach (i; open + 1 .. text.length)
     {
-        auto rest = text[close + 1 .. $];
-        return rest.startsWith("=") || rest.startsWith("+=");
+        if (text[i] != ']') continue;
+        auto rest = text[i + 1 .. $];
+        if (!rest.startsWith("=") && !rest.startsWith("+=")) continue;
+        ends ~= i;
+        if (i > open + 1 && allDigits(text[open + 1 .. i])) break;
     }
-    size_t level;
-    foreach (i; open .. text.length)
-    {
-        if (text[i] == '[') ++level;
-        else if (text[i] == ']' && --level == 0)
-        {
-            if (assigns(i)) return i;
-            break;
-        }
-    }
-    foreach (i; open .. text.length)
-        if (text[i] == ']' && assigns(i)) return i;
-    return -1;
+    return ends;
+}
+
+unittest
+{
+    assert(subscriptEnds("a[0]=b[1]=c", 1) == [3]);
+    assert(subscriptEnds("a[b[0]]=c", 1) == [6]);
+    assert(subscriptEnds("a[${b[0]=[}]=c", 1) == [7, 11]);
+    assert(subscriptEnds("a[]=", 1) == [2]);
+    assert(subscriptEnds("a[0", 1) == []);
 }
 
 unittest
@@ -894,6 +896,7 @@ Word copyWord(const Word w) pure
     r.assignedVars = w.assignedVars;
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
+    r.quotedDollars = w.quotedDollars;
     r.expansionSpans = w.expansionSpans;
     return r;
 }
@@ -1082,11 +1085,13 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
     }
     auto text = word.text;
     string out_;
+    immutable(size_t)[] quotedDollars;
     bool replaced = false;
     size_t i = 0;
     while (i < text.length)
     {
         if (text[i] != '$') { out_ ~= text[i]; ++i; continue; }
+        if (word.quotedDollars.canFind(i)) quotedDollars ~= out_.length; // moves with the text
         auto rest = text[i + 1 .. $];
         if (rest.startsWith("$")) { out_ ~= "$$"; i += 2; continue; }
         // Trust the lexer's real span over the flat text (`"$d"etc` is `$d`).
@@ -1154,6 +1159,7 @@ bool substituteWord(const Word word, string name, string value, string ifs, out 
     if (out_.canFind('{') || out_.canFind('}')) return false;
     result = copyWord(word);
     result.text = out_;
+    result.quotedDollars = quotedDollars;
     result.dynamic = out_.canFind('$') || out_.canFind('`');
     result.splits = result.dynamic ? word.splits : word.glob;
     return true;
@@ -1371,8 +1377,7 @@ string checkReadonlyLoopCommand(const Simple cmd, string kind, string phase, ref
             ++idLen;
         if (idLen < text.length && text[idLen] == '[')
         {
-            immutable close = subscriptEnd(text, idLen);
-            if (close >= 0 && arithmeticAssigns(text[idLen + 1 .. close]))
+            if (subscriptEnds(text, idLen).any!(close => arithmeticAssigns(text[idLen + 1 .. close])))
                 throw loopBlocked(fail(format("assigns a shell variable through the arithmetic array subscript of `%s`", text)));
         }
     }
@@ -2457,33 +2462,37 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
             break;
         }
         auto name = assignedName(w.text);
-        auto rest = w.text[name.length .. $];
         // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
-        immutable subscripted = rest.startsWith("[");
-        if (subscripted)
+        immutable subscripted = w.text[name.length .. $].startsWith("[");
+        size_t[] operators; // where the `=` or `+=` may be
+        if (!subscripted) operators = [name.length];
+        else foreach (close; subscriptEnds(w.text, name.length))
         {
-            immutable close = subscriptEnd(rest, 0);
-            auto index = rest[1 .. close];
+            auto index = w.text[name.length + 1 .. close];
             if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
-            rest = rest[close + 1 .. $];
+            operators ~= close + 1;
         }
-        immutable append = rest.startsWith("+");
-        auto value = rest[(append ? 2 : 1) .. $];
-        // Only an expansion in the value itself hides the value: one in the
-        // subscript doesn't, and an assignment never expands a glob.
-        immutable valueAt = w.text.length - value.length;
-        immutable literal = !w.expansionDollars.any!(at => at >= valueAt);
+        if (!operators.length) continue;
+        immutable appends = operators.any!(at => w.text[at] == '+');
         // `d+=x` extends any value `d` may hold: one from this line, else the
         // inherited one (empty when unset).
         auto prior = name in out_;
-        auto held = prior !is null ? prior.values.dup : append || subscripted ? [environment.get(name, "")] : null;
+        auto held = prior !is null ? prior.values.dup : appends || subscripted ? [environment.get(name, "")] : null;
         auto known = &out_.require(name);
-        if (w.dynamic || w.glob || append || subscripted) known.computed = true;
+        if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
         // A subscript may name another element: `d` may keep what it held.
         if (subscripted) foreach (v; held) known.add(v);
-        if (!literal) continue;
-        if (append) foreach (v; held) known.add(v ~ value);
-        else known.add(value);
+        foreach (at; operators)
+        {
+            immutable append = w.text[at] == '+';
+            immutable valueAt = at + (append ? 2 : 1);
+            // Only an expansion in the value itself hides the value: one in the
+            // subscript doesn't, and an assignment never expands a glob.
+            if (w.expansionDollars.any!(dollar => dollar >= valueAt)) continue;
+            auto value = w.text[valueAt .. $];
+            if (append) foreach (v; held) known.add(v ~ value);
+            else known.add(value);
+        }
     }
 }
 
@@ -2791,8 +2800,12 @@ unittest
     assert(d("d=x; d[0]=/") == Known(["x", "/"], true) && d("d=x; d[1]=/").known);
     assert(d("d=x; d[i=0]+=/") == Known(["x", "x/"], true));
     // An expansion in the subscript, or a glob, doesn't hide a literal value.
-    foreach (index; ["$i", "${a[0]}", "a[0]", "$(echo 0)", "`echo 0`", "$((0))", "\"$i\"", "b[0]=0"])
+    foreach (index; ["$i", "${a[0]}", "a[0]", "$(echo 0)", "`echo 0`", "$((0))", "\"$i\""])
         assert(d("d=x; d[" ~ index ~ "]=/") == Known(["x", "/"], true), index);
+    // Where the subscript ends isn't certain: each value it may leave counts.
+    foreach (index; ["b[0]=0", "${a[0]=[}", "${a[0]=]}", "$((a[0]=0))", "\"]=\""])
+        assert(d("d=x; d[" ~ index ~ "]=/").values.canFind("/"), index);
+    assert(d("d=x; d[0]=a[1]=/") == Known(["x", "a[1]=/"], true));
     assert(d("d=x; d[$i]+=/") == Known(["x", "x/"], true));
     assert(d("d=x; d[$i]=$y") == Known(["x"], true));
     assert(d("d=x; d=/*") == Known(["x", "/*"], true));

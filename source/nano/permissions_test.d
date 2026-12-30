@@ -805,6 +805,27 @@ unittest
         `d=build; d=/*; rm -rf $d`,
         `a[b[0]]=c rm -rf /`,
         `a["["]=c rm -rf /`,
+        // Where the subscript ends isn't certain.
+        `a=0; d=build; d[${a[0]=[}]=/etc; rm -rf "$d"`,
+        `d=build; d[${a[0]=]}]+=/etc; d[$((a[0]=0))]=/etc; rm -rf "$d"`,
+        `for x in a; do d[${a[0]=[}PATH=0]=1; done`,
+        // An unquoted expansion is split into words, and its globs expand.
+        `d=x; d=./*; rm -rf $d`,
+        `d=./*; rm -rf ${d}`,
+        `d='*'; rm -rf ./$d`,
+        `d=x; d=../*; rm -rf "$x"$d`,
+        `rm -rf ${NANO_UNSET_VAR:-*}`,
+        `d=./*; find $d -delete`,
+        `d=./*; mv $d /tmp/y`,
+        `d="build /"; rm -rf $d`,
+        `d=x; d="build /etc"; rm -rf "a"$d`,
+        `d=" "; find $d -delete`,
+        `d="build /"; find -L $d -delete`,
+        `d="build /"; chmod -R 777 $d`,
+        `d="y /dev/sda"; shred $d`,
+        `IFS=:; d=build:/; rm -rf $d`,
+        `d="build /"; for x in a b; do rm -rf "$x"$d; done`,
+        `d=x; d=/etc; mv --target-directory="$d" y`,
         `for x in a; do d[b[PATH=0]]=1; done`,
         `d=/u; d+=sr; rm -rf "$d"`,
         `NANO_UNSET_VAR+=/; rm -rf "$NANO_UNSET_VAR"`,
@@ -834,6 +855,14 @@ unittest
         `d=x; d[$i]=build; rm -rf "$d"`,
         `d=x; d=y; echo z > "$d"`,
         `d=x; d=/tmp/y; find "$d" -delete`,
+        // Quoted, a value stays one literal word.
+        `d=x; d=./*; rm -rf "$d"`,
+        `d="build /"; rm -rf "$d"`,
+        `d="build /"; e=x; rm -rf "$d"$e`,
+        `d="build /"; shred "$d"`,
+        `d="build out"; rm -rf $d`,
+        `d=build/*; rm -rf $d`,
+        `d=x; d[1]=/etc; rm -rf "$d"`,
     ])
         allowed(command);
 

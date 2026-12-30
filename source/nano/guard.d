@@ -116,6 +116,34 @@ private struct Expanded
 {
     string text;
     bool known;
+    /// `[start, end)` spans of `text` that came from unquoted expansions: the
+    /// shell splits them into words and expands their globs.
+    size_t[2][] open;
+
+    /// Whether an unquoted expansion brought in a wildcard.
+    bool globs() const pure => open.any!(s => text[s[0] .. s[1]].any!(c => "*?[".canFind(c)));
+
+    /// The words the shell splits it into at `separators`; none when it is blank.
+    string[] fields(string separators) const pure
+    {
+        string[] out_;
+        size_t from;
+        void end(size_t to) { if (to > from) out_ ~= text[from .. to]; }
+        foreach (s; open)
+            foreach (i; s[0] .. s[1])
+                if (separators.canFind(text[i])) { end(i); from = i + 1; }
+        end(text.length);
+        return out_;
+    }
+}
+
+unittest
+{
+    auto e = Expanded("a b c d", true, [[2, 5]]); // `"a "$x" d"` with x="b c"
+    assert(e.fields(" ") == ["a b", "c d"] && !e.globs);
+    assert(Expanded("a b", true).fields(" ") == ["a b"]);
+    assert(Expanded(" ", true, [[0, 1]]).fields(" ") == []);
+    assert(Expanded("*/*", true, [[2, 3]]).globs && !Expanded("*/x", true, [[2, 3]]).globs);
 }
 
 /// Most texts one word is checked for. A word whose variables may hold more
@@ -256,6 +284,7 @@ struct Guard
                 foreach (s; targets) protect(s, true, "mv");
                 Word dest;
                 dest.text = dir;
+                dest.dynamic = dir.canFind('$');
                 foreach (d; followSymlink(dest)) protect(d, false, "mv");
             }
             else if (targets.length)
@@ -284,7 +313,7 @@ struct Guard
             break;
         case "shred", "blkdiscard":
             splitFlags(args, flags, targets);
-            foreach (t; targets) deviceWrite(t.text);
+            foreach (t; targets) deviceWrite(t.text, t.quotedDollars, true);
             break;
         case "mke2fs", "mkswap", "wipefs", "fdisk", "sfdisk", "gdisk", "sgdisk", "cfdisk", "parted":
             throw new Blocked(format("`%s` rewrites disk partitions or filesystems", program), destructiveHint);
@@ -353,7 +382,7 @@ struct Guard
         {
             if (a.text.startsWith("-") || a.text == "(" || a.text == "!") break;
             if (!resolve(a).any!(r => r.kind == Res.none)) mayVanish = false;
-            starts ~= follow ? followSymlink(a) : [Word(a.text, a.dynamic, a.glob, a.quoted, a.splits, a.assigns)];
+            starts ~= follow ? followSymlink(a) : [copyWord(a)];
         }
         Word implicit;
         implicit.text = ".";
@@ -392,11 +421,17 @@ struct Guard
     /// Refuse a write to a device. Without the sandbox a target nano-coder
     /// can't resolve (a variable it can't determine, a substitution) is
     /// refused too; with it, the sandbox confines the write (issue #617).
-    void deviceWrite(string target)
+    /// With `splits`, `target` is an operand the shell may split into several
+    /// (a redirect target that splits is an error); see `Word.quotedDollars`.
+    void deviceWrite(string target, const size_t[] quoted = null, bool splits = false)
     {
         if (target.canFind('`')) deviceWriteTo(target, Expanded(target, false));
         else if (!target.canFind('$')) deviceWriteTo(target, Expanded(target, true));
-        else foreach (e; expansions(target)) deviceWriteTo(target, e);
+        else foreach (e; expansions(target, quoted))
+        {
+            if (!splits) deviceWriteTo(target, e);
+            else foreach (field; e.fields(separators)) deviceWriteTo(target, Expanded(field, e.known));
+        }
     }
 
     /// `deviceWrite` for one text `target` may expand to.
@@ -542,28 +577,42 @@ struct Guard
             if (canon !is null) out_ ~= Word(canon);
             else other = true;
         }
-        if (other) out_ ~= Word(word.text, word.dynamic, word.glob, word.quoted, word.splits, word.assigns);
+        if (other) out_ ~= copyWord(word);
         return out_;
     }
 
     /// Everything a path word may resolve to (never empty): one entry for each
-    /// combination of values its variables may hold (issue #668).
+    /// combination of values its variables may hold (issue #668), and for each
+    /// word an unquoted one splits into.
     private Resolution[] resolve(const Word word)
     {
-        if (!word.dynamic) return [resolveText(word, word.text)];
+        if (!word.dynamic) return [resolveText(word.text, word.glob)];
         // An inherited value a builtin may have rebound is unknown, not
         // empty: the path fails closed (issue #617).
         if (referencesVars(word.text, loopBound) || (varsUnknown && word.text.canFind('$'))
             || (envUntrusted && referencesInherited(word.text)))
             return [Resolution(Res.err)];
         Resolution[] out_;
-        foreach (e; expansions(word.text)) out_ ~= resolveText(word, e.text);
+        foreach (e; expansions(word.text, word.quotedDollars))
+        {
+            auto fields = e.fields(separators);
+            if (!fields.length) out_ ~= Resolution(Res.none);
+            foreach (field; fields) out_ ~= resolveText(field, word.glob || e.globs);
+        }
         return out_;
     }
 
-    /// Resolve one expansion `text` of a path word: `~` is expanded, and a
-    /// trailing all-wildcard component is a glob over its parent.
-    private Resolution resolveText(const Word word, string text)
+    /// The characters the shell may split unquoted expansions at: the default
+    /// ones and any the line puts in `IFS`.
+    private string separators() const pure
+    {
+        auto ifs = "IFS" in assigned;
+        return " \t\n" ~ (ifs is null ? "" : ifs.values.join);
+    }
+
+    /// Resolve one expansion `text` of a path word: `~` is expanded, and with
+    /// `glob` a trailing all-wildcard component is a glob over its parent.
+    private Resolution resolveText(string text, bool glob)
     {
         text = expandHome(text);
         if (text is null || !text.length) return Resolution(Res.none);
@@ -575,7 +624,7 @@ struct Guard
         }
         auto raw = joinPath(b, text);
         auto path = text.endsWith("/") ? resolveSymlinks(raw) : resolveParent(raw);
-        if (word.glob)
+        if (glob)
         {
             string[] prefix;
             foreach (part; components(text))
@@ -606,8 +655,9 @@ struct Guard
     /// Every text `text` may expand to: `substitute` for each combination of
     /// the values its variables may hold (issue #668). A variable that may
     /// also hold a computed value gets a placeholder as one of its values.
-    /// Throws `Blocked` when there are too many combinations to check.
-    private Expanded[] expansions(string text)
+    /// `quoted` is the word's `quotedDollars`. Throws `Blocked` when there are
+    /// too many combinations to check.
+    private Expanded[] expansions(string text, const size_t[] quoted)
     {
         auto tooMany = () => new Blocked(format("the variables in `%s` may hold too many different values to check", text),
             "Use a literal path, or split the line into separate commands");
@@ -633,21 +683,24 @@ struct Guard
             picks = next;
         }
         Expanded[] out_;
-        foreach (pick; picks)
-        {
-            bool known;
-            auto t = substitute(text, known, pick);
-            out_ ~= Expanded(t, known);
-        }
+        foreach (pick; picks) out_ ~= expand(text, pick, quoted);
         return out_;
     }
 
     /// Substitute variables; `known` is false when a value is not known
-    /// (unset ones become empty, as the shell would make them). `pick` chooses
-    /// the value of a variable that may hold several, as an index into its
-    /// `Known.values` (past the end: the computed one); without a choice such
-    /// a variable is not known.
-    string substitute(string text, out bool known, const size_t[string] pick = null)
+    /// (unset ones become empty, as the shell would make them).
+    string substitute(string text, out bool known)
+    {
+        auto e = expand(text, null, null);
+        known = e.known;
+        return e.text;
+    }
+
+    /// `substitute`, where `pick` chooses the value of a variable that may hold
+    /// several, as an index into its `Known.values` (past the end: the computed
+    /// one); without a choice such a variable is not known. `quoted` is the
+    /// word's `quotedDollars`.
+    private Expanded expand(string text, const size_t[string] pick, const size_t[] quoted)
     {
         import std.process : environment;
         static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)`);
@@ -699,16 +752,19 @@ struct Guard
         }
         import std.regex : matchAll;
         string out_;
+        size_t[2][] open;
         size_t pos = 0;
         foreach (m; matchAll(text, re))
         {
             auto start = m.pre.length;
-            out_ ~= text[pos .. start] ~ replace(m);
+            out_ ~= text[pos .. start];
+            immutable from = out_.length;
+            out_ ~= replace(m);
+            if (!quoted.canFind(start)) open ~= [from, out_.length];
             pos = start + m.hit.length;
         }
         out_ ~= text[pos .. $];
-        known = k;
-        return out_;
+        return Expanded(out_, k, open);
     }
 
     void git(const Word[] args)

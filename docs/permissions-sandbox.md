@@ -130,7 +130,9 @@ whenever confinement matters.
   command assigns a variable more than once, in a branch or a child shell (`bash -c 'd=x'`) too,
   every literal value it is given is checked, whichever comes last: both `d=x; d=/; rm -rf "$d"` and
   `d=/; d=x; rm -rf "$d"` are blocked. Use a second variable name if an earlier value gets in the way.
-  A value computed at run time (`d=$(mktemp -d)`) is not checked
+  Without quotes, a value is also split into words and its wildcards count: `d=./*; rm -rf $d` and
+  `d="build /"; rm -rf $d` are blocked, `rm -rf "$d"` is not. A value computed at run time
+  (`d=$(mktemp -d)`) is not checked
 - `mkfs`, `fdisk`, `wipefs`, destructive `diskutil`, `dd of=/dev/...` and redirects to
   devices, fork bombs, `shutdown`/`reboot`
 - destructive SQL (`DROP DATABASE|SCHEMA|TABLE`, `TRUNCATE`, `DELETE FROM` without `WHERE`,

@@ -50,6 +50,9 @@ struct Word
     immutable(size_t)[] literalDollars;
     /// Byte offsets in `text` of every `$` that begins a real expansion.
     immutable(size_t)[] expansionDollars;
+    /// Those of `expansionDollars` inside double quotes: the shell neither
+    /// splits nor globs their values, as it does for any other expansion.
+    immutable(size_t)[] quotedDollars;
     /// `[start, end)` byte spans of every bare `$name` expansion, so the real
     /// parameter name survives quote flattening (`"$d"etc` expands `$d`).
     immutable(size_t[2])[] expansionSpans;
@@ -1086,7 +1089,10 @@ private struct Parser
                 word.assignedVars ~= assigned[before .. $];
             }
         if (c != none && (c == '(' || c == '{' || c == '_' || isAlnum(c) || "@*#?$!-".canFind(c)))
+        {
             word.expansionDollars ~= at;
+            if (quoted) word.quotedDollars ~= at;
+        }
         if (c == '(' && peekAt(1) == '(')
         {
             pos += 2;
