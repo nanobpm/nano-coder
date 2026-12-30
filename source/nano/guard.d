@@ -206,6 +206,10 @@ struct Guard
     /// The variables whose values on the line are surely in force wherever it
     /// uses them (`settledVars`).
     bool[string] settled;
+    /// The directory the flat readings of the line's `cd`s lead to (see
+    /// `flatReading`). Used only while `base` is unknown, to keep the refusals
+    /// that rest on it: `detc=/dev; cd "$d"etc; echo y > sda`.
+    string flatBase;
 
     void check(string raw, const Simple[] commands)
     {
@@ -252,7 +256,7 @@ struct Guard
             switch (program)
             {
             case "cd", "pushd": changeDir(args); break;
-            case "popd": base = null; break;
+            case "popd": base = flatBase = null; break;
             default: command(program, args);
             }
         }
@@ -282,17 +286,35 @@ struct Guard
         ptrdiff_t ti = -1;
         foreach (i, a; args)
             if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
-        string next;
-        if (ti < 0) next = home;
-        else if (args[ti].text == "-") next = null;
-        else next = resolveDir(args[ti]);
-        base = (next !is null && !isDir(next)) ? null : next;
+        string next(bool flat)
+        {
+            string dir;
+            if (ti < 0) dir = home;
+            else if (args[ti].text == "-") dir = null;
+            else dir = resolveDir(args[ti], flat);
+            return dir !is null && isDir(dir) ? dir : null;
+        }
+        auto flatFrom = base is null ? flatBase : base;
+        flatBase = null; // no stand-in for `$PWD` in the directory itself
+        auto actual = next(false);
+        base = flatFrom;
+        flatBase = next(true);
+        base = actual;
     }
 
-    string resolveDir(const Word word)
+    /// The directory `word` names from `base`, or null when that isn't
+    /// certain; with `flat`, the one its flat reading names.
+    private string resolveDir(const Word word, bool flat)
     {
         bool known = true;
-        string text = word.dynamic ? substitute(word, known) : word.text;
+        string text = word.text;
+        if (word.dynamic) text = substitute(word, known);
+        if (flat) foreach (misread; flatReading(word))
+        {
+            auto e = expand(misread, null);
+            text = e.text;
+            known = e.known;
+        }
         if (!known || word.glob) return null;
         text = expandHome(text);
         if (text is null || base is null) return null;
@@ -500,20 +522,21 @@ struct Guard
 
     /// Whether `target` is a path like `"$d"etc` or `'a$b'` that is written
     /// without the sandbox: every path it may name must then be harmless, not
-    /// only no device. Unless its values are certain, the flat text, which
-    /// reads a variable that isn't there (`$detc`), must be known as well: that
-    /// refuses a `$d` that may be unset.
+    /// only no device. Unless its values are certain, its flat text, which
+    /// reads a variable that isn't there (`$detc`), is checked here as well: it
+    /// must name no device and, without the sandbox, be known. That refuses a
+    /// `$d` that may be unset.
     private bool looseWrite(const Word target)
     {
-        if (sandboxed) return false;
         bool loose = false;
         foreach (flat; flatReading(target))
         {
-            loose = true;
-            if (exact(target)) continue;
+            loose = !sandboxed;
+            // With the sandbox an unknown (empty) value goes unchecked below.
+            if (exact(target) && (!sandboxed || expansions(target).all!(e => e.known))) continue;
             // Without a choice: one with several values is not known.
             deviceWriteTo(target.text, expand(flat, null));
-            foreach (e; expansions(flat)) deviceWriteTo(target.text, e);
+            if (!sandboxed) foreach (e; expansions(flat)) deviceWriteTo(target.text, e);
         }
         return loose;
     }
@@ -569,7 +592,11 @@ struct Guard
         {
             if (base is null)
             {
-                if (sandboxed) return;
+                if (sandboxed)
+                {
+                    if (flatBase !is null) deviceWriteAt(t, flatBase);
+                    return;
+                }
                 throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
             }
             b = base;
@@ -882,13 +909,18 @@ struct Guard
 
     /// Substitute variables; `known` is false when a value is not known
     /// (unset ones become empty, as the shell would make them), or when the
-    /// flat text has an unknown one and the real value isn't certain.
+    /// real value isn't certain and the flat text has an unknown one or reads
+    /// differently: the shell may then use neither text.
     string substitute(const Word word, out bool known)
     {
         auto e = expand(word, null);
         known = e.known;
         if (known && !exact(word))
-            foreach (flat; flatReading(word)) known = expand(flat, null).known;
+            foreach (flat; flatReading(word))
+            {
+                auto misread = expand(flat, null);
+                known = misread.known && misread.text == e.text;
+            }
         return e.text;
     }
 
@@ -927,7 +959,14 @@ struct Guard
                 else if (a.known) value = a.values[0];
                 else { k = false; value = "__" ~ name ~ "__"; }
             }
-            else if (name == "PWD") { if (base !is null) { value = base; have = true; } }
+            else if (name == "PWD")
+            {
+                // The flat directory only adds refusals: without the sandbox,
+                // where a write to an unknown path is refused, it stays unknown.
+                value = base !is null ? base : flatBase;
+                have = value !is null;
+                if (base is null && !sandboxed) k = false;
+            }
             else if (name == "HOME") { if (home !is null) { value = home; have = true; } }
             else
             {
@@ -973,7 +1012,7 @@ struct Guard
 
     void git(const Word[] args)
     {
-        string dir = base !is null ? base : cwd;
+        string dir = base !is null ? base : flatBase !is null ? flatBase : cwd;
         size_t i = 0;
         while (i < args.length)
         {

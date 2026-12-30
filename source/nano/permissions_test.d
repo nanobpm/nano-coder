@@ -1579,6 +1579,49 @@ unittest
     assert(check(p, `d=/; echo y > "$d"dev/sda`).canFind("device"));
 }
 
+// Where `$d` may not hold the value the line gives it, `"$d"etc` names neither
+// the path with that value nor the one `$detc` reads. A `cd` there leaves the
+// directory unknown, and what `main` refused about `$detc` stays refused, with
+// and without the sandbox (issue #668).
+unittest
+{
+    import nano.sandbox : SandboxMode;
+    auto dir = tmpDir("nano-perm-uncertain-cd");
+    scope (exit) rmrf(dir);
+    mkdirRecurse(joinPath(dir, "build/etc"));
+    mkdirRecurse(joinPath(dir, "build/dev"));
+    symlink("/etc", joinPath(dir, "etc"));
+    symlink("/dev", joinPath(dir, "dev"));
+    foreach (mode; [SandboxMode.off, SandboxMode.workspace])
+    {
+        Policy p;
+        p.sandbox.mode = mode;
+        bool refused(string c) { return p.checkIn("bash", cmdArgs(c), dir).isErr; }
+        foreach (set; ["bash -c 'd=build/'; ", "(d=build/); ", "[ -e y ] && d=build/; ", "d=build/ true; ", "d=build/ | cat; "])
+        {
+            foreach (cd; [`cd "$d"etc; `, `pushd "$d"etc; `, `cd "$d"'etc'; `, `cd -P "$d"etc; `, `cd "$d"etc; cd .; `])
+                foreach (use; ["rm -rf ssl", "find . -delete", "mv ssl x", "chmod -R 777 ssl", `rm -rf "$PWD/ssl/certs/a"`])
+                    assert(refused("unset d; detc=/etc; " ~ set ~ cd ~ use), set ~ cd ~ use);
+            foreach (use; [`cd "$d"dev; echo y > sda`, `cd "$d"dev; cd .; echo y > sda`, `cd "$d"dev; dd if=y of=sda`,
+                `cd "$d"dev; shred sda`, `cd "$d"dev; echo y > "$PWD/sda"`])
+                assert(refused("unset d; ddev=/dev; " ~ set ~ use), set ~ use);
+            foreach (use; [`echo y > "$d"sda`, `dd if=y of="$d"sda`, `shred "$d"sda`])
+                assert(refused("unset d; dsda=/dev/sda; " ~ set ~ use), set ~ use);
+        }
+        foreach (use; [`echo y > "$d"sda`, `dd if=y of="$d"sda`, `shred "$d"sda`])
+            assert(refused("dsda=/dev/sda; d=; cd /dev; " ~ use), use);
+        // `$PWD` is as unknown as the directory.
+        foreach (use; [`cd "$d"etc; cd "$PWD"; rm -rf ssl`, `cd "$d"etc; cd "$PWD/.."; find . -delete`])
+            assert(refused("detc=build; bash -c 'd=x'; " ~ use), use);
+        assert(refused(`detc=build; read d; cd "$d"etc; echo y > "$PWD/sda"`) == (mode == SandboxMode.off));
+        // Certain values, and names that read the same without the quotes.
+        foreach (c; [`d=build/; cd "$d"etc; rm -rf ssl`, `d=build/; detc=/etc; cd "$d"etc; rm -rf ssl`,
+            `bash -c 'd=build'; cd "$d/etc"; rm -rf ssl`, `[ -e y ] && d=build; cd "$d"; rm -rf etc`,
+            `[ -e y ] && d=build/; cd "${d}etc"; rm -rf ssl`, `cd build && rm -rf etc`])
+            assert(!refused(c), c);
+    }
+}
+
 // A command name read from a variable may be a builtin that changes one, which
 // isn't tracked: it gets no benefit from exact quoting, and no variable counts
 // as certain on such a line (issue #668).
