@@ -267,7 +267,9 @@ private int openDirChainNoFollow(string dir, bool create) @trusted nothrow
 /// sandboxed command that can write its parent (the temp directory of a
 /// `--no-session` run) and swapped in a directory of its own is refused
 /// (EPERM), never read, rotated or chmodded through (issue #503).
-private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
+/// `anyDir` skips that last check, for a file the user keeps in a directory of
+/// their own choice.
+private int parentFdNoFollow(string path, out string leaf, bool anyDir = false) @trusted nothrow
 {
     import core.sys.posix.sys.stat : fstat, stat_t;
     import core.sys.posix.unistd : close, getuid;
@@ -281,7 +283,7 @@ private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
     immutable fd = openDirChainNoFollow(i == 0 ? "/" : path[0 .. i], false);
     if (fd < 0) return -1;
     stat_t st;
-    if (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & octal!77) != 0)
+    if (!anyDir && (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & octal!77) != 0))
     {
         close(fd);
         errno = EPERM;
@@ -298,6 +300,20 @@ private int parentFdNoFollow(string path, out string leaf) @trusted nothrow
 int unlinkLogNoFollow(string path) nothrow
 {
     return replaceOwnFileNoFollow(path, null, Replace.removeOnly);
+}
+
+/// Give the file `path` the name `leaf` in its private directory, relative to
+/// that directory's fd (`parentFdNoFollow`): a symlink swapped in for the
+/// directory is never followed, so nothing outside it is renamed. Returns 0,
+/// or -1 with errno set.
+int renameOwnNoFollow(string path, string leaf) nothrow
+{
+    import core.stdc.errno : errno, EINVAL;
+    import std.string : representation;
+    bool plain = leaf.length && leaf != "." && leaf != "..";
+    foreach (c; leaf.representation) if (c == '/' || c == 0) plain = false;
+    if (!plain) { errno = EINVAL; return -1; }
+    return replaceOwnFileNoFollow(path, leaf.representation, Replace.renameOnly);
 }
 
 /// Make the log directory `dir` (absolute) a private directory of this user,
@@ -372,8 +388,9 @@ version (linux) unittest
 /// single link, so a sandboxed command that can write the log directory can't
 /// swap in a symlink or a hard link to a file it may not read itself. The fd
 /// is close-on-exec and non-blocking (a planted FIFO can't hang the open);
-/// `size` is its size. Returns the fd, or -1 with errno set.
-int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
+/// `size` is its size. The directory must be private to this user, unless
+/// `anyDir`. Returns the fd, or -1 with errno set.
+int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
@@ -381,7 +398,7 @@ int openOwnRegularNoFollow(string path, out ulong size) @trusted nothrow
     import core.stdc.errno : errno, EINVAL;
     import std.string : toStringz;
     string leaf;
-    immutable dfd = parentFdNoFollow(path, leaf);
+    immutable dfd = parentFdNoFollow(path, leaf, anyDir);
     if (dfd < 0) return -1;
     immutable fd = openat(dfd, leaf.toStringz, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     close(dfd);
@@ -406,6 +423,7 @@ enum Replace
     /// content or the new, and a failed write leaves the old.
     atomic,
     removeOnly, /// nothing is written (`unlinkLogNoFollow`)
+    renameOnly, /// nothing is written: the data is its new name (`renameOwnNoFollow`)
 }
 
 /// Replace `path` with a new 0600 file holding `data`, for a log writer that
@@ -433,6 +451,9 @@ int replaceOwnFileNoFollow(string path, const(ubyte)[] data, Replace how = Repla
     final switch (how)
     {
         case Replace.removeOnly: return unlinkat(dfd, z, 0);
+        case Replace.renameOnly:
+            import std.string : assumeUTF;
+            return renameat(dfd, z, dfd, data.assumeUTF.toStringz);
         case Replace.unlinkFirst:
             if (unlinkat(dfd, z, 0) != 0 && errno != ENOENT) return -1;
             break;
@@ -488,6 +509,10 @@ unittest // an atomic replacement follows no link, and leaves the old file and n
     // Through a link in place of the directory: refused.
     symlink(dir, buildPath(root, "link"));
     assert(put(buildPath(root, "link", "f"), "three") != 0 && f.readText == "two");
+    // Renaming stays in the directory, and follows no link either.
+    assert(renameOwnNoFollow(buildPath(root, "link", "f"), "g") != 0 && f.readText == "two");
+    foreach (bad; ["", ".", "..", "../g", "a/b", "a\0b"]) assert(renameOwnNoFollow(f, bad) != 0 && f.readText == "two");
+    assert(renameOwnNoFollow(f, "g") == 0 && buildPath(dir, "g").readText == "two" && renameOwnNoFollow(f, "g") != 0);
     // What can't be replaced: a directory.
     mkdirRecurse(buildPath(dir, "sub"));
     assert(put(buildPath(dir, "sub"), "x") != 0);
@@ -541,15 +566,19 @@ int openLogAppendNoFollow(string path) nothrow
 /// user owns with a single link (and, with `chmod600`, made 0600 by fd).
 private int openOwnRegularNoFollow(string path, int flags, bool chmod600) @trusted nothrow
 {
-    import core.sys.posix.fcntl : openat, O_NOFOLLOW, O_NONBLOCK;
+    import core.sys.posix.fcntl : openat, O_CREAT, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, fchmod, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
-    import core.stdc.errno : errno, EINVAL;
+    import core.stdc.errno : errno, EINVAL, ENOENT;
     import std.string : toStringz;
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf);
     if (dfd < 0) return -1;
-    immutable fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
+    int fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
+    // On macOS the loser of two calls that create one file at once can get
+    // ENOENT, though the directory is there: the file is, a moment later.
+    for (int tries = 0; fd < 0 && errno == ENOENT && (flags & O_CREAT) && tries < 100; tries++)
+        fd = openat(dfd, leaf.toStringz, flags | O_NOFOLLOW | O_NONBLOCK, octal600);
     close(dfd);
     if (fd < 0) return -1;
     setCloexec(fd);

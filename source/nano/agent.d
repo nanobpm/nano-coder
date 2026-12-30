@@ -727,16 +727,25 @@ class Agent
         return r;
     }
 
-    void push(Message m)
+    /// Add `m` to the conversation and the log. `taken` names the file that
+    /// kept its text until now (`outbox.remember`), if any: the record names
+    /// it too, so that a crash before it is removed can't bring `m` back.
+    void push(Message m, string taken = null)
     {
+        import std.path : baseName;
         import nano.session : nowStamp;
         if (!m.timestamp.length) m.timestamp = nowStamp();
         // Only the log copy is masked: the live history keeps the reply as
         // produced, so the provider sees it unchanged on the next call.
         auto logged = loggedCopy(m);
-        log.ifSome((SessionLog l) { m.logLine = l.append(logged); });
+        log.ifSome((SessionLog l) { m.logLine = l.append(logged, taken.baseName); });
+        imported!"nano.outbox".forget(taken);
         messages ~= m;
     }
+
+    /// The file that keeps the next input until it is in the log: a message
+    /// another machine sent (`outbox.remember`). Set just before `run`.
+    string takenInput;
 
     /// Run one user input to completion. Returns the final assistant text,
     /// or `cancelledResponse` when the turn was cancelled. Steers that arrive
@@ -788,6 +797,10 @@ class Agent
                 }
             }
         }
+        // This input's only: should it fail before it is logged, the next one
+        // must not have the message forgotten.
+        immutable kept = takenInput;
+        takenInput = null;
         // Every input carries an id; the log pairs it with a turn_end record,
         // so an input without one marks a turn a crash interrupted.
         auto inputId = givenId.length ? givenId
@@ -806,6 +819,9 @@ class Agent
                     break;
                 }
         if (!resuming) log.ifSome((SessionLog l) { l.input(inputId, input, messaging.inputSender); });
+        // A resumed turn has its message in the log. Any other has it kept
+        // until then: the input record alone doesn't bring it back.
+        if (resuming) imported!"nano.outbox".forget(kept);
         turnHistoryCalls = 0;
         turnSerial++;
         outcomeSecrets = null;
@@ -814,7 +830,7 @@ class Agent
         // Esc Esc stops background sub-agents too (issue #266), wherever
         // in the turn it landed.
         scope (exit) if (control.isCancelled && subagentsActive) finishSubagents();
-        try response = runTurn(input, ev, resetControl, automatic, inputId, resuming);
+        try response = runTurn(input, ev, resetControl, automatic, inputId, resuming, kept);
         catch (Exception e)
         {
             log.ifSome((SessionLog l) {
@@ -990,7 +1006,7 @@ class Agent
         ~ "no trailing period.";
 
     private string runTurn(string input, AgentEvents ev, bool resetControl, bool automatic = false,
-        string inputId = null, bool resuming = false)
+        string inputId = null, bool resuming = false, string kept = null)
     {
         if (resetControl) control.startTurn();
         stopBlocks = 0;
@@ -1085,7 +1101,7 @@ class Agent
                 pending = PendingInput(inputId, typed, messages.length);
                 auto bm = Message.user(input);
                 bm.fromSession = messaging.inputSender;
-                push(bm);
+                push(bm, kept);
                 auto reason = o.blockReason.strip.length ? o.blockReason : "Your message was blocked by a UserPromptSubmit hook.";
                 push(Message.assistant(reason, null));
                 ev.text(false, reason);
@@ -1111,7 +1127,7 @@ class Agent
             um.fromSession = messaging.inputSender;
             hasPending = true;
             pending = PendingInput(inputId, typed, messages.length);
-            push(um);
+            push(um, kept);
         }
         string last;
         // Output-limit continuations: the cut-off chunks so far, and how many.
@@ -1257,7 +1273,7 @@ class Agent
             auto sm = Message.user(s.text);
             sm.steered = true;
             sm.fromSession = s.sender;
-            push(sm);
+            push(sm, s.taken);
             echoSender = s.fromPeer ? s.sender : null;
             ev.userMessage(s.text);
             echoSender = null;
@@ -3489,20 +3505,34 @@ class Agent
             throw new hist.HistoryError(denied);
         // Judged by the full address before the other machine hears of it.
         string remoteId;
+        // Why the message waits here for its machine (issue #664), if it does.
+        string offline;
+        bool behind, keeps;
+        const now = stdTimeNow;
         if (away)
         {
-            import nano.remotes : resolveRemote;
-            peers.Status failed;
+            import nano.remotes : mayQueue, resolveRemote;
+            peers.Status failed = peers.Status.unreachable;
             string why = "this session has no links to other machines";
             foreach (s; site)
+            {
+                keeps = messaging.queueHours && mayQueue(s, address.machine);
+                // What was sent earlier arrives first.
+                behind = keeps && imported!"nano.outbox".waitingFor(s.peersDir, address.machine) > 0;
+                if (behind) { why = "earlier messages are still waiting"; break; }
                 foreach (found; resolveRemote(s, address.to, address.machine, failed, why)) remoteId = found.id;
+            }
             if (!remoteId.length)
-                return format("%s: %s: %s", statusText(site.isNone ? peers.Status.unreachable : failed), address.machine,
-                    why.length ? why : "no such session");
-            // The cap is per session there, whatever address names it.
-            target.id = remoteId ~ "@" ~ address.machine;
+            {
+                if (!keeps || failed != peers.Status.unreachable)
+                    return format("%s: %s: %s", statusText(failed), address.machine, why.length ? why : "no such session");
+                offline = why.length ? why : "not linked";
+            }
+            // The cap is per session there, whatever address names it; while
+            // the machine is away only the address is known, so that counts too.
+            if (auto capped = messaging.rateRefusal(ownLog.id, to, now)) throw new hist.HistoryError(capped);
+            target.id = remoteId.length ? remoteId ~ "@" ~ address.machine : to;
         }
-        const now = stdTimeNow;
         if (auto why = messaging.rateRefusal(ownLog.id, target.id, now))
             throw new hist.HistoryError(why);
         peers.PeerMessage pm;
@@ -3511,6 +3541,13 @@ class Agent
         pm.senderName = name;
         pm.text = text;
         pm.messageId = messaging.nextMessageId();
+        // It may be sent again, and is then recognized by its id: that must
+        // be unlike any other session's.
+        if (keeps)
+        {
+            pm.messageId ~= "-" ~ imported!"nano.remotes".randomHex()[0 .. 32];
+            pm.keep = messaging.queueHours * 3600L + imported!"nano.outbox".keepMargin;
+        }
         pm.confirm = confirm;
         pm.hop = hop;
         pm.thread = messaging.nextThread(newThread, ownLog.id, pm.messageId);
@@ -3518,12 +3555,43 @@ class Agent
         peers.Status status;
         // Counted unless it surely never left.
         bool uncertain = true;
-        if (away)
+        if (offline.length) uncertain = false;
+        else if (away)
             foreach (s; site)
                 status = imported!"nano.remotes".sendRemote(s, remoteId, address.machine, pm, note, uncertain);
         else status = peers.send(peers.peersDir(), target.id, pm, note);
-        if (status != peers.Status.unreachable || uncertain) messaging.recordSend(ownLog.id, target.id, now, status);
+        // Lost on the way (issue #664): it is sent again when the link is
+        // back, under its id, so a message that did arrive isn't taken twice.
+        if (keeps && (offline.length || status == peers.Status.unreachable))
+            foreach (s; site)
+            {
+                import nano.outbox : enqueue, timeText;
+                long expires;
+                immutable why = offline.length ? offline : note;
+                if (auto refused = enqueue(s.peersDir, address.machine, remoteId.length ? remoteId : address.to, pm,
+                        messaging.queueHours * 3600L, why, expires, uncertain))
+                {
+                    if (uncertain) countSend(ownLog.id, target.id, to, now, peers.Status.unreachable);
+                    return format("%s: %s: %s, and the message can't be kept for later: %s",
+                        uncertain ? "unreachable" : "refused", address.machine, why, refused);
+                }
+                countSend(ownLog.id, target.id, to, now, peers.Status.queued);
+                return format("%s: %s: %s. The message is kept on this machine until %s and delivered once when %s is linked. %s"
+                    ~ "Don't resend it or wait for a reply; you are told if it doesn't arrive.",
+                    behind ? "queued" : "queued: machine offline", address.machine, why, timeText(expires), address.machine,
+                    remoteId.length ? "" : format("Whether \"%s\" exists there couldn't be checked. ", address.to));
+            }
+        if (uncertain && status == peers.Status.unreachable) note ~= ", and it is not sent again";
+        if (status != peers.Status.unreachable || uncertain) countSend(ownLog.id, target.id, away ? to : target.id, now, status);
         return format("%s: %s", statusText(status), note.length ? note : defaultNote(status, target));
+    }
+
+    /// Count a send for the hourly cap, for its target and for the address it
+    /// was given, by which alone it is known while its machine is away.
+    private void countSend(string own, string target, string address, long now, peers.Status status)
+    {
+        messaging.recordSend(own, target, now, status);
+        if (address != target) messaging.recordSend(own, address, now, status);
     }
 
     /// This machine's end of its links to others (issue #663), used while

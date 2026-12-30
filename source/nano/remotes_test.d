@@ -61,7 +61,7 @@ private struct Caller
 }
 
 private enum key1 = "ab12".replicate(16), key2 = "cd34".replicate(16);
-private enum hello = `{"nano":"bridge","v":1,"name":"there","version":"x","key":"` ~ key1 ~ `"}`;
+private enum hello = `{"nano":"bridge","v":2,"name":"there","version":"x","key":"` ~ key1 ~ `"}`;
 
 unittest // a caller may list and send, nothing else, and never as a configured machine it isn't
 {
@@ -90,7 +90,7 @@ unittest // a caller may list and send, nothing else, and never as a configured 
     assert(c.hear["sessions"].arrayNoRef.length == 0);
     // Another machine can't take over the name while it is linked.
     auto d = Caller.dial(site);
-    d.say(`{"nano":"bridge","v":1,"name":"there","version":"x","key":"` ~ key2 ~ `"}`);
+    d.say(`{"nano":"bridge","v":2,"name":"there","version":"x","key":"` ~ key2 ~ `"}`);
     d.hear;
     assert(d.hear["fatal"].str.canFind("session_machine_name"));
     d.hangUp();
@@ -238,7 +238,7 @@ unittest // a link that goes silent is dropped and redialled; a lost answer is n
     auto site = siteAt(root, [Remote("there", "there", true)]);
     mkdirRecurse(root);
     immutable dials = buildPath(root, "dials");
-    immutable script = `echo x >> "$0"; echo banner; echo '{"nano":"bridge","v":1,"name":"there","version":"x"}';`
+    immutable script = `echo x >> "$0"; echo banner; echo '{"nano":"bridge","v":2,"name":"there","version":"x"}';`
         ~ ` echo '{"ready":1}'; exec sleep 20`;
     auto links = Remotes.start(site, ["sh", "-c", script, dials].idup, Beat(50.msecs, 200.msecs));
     void await(scope bool delegate() @safe done)
@@ -254,7 +254,7 @@ unittest // a link that goes silent is dropped and redialled; a lost answer is n
         assert(sendRemote(site, "sess-1", "there", PeerMessage.init, note, uncertain) == Status.unreachable, note);
         return uncertain;
     });
-    assert(note.canFind("not sent again"), note);
+    assert(note.canFind("may or may not have arrived"), note);
     await(() => dials.readText.length >= 4);
     immutable start = monoNow;
     links.close();
@@ -488,7 +488,7 @@ unittest // a machine that goes by another name than its entry is refused, with 
     auto root = scratch("alias");
     scope (exit) rmdirRecurse(root);
     auto site = siteAt(root, [Remote("build", "there", true)]);
-    immutable script = `echo '{"nano":"bridge","v":1,"name":"there","version":"x"}'; echo '{"ready":1}'; exec sleep 20`;
+    immutable script = `echo '{"nano":"bridge","v":2,"name":"there","version":"x"}'; echo '{"ready":1}'; exec sleep 20`;
     auto links = Remotes.start(site, ["sh", "-c", script].idup);
     scope (exit) links.close();
     string told;

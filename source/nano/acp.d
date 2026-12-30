@@ -759,6 +759,7 @@ final class AcpServer : AgentEvents
                 peers.settle(inbound, true);
                 subCalls = null;
                 terminalCalls = null;
+                agent.takenInput = inbound.pm.taken;
                 runTurn(JSONValue.init, inbound.labelled, null, true, inbound.pm.senderId, inbound.pm.hop, inbound.pm.thread);
                 subCalls = null;
                 terminalCalls = null;
@@ -1173,7 +1174,7 @@ final class AcpServer : AgentEvents
     /// (the log reports what its hook throws).
     private void peerIdChanged(string oldId, string newId)
     {
-        if (auto failed = peers.moveListener(peerListener, peers.peersDir(), newId, peerRouter.requests))
+        if (auto failed = peers.moveListener(peerListener, peers.peersDir(), oldId, newId, peerRouter.requests))
             throw new Exception("messages: " ~ failed);
     }
 
@@ -1534,7 +1535,7 @@ final class AcpServer : AgentEvents
             // kept), even on cancel: its sender was told it was queued.
             leftover = requeuePeerSteers(leftover, (Steer s) {
                 string text = s.text;
-                if (peerRouter.requeueLate(text, s.sender, s.hop, s.thread)) return;
+                if (peerRouter.requeueLate(text, s.sender, s.hop, s.thread, s.taken)) return;
                 stdErr.writeln(format("peer message from %s dropped: inbox full",
                     peers.PeerRouter.senderFromLabel(text)));
             });

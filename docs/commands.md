@@ -56,7 +56,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 - `/subagents` also lists every sub-agent of the session (the last 200; older ones are counted): its id, model, state (queued, running, done, cancelled, truncated), the first line of its task, turns, tokens and elapsed time
 - `/subagents show <id>` - Render a sub-agent's transcript (prompt, answers, tool calls with folded output) from its log, read a message at a time, so even a long log shows without being loaded whole
 - `/subagents stop <id>` / `/subagents stop all` - Stop running or queued sub-agents as the agent's `agent_cancel` does: each gets a few seconds to report what it has (marked cancelled; one that can't is cut off), and the agent receives that as the sub-agent's result. Typed during a turn, it runs when the turn ends. Tab completes `show`/`stop` and the sub-agent ids. `show` and `stop` are terminal-only (not over ACP)
-- `/messages [on|off|confirm on|off] [--save]` - Without an argument, show whether this session sends and receives inter-session messages (see [Inter-session messages](messaging.md#inter-session-messages)). `on` opens the registry socket and offers `session_send` from the next request; `off` closes it. `confirm on|off` switches whether an incoming message waits for you to accept it. `--save` writes `session_messages` / `session_messages_confirm` to the config file
+- `/messages [on|off|confirm on|off] [--save]`, `/messages discard <machine>` - Without an argument, show whether this session sends and receives inter-session messages (see [Inter-session messages](messaging.md#inter-session-messages)). `on` opens the registry socket and offers `session_send` from the next request; `off` closes it. `confirm on|off` switches whether an incoming message waits for you to accept it. `--save` writes `session_messages` / `session_messages_confirm` to the config file. Messages waiting for a [machine that is offline](messaging.md#when-a-machine-is-offline) are listed too; `discard <machine>` throws them away
 - `/plan` - Show the agent's task plan with all notes
 - `/memory [entities] [forget ID] [migrate [--dry-run]]` - List cross-session memories with their ids, each entity's facts, delete one by id, or tag, merge and supersede existing memories with your confirmation (see [Memory](memory.md#memory))
 - `/hooks` - List the loaded external user hooks (from `.claude/settings.json` and friends), the files they came from, and any skipped entries (see [Lifecycle Hooks](hooks.md#lifecycle-hooks))
@@ -97,7 +97,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 | `/tools` |  | List available tools |
 | `/skills` |  | List skills the agent can load |
 | `/subagents` | `[on\|off] [--save] \| show <id> \| stop <id>\|all` | List sub-agents, show or stop one, or switch the agent tool on/off |
-| `/messages` | `[on\|off\|confirm on\|off] [--save]` | Show or switch inter-session messages (session_send) and confirmation |
+| `/messages` | `[on\|off\|confirm on\|off\|discard <machine>] [--save]` | Show or switch inter-session messages (session_send) and confirmation, or discard what waits for an offline machine |
 | `/model` | `[provider/model]` | Show the model and pick a new one (or switch directly) |
 | `/mode` | `[normal\|plan\|auto]` | Show or set the agent mode (Shift+Tab cycles) |
 | `/tweet` | `[on\|off]` | Toggle tweet mode (or set on\|off): messages you type are held to 140 characters |

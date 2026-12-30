@@ -174,9 +174,11 @@ if they don't, the error names both nano-coder versions.
   `/messages` shows each machine's state.
 - A received message is labelled `[from perf@laptop · title]`, a reply to that address
   works, and the session log records the sender as `<session id>@laptop`.
-- The result of a send has one more value, `unreachable`, with the cause. Nothing is kept
-  for later and nothing is sent twice: if the link is lost before the answer comes, the
-  result says that the message may or may not have arrived.
+- A message for a machine that can't be reached now is [kept and delivered
+  later](#when-a-machine-is-offline); the result is then `queued: machine offline`. It is
+  `unreachable`, with the cause, for a machine that isn't configured and with the queue off
+  (then, if the link is lost before the answer comes, the result says that the message may
+  or may not have arrived).
 
 ### Trust
 
@@ -212,6 +214,56 @@ tells callers apart like this:
 Anyone who can already log in to your account can read those files, so this protects against
 mix-ups between machines and against a machine posing as another, not against someone who
 holds your account.
+
+### When a machine is offline
+
+Laptops sleep and change networks. A message for a machine that isn't linked right now
+waits on the sender's disk and is delivered when the link is back, also if the session that
+sent it, or every session here, has ended in between (some session with messages on must
+be running to hold the link).
+
+- **The result** is `queued: machine offline`, with the time until which the message is kept.
+  The session it is for can't be checked before the machine is back, and the result says so.
+  While earlier messages wait, new ones line up behind them.
+- **How long.** `session_messages_queue_hours` (default 24, at most 720); 0 turns the queue
+  off, and such a send fails.
+- **How much.** At most 100 messages and 256 KiB for each machine. A send beyond that is
+  refused with the reason; what was accepted stays.
+- **Arrival.** Ids and handles are resolved when the message arrives, and trust and
+  confirmation are the receiver's, as for a live message. What waits for one session
+  arrives together, in order, and starts one turn. The label of a message that is at least a
+  minute old says when it was sent: `[from perf@laptop · title · sent 2026-01-31 06:00, 3 hours ago]`.
+- **Once.** If the link breaks before the answer comes, the message is sent again under the
+  same id. The receiving machine remembers the ids it took, across restarts and for longer
+  than a message can wait, so it runs once. A message that a session took but hasn't read
+  is kept on that machine too (in `<peers dir>/remotes/`, mode 0600): if the session
+  ends first, it gets the message when it is resumed, in the order they came and with your
+  `/queue edit` applied. The session's log says which it has read, so none comes back
+  after a crash. If it isn't resumed while the sender
+  could still send the message again, that is added to `undelivered.log` there.
+- **If it doesn't arrive**, because it expired, was refused or discarded, or its session isn't
+  running there, the sending session is told once, by an input that starts with
+  `[undelivered]`. If that session has ended, or accepts no messages, the outcome is added to
+  `<peers dir>/remotes/undelivered.log`, and so are the oldest outcomes when more than 200, or
+  512 KiB, are unread for a machine. There is one input for each machine, and more for a long
+  list. If the session ends before it reads one, it gets it when it is resumed; after a day
+  that is added to `undelivered.log` instead.
+- **If it may have arrived.** When a try to deliver a message had no answer, the other machine may
+  have it, for example waiting for its user to accept it. If the message then expires, is
+  discarded, or is refused at a later try, the report says that it may have arrived all the same.
+- **Reports are confirmed like messages.** They come from files that a sandboxed command of some
+  session may be able to write, so they follow `session_messages_confirm`. A session that can't
+  ask (ACP) is, while that is on, only told that there is a report; the report itself is added to
+  `undelivered.log`.
+- **`/messages`** shows how many messages wait for each machine. `/messages discard build-server`
+  throws them away, whichever session sent them, except those being delivered at
+  that moment, or sent within the last three minutes with no answer yet: they may still arrive.
+  For the same reason such a message expires only after those three minutes.
+- **Loop guard.** The hop count and thread are kept, and the hourly cap counts a message when
+  it is sent.
+
+A session that isn't running on a machine that *is* linked stays `not running`: nothing is
+kept for it. The queue is `<peers dir>/remotes/<name>.queue`, mode 0600.
 
 ### The link
 

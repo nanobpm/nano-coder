@@ -43,6 +43,9 @@ struct PeerMessaging
     /// (`session_messages_max_per_hour`, issue #350; 0: no cap): the
     /// backstop for loops that start fresh threads.
     uint maxSendsPerHour = 10;
+    /// How long a message waits for a machine that can't be reached
+    /// (`session_messages_queue_hours`, issue #664; 0: not at all).
+    uint queueHours = 24;
     /// Recent send times (stdTime) per target id, for `maxSendsPerHour`;
     /// pruned to the last hour on every send, so it stays bounded.
     package long[][string] recentSends; // package: tests seed earlier sends

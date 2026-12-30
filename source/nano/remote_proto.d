@@ -5,16 +5,19 @@
 ///
 /// Link format: one JSON object per line in both directions.
 ///
-///   - `{"nano":"bridge","v":1,"name":"laptop","version":"1.80.0",…}` is the
+///   - `{"nano":"bridge","v":2,"name":"laptop","version":"1.80.0",…}` is the
 ///     first line of each side. The dialling side adds `key`, a secret it
 ///     keeps for this remote; the answering side adds `peer`, the hash of its
 ///     own key for a remote of the caller's name.
 ///   - The answering side then says `{"ready":1}`, or `{"duplicate":1}` when
 ///     the two machines are already linked (see `nano.remotes`).
-///   - `{"id":7,"op":"list"}`, `{"id":8,"op":"resolve","to":"perf"}` and
-///     `{"id":9,"op":"send","to":"<id>","params":<message/send params>}` are
-///     the only requests; either side may make them.
-///   - `{"re":7,…}` answers one.
+///   - `{"id":7,"op":"list"}`, `{"id":8,"op":"resolve","to":"perf"}`,
+///     `{"id":9,"op":"send","to":"<id>","params":<message/send params>}` and
+///     `{"id":10,"op":"deliver","messages":[{"to":"perf","params":…},…]}`,
+///     the messages that waited for the link (`nano.outbox`), are the only
+///     requests; either side may make them.
+///   - `{"re":7,…}` answers one; a `deliver` has a `{"status","note","retry"}`
+///     per message in `results`.
 ///   - `{"ping":1}` is the heartbeat; `{"bye":"why"}` and `{"fatal":"why"}`
 ///     end the link.
 module nano.remote_proto;
@@ -31,11 +34,13 @@ import nano.peers : PeerMessage, Status, maxMessageBytes, parseMessage;
 import nano.result : Result, unwrap;
 import nano.safeio : jsonText;
 
-/// The link protocol's version: both sides must speak the same one.
-enum long protocolVersion = 1;
-/// The longest line read from a link or a link socket: a full-size message
-/// and its frame fit; anything longer ends the connection.
-enum size_t maxLineBytes = 2 * maxMessageBytes;
+/// The link protocol's version: both sides must speak the same one. 2 added
+/// `deliver` and that a receiver recognizes a message sent again.
+enum long protocolVersion = 2;
+/// The longest line read from a link or a link socket: a full queue
+/// (`outbox.maxWaitingBytes`) in its frame fits; anything longer ends the
+/// connection.
+enum size_t maxLineBytes = 512 * 1024;
 /// Most sessions a machine reports in one listing.
 enum size_t maxListed = 100;
 /// How deep a frame's JSON may nest (a message's params need six levels), so
@@ -43,6 +48,9 @@ enum size_t maxListed = 100;
 private enum int maxDepth = 16;
 /// The longest title, id-like field and note kept from a link, in bytes.
 private enum size_t maxTitle = 200, maxField = 256, maxNote = 600;
+/// The longest a sender may have us remember a message, or say it waited:
+/// over the longest `session_messages_queue_hours`.
+private enum long maxKeep = 32 * 86_400;
 
 /// One `[[session_remotes]]` entry.
 struct Remote
@@ -286,6 +294,8 @@ Result!(PeerMessage, string) stampInbound(JSONValue params, string machine, bool
     pm.senderTitle = clean(pm.senderTitle, maxTitle);
     pm.messageId = clean(pm.messageId, maxField);
     pm.thread = clean(pm.thread, maxField);
+    if (pm.keep > maxKeep) pm.keep = maxKeep;
+    if (pm.age > maxKeep) pm.age = maxKeep;
     if (!trusted) pm.confirm = true;
     return R.ok(pm);
 }
@@ -437,10 +447,10 @@ unittest // hello: versions, names, banners and hostile input
         import nano.result : unwrapErr;
         return parseHello(line, "server", "1.0.0").unwrap("a hello").unwrapErr("refused");
     }
-    auto v = why(`{"nano":"bridge","v":2,"name":"laptop","version":"9.9.9"}`);
+    auto v = why(`{"nano":"bridge","v":1,"name":"laptop","version":"9.9.9"}`);
     assert(v.canFind("1.0.0") && v.canFind("9.9.9"), v);
-    assert(why(`{"nano":"bridge","v":1,"name":"server"}`).canFind("session_machine_name"));
-    assert(why(`{"nano":"bridge","v":1,"name":"a@b"}`).canFind("not usable"));
+    assert(why(`{"nano":"bridge","v":2,"name":"server"}`).canFind("session_machine_name"));
+    assert(why(`{"nano":"bridge","v":2,"name":"a@b"}`).canFind("not usable"));
     assert(why(`{"fatal":"no\u001b[2J"}`) == "no (2J");
     assert(parseFrame(" ".replicate(maxLineBytes + 1)).isNone);
 }
@@ -462,6 +472,8 @@ unittest // a message can't raise its own trust or fake its origin
     // A trusted link follows the local setting; the sender may still ask.
     assert(!stampInbound(params, "laptop", true).unwrap("valid").confirm);
     params["message"]["metadata"]["nano"]["confirm"] = true;
+    params["message"]["metadata"]["nano"]["keep"] = long.max;
+    assert(stampInbound(params, "laptop", true).unwrap("valid").keep == maxKeep, "the memory of it is bounded");
     assert(stampInbound(params, "laptop", true).unwrap("valid").confirm);
     // A handle or id naming another machine isn't one.
     params["message"]["metadata"]["nano"]["name"] = "boss@hq";
