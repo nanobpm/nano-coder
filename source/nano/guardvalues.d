@@ -99,12 +99,75 @@ private size_t readPrefix(const Word[] words) pure
     return count > 0 && words[count].text == "read" && !words[count].dynamic ? count : 0;
 }
 
+/// `words` with an assignment that its subscript's blanks split up put back
+/// together (`d[ 0 ]=x`).
+private const(Word)[] rejoined(const Word[] words) pure
+{
+    if (!words.any!(w => w.fragment || w.spaced.length)) return words;
+    const(Word)[] out_;
+    foreach (w; words)
+        if (!w.fragment) out_ ~= w.spaced.length ? w.spaced[0] : w;
+    return out_;
+}
+
+/// `w` with `prefix` before it, its expansions moved along.
+private Word prefixed(string prefix, const Word w) pure
+{
+    auto r = copyWord(w);
+    r.text = prefix ~ w.text;
+    r.expansionDollars = null;
+    foreach (at; w.expansionDollars) r.expansionDollars ~= at + prefix.length;
+    r.expansionSpans = null;
+    foreach (span; w.expansionSpans)
+    {
+        size_t[2] moved = [span[0] + prefix.length, span[1] + prefix.length];
+        r.expansionSpans ~= moved;
+    }
+    return r;
+}
+
+/// Add what the array assignment `w` (`d=(a b)`) may set to `out_`. `$d` is the
+/// element at index 0: the first one, or one with a subscript that may be 0.
+private void collectElements(const Word w, ref Values[string] out_)
+{
+    auto name = assignedName(w.text);
+    // `d+=(x)` sets it only when `d` had no elements: it may keep what it held.
+    auto prefix = w.text.endsWith("+=") ? name ~ "[0]=" : name ~ "=";
+    bool atZero = true; // the next element may be the first
+    bool set; // `$d` certainly is one of the elements
+    foreach (e; w.elements)
+    {
+        if (e.text.startsWith("[") && subscriptEnds(e.text, 0).length)
+        {
+            atZero = false;
+            collectAssignment(prefixed(name, e), out_, true);
+            continue;
+        }
+        if (!atZero) continue;
+        string[] alternatives;
+        // `d=({/etc,x})`: unlike in a plain assignment, the braces expand.
+        if (e.splits && !e.quoted && !e.expansionDollars.length && braceExpand(e.text, alternatives)
+            && alternatives.length > 1)
+        {
+            Word first;
+            first.text = alternatives[0];
+            first.glob = e.glob;
+            collectAssignment(prefixed(prefix, first), out_);
+        }
+        else collectAssignment(prefixed(prefix, e), out_);
+        // An element such as `$x` may expand to nothing.
+        if (!e.splits) { atZero = false; set = true; }
+    }
+    if (!set) collectAssignment(w, out_); // as `d=`: it may be empty
+    // The words an `$IFS` splits into are no copy of it.
+    if (auto known = name in out_) known.savesIfs = false;
+}
+
 /// Add what the assignments of `cmd` itself may set to `out_`.
 private void collectCommandValues(const Simple cmd, ref Values[string] out_)
 {
-    import std.process : environment;
     auto offset = loopCommandOffset(cmd.words);
-    auto words = cmd.words[offset .. $];
+    auto words = rejoined(cmd.words[offset .. $]);
     immutable forRead = readPrefix(words);
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
     foreach (name; expansionAssigned(cmd))
@@ -113,8 +176,12 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
         known.computed = true;
         known.savesIfs = false;
     }
+    // Wherever it stands (`eval d=(x)`): the shell accepts an array only where it assigns.
+    foreach (w; words)
+        if (w.elements.length) collectElements(w, out_);
     foreach (i, w; words)
     {
+        if (w.elements.length) continue;
         if (!mayAssign(w.text))
         {
             if (w.text.startsWith("-")) continue;
@@ -128,45 +195,53 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
             break;
         }
         if (i < forRead && (w.text.startsWith("IFS=") || w.text.startsWith("IFS+="))) continue;
-        auto name = assignedName(w.text);
-        // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
-        immutable subscripted = w.text[name.length .. $].startsWith("[");
-        size_t[] operators; // where the `=` or `+=` may be
-        if (!subscripted) operators = [name.length];
-        else foreach (close; subscriptEnds(w.text, name.length))
-        {
-            auto index = w.text[name.length + 1 .. close];
-            if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
-            operators ~= close + 1;
-        }
-        if (!operators.length) continue;
-        auto copied = subscripted ? null : soleVariable(w, name.length + 1);
-        // `IFS=$OLDIFS` restores a value `IFS` had, which already counts.
-        if (name == "IFS" && copied.length)
-            if (auto saved = copied in out_)
-                if (saved.savesIfs) continue;
-        immutable appends = operators.any!(at => w.text[at] == '+');
-        // `d+=x` extends any value `d` may hold: one from this line, else the
-        // inherited one (empty when unset). The shell ignores an inherited `IFS`.
-        auto prior = name in out_;
-        auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
-        immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
-        auto known = &out_.require(name);
-        known.savesIfs = savesIfs;
-        if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
-        // A subscript may name another element: `d` may keep what it held.
-        if (subscripted) foreach (v; held) known.add(v);
-        foreach (at; operators)
-        {
-            immutable append = w.text[at] == '+';
-            immutable valueAt = at + (append ? 2 : 1);
-            // Only an expansion in the value itself hides the value: one in the
-            // subscript doesn't, and an assignment never expands a glob.
-            if (w.expansionDollars.any!(dollar => dollar >= valueAt)) continue;
-            auto value = w.text[valueAt .. $];
-            if (append) foreach (v; held) known.add(v ~ value);
-            else known.add(value);
-        }
+        collectAssignment(w, out_);
+    }
+}
+
+/// Add what the assignment word `w` may set to `out_`. `emptied`: `w` stands
+/// in an array, so an element it appends to (`d=([0]+=x)`) may hold nothing yet.
+private void collectAssignment(const Word w, ref Values[string] out_, bool emptied = false)
+{
+    import std.process : environment;
+    auto name = assignedName(w.text);
+    // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
+    immutable subscripted = w.text[name.length .. $].startsWith("[");
+    size_t[] operators; // where the `=` or `+=` may be
+    if (!subscripted) operators = [name.length];
+    else foreach (close; subscriptEnds(w.text, name.length))
+    {
+        auto index = w.text[name.length + 1 .. close].strip;
+        if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
+        operators ~= close + 1;
+    }
+    if (!operators.length) return;
+    auto copied = subscripted ? null : soleVariable(w, name.length + 1);
+    // `IFS=$OLDIFS` restores a value `IFS` had, which already counts.
+    if (name == "IFS" && copied.length)
+        if (auto saved = copied in out_)
+            if (saved.savesIfs) return;
+    immutable appends = operators.any!(at => w.text[at] == '+');
+    // `d+=x` extends any value `d` may hold: one from this line, else the
+    // inherited one (empty when unset). The shell ignores an inherited `IFS`.
+    auto prior = name in out_;
+    auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
+    immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
+    auto known = &out_.require(name);
+    known.savesIfs = savesIfs;
+    if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
+    // A subscript may name another element: `d` may keep what it held.
+    if (subscripted) foreach (v; held) known.add(v);
+    foreach (at; operators)
+    {
+        immutable append = w.text[at] == '+';
+        immutable valueAt = at + (append ? 2 : 1);
+        // Only an expansion in the value itself hides the value: one in the
+        // subscript doesn't, and an assignment never expands a glob.
+        if (w.expansionDollars.any!(dollar => dollar >= valueAt)) continue;
+        auto value = w.text[valueAt .. $];
+        if (append) foreach (v; held) known.add(v ~ value);
+        if (!append || emptied) known.add(value);
     }
 }
 
@@ -326,6 +401,12 @@ struct ValueGuard
                 if (writesFile(r)) redirect(r.target);
             if (!cmd.words.length) continue;
             const first = cmd.words[0];
+            if (first.spaced.length || first.fragment)
+            {
+                // `d[ 0 ]=x rm -rf /`: the first check takes `d[` for the program.
+                recheck(cmd, rejoined(cmd.words)[first.spaced.length ? 1 : 0 .. $], depth);
+                continue;
+            }
             if (!isAssignment(first.text) && mayAssign(first.text))
             {
                 // `a[b[0]]=c rm -rf /`: the first check takes the assignment
@@ -647,6 +728,13 @@ unittest
     assert(d("d=x; d[0]=a[1]=/") == Values(["x", "a[1]=/"], true));
     assert(d("d=x; d[$i]+=/") == Values(["x", "x/"], true));
     assert(d("d=x; d[$i]=$y") == Values(["x"], true));
+    // `$d` is the first element of an array, or the one its subscript puts there.
+    assert(d("d=(/ x)") == Values(["/"]) && d("d=('/' x) y") == Values(["/"]) && d("d=()") == Values([""]));
+    assert(d("d=x; d=(/ y)") == Values(["x", "/"]) && d("d=x; d=([1]=/)") == Values(["x", ""]));
+    assert(d("d=($x / y)") == Values(["/"], true) && d("d=({/,x})").values.canFind("/"));
+    assert(d("d=x; d+=(/)") == Values(["x", "/"], true));
+    assert(d("d=y; d=([ 0 ]+=/)") == Values(["y", "y/", "/", ""], true));
+    assert(d("d=x; d[ 0 ]=/") == Values(["x", "/"], true) && d("d=x; d[ 1 ]=/").known);
     assert(d("d=x; d=/*") == Values(["x", "/*"], true));
     Values ifs(string c) { return literalValues(parse(c).toOption.unwrap("test line parses")).get("IFS", Values()); }
     assert(ifs("IFS=:; IFS=/") == Values([":", "/"]) && ifs("IFS=:") == Values([":"]));
@@ -661,7 +749,7 @@ unittest
     // Putting a saved `IFS` back adds no value, unless the copy may have changed.
     foreach (c; ["o=$IFS; IFS=:; IFS=$o", `o="$IFS"; IFS=:; IFS="${o}"`, "local o=$IFS; IFS=:; local IFS=$o"])
         assert(ifs(c) == Values([":"]), c);
-    foreach (c; ["o=$IFS; o=$x; IFS=$o", "o=$x; o=$IFS; IFS=$o", "o=$IFS; read o; IFS=$o", "o=$IFS; o+=x; IFS=$o",
+    foreach (c; ["o=($IFS); IFS=$o", "o=$IFS; o[ 0 ]=x; IFS=$o", "o=$IFS; o=$x; IFS=$o", "o=$x; o=$IFS; IFS=$o", "o=$IFS; read o; IFS=$o", "o=$IFS; o+=x; IFS=$o",
         "o=$IFS; o[$i]=x; IFS=$o", "o=$IFS; echo ${o:=$x}; IFS=$o", "o=$IFS; IFS=$o$x", "o=$IFSx; IFS=$o",
         `o=$IFS; IFS="$o"x`, "IFS=$o"])
         assert(ifs(c).computed, c);

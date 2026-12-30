@@ -135,6 +135,9 @@ whenever confinement matters.
   The second check looks at every literal value the command gives a variable, in a branch or a child
   shell (`bash -c 'd=x'`) too, whichever comes last: both `d=x; d=/; rm -rf "$d"` and
   `d=/; d=x; rm -rf "$d"` are blocked, as is `d=/; rm -rf "$d"etc`.
+  An array gives its variable its first element, or the one at subscript 0: `d=x; d=(/etc); rm -rf "$d"`
+  and `d=x; d[ 0 ]=/etc; rm -rf "$d"` are blocked. Uses of an array's elements (`"${d[@]}"`,
+  `"${d[0]}"`) are not checked against the values it holds.
   Without quotes, a value is also split into words and its wildcards count: `d=./*; rm -rf $d` and
   `d="build /"; rm -rf $d` are blocked, `rm -rf "$d"` is not. The value is split at spaces and at
   each value the command gives `IFS`; if `IFS` is computed or read, an unquoted variable is refused

@@ -72,6 +72,15 @@ struct Word
     /// The variables its expansions may assign (see `assigns`), at any level:
     /// `"${x:-${d:=/}}"` assigns `d`. `anyVariable` stands for all of them.
     immutable(string)[] assignedVars;
+    /// The elements of the array that `NAME=` or `NAME+=` starts, as in
+    /// `d=(a b)`. They are also parsed as a command, `a b`: a check of the line
+    /// as written goes on refusing what it did before arrays were known.
+    immutable(Word)[] elements;
+    /// Empty, or the assignment the shell reads where the words of the command
+    /// split its subscript: `d[ 0 ]=x` for the first of `d[`, `0` and `]=x`.
+    immutable(Word)[] spaced;
+    /// One of the other words of such an assignment.
+    bool fragment;
 }
 
 /// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be
@@ -341,6 +350,13 @@ private bool nestedExpansionAssigns(string body) pure
     return false;
 }
 
+/// Whether `text` is `NAME=` or `NAME+=`.
+private bool startsArray(const dchar[] text) pure
+{
+    immutable end = skipName(text, 0);
+    return end > 0 && isIdentStart(text[0]) && (text[end .. $] == "="d || text[end .. $] == "+="d);
+}
+
 /// Whether the words parsed so far are inside an open `[[ ... ]]`.
 private bool inConditional(const Word[] words) pure nothrow
 {
@@ -453,6 +469,12 @@ private struct Parser
     /// Shells disagree on the quotes around this `${...}` body, so none in it
     /// hides a substitution, at any level.
     bool doubt;
+    /// Reading an assignment ahead of the parser that will go over the same text
+    /// (`readSubscripted`, `readElements`): commands in it are left to that one.
+    bool ahead;
+    size_t readTo; /// Up to here an assignment was looked for already.
+    size_t fragmentsTo; /// Up to here words are part of `Word.spaced`.
+    bool unclosed; /// A subscript was found to never end: don't look again.
     size_t braceDepth; /// `${` nested in each other around `pos`
     /// The variables that the expansions parsed so far may assign, without
     /// those in a command substitution (a subshell).
@@ -601,6 +623,7 @@ private struct Parser
         Simple current;
         size_t parens = 0;
         PendingHeredoc[] pending;
+        bool mayBind; // the next word is where the shell accepts an assignment
         for (;;)
         {
             skipBlanks();
@@ -700,7 +723,16 @@ private struct Parser
                 }
                 bool inLoopHead = opensLoopHeader(current.words);
                 auto outStart = out_.length;
+                if (!current.words.length) mayBind = true;
+                immutable start = pos;
+                immutable fragment = start < fragmentsTo;
+                immutable(Word)[] spaced;
+                if (mayBind && !fragment) mayBind = readSubscripted(spaced);
                 auto w = word();
+                w.spaced = spaced;
+                w.fragment = fragment;
+                if (!matching && peek() == '(' && startsArray(chars[start .. pos]) && !inConditional(current.words))
+                    w.elements = readElements();
                 if (inLoopHead) markLoopHeaderSubs(outStart);
                 if (current.words.length == 0 && !w.quoted)
                 {
@@ -709,6 +741,112 @@ private struct Parser
                 }
                 current.words ~= w;
             }
+        }
+    }
+
+    /// Whether the word at `pos` is an assignment, or a keyword that one may
+    /// follow. `spaced` gets the assignment when blanks or operators in its
+    /// subscript would split it. Doesn't move.
+    bool readSubscripted(out immutable(Word)[] spaced) pure
+    {
+        immutable end = skipName(chars, pos);
+        auto name = chars[pos .. end];
+        auto after = chars[end .. $];
+        if (after.startsWith("="d) || after.startsWith("+="d)) return true;
+        if (!after.startsWith("["d))
+            return ["!"d, "if"d, "then"d, "else"d, "elif"d, "do"d, "{"d, "}"d, "fi"d, "esac"d].any!(k =>
+                chars[pos .. $].startsWith(k)
+                && (pos + k.length == chars.length || " \t\r\n"d.canFind(chars[pos + k.length])));
+        // Each text is read ahead once, or `d[;d[;d[` takes quadratic time.
+        if (!name.length || !isIdentStart(name[0]) || matching || ahead || unclosed || pos < readTo) return false;
+        auto reader = Parser(chars, end + 1, depth);
+        reader.ahead = true;
+        Word w;
+        w.text = name.to!string ~ "[";
+        bool split, assigns;
+        try
+        {
+            split = reader.subscriptText(w);
+            assigns = reader.peek() == '=' || (reader.peek() == '+' && reader.peekAt(1) == '=');
+            if (assigns) reader.wordRest(w);
+        }
+        catch (ShellParseError)
+        {
+            unclosed = true; // the shell rejects the line, too
+            return false;
+        }
+        readTo = reader.pos;
+        if (!assigns) return false;
+        if (split)
+        {
+            spaced = [w];
+            fragmentsTo = reader.pos;
+        }
+        return true;
+    }
+
+    /// Add a subscript up to its `]` to `word`, whose `[` was just consumed.
+    /// Returns whether an unquoted blank or operator in it splits it into words.
+    bool subscriptText(ref Word word) pure
+    {
+        immutable opened = saturatingSub(pos, 1);
+        bool split;
+        for (int level = 1; !atEnd;)
+        {
+            if (quotedOrDynamic(word)) continue;
+            auto c = chars[pos++];
+            word.text ~= c;
+            if (c == '[') ++level;
+            else if (c == ']' && --level == 0) return split;
+            else if (c == ' ' || c == '\t' || c == '\r' || isOperator(c)) split = true;
+        }
+        unterminated("[", opened);
+    }
+
+    /// The elements of the array whose `(` is at `pos`; none when the shell
+    /// would reject it. Doesn't move.
+    immutable(Word)[] readElements() pure
+    {
+        if (ahead) return null;
+        auto reader = Parser(chars, pos + 1, depth);
+        reader.ahead = true;
+        try return reader.elementList();
+        catch (ShellParseError) return null; // not an array: nothing is assigned
+    }
+
+    /// ditto, with the `(` consumed.
+    immutable(Word)[] elementList() pure
+    {
+        immutable opened = saturatingSub(pos, 1);
+        immutable(Word)[] list;
+        for (;;)
+        {
+            skipBlanks();
+            if (atEnd) unterminated("array", opened);
+            auto c = peek();
+            Word w;
+            if (c == ')') return list;
+            if (c == '\n') { ++pos; continue; }
+            if (c == '#')
+            {
+                while (!atEnd && peek() != '\n') ++pos;
+                continue;
+            }
+            if ((c == '<' || c == '>') && peekAt(1) == '(')
+            {
+                pos += 2;
+                substitution();
+                w.text = "/dev/fd/63";
+                w.dynamic = true;
+            }
+            else if (isOperator(c)) fail("operator in an array");
+            else if (eat('['))
+            {
+                w.text = "[";
+                subscriptText(w);
+            }
+            wordRest(w);
+            list ~= w;
         }
     }
 
@@ -818,7 +956,7 @@ private struct Parser
     {
         if (depth >= maxDepth) fail("command nests too deeply to inspect");
         auto inner = Parser(chars, pos, depth + 1);
-        inner.matching = matching;
+        inner.matching = matching || ahead;
         scope (exit) pos = inner.pos;
         inner.script(true);
         out_ ~= inner.out_;
@@ -844,7 +982,7 @@ private struct Parser
                 ++pos;
             }
         }
-        if (matching) return;
+        if (matching || ahead) return;
         // Keep unwinding: the outer parseNested turns this into the error result.
         out_ ~= parseNested(inner.to!string, depth + 1)
             .orThrow!(e => new ShellParseError(format("in the backtick command opened at line:col %s: %s",
@@ -916,6 +1054,7 @@ private struct Parser
         auto body = Parser(chars[0 .. pos - 1], start, depth);
         body.braceDepth = braceDepth;
         body.doubt = doubt;
+        body.ahead = ahead;
         body.braceBody(quoted, within);
         out_ ~= body.out_;
         assigned ~= body.assigned;
@@ -1235,30 +1374,49 @@ private struct Parser
         else word.text ~= '\\';
     }
 
+    /// Add the quoted text or expansion at `pos`, outside double quotes, to
+    /// `word`. False when neither starts there.
+    bool quotedOrDynamic(ref Word word) pure
+    {
+        switch (peek())
+        {
+        case '\\': escape(word); break;
+        case '\'': singleQuote(word); break;
+        case '"': doubleQuote(word); break;
+        case '$':
+            if (peekAt(1) == '\'') ansiCString(word);
+            else dollar(word, false);
+            break;
+        case '`':
+            ++pos;
+            backtick();
+            word.expansionDollars ~= word.text.length;
+            word.text ~= "$(...)";
+            word.dynamic = true;
+            word.splits = true;
+            break;
+        default: return false;
+        }
+        return true;
+    }
+
     Word word() pure
     {
         Word word;
+        wordRest(word);
+        return word;
+    }
+
+    /// Add what is left of a word to `word`, which holds its start.
+    void wordRest(ref Word word) pure
+    {
         while (!atEnd)
         {
             auto c = peek();
             if (c == ' ' || c == '\t' || c == '\r' || isOperator(c)) break;
+            if (quotedOrDynamic(word)) continue;
             switch (c)
             {
-            case '\\': escape(word); break;
-            case '\'': singleQuote(word); break;
-            case '"': doubleQuote(word); break;
-            case '$':
-                if (peekAt(1) == '\'') ansiCString(word);
-                else dollar(word, false);
-                break;
-            case '`':
-                ++pos;
-                backtick();
-                word.expansionDollars ~= word.text.length;
-                word.text ~= "$(...)";
-                word.dynamic = true;
-                word.splits = true;
-                break;
             case '*', '?', '[':
                 word.glob = true;
                 word.splits = true;
@@ -1277,7 +1435,6 @@ private struct Parser
         // character, however the lexer produced it.
         foreach (i, ch; word.text)
             if (ch == '$' && !word.expansionDollars.canFind(i)) word.literalDollars ~= i;
-        return word;
     }
 
     /// Unquoted brace expansion (`{a,b}`, `{1..9}`), parsed with the normal
@@ -1292,23 +1449,9 @@ private struct Parser
         {
             auto c = peek();
             if (isOperator(c) || c == ' ' || c == '\t' || c == '\r') break;
+            if (quotedOrDynamic(word)) continue;
             switch (c)
             {
-            case '\\': escape(word); break;
-            case '\'': singleQuote(word); break;
-            case '"': doubleQuote(word); break;
-            case '$':
-                if (peekAt(1) == '\'') ansiCString(word);
-                else dollar(word, false);
-                break;
-            case '`':
-                ++pos;
-                backtick();
-                word.expansionDollars ~= word.text.length;
-                word.text ~= "$(...)";
-                word.dynamic = true;
-                word.splits = true;
-                break;
             case '{':
                 ++depth;
                 word.text ~= c;
@@ -1729,4 +1872,57 @@ unittest // the variables an expansion may assign, at any level
     foreach (e; ["${a['0']:d=0+${e:=0}:1}", "${@:d=0+${e:=0}:1}", "${a[${e:=0}]:d=0:1}"]) assert(vars(e).canFind("d"), e);
     assert(vars("${x:-default} ${x#a=b} ${!ref} $((a == b)) $(: ${d:=/})") == []);
     assert(heredocAssignedVars("${d:=/} ${x") == [anyVariable]);
+}
+
+unittest // an array assignment keeps its elements, next to the words as before
+{
+    static string[] elements(string source)
+    {
+        string[] texts;
+        foreach (e; wordAt(source, 0, 0).elements) texts ~= e.text;
+        return texts;
+    }
+    assert(words("d=(/etc 'a b') rm x") == [["d="], ["/etc", "a b"], ["rm", "x"]]);
+    assert(elements("d=(/etc 'a b')") == ["/etc", "a b"]);
+    assert(elements("d+=( # it's\n\t/etc # (\n b#c )") == ["/etc", "b#c"]);
+    assert(elements("d=([ 0 ]=/etc [a[1] + 1]=\"$x\" [a-c]*)") == ["[ 0 ]=/etc", "[a[1] + 1]=$x", "[a-c]*"]);
+    assert(elements("d=($(x) <(y) `z`)") == ["$(...)", "/dev/fd/63", "$(...)"]);
+    assert(elements("d=()") == [] && elements("d= (a)") == [] && elements("d=(a;b)") == [] && elements("'d'=(a)") == []);
+    assert(wordAt("[[ x =~ d=(a) ]]", 0, 3).elements.length == 0);
+    assert(wordAt("export x d=(a)", 0, 2).elements.length == 1);
+    // The commands in it are found once, and arrays in those too.
+    assert(words("d=($(e=(a)))") == [["d="], ["e="], ["a"], ["$(...)"]]);
+    assert(wordAt("d=($(e=(a)))", 1, 0).elements[0].text == "a");
+}
+
+unittest // an assignment whose subscript the words split
+{
+    static string spaced(string source, size_t cmd = 0, size_t idx = 0)
+    {
+        auto w = wordAt(source, cmd, idx);
+        return w.spaced.length ? w.spaced[0].text : null;
+    }
+    auto w = parse("d[ 0 ]=/etc rm x").unwrap("a valid test command")[0].words;
+    assert(w.length == 5 && !w[0].fragment && w[1].fragment && w[2].fragment && !w[3].fragment);
+    assert(spaced("d[ 0 ]=/etc rm x") == "d[ 0 ]=/etc");
+    assert(spaced("d[ a[ 0 ] + \" ]\" ]+='x y'z") == "d[ a[ 0 ] +  ] ]+=x yz");
+    assert(spaced("d[0 & 1]=x") == "d[0 & 1]=x" && spaced("d[\n0]=x") == "d[\n0]=x");
+    assert(spaced("if x=1 e[0]=2 d[ 0 ]=x; then :; fi", 0, 3) == "d[ 0 ]=x");
+    assert(spaced("e[ 1 ]=2 d[ 0 ]=x", 0, 3) == "d[ 0 ]=x");
+    foreach (none; ["d[0]=x", "d[ 0 ]", "d[ 0 ] =x", "1d[ 0 ]=x", "d[ 0"]) assert(spaced(none) is null, none);
+    assert(spaced("echo d[ 0 ]=x", 0, 1) is null);
+}
+
+unittest // reading assignments ahead costs no more than the text times its depth
+{
+    import std.array : replicate;
+    foreach (unit; ["d[;", "d[ 0 ];", "d[ 0 ]=x;", "d=(a);"]) assert(parse(unit.replicate(10_000)).isOk, unit);
+    assert(parse("d=(a ".replicate(10_000)).isErr);
+    assert(parse("d[;".replicate(10_000) ~ "]=".replicate(10_000)).isOk);
+    foreach (open; ["d=($(", "d[ $("])
+    {
+        auto close = open == "d=($(" ? "))" : ") ]=x";
+        auto deep = parse(open.replicate(15) ~ "a" ~ close.replicate(15)).unwrap("a valid test command");
+        assert(deep.any!(s => s.words[0].text == "a"));
+    }
 }
