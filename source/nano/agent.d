@@ -31,7 +31,8 @@ import nano.question : QuestionError, QuestionBroker, Question, QuestionOption, 
 import std.sumtype : match;
 import nano.mode : AgentMode, planAllows;
 import nano.goal : Outcome, OutcomeStatus, verifyReminder, outcomeToolName = toolName, outcomeDefinition = definition;
-import nano.reminders : Reminders, wrap, ReminderKind, ReminderSwitches, kindName;
+import nano.reminders : Reminders, wrap, ReminderKind, ReminderSwitches, kindName, isSafeguard;
+import nano.shadow : ShadowReason, heldOut, reasonName;
 import mem = nano.memory;
 import ctx = nano.context;
 import dag = nano.summary_dag;
@@ -1017,6 +1018,7 @@ class Agent
         reminders.outcomeTool = outcomeTool;
         reminders.startTurn();
         recallTurnNotes = resuming ? pending.recallNotes : 0;
+        recallTurnAside = resuming ? pending.recallAside : 0;
         // Re-read the recall counts each input: other sessions' fires and
         // uses change muting, and forgotten ids drop out.
         // Load them now, before any tool of this input runs: a
@@ -1798,7 +1800,7 @@ class Agent
         bool dispatched = c.dispatched;
         auto effectiveArgs = c.effectiveArgs;
         Attachment[] attachments;
-        string[] tags; // reminder kinds appended to this result (issue #449)
+        ReminderTags tags; // reminders appended to this result, or suppressed (issues #449, #672)
         string[] redactions; // secrets masked in this result, `detector/kind` (issue #463)
         size_t[] redactionCounts; // copies each tag stands for (issue #502)
         size_t declaredHits; // copies of declared secret values masked (issue #491)
@@ -1862,11 +1864,8 @@ class Agent
             // put back after masking and hook context, tagged, or dropped
             // when off.
             if (auto hint = takeSetuidHint(call.id))
-                if (call.name == "bash" && dispatched && reminderOn(ReminderKind.setuidBlocked))
-                {
+                if (call.name == "bash" && dispatched && allowReminder(tags, ReminderKind.setuidBlocked))
                     result ~= maskExtra(hint);
-                    tagReminder(tags, ReminderKind.setuidBlocked);
-                }
             {
                 import nano.tools : truncateOutput;
                 // bash, read_file, history_read and the web tools bound their
@@ -1918,39 +1917,41 @@ class Agent
             // anchors appear in this call's arguments and whose full
             // text is not already in context. Only calls that ran.
             // A memory tool's own bookkeeping (seen notes, `used` events)
-            // runs even with recall off; it never returns notes.
-            if (dispatched && (reminderOn(ReminderKind.memoryRecall) || mem.isMemoryTool(call.name)))
+            // runs even with recall off; it never returns notes. Nor does
+            // recall that is off: it only logs what it would have shown.
+            if (dispatched)
                 foreach (note; recallMemories(call.name, withPaths(effectiveArgs, patched), !isError, result))
                 {
                     result ~= "\n\n" ~ wrap(maskExtra(note));
-                    tagReminder(tags, ReminderKind.memoryRecall);
+                    tags.fired ~= kindName(ReminderKind.memoryRecall);
                 }
             if (hist.isHistoryTool(call.name)) historyHintPending = false;
-            else if (historyHintPending && historyEnabled && reminderOn(ReminderKind.historyHint)
+            else if (historyHintPending && historyEnabled
                 && hist.looksFailed(call.name, !isError, result))
             {
                 historyHintPending = false;
-                result ~= "\n\n" ~ hist.failedToolHint;
-                tagReminder(tags, ReminderKind.historyHint);
+                if (allowReminder(tags, ReminderKind.historyHint)) result ~= "\n\n" ~ hist.failedToolHint;
             }
             if (isError && call.name == outcomeToolName && imported!"std.algorithm".startsWith(result, verifyReminder))
-                tagReminder(tags, ReminderKind.verifyBeforeComplete);
-            if (remindersEnabled) result ~= remind(call, !isError, result, loopStop, tags);
+                tags.fired ~= kindName(ReminderKind.verifyBeforeComplete);
+            else if (verifySuppressed == call.id && call.name == outcomeToolName)
+                tags.suppress(ReminderKind.verifyBeforeComplete, ShadowReason.disabled);
+            verifySuppressed = null;
+            result ~= remind(call, !isError, result, loopStop, tags);
             // A bash command that backgrounds a process nothing owns: point
             // it at the process tool (issue #490).
-            if (dispatched && call.name == "bash" && reminderOn(ReminderKind.backgroundHint)
+            if (dispatched && call.name == "bash"
                 && tools.has(imported!"nano.bgproc".toolName))
                 if (auto cmd = "command" in effectiveArgs)
-                    if (cmd.type == JSONType.string && imported!"nano.bgproc".backgrounds(cmd.str))
-                    {
+                    if (cmd.type == JSONType.string && imported!"nano.bgproc".backgrounds(cmd.str)
+                        && allowReminder(tags, ReminderKind.backgroundHint))
                         result ~= "\n\n" ~ wrap(imported!"nano.bgproc".backgroundHint);
-                        tagReminder(tags, ReminderKind.backgroundHint);
-                    }
         }
 
         ev.toolEnd(call, toolResultDisplay(result, attachments), isError);
         auto msg = Message.toolResult(call.id, call.name, result, isError);
-        msg.reminders = tags;
+        msg.reminders = tags.fired;
+        msg.shadows = tags.shadows;
         msg.remindersTagged = true;
         msg.redactions = redactions;
         msg.redactionCounts = redactionCounts;
@@ -1984,11 +1985,45 @@ class Agent
         if (recallState != c.recallBefore) recallChanged();
     }
 
-    /// Record that one reminder of `kind` was appended: one tag per
-    /// injection, so stats count each one without reading the text.
-    private static void tagReminder(ref string[] tags, ReminderKind kind) pure
+    /// The reminders of one tool result: one tag per injection, so stats
+    /// count each one without reading the text, and one `kind/reason` per
+    /// eligible reminder that was suppressed (issue #672).
+    private static struct ReminderTags
     {
-        tags ~= kindName(kind);
+        string[] fired, shadows;
+
+        void suppress(ReminderKind kind, ShadowReason why) pure
+        {
+            shadows ~= kindName(kind) ~ "/" ~ reasonName(why);
+        }
+    }
+
+    /// Whether the eligible reminder `kind` reaches the model; tags it either
+    /// way.
+    private bool allowReminder(ref ReminderTags tags, ReminderKind kind)
+    {
+        if (!reminderOn(kind)) tags.suppress(kind, ShadowReason.disabled);
+        else if (!isSafeguard(kind) && reminderHoldout > 0 && heldOut(holdoutSession, kindName(kind), reminderHoldout))
+            tags.suppress(kind, ShadowReason.holdout);
+        else
+        {
+            tags.fired ~= kindName(kind);
+            return true;
+        }
+        return false;
+    }
+
+    /// The session whose holdout choices apply: the parent's for a sub-agent,
+    /// else the log's id, which a resume keeps, without the suffix a recovery
+    /// log adds (`recoverReplaced`). Without a log there is nothing to
+    /// resume, so a random id stands in.
+    private string holdoutSession()
+    {
+        if (holdoutParent.length) return holdoutParent;
+        return log.match!(l => recoveryStem(l.id), () {
+            if (!unloggedSession.length) unloggedSession = imported!"nano.session".newSessionId();
+            return unloggedSession;
+        });
     }
 
     /// Whether a reminder of `kind` may be injected: `reminders = false`
@@ -2000,7 +2035,7 @@ class Agent
 
     /// System reminders for one finished call: plan/memory nudges and the
     /// loop detector, whose hard stop sets `loopStop`. Returns text to append.
-    private string remind(const ref ToolCall call, bool ok, string result, ref string loopStop, ref string[] tags)
+    private string remind(const ref ToolCall call, bool ok, string result, ref string loopStop, ref ReminderTags tags)
     {
         if ((planTools && isPlanTool(call.name)) || (outcomeTool && call.name == outcomeToolName)
             || (timerTools && isTimerTool(call.name)) || (settingsTools && call.name == settings.toolName))
@@ -2012,22 +2047,14 @@ class Agent
         import nano.memory : saveTool;
         if (ok && call.name == saveTool) reminders.memorySaved();
         string extra;
-        foreach (note; reminders.afterToolCall(plan, tools.has(saveTool), reminderKinds))
-        {
-            extra ~= "\n\n" ~ wrap(note.text);
-            tagReminder(tags, note.kind);
-        }
+        foreach (note; reminders.afterToolCall(plan, tools.has(saveTool)))
+            if (allowReminder(tags, note.kind)) extra ~= "\n\n" ~ wrap(note.text);
         auto v = reminders.afterRepeatCall(call.name, call.arguments,
                 call.invalidArguments.length ? call.invalidArguments : null, ok, result ~ extra);
-        if (v.warning && reminderOn(ReminderKind.loopWarning))
-        {
-            extra ~= "\n\n" ~ wrap(v.text);
-            tagReminder(tags, ReminderKind.loopWarning);
-        }
-        else if (v.hardStop && reminderOn(ReminderKind.loopHardStop))
+        if (v.warning && allowReminder(tags, ReminderKind.loopWarning)) extra ~= "\n\n" ~ wrap(v.text);
+        else if (v.hardStop && allowReminder(tags, ReminderKind.loopHardStop))
         {
             extra ~= "\n\n" ~ wrap(loopHardStopNote);
-            tagReminder(tags, ReminderKind.loopHardStop);
             loopStop = v.text;
         }
         return extra;
@@ -3370,10 +3397,12 @@ class Agent
                 auto o = Outcome.fromArgs(args).orThrow!(e => new OutcomeError(e));
                 // Verify-before-complete (Rust #158): `completed` after an
                 // edit with no later bash check is bounced once per turn.
-                if (verifyBeforeComplete && reminderOn(ReminderKind.verifyBeforeComplete) && o.status == OutcomeStatus.completed && editsSinceCheck && !verifyReminderFired)
+                if (o.status == OutcomeStatus.completed && editsSinceCheck && !verifyReminderFired)
                 {
                     verifyReminderFired = true;
-                    throw new OutcomeError(verifyReminder);
+                    if (verifyBeforeComplete && reminderOn(ReminderKind.verifyBeforeComplete))
+                        throw new OutcomeError(verifyReminder);
+                    verifySuppressed = call.id; // `finishCall` logs it (issue #672)
                 }
                 out_ = format("Recorded outcome: %s. Your turn ends now.", o.toJSON["status"].str);
                 reported = o;
@@ -4040,7 +4069,7 @@ class Agent
                     immutable spec = SubSpec(seq, call.id, a.task, model,
                         systemPrompt(cwd, wallNow.toISOExtString[0 .. 10]), defs, limits,
                         log.match!(l => l.path.stripExtension, () => string.init), format("sub-%s", seq), cwd,
-                        remindersEnabled, reminderKinds, secretMask.frozen,
+                        remindersEnabled, reminderKinds, reminderHoldout, holdoutSession, secretMask.frozen,
                         secretSeeds.paths.idup, secretSeeds.extraKeys.idup);
                     if (a.background && !backgroundSubagents)
                         throw new ToolError("agent: background sub-agents are not available here (nothing serves "
@@ -4772,6 +4801,7 @@ class Agent
         old.ifSome((SessionLog o) { newLog.ifSome((SessionLog n) { sameLog = n is o; }); });
         if (!sameLog)
         {
+            unloggedSession = null; // another session makes its own holdout choices
             summaryNodeSeeded = false;
             summaryNodeHigh = 0;
             unsavedId = null; // a new session: a new id
@@ -4858,6 +4888,10 @@ class Agent
     mem.Recall recallState;
     /// Recall notes attached so far for the current input.
     size_t recallTurnNotes;
+    /// Memories logged as `shadow` events in this input that were never
+    /// candidates (`mem.aside`): bounded like the notes, but taking none of
+    /// the notes' budget.
+    private size_t recallTurnAside;
     /// Ids the memory index in the installed system message renders in full:
     /// recall treats them as in context. Derived, never persisted; replaced
     /// whenever the app installs a system prompt (`installSystem`).
@@ -4903,7 +4937,9 @@ class Agent
 
     /// Recall memories whose anchors appear in this dispatched call; returns
     /// the note texts to attach. A memory tool's output instead marks what it
-    /// showed as seen (and logs a `used` event for a fired id).
+    /// showed as seen (and logs a `used` event for a fired id). A memory that
+    /// matches but is suppressed (muted, held out, recall switched off) is
+    /// logged as a `shadow` event and not returned (issue #672).
     private string[] recallMemories(string tool, const JSONValue args, bool ok, string result)
     {
         foreach (store; memory) return recallMemories(store, tool, args, ok, result);
@@ -4938,7 +4974,10 @@ class Agent
             foreach (id; recallState.noteSeenIn(result)) used(id);
         // Acting on a recalled note (a specific of it in this call, or
         // verifying/forgetting it) counts as using it (issue #448).
-        foreach (id; recallState.noteActedOn(tool, args)) used(id);
+        // With recall off, only a memory tool can use one.
+        const off = !reminderOn(ReminderKind.memoryRecall);
+        if (!off || mem.isMemoryTool(tool))
+            foreach (id; recallState.noteActedOn(tool, args)) used(id);
         if (mem.isMemoryTool(tool))
         {
             // A muted memory never fires, so the fired-id tracking can't see
@@ -4954,26 +4993,35 @@ class Agent
         }
         recallState.tick();
         auto budget = saturatingSub(mem.recallNotesPerTurn, recallTurnNotes);
-        // A memory fired often and never used is muted: skipped like one the
-        // index already shows in full (a rule still fires).
-        bool[string] skip;
-        foreach (k, v; indexShown) skip[k] = v;
-        foreach (k, c; recallCounts) if (mem.isMuted(c)) skip[k] = true;
+        // A memory fired often and never used is muted: suppressed, though a
+        // rule still fires.
+        auto gate = mem.RecallGate(mem.mutedIds(recallCounts), off, reminderHoldout,
+            reminderHoldout > 0 ? holdoutSession : null, recallTurnAside);
         auto notes = memoryRecallMode == mem.RecallMode.entity
-            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, skip, budget, recallHeadless)
-            : mem.recall(memory, tool, args, recallState, skip, budget, recallHeadless);
+            ? mem.recallEntities(memory, tool, args, recallRepo, recallState, indexShown, budget, recallHeadless, gate)
+            : mem.recall(memory, tool, args, recallState, indexShown, budget, recallHeadless, gate);
         string[] texts;
         auto haystack = mem.argumentText(args);
         foreach (n; notes)
         {
+            if (mem.aside(n.suppressed)) recallTurnAside++;
+            else recallTurnNotes++;
+            if (n.suppressed.isSome)
+            {
+                mem.logShadow(memory, n.id, tool, session, n.suppressed.unwrap("isSome was checked"));
+                continue;
+            }
             mem.logRecall(memory, "fired", n.id, tool, session);
             if (auto c = n.id in recallCounts) (*c)[0]++;
             else recallCounts[n.id] = [1, 0];
             recallState.watchUse(n.id, n.specifics, haystack);
             texts ~= n.text;
         }
-        recallTurnNotes += notes.length;
-        if (hasPending) pending.recallNotes = recallTurnNotes;
+        if (hasPending)
+        {
+            pending.recallNotes = recallTurnNotes;
+            pending.recallAside = recallTurnAside;
+        }
         return texts;
     }
 
@@ -4984,6 +5032,9 @@ class Agent
     /// orchestrator verifies there.
     bool verifyBeforeComplete = true;
     private bool editsSinceCheck, verifyReminderFired;
+    /// The `report_outcome` call the verify reminder would have bounced had
+    /// it been on; taken by `finishCall`.
+    private string verifySuppressed;
     /// System reminders and the loop detector (config `reminders`).
     bool remindersEnabled = true;
     /// Whether tool `name` writes to a store that outlives the turn (a plan,
@@ -5120,6 +5171,14 @@ class Agent
     /// Which reminder kinds may be injected (config `reminders` as a table,
     /// issue #449): all by default.
     ReminderSwitches reminderKinds;
+    /// Probability of holding back an eligible reminder that is no safeguard
+    /// (config `reminders.holdout`, issue #672), chosen per session and memory
+    /// id or kind.
+    double reminderHoldout = 0;
+    /// A sub-agent's parent session, whose holdout choices it follows.
+    string holdoutParent;
+    /// Stands in for the log's id when nothing is logged.
+    private string unloggedSession;
     private Reminders reminders;
     /// Asks the user (question tool, turn-cap prompt); null or not
     /// interactive means headless: a hard cap and no prompts.

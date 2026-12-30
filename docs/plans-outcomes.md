@@ -115,6 +115,22 @@ history_hint = true
 memory_save = false
 ```
 
+**Suppressed reminders.** When a reminder was due but held back, the message record says so
+beside `reminders`: `"shadows": ["plan_nudge/disabled"]`, the kind and the reason (`disabled`:
+switched off; `holdout`: held back at random). The model never sees it and `stats reminders`
+doesn't count it. Memory recalls are logged per memory instead (see [Memory](memory.md)).
+
+To measure what reminders are worth, `reminders.holdout` (0 to 1, default 0: off) holds each
+one back with that probability. The choice is made once per session and kind (or memory), so a
+session treats a reminder the same way throughout, also after a resume, and a sub-agent follows
+its parent. The safeguards are never held back: `loop_hard_stop`, `verify_before_complete` and
+memories saved as rules.
+
+```toml
+[reminders]
+holdout = 0.2
+```
+
 `nano-coder stats reminders` (or `--stats reminders`, add `--json` for JSON) reads every saved
 session log and prints, per kind, how many times it fired, in how many sessions, its bytes,
 and how often the model did what it asked within the next 2 calls (`plan_*` for the plan

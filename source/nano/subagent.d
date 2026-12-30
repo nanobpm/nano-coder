@@ -493,6 +493,10 @@ struct SubSpec
     bool remindersEnabled = true;
     /// ditto
     imported!"nano.reminders".ReminderSwitches reminderKinds;
+    /// `reminders.holdout` and the parent's session: a child follows its
+    /// parent's choices, as its own log id (`sub-1`) is no random seed.
+    double reminderHoldout = 0;
+    string holdoutSession; /// ditto
     /// The parent's secret masking (`[secrets]`, issue #463), so a child's
     /// log and results are masked too.
     immutable(imported!"nano.secretmask".MaskOptions) secretMask;
@@ -993,6 +997,8 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         agent.verifyBeforeComplete = false;
         agent.remindersEnabled = spec.remindersEnabled;
         agent.reminderKinds = spec.reminderKinds;
+        agent.reminderHoldout = spec.reminderHoldout;
+        agent.holdoutParent = spec.holdoutSession;
         agent.secretMask = spec.secretMask.mutableCopy;
         agent.secretMask.addKnown(keyName, key);
         // The report is masked before it leaves; its log copy too (issue #473).

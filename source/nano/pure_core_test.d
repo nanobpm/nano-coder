@@ -32,6 +32,7 @@ static import nano.mode;
 static import nano.plan;
 static import nano.qwen;
 static import nano.result;
+static import nano.shadow;
 static import nano.shell;
 static import nano.status;
 static import nano.temperature;
@@ -69,6 +70,7 @@ alias pureCore = AliasSeq!(
     nano.plan,
     nano.qwen,
     nano.result,
+    nano.shadow,
     nano.shell,
     nano.status,
     nano.temperature,
