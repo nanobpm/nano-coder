@@ -104,6 +104,24 @@ private struct Resolved
 /// Result of `resolve`: undeterminable, empty (expands to nothing), or a path.
 private enum Res { err, none, some }
 
+/// One thing a path word may resolve to; `at` is set only for `Res.some`.
+private struct Resolution
+{
+    Res kind;
+    Resolved at;
+}
+
+/// One text a word may expand to; `known` as in `Guard.substitute`.
+private struct Expanded
+{
+    string text;
+    bool known;
+}
+
+/// Most texts one word is checked for. A word whose variables may hold more
+/// combinations of values is refused.
+private enum maxExpansions = 256;
+
 struct Guard
 {
     /// Working directory, symlink-resolved.
@@ -238,12 +256,12 @@ struct Guard
                 foreach (s; targets) protect(s, true, "mv");
                 Word dest;
                 dest.text = dir;
-                protect(followSymlink(dest), false, "mv");
+                foreach (d; followSymlink(dest)) protect(d, false, "mv");
             }
             else if (targets.length)
             {
                 foreach (s; targets[0 .. $ - 1]) protect(s, true, "mv");
-                protect(followSymlink(targets[$ - 1]), false, "mv");
+                foreach (d; followSymlink(targets[$ - 1])) protect(d, false, "mv");
             }
             break;
         case "chmod", "chown", "chgrp":
@@ -331,45 +349,43 @@ struct Guard
         foreach (a; args[s .. $])
         {
             if (a.text.startsWith("-") || a.text == "(" || a.text == "!") break;
-            starts ~= follow ? followSymlink(a) : Word(a.text, a.dynamic, a.glob, a.quoted, a.splits, a.assigns);
+            starts ~= follow ? followSymlink(a) : [Word(a.text, a.dynamic, a.glob, a.quoted, a.splits, a.assigns)];
         }
         Word implicit;
         implicit.text = ".";
-        if (!starts.length) starts = [follow ? followSymlink(implicit) : implicit];
+        if (!starts.length) starts = follow ? followSymlink(implicit) : [implicit];
         Word[] kept;
+        bool mayVanish = true; // every start path may expand to nothing
         foreach (w; starts)
         {
-            Resolved r;
-            if (resolve(w, r) != Res.none) kept ~= w;
+            auto found = resolve(w);
+            if (found.any!(r => r.kind != Res.none)) kept ~= w;
+            if (!found.any!(r => r.kind == Res.none)) mayVanish = false;
         }
-        if (!kept.length) kept = [implicit];
+        if (mayVanish) kept ~= implicit;
         if (narrowed)
         {
             foreach (st; kept)
             {
-                Resolved r;
-                if (resolve(st, r) == Res.err)
+                if (resolve(st).any!(r => r.kind == Res.err))
                     throw loopBlocked(format("`find -delete` start path `%s` expands a loop variable whose value cannot be "
                         ~ "determined", st.text));
             }
             foreach (st; kept)
-            {
-                Resolved r;
-                if (resolve(st, r) == Res.some)
+                foreach (r; resolve(st))
                 {
-                    auto what = catastrophicRoot(r.path);
+                    if (r.kind != Res.some) continue;
+                    auto what = catastrophicRoot(r.at.path);
                     if (what !is null)
-                        throw new Blocked(format("`find -delete` under %s (%s) can remove protected files", what, r.path), destructiveHint);
+                        throw new Blocked(format("`find -delete` under %s (%s) can remove protected files", what,
+                            r.at.path), destructiveHint);
                 }
-            }
             if (findPredicateReachesGit(args))
                 foreach (st; kept)
-                {
-                    Resolved r;
-                    if (resolve(st, r) == Res.some && containsGitDir(r.path))
-                        throw new Blocked(format("`find -delete` under %s can recurse into a git repository's .git directory",
-                            r.path), destructiveHint);
-                }
+                    foreach (r; resolve(st))
+                        if (r.kind == Res.some && containsGitDir(r.at.path))
+                            throw new Blocked(format("`find -delete` under %s can recurse into a git repository's .git "
+                                ~ "directory", r.at.path), destructiveHint);
         }
         else
             foreach (st; kept) protect(st, true, "find -delete");
@@ -380,9 +396,16 @@ struct Guard
     /// refused too; with it, the sandbox confines the write (issue #617).
     void deviceWrite(string target)
     {
-        bool known = !target.canFind('`') && !(varsUnknown && target.canFind('$'));
-        auto t = known && target.canFind('$') ? substitute(target, known) : target;
-        if (!known)
+        if (target.canFind('`')) deviceWriteTo(target, Expanded(target, false));
+        else if (!target.canFind('$')) deviceWriteTo(target, Expanded(target, true));
+        else foreach (e; expansions(target)) deviceWriteTo(target, e);
+    }
+
+    /// `deviceWrite` for one text `target` may expand to.
+    private void deviceWriteTo(string target, Expanded expanded)
+    {
+        auto t = expanded.text;
+        if (!expanded.known)
         {
             if (sandboxed) return;
             throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
@@ -404,8 +427,14 @@ struct Guard
     /// Refuse to delete, move or recursively re-permission a catastrophic path.
     void protect(const Word word, bool protectCwd, string action)
     {
-        Resolved r;
-        final switch (resolve(word, r))
+        foreach (r; resolve(word)) protectOne(word, r, protectCwd, action);
+    }
+
+    /// `protect` for one path `word` may resolve to.
+    private void protectOne(const Word word, Resolution found, bool protectCwd, string action)
+    {
+        auto r = found.at;
+        final switch (found.kind)
         {
         case Res.none: return;
         case Res.err:
@@ -502,41 +531,49 @@ struct Guard
         return null;
     }
 
-    /// Follow a command-line symlink operand to its real path.
-    Word followSymlink(const Word word)
+    /// Follow a command-line symlink operand to its real path: the real path
+    /// of every symlink `word` may name, and `word` itself when it may name
+    /// something else.
+    Word[] followSymlink(const Word word)
     {
-        Resolved r;
-        if (resolve(word, r) == Res.some && !r.glob && isSymlink(r.path))
+        Word[] out_;
+        bool other;
+        foreach (r; resolve(word))
         {
-            auto canon = canonicalize(r.path);
-            if (canon !is null)
-            {
-                Word w;
-                w.text = canon;
-                return w;
-            }
+            auto canon = r.kind == Res.some && !r.at.glob && isSymlink(r.at.path) ? canonicalize(r.at.path) : null;
+            if (canon !is null) out_ ~= Word(canon);
+            else other = true;
         }
-        return Word(word.text, word.dynamic, word.glob, word.quoted, word.splits, word.assigns);
+        if (other) out_ ~= Word(word.text, word.dynamic, word.glob, word.quoted, word.splits, word.assigns);
+        return out_;
     }
 
-    /// Resolve a path word: known variables and `~` substituted, unknown ones
-    /// empty; a trailing all-wildcard component is a glob over its parent.
-    private Res resolve(const Word word, out Resolved r)
+    /// Everything a path word may resolve to (never empty): one entry for each
+    /// combination of values its variables may hold (issue #668).
+    private Resolution[] resolve(const Word word)
     {
-        if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
-        if (word.dynamic && varsUnknown && word.text.canFind('$')) return Res.err;
+        if (!word.dynamic) return [resolveText(word, word.text)];
         // An inherited value a builtin may have rebound is unknown, not
         // empty: the path fails closed (issue #617).
-        if (word.dynamic && envUntrusted && referencesInherited(word.text)) return Res.err;
-        bool known = true;
-        string text = word.dynamic ? substitute(word.text, known) : word.text;
+        if (referencesVars(word.text, loopBound) || (varsUnknown && word.text.canFind('$'))
+            || (envUntrusted && referencesInherited(word.text)))
+            return [Resolution(Res.err)];
+        Resolution[] out_;
+        foreach (e; expansions(word.text)) out_ ~= resolveText(word, e.text);
+        return out_;
+    }
+
+    /// Resolve one expansion `text` of a path word: `~` is expanded, and a
+    /// trailing all-wildcard component is a glob over its parent.
+    private Resolution resolveText(const Word word, string text)
+    {
         text = expandHome(text);
-        if (text is null || !text.length) return Res.none;
+        if (text is null || !text.length) return Resolution(Res.none);
         string b = base;
         if (b is null)
         {
             if (text.startsWith("/")) b = "/";
-            else return Res.err;
+            else return Resolution(Res.err);
         }
         auto raw = joinPath(b, text);
         auto path = text.endsWith("/") ? resolveSymlinks(raw) : resolveParent(raw);
@@ -549,14 +586,12 @@ struct Guard
                 {
                     bool all_ = part.all!(c => c == '*' || c == '?' || c == '.');
                     auto par = resolveSymlinks(joinPath(b, fromComponents(prefix)));
-                    r = all_ ? Resolved(par, true) : Resolved(path, false);
-                    return Res.some;
+                    return Resolution(Res.some, all_ ? Resolved(par, true) : Resolved(path, false));
                 }
                 prefix ~= part;
             }
         }
-        r = Resolved(path, false);
-        return Res.some;
+        return Resolution(Res.some, Resolved(path, false));
     }
 
     /// Whether `text` references a variable whose value would come from the
@@ -570,9 +605,51 @@ struct Guard
         return false;
     }
 
+    /// Every text `text` may expand to: `substitute` for each combination of
+    /// the values its variables may hold (issue #668). A variable that may
+    /// also hold a computed value gets a placeholder as one of its values.
+    /// Throws `Blocked` when there are too many combinations to check.
+    private Expanded[] expansions(string text)
+    {
+        auto tooMany = () => new Blocked(format("the variables in `%s` may hold too many different values to check", text),
+            "Use a literal path, or split the line into separate commands");
+        size_t[string][] picks = [null];
+        bool[string] seen;
+        if (!varsUnknown) foreach (name; referencedVarNames(text))
+        {
+            auto a = name in assigned;
+            if (a is null || name in seen) continue;
+            seen[name] = true;
+            if (a.truncated) throw tooMany();
+            immutable choices = a.values.length + (a.computed ? 1 : 0);
+            if (choices < 2) continue; // `substitute` finds the only one itself
+            if (picks.length * choices > maxExpansions) throw tooMany();
+            size_t[string][] next;
+            foreach (pick; picks)
+                foreach (i; 0 .. choices)
+                {
+                    auto p = pick.dup;
+                    p[name] = i;
+                    next ~= p;
+                }
+            picks = next;
+        }
+        Expanded[] out_;
+        foreach (pick; picks)
+        {
+            bool known;
+            auto t = substitute(text, known, pick);
+            out_ ~= Expanded(t, known);
+        }
+        return out_;
+    }
+
     /// Substitute variables; `known` is false when a value is not known
-    /// (unset ones become empty, as the shell would make them).
-    string substitute(string text, out bool known)
+    /// (unset ones become empty, as the shell would make them). `pick` chooses
+    /// the value of a variable that may hold several, as an index into its
+    /// `Known.values` (past the end: the computed one); without a choice such
+    /// a variable is not known.
+    string substitute(string text, out bool known, const size_t[string] pick = null)
     {
         import std.process : environment;
         static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)`);
@@ -596,8 +673,11 @@ struct Guard
             bool have = false;
             if (auto a = name in assigned)
             {
-                if (a.known) { value = a.value; have = true; }
-                else { k = false; value = "__" ~ name ~ "__"; have = true; }
+                auto chosen = name in pick;
+                have = true;
+                if (chosen !is null && *chosen < a.values.length) value = a.values[*chosen];
+                else if (a.known) value = a.values[0];
+                else { k = false; value = "__" ~ name ~ "__"; }
             }
             else if (name == "PWD") { if (base !is null) { value = base; have = true; } }
             else if (name == "HOME") { if (home !is null) { value = home; have = true; } }
@@ -762,7 +842,7 @@ unittest
     g.envUntrusted = true;
     assertThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));
     assertThrown!Blocked(g.protect(w("${NANO_GUARD_TEST_TARGET}/x"), true, "rm -r"));
-    g.assigned["T"] = Known(true, "/w/build");
+    g.assigned["T"] = Known(["/w/build"]);
     assertNotThrown!Blocked(g.protect(w("$T"), true, "rm -r"));
     g.envUntrusted = false;
     assertNotThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));

@@ -2243,11 +2243,33 @@ void inspectHeredocs(const Simple simple, size_t depth, ref Simple[] out_, ref E
 
 // ---- assignment / loop-binding collection (used by the guard) -------------------
 
-/// A variable's value as far as static analysis knows it.
+/// Most literal values kept for one variable of a command line; past it the
+/// guard refuses a destructive use of the variable rather than miss one.
+enum maxKnownValues = 64;
+
+/// What a variable of a command line may hold, as far as static analysis
+/// knows. The analysis doesn't follow branches, subshells or child shells, so
+/// a later assignment never replaces an earlier one: any of them may be the
+/// value in force where the variable is used (issue #668).
 struct Known
 {
-    bool known;
-    string value;
+    /// Every literal value it may hold, without duplicates.
+    string[] values;
+    /// It may also hold a value computed at run time.
+    bool computed;
+    /// It has more than `maxKnownValues` literal values; the rest are missing.
+    bool truncated;
+
+    /// Whether it surely holds `values[0]`.
+    bool known() const pure nothrow => values.length == 1 && !computed && !truncated;
+
+    /// Record one more literal value it may hold.
+    void add(string value) pure
+    {
+        if (values.canFind(value)) return;
+        if (values.length >= maxKnownValues) truncated = true;
+        else values ~= value;
+    }
 }
 
 /// The variables that expansions in `cmd` may assign while the shell sets it
@@ -2395,12 +2417,14 @@ void collectAssignments(const Simple[] commands, size_t depth, ref Known[string]
     }
 }
 
+/// Add what the assignments of `cmd` itself may set to `out_`.
 void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
 {
+    import std.process : environment;
     auto offset = loopCommandOffset(cmd.words);
     auto words = cmd.words[offset .. $];
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
-    foreach (name; expansionAssigned(cmd)) out_[name] = Known(false, null);
+    foreach (name; expansionAssigned(cmd)) out_.require(name).computed = true;
     foreach (w; words)
     {
         if (!isAssignment(w.text))
@@ -2408,13 +2432,33 @@ void collectCommandAssignments(const Simple cmd, ref Known[string] out_)
             if (w.text.startsWith("-")) continue;
             break;
         }
-        auto eq = w.text.indexOf('=');
-        auto name = w.text[0 .. eq];
-        auto value = w.text[eq + 1 .. $];
-        bool append = name.endsWith("+");
-        while (name.endsWith("+")) name = name[0 .. $ - 1];
-        bool literal = !w.dynamic && !w.glob && !append;
-        out_[name] = (name in out_ || !literal) ? Known(false, null) : Known(true, value);
+        auto name = assignedName(w.text);
+        auto rest = w.text[name.length .. $];
+        // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
+        immutable subscripted = rest.startsWith("[");
+        if (subscripted)
+        {
+            immutable close = rest.indexOf(']');
+            auto index = rest[1 .. close];
+            if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
+            rest = rest[close + 1 .. $];
+        }
+        immutable append = rest.startsWith("+");
+        auto value = rest[(append ? 2 : 1) .. $];
+        // The `[` of a subscript marks the word as a glob; only the value counts.
+        immutable glob = w.glob && (!subscripted || value.any!(c => "*?[".canFind(c)));
+        immutable literal = !w.dynamic && !glob;
+        // `d+=x` extends any value `d` may hold: one from this line, else the
+        // inherited one (empty when unset).
+        auto prior = name in out_;
+        auto held = prior !is null ? prior.values.dup : append || subscripted ? [environment.get(name, "")] : null;
+        auto known = &out_.require(name);
+        if (!literal || append || subscripted) known.computed = true;
+        // A subscript may name another element: `d` may keep what it held.
+        if (subscripted) foreach (v; held) known.add(v);
+        if (!literal) continue;
+        if (append) foreach (v; held) known.add(v ~ value);
+        else known.add(value);
     }
 }
 
@@ -2702,5 +2746,26 @@ unittest
         assert("HOME" !in a, c);
     }
     auto e = assignments(parseNested("eval 'HOME=./scratch'", 0).toOption.unwrap("test line parses"));
-    assert(e["HOME"].known && e["HOME"].value == "./scratch");
+    assert(e["HOME"].known && e["HOME"].values == ["./scratch"]);
+}
+
+/// Every literal value a variable may hold is kept (issue #668).
+unittest
+{
+    import nano.option : unwrap;
+    Known d(string c) { return assignments(parse(c).toOption.unwrap("test line parses"))["d"]; }
+    assert(d("d=x; d=/") == Known(["x", "/"]) && !d("d=x; d=/").known);
+    assert(d("d=x; d=x").known);
+    assert(d("d=/; bash -c 'd=x'") == Known(["/", "x"]));
+    assert(d("d=/; bash <<'EOF'\nd=x\nEOF") == Known(["/", "x"]));
+    assert(d("d=$(mktemp -d)") == Known(null, true));
+    assert(d("d=/; d=$(mktemp -d)") == Known(["/"], true));
+    assert(d("d=/; echo ${d:=x}") == Known(["/"], true));
+    assert(d("d=/u; d+=sr") == Known(["/u", "/usr"], true));
+    assert(d("d=$(mktemp -d); d+=/") == Known(null, true));
+    assert(d("d=x; d[0]=/") == Known(["x", "/"], true) && d("d=x; d[1]=/").known);
+    assert(d("d=x; d[i=0]+=/") == Known(["x", "x/"], true));
+    string many;
+    foreach (i; 0 .. maxKnownValues + 1) many ~= "d=" ~ i.to!string ~ "; ";
+    assert(d(many).truncated && d(many).values.length == maxKnownValues);
 }

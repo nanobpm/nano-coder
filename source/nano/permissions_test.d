@@ -782,6 +782,71 @@ unittest // follows_cd_and_assignments_in_the_command
     }
 }
 
+// Issue #668: a second assignment, or one in a child shell, doesn't hide the
+// first; every literal value the variable may hold is checked.
+unittest
+{
+    foreach (command; [
+        `d=x; d=/; rm -rf "$d"`,
+        `d=/; d=x; rm -rf "$d"`,
+        `d=/; d=$(mktemp -d); rm -rf "$d"`,
+        `d=$(mktemp -d); d=/; rm -rf "$d"`,
+        `d=/; bash -c 'd=x'; rm -rf "$d"`,
+        "d=/; bash <<'EOF'\nd=x\nEOF\nrm -rf \"$d\"",
+        "d=/; bash <<< 'd=x'; rm -rf \"$d\"",
+        `d=x; [ -e y ] && d=/etc; rm -rf "$d"`,
+        `d=x; export d=/; rm -rf "${d}"`,
+        `d=; d=x; rm -rf "$d"/*`,
+        `d=x; d[0]=/; rm -rf "$d"`,
+        `d=/u; d+=sr; rm -rf "$d"`,
+        `NANO_UNSET_VAR+=/; rm -rf "$NANO_UNSET_VAR"`,
+        // Several variables: every combination.
+        `a=x; a=/; b=y; b=etc; rm -rf "$a$b"`,
+        // The other commands that resolve paths.
+        `d=x; d=/; mv "$d" y`,
+        `d=x; d=/etc; mv y "$d"`,
+        `d=x; d=/; chmod -R 777 "$d"`,
+        `d=x; d=/; find "$d" -delete`,
+        `d=x; d=/; find "$d" -name '*.o' -delete`,
+        `d=x; d=; find $d -delete`,
+        `d=x; d=/; find -L "$d" -delete`,
+        `d=x; d=/dev/sda; echo y > "$d"`,
+        `d=x; d=/dev/sda; dd if=y of=$d`,
+    ])
+        blocked(command);
+    assert(blocked(`d=x; d=/; rm -rf "$d"`).canFind("filesystem root"));
+
+    foreach (command; [
+        `d=x; d=build; rm -rf "$d"/*`,
+        `d=$(mktemp -d); rm -rf "$d"`,
+        `d=$(mktemp -d); d=$(mktemp -d); rm -rf "$d"`,
+        `d=$(mktemp -d); d+=/; rm -rf "$d"`,
+        `d=x; d=$(mktemp -d); rm -rf "$d"/*`,
+        `d=/; d=x; rm -rf build`,
+        `d=x; d=y; echo z > "$d"`,
+        `d=x; d=/tmp/y; find "$d" -delete`,
+    ])
+        allowed(command);
+
+    // The sandbox confines a write to a computed target, but a device it may
+    // name is still refused.
+    import nano.sandbox : SandboxMode;
+    Policy p;
+    p.sandbox.mode = SandboxMode.workspace;
+    foreach (c; [`d=$(x); d=/dev/sda; echo y > "$d"`, `for d in a; do d=/dev/sda; done; echo y > "$d"`])
+        assert(check(p, c).canFind("device"), c);
+    assert(check(p, `d=$(x); d=y; echo z > "$d"`).isOk);
+
+    // Too many values or combinations to check: refused, not guessed.
+    string many, pairs;
+    foreach (i; 0 .. 70) many ~= format("d=v%s; ", i);
+    assert(blocked(many ~ `rm -rf "$d"`).canFind("too many different values"));
+    allowed(many ~ `echo "$d"`);
+    foreach (v; ["a", "b"]) foreach (i; 0 .. 20) pairs ~= format("%s=v%s; ", v, i);
+    assert(blocked(pairs ~ `rm -rf "$a/$b"`).canFind("too many different values"));
+    allowed(pairs ~ `rm -rf "$a" "$b"`);
+}
+
 // rust: permissions.rs::workspace_under_a_system_directory
 unittest // workspace_under_a_system_directory
 {

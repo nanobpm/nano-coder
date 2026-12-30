@@ -126,7 +126,11 @@ whenever confinement matters.
   or its top-level folders, the working directory or its parents, top-level and system
   directories, and `.git`. `rm -rf *` counts as the working directory. An unset variable counts
   as empty, so `rm -rf "$DIR/"*` is blocked unless written `"${DIR:?}/"*`. Paths follow a `cd` and
-  variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked)
+  variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked). When a
+  command assigns a variable more than once, in a branch or a child shell (`bash -c 'd=x'`) too,
+  every literal value it is given is checked, whichever comes last: both `d=x; d=/; rm -rf "$d"` and
+  `d=/; d=x; rm -rf "$d"` are blocked. Use a second variable name if an earlier value gets in the way.
+  A value computed at run time (`d=$(mktemp -d)`) is not checked
 - `mkfs`, `fdisk`, `wipefs`, destructive `diskutil`, `dd of=/dev/...` and redirects to
   devices, fork bombs, `shutdown`/`reboot`
 - destructive SQL (`DROP DATABASE|SCHEMA|TABLE`, `TRUNCATE`, `DELETE FROM` without `WHERE`,

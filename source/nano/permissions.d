@@ -625,7 +625,7 @@ struct Policy
             // A loop unrolled away still ran: its variable stays loop-bound.
             foreach (name; e.bound) loopBound[name] = true;
             auto assigned = assignments(e.guardSource);
-            foreach (name, _; loopBound) assigned[name] = Known(false, null);
+            foreach (name, _; loopBound) assigned.require(name).computed = true;
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
                 sandbox.active, rebindsVariables(e.guardSource ~ e.commands),
                 e.loopRebinds || (anyVariable in loopBound) !is null);
