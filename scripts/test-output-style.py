@@ -83,31 +83,39 @@ def interactive(args, steps):
         os.execve(binary, [binary, "--yolo", "--sandbox", "off", *args], env)
     out, mark = "", 0
 
-    def wait(text):
-        nonlocal out, mark
+    def read_until(done, what):
+        nonlocal out
         end = time.monotonic() + 30
-        while text not in out[mark:]:
-            assert time.monotonic() < end, "no %r in %r" % (text, out[mark:])
+        while not done():
+            assert time.monotonic() < end, "no %s in %r" % (what, out[mark:])
             if select.select([fd], [], [], 0.2)[0]:
                 try:
                     out += os.read(fd, 65536).decode("utf-8", "replace")
                 except OSError:
                     break
-        assert text in out[mark:], (text, out[mark:])
+        assert done(), (what, out[mark:])
+
+    def wait(text):
+        nonlocal mark
+        read_until(lambda: text in out[mark:], repr(text))
         mark = len(out)
+
+    def enter(line):
+        # Only once the editor reads keys, which it says by turning bracketed paste on. Until then
+        # (starting up, or relaunching) the terminal turns Enter into a newline, which submits nothing.
+        read_until(lambda: out.rfind("\x1b[?2004h") > out.rfind("\x1b[?2004l"), "key mode")
+        os.write(fd, line.encode())
+        time.sleep(0.2)
+        os.write(fd, b"\r")
     try:
         for line, expect in steps:
             if callable(line):
                 line()
             elif line is not None:
-                os.write(fd, line.encode())
-                time.sleep(0.2)
-                os.write(fd, b"\r")
+                enter(line)
             if expect is not None:
                 wait(expect)
-        os.write(fd, b"/exit")
-        time.sleep(0.2)
-        os.write(fd, b"\r")
+        enter("/exit")
         end = time.monotonic() + 30
         while os.waitpid(pid, os.WNOHANG)[0] == 0:
             assert time.monotonic() < end, "did not exit"
