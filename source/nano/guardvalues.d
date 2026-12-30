@@ -325,16 +325,16 @@ unittest
 }
 
 /// Add what the array assignment `w` (`d=(a b)`) may set to `out_`. `$d` is the
-/// element at index 0: the first one, or one with a subscript that may be 0.
+/// element at index 0: the first one, or one with a subscript that may be 0. It
+/// always may be empty, too, whatever the elements are: an associative array may
+/// have no key 0, `unset "d[0]"` removes the element, and one may be computed.
 private void collectElements(const Word w, ref Values[string] out_)
 {
     auto name = assignedName(w.text);
     // `d+=(x)` sets it only when `d` had no elements: it may keep what it held.
     auto prefix = w.text.endsWith("+=") ? name ~ "[0]=" : name ~ "=";
     bool atZero = true; // the next element may be the first
-    bool mayBeEmpty; // an element that may be the first may be ""
-    bool certain; // one of them certainly is there and may be the first
-    foreach (e; w.elements)
+    foreach (i, e; w.elements)
     {
         if (e.indexed)
         {
@@ -343,24 +343,25 @@ private void collectElements(const Word w, ref Values[string] out_)
             // ordinary word instead, a glob that may match nothing.
             if (!e.braces.length || BraceExpander(e).all.length == 1) atZero = false;
         }
-        if (atZero && collectFirst(prefix, e, out_, mayBeEmpty)) { atZero = false; certain = true; }
+        if (atZero && collectFirst(prefix, e, out_)) atZero = false;
+        // An associative array takes keys and values in turn: `d=(0 /etc)`.
+        if (i % 2 == 0 && e.text == "0" && i + 1 < w.elements.length)
+            collectAssignment(prefixed(prefix, w.elements[i + 1]), out_);
     }
-    if (!certain || mayBeEmpty) collectAssignment(w, out_); // as `d=`
+    collectAssignment(w, out_); // as `d=`
     // The words an `$IFS` splits into are no copy of it.
     if (auto known = name in out_) known.savesIfs = false;
 }
 
 /// Add what `prefix` (`d=`) gets when the element `e` is the first of its
 /// array. Returns whether `e` certainly leaves an element, so that no later one
-/// is the first. Sets `mayBeEmpty` when that element may be the empty string.
-private bool collectFirst(string prefix, const Word e, ref Values[string] out_, ref bool mayBeEmpty)
+/// is the first.
+private bool collectFirst(string prefix, const Word e, ref Values[string] out_)
 {
     if (!e.braces.length)
     {
         collectAssignment(prefixed(prefix, e), out_);
-        // `$x` may expand to nothing, `"$x"` and `$x""` to an empty element.
-        if (e.dynamic && e.quoted) mayBeEmpty = true;
-        return !e.splits;
+        return !e.splits; // `$x` may expand to no element at all
     }
     // Unlike in a plain assignment, the braces expand (`d=({/etc,x})`).
     auto expander = BraceExpander(e);
@@ -376,7 +377,6 @@ private bool collectFirst(string prefix, const Word e, ref Values[string] out_, 
         word.glob = a.glob;
         collectAssignment(prefixed(prefix, word), out_);
         if (!word.dynamic && !word.glob) return true;
-        if (word.dynamic && a.quoted) mayBeEmpty = true;
     }
     if (expander.cut || expander.failed) out_.require(assignedName(prefix)).truncated = true;
     return false;
@@ -419,7 +419,8 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
 }
 
 /// Add what the assignment word `w` may set to `out_`. `emptied`: `w` stands
-/// in an array, so an element it appends to (`d=([0]+=x)`) may hold nothing yet.
+/// in an array, so an element it appends to (`d=([0]+=x)`) may hold nothing yet,
+/// and one it computes (`d+=([0]=$x)`) may be empty.
 private void collectAssignment(const Word w, ref Values[string] out_, bool emptied = false)
 {
     import std.process : environment;
@@ -457,7 +458,11 @@ private void collectAssignment(const Word w, ref Values[string] out_, bool empti
         immutable valueAt = at + (append ? 2 : 1);
         // Only an expansion in the value itself hides the value: one in the
         // subscript doesn't, and an assignment never expands a glob.
-        if (w.expansionDollars.any!(dollar => dollar >= valueAt)) continue;
+        if (w.expansionDollars.any!(dollar => dollar >= valueAt))
+        {
+            if (emptied && !append) known.add("");
+            continue;
+        }
         auto value = w.text[valueAt .. $];
         if (append) foreach (v; held) known.add(v ~ value);
         if (!append || emptied) known.add(value);
@@ -689,13 +694,20 @@ struct ValueGuard
             redirectHint(target.text));
     }
 
-    /// Follow a `cd`. The directory is unknown unless every word is certain.
+    /// Follow a `cd`. The directory is unknown unless every word is certain. A
+    /// variable that may only be empty or one value has that value: `cd ""` goes
+    /// nowhere, and an array always may be empty.
     private void changeDir(const Word[] args)
     {
         Word[] words;
         foreach (a; args)
         {
-            auto e = expand(a, null);
+            size_t[string] pick;
+            foreach (name; variablesIn(a))
+                if (auto held = name in values)
+                    if (!held.computed && !held.truncated && held.values.count!(v => v.length > 0) == 1)
+                        pick[name] = held.values.countUntil!(v => v.length > 0);
+            auto e = expand(a, pick);
             if (!e.known) { judge.base = null; return; }
             words ~= literalWord(a, e.text, a.glob);
         }
@@ -948,21 +960,25 @@ unittest
     assert(d("d=x; d[$i]+=/") == Values(["x", "x/"], true));
     assert(d("d=x; d[$i]=$y") == Values(["x"], true));
     // `$d` is the first element of an array, or the one its subscript puts there.
-    assert(d("d=(/ x)") == Values(["/"]) && d("d=('/' x) y") == Values(["/"]) && d("d=()") == Values([""]));
-    assert(d("d=x; d=(/ y)") == Values(["x", "/"]) && d("d=x; d=([1]=/)") == Values(["x", ""]));
-    assert(d("d=($x / y)") == Values(["/"], true) && d("d=({/,x})").values.canFind("/"));
+    assert(d("d=(/ x)") == Values(["/", ""]) && d("d=('/' x) y") == Values(["/", ""]) && d("d=()") == Values([""]));
+    assert(d("d=x; d=(/ y)") == Values(["x", "/", ""]) && d("d=x; d=([1]=/)") == Values(["x", ""]));
+    assert(d("d=($x / y)") == Values(["/", ""], true) && d("d=({/,x})").values.canFind("/"));
     // An alternative that may vanish leaves the next one first; a literal one ends the search.
-    foreach (e; ["{,/}", "{,{/,x}}", "{,}/", "{,/} y"]) assert(d("d=(" ~ e ~ ")") == Values(["/"]), e);
-    assert(d("d=({$x,/} y)") == Values(["/"], true) && d("d=({x*,/} y)") == Values(["x*", "/"], true));
-    assert(d(`d=({"",/})`) == Values([""]) && d(`d=({,"/"})`) == Values(["/"]));
-    assert(d(`d=({"x*",/,y*})`) == Values(["x*"]) && d(`d=({$x,"/"})`) == Values(["/"], true));
-    assert(d("d=({a,b} /)") == Values(["a"]) && d("d=({{,/})") == Values(["{"]));
-    assert(d(`d=("$x" /)`) == Values([""], true) && d(`d=("[0]=/")`) == Values(["[0]=/"]));
-    assert(d("d=([x] /)") == Values(["[x]", "/"], true) && d("d=x; d[ 1 ]=a[0]=/").known);
+    foreach (e; ["{,/}", "{,{/,x}}", "{,}/", "{,/} y"]) assert(d("d=(" ~ e ~ ")") == Values(["/", ""]), e);
+    assert(d("d=({$x,/} y)") == Values(["/", ""], true) && d("d=({x*,/} y)") == Values(["x*", "/", ""], true));
+    assert(d(`d=({"",/})`) == Values([""]) && d(`d=({,"/"})`) == Values(["/", ""]));
+    assert(d(`d=({"x*",/,y*})`) == Values(["x*", ""]) && d(`d=({$x,"/"})`) == Values(["/", ""], true));
+    assert(d("d=({a,b} /)") == Values(["a", ""]) && d("d=({{,/})") == Values(["{", ""]));
+    assert(d(`d=("$x" /)`) == Values([""], true) && d(`d=("[0]=/")`) == Values(["[0]=/", ""]));
+    assert(d("d=([x] /)") == Values(["[x]", "/", ""], true) && d("d=x; d[ 1 ]=a[0]=/").known);
     assert(d("d=([1]=a[0]=/)") == Values([""]) && d("d=([ 0 ]=a[1]=/)").values.canFind("a[1]=/"));
     assert(d("d=(" ~ "{,}".replicate(7) ~ " /)").truncated);
     assert(d("d=x; d+=(/)") == Values(["x", "/"], true));
     assert(d("d=y; d=([ 0 ]+=/)") == Values(["y", "y/", "/", ""], true));
+    // A key 0 of an associative array; a key elsewhere is not one.
+    assert(d("d=(0 /)") == Values(["0", "/", ""]) && d("d=(a 0 /)") == Values(["a", ""]));
+    // An element with a subscript that is computed may be empty, unless it isn't the one at 0.
+    assert(d("d=x; d+=([0]=$y)") == Values(["x", ""], true) && d("d=x; d+=([1]=$y)") == Values(["x"], true));
     assert(d("d=x; d[ 0 ]=/") == Values(["x", "/"], true) && d("d=x; d[ 1 ]=/").known);
     assert(d("d=x; d=/*") == Values(["x", "/*"], true));
     Values ifs(string c) { return literalValues(parse(c).toOption.unwrap("test line parses")).get("IFS", Values()); }

@@ -1033,6 +1033,12 @@ unittest
         `x=yes; d=build; d=("${x:+}"); rm -rf "$d"/etc`, `d=build; d=({"$x",y}); rm -rf "$d"/etc`,
         `d=build; d=($x"" y); rm -rf "$d"/etc`, `d=build; d=($x"" y); rm -rf "$d/etc"`,
         `d=build; d=("$(x)" y); rm -rf "$d/etc"`,
+        // So may any array's first element: without a key 0, overwritten or unset.
+        `declare -A d; d=build; d=(key value); rm -rf "$d"/etc`, `declare -A d=(key value); rm -rf "$d"/etc`,
+        `x=; d=build; d=(build [0]="$x"); rm -rf "$d"/etc`, `x=; d=build; d=(build [ 0 ]=$x); rm -rf "$d"/etc`,
+        `x=; d=build; d+=([0]="$x"); rm -rf "$d"/etc`, `d=(build [$i]="$x"); rm -rf "$d"/etc`, `d=(build [0]=); rm -rf "$d"/etc`,
+        `d=(build x); unset "d[0]"; rm -rf "$d"/etc`, `d=(build); unset d; rm -rf "$d"/etc`,
+        `declare -A d; d=(0 /etc); rm -rf "$d"`, `declare -A d=(a b "0" /etc); rm -rf "$d"`, `declare -A d; d+=(0 /etc); rm -rf "$d"`,
         // What a subscript with blanks stands before is checked.
         `d[ 0 ]=x rm -rf /`, `x=1 d[ 0 ]=x e[ 0 ]+=y rm -rf /`, `d[0 & 1]=x rm -rf /`, `d[ 0 ]=x bash -c 'rm -rf /'`,
         `d[ 0 ]=$(rm -rf /)`, `d=($(rm -rf /))`, `d[ $(rm -rf /) ]=x`,
@@ -1047,7 +1053,7 @@ unittest
         `d=({build,out} /etc); rm -rf "$d"`, `d=({"build",/etc}); rm -rf "$d"`, `d=("{,/etc}"); rm -rf "$d"`,
         // Quotes and wildcards count only in the alternative they are in.
         `d=build; d=({"build*",/etc,x*}); rm -rf "$d"`, `d=build; d=({\?,/etc,x?}); rm -rf "$d"`, `d=build; d=({"[a",/etc,[b]}); rm -rf "$d"`,
-        `d=build; d=({,"x"}); rm -rf "$d"/etc`, `d=build; d=({x,""}); rm -rf "$d"/etc`,
+        `declare -A d; d=build; d=(key /etc); rm -rf "$d"`, `d=(build [1]="$x"); rm -rf "$d"`, `d=build; d+=([1]="$x"); rm -rf "$d"/etc`,
         `d=build; d=([1]={x} /etc); rm -rf "$d"`, `d=build; d=("[0]=/etc"); rm -rf "$d"`, `d=build; d=([0]"="/etc); rm -rf "$d"`, `d=build; d=(\[0]=/etc); rm -rf "$d"`,
         `d=build; d[ 1 ]=a[0]=/etc; rm -rf "$d"`, `d=build; d[ 0 ]=a[0]=/etc; rm -rf "$d"`, `d=build; d=([ 1 ]=a[0]=/etc); rm -rf "$d"`,
         `d=build; [[ x =~ d=(/etc) ]]; rm -rf "$d"`,
