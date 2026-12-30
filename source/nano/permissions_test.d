@@ -904,6 +904,10 @@ unittest
         `read d; d[0]=x; rm -rf "$d"`,
         `d[$i]=build; eval "rm -rf $d"`,
         `d=x; read d; rm -rf "$d"etc`,
+        // An `IFS` set only for a `read` hides no other one.
+        `IFS=:; d=build:/etc; rm -rf $d`,
+        `IFS=:; IFS=. read -r a b < f; d=build:/etc; rm -rf $d`,
+        `IFS=. read -r IFS < f; d="build:/etc"; rm -rf $d`,
         // A saved `IFS` put back doesn't hide the value in between.
         `o=$IFS; IFS=:; d=build:/etc; rm -rf $d; IFS=$o`,
         `o=$IFS; o=$x; IFS=$o; d=build:/etc; rm -rf $d`,
@@ -967,6 +971,10 @@ unittest
         `o="$IFS"; IFS=,; echo $x; IFS="$o"; f=out.txt; echo hi > $f`,
         `IFS=$(printf '\n\t'); d=/tmp/x; rm -rf $d/y`,
         `IFS="$sep" read -r a b < f; d=build; rm -rf $d`,
+        // An `IFS` set only for a `read` splits nothing else.
+        `IFS=. read -r a b <<< "$v"; d=./build; rm -rf $d`,
+        `IFS=- read -r a b <<< "$v"; d=/tmp-x/a; rm -rf $d`,
+        `IFS="$sep" read -r a b < f; d="a b"; rm -rf $d`,
         `IFS=$sep; f=a.txt; mv $f b.txt`,
         `d=x; read y; d[$i]=build; rm -rf "$d"`,
         `d[$i]=build; read y; d=x; rm -rf "$d"`,

@@ -139,7 +139,8 @@ whenever confinement matters.
   `d="build /"; rm -rf $d` are blocked, `rm -rf "$d"` is not. The value is split at spaces and at
   each value the command gives `IFS`; if `IFS` is computed or read, an unquoted variable is refused
   unless its value is an ordinary path (letters, digits, `._-/~` and wildcards). Restoring a saved
-  `IFS` (`OLDIFS=$IFS; ...; IFS=$OLDIFS`) is fine.
+  `IFS` (`OLDIFS=$IFS; ...; IFS=$OLDIFS`) is fine, and an `IFS` set only for a `read`
+  (`IFS=, read -r a b`) doesn't count.
   A value computed at run time (`d=$(mktemp -d)`) is not checked
 - `mkfs`, `fdisk`, `wipefs`, destructive `diskutil`, `dd of=/dev/...` and redirects to
   devices, fork bombs, `shutdown`/`reboot`

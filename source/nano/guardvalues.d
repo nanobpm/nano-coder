@@ -15,7 +15,7 @@ module nano.guardvalues;
 
 @safe:
 
-import std.algorithm : all, any, canFind, filter, startsWith, endsWith;
+import std.algorithm : all, any, canFind, countUntil, filter, startsWith, endsWith;
 import std.array : array;
 import std.conv : to;
 import std.format : format;
@@ -90,12 +90,22 @@ private string soleVariable(const Word w, size_t from) pure
     return isShellIdentifier(name) && bareName(w, from, name) == name ? name : null;
 }
 
+/// How many assignments stand before the literal `read` that `words` run; 0
+/// when they run anything else. Such an assignment is in force only for the
+/// `read`, so an `IFS` among them splits no expansion of the commands after it.
+private size_t readPrefix(const Word[] words) pure
+{
+    immutable count = words.countUntil!(w => !mayAssign(w.text));
+    return count > 0 && words[count].text == "read" && !words[count].dynamic ? count : 0;
+}
+
 /// Add what the assignments of `cmd` itself may set to `out_`.
 private void collectCommandValues(const Simple cmd, ref Values[string] out_)
 {
     import std.process : environment;
     auto offset = loopCommandOffset(cmd.words);
     auto words = cmd.words[offset .. $];
+    immutable forRead = readPrefix(words);
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
     foreach (name; expansionAssigned(cmd))
     {
@@ -117,6 +127,7 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
                 if (auto known = name in out_) known.savesIfs = false;
             break;
         }
+        if (i < forRead && (w.text.startsWith("IFS=") || w.text.startsWith("IFS+="))) continue;
         auto name = assignedName(w.text);
         // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
         immutable subscripted = w.text[name.length .. $].startsWith("[");
@@ -638,7 +649,12 @@ unittest
     assert(d("d=x; d[$i]=$y") == Values(["x"], true));
     assert(d("d=x; d=/*") == Values(["x", "/*"], true));
     Values ifs(string c) { return literalValues(parse(c).toOption.unwrap("test line parses")).get("IFS", Values()); }
-    assert(ifs("IFS=:; IFS=/") == Values([":", "/"]) && ifs("IFS= read -r d") == Values([""]));
+    assert(ifs("IFS=:; IFS=/") == Values([":", "/"]) && ifs("IFS=:") == Values([":"]));
+    // One set only for a `read` is gone after it.
+    foreach (c; ["IFS= read -r d", "IFS=$x read -r d", "a=b IFS+=: read d", "if IFS=, read d; then :; fi"])
+        assert(ifs(c) == Values(), c);
+    foreach (c; ["IFS=: eval x", "IFS=: true", "export IFS=: read", "IFS=:; IFS=. read d"]) assert(ifs(c) == Values([":"]), c);
+    assert(ifs("IFS=. read IFS") == Values(null, true));
     assert(ifs("IFS+=:") == Values([defaultIfs ~ ":"], true));
     foreach (c; ["read -r IFS", "printf -v IFS :", "command read a IFS"]) assert(ifs(c) == Values(null, true), c);
     assert(ifs("unset IFS") == Values() && ifs("echo IFS") == Values());
