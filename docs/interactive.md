@@ -155,7 +155,11 @@ hard link, is refused unless `instruction_imports_outside_project` is set, and a
 
 The session log and `--trajectory` record the style in use, and an interactive `--resume` restores it.
 A headless run or an ACP session uses only the flag or the config; with piped input, `/output-style`
-lists the styles but doesn't switch.
+lists the styles but doesn't switch. A piped `/relaunch` is refused when the file of the `--output-style`
+name is gone.
+
+If the session log can't be written (a full disk), a switch still applies and says the style wasn't
+recorded. A turn records it first, so the next message isn't sent until the log can be written.
 
 ## Output and Verbosity
 

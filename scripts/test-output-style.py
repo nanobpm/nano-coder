@@ -75,7 +75,7 @@ def piped(args, before, marker, after):
 
 
 def interactive(args, steps):
-    """Type each line of `steps` once the text before it shows; the screen's text."""
+    """Type each line of `steps` (or call it) once the text before it shows; the screen's text."""
     pid, fd = pty.fork()
     if pid == 0:
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 200, 0, 0))
@@ -97,11 +97,14 @@ def interactive(args, steps):
         mark = len(out)
     try:
         for line, expect in steps:
-            if line is not None:
+            if callable(line):
+                line()
+            elif line is not None:
                 os.write(fd, line.encode())
                 time.sleep(0.2)
                 os.write(fd, b"\r")
-            wait(expect)
+            if expect is not None:
+                wait(expect)
         os.write(fd, b"/exit")
         time.sleep(0.2)
         os.write(fd, b"\r")
@@ -227,6 +230,30 @@ try:
     assert out.count("* concise") == 3, out
     assert recorded(other)[1] == ["default", "concise"], recorded(other)[1]
 
+    # A --output-style whose file is gone: /relaunch says so and the session goes on.
+    lost = os.path.join(styles, "lost.md")
+    write(lost, "Be lost.\n")
+    p = subprocess.Popen([binary, "--sandbox", "off", "--output-style", "lost"], cwd=repo, env=env, text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        p.stdin.write("hello\n")
+        p.stdin.flush()
+        end = time.monotonic() + 30
+        while True:
+            with open(newest()) as f:
+                text = f.read()
+            if '"output_style":"lost"' in text and '"turn_end"' in text:
+                break
+            assert time.monotonic() < end and p.poll() is None, "no turn with the style"
+            time.sleep(0.05)
+        os.remove(lost)
+        out = p.communicate("/relaunch\n/output-style\n", timeout=30)[0]
+        assert p.returncode == 0 and "Not relaunched: --output-style: no output style named lost" in out, out
+        assert "Relaunching" not in out and "Output styles (" in out.split("Not relaunched")[1], out
+    finally:
+        p.kill()
+        p.wait()
+
     # A config style whose file is gone stays a warning over a piped /relaunch.
     brief = os.path.join(styles, "brief.md")
     write(brief, "Be brief.\n")
@@ -266,6 +293,33 @@ try:
     # A headless run takes the config's, never the log's.
     run("--resume", sid)
     assert recorded(log)[1] == ["default", "concise", "explanatory", "default"], recorded(log)[1]
+
+    # A log that can't be written: the switch says so, the next turn doesn't start, and the session goes on.
+    sessions = os.path.join(root, "sessions")
+
+    def break_log():
+        end = time.monotonic() + 30
+        while True:  # not under the running turn's own records
+            with open(newest()) as f:
+                if '"turn_end"' in f.read():
+                    break
+            assert time.monotonic() < end, "the first turn did not end"
+            time.sleep(0.05)
+        os.rename(sessions, sessions + ".away")
+        write(sessions, "not a directory")
+
+    def mend_log():
+        os.remove(sessions)
+        os.rename(sessions + ".away", sessions)
+    interactive([], [(None, "mock"), ("hello", "hello"), (break_log, None),
+                     ("/output-style concise", "could not record the output style"),
+                     ("lost message", "could not start the turn"), (mend_log, None),
+                     ("/output-style", "* concise"), ("kept message", "kept message"), ("/context", "Output style: concise")])
+    log = newest()
+    assert recorded(log)[1] == ["default", "concise"], recorded(log)[1]
+    with open(log) as f:
+        text = f.read()
+    assert "kept message" in text and "lost message" not in text, text
     print("ok")
 finally:
     shutil.rmtree(root)

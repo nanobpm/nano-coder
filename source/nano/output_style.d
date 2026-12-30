@@ -146,6 +146,17 @@ struct Styles
     }
 }
 
+/// The styles to look `wanted` up in, for a session that shows no list of
+/// them: `default` can't come from a file, so `read` (which reads the
+/// directories) isn't called for it.
+Styles stylesFor(string wanted, scope Styles delegate() @safe read)
+{
+    if (wanted.strip.length && !sameName(wanted, defaultStyle)) return read();
+    Styles r;
+    r.all = [OutputStyle.init];
+    return r;
+}
+
 /// Whether two style names are the same one.
 bool sameName(string a, string b) pure
 {
@@ -359,6 +370,15 @@ unittest // the built-in styles; concise keeps the work and the important output
     assert(s.find("explanatory").unwrap("built in").section.canFind("Insight"));
     assert(s.find("proactive").isNone);
     assert(s.listing("concise").canFind("\n* concise - "));
+}
+
+unittest // `default` needs no directory read when nothing lists the styles
+{
+    size_t reads;
+    Styles read() { reads++; return discoverStyles(StyleDirs.init); }
+    foreach (wanted; ["", "default", " Default "])
+        assert(stylesFor(wanted, &read).find(defaultStyle).isSome && !reads, wanted);
+    assert(stylesFor("concise", &read).find("concise").isSome && reads == 1);
 }
 
 unittest // the more specific style of a name wins; `default` can't be redefined

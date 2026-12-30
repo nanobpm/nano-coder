@@ -52,10 +52,11 @@ struct SettingsHost
     string[] delegate() @safe recents;
     /// Switches the session's model (recording it in recents); an error or null.
     string delegate(string spec) @safe switchModel;
-    /// The output styles to choose from, and switching to one: returns what to
-    /// tell the user (null: the entry does nothing).
+    /// The output styles to choose from, and switching to one: whether it is in
+    /// use now, with what to tell the user in `said` (null: the entry does
+    /// nothing).
     imported!"nano.output_style".OutputStyle[] delegate() @safe outputStyles;
-    string delegate(string name) @safe switchStyle;
+    bool delegate(string name, out string said) @safe switchStyle;
     /// The provider's model IDs (throws on failure).
     string[] delegate(string provider) @safe listModels;
     /// Rebuilds the system prompt after `system_prompt` changed.
@@ -267,8 +268,11 @@ private void editOutputStyle(SettingsUi ui, ref SettingsHost h, ref Changes chan
     }
     auto i = ui.select("Output style", labels, cur);
     if (i < 0) return;
-    ui.say(h.switchStyle(styles[i].name));
-    if (h.agent.outputStyle.name != styles[i].name) return; // gone since it was listed: nothing to save
+    string said;
+    immutable switched = h.switchStyle(styles[i].name, said);
+    ui.say(said);
+    // Gone since it was listed, even if it is still the one in use: nothing to save.
+    if (!switched) return;
     h.cfg.outputStyle = styles[i].name;
     changes.outputStyle = true;
 }

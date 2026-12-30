@@ -950,6 +950,19 @@ struct MidTurn
     /// The sub-agent ids for `/subagents show|stop` completion: the source
     /// is thread-local, so the key-reader thread sets its own from this.
     NotNull!(shared Locked!(immutable(imported!"nano.commands".Suggestion)[])) subIds;
+    /// The output styles for `/output-style` completion, as last read.
+    immutable(imported!"nano.commands".Suggestion)[] styles;
+}
+
+/// Give this thread's editor the completions that come from the agent thread:
+/// their sources are thread-local.
+void installCompletions(MidTurn mid)
+{
+    import nano.commands : outputStyleSource, subagentIdSource;
+    auto ids = mid.subIds;
+    auto styles = mid.styles;
+    subagentIdSource = () => atomicLoad(ids).get.dup;
+    outputStyleSource = () => styles.dup;
 }
 
 /// A `/command` typed during a turn: its output if it runs now, else null (held).
@@ -1217,9 +1230,7 @@ Isolated!LineEditor turnKeys(Isolated!LineEditor owned, ConsoleLink console, sha
     QuestionBroker questions, MessageQueue queue, MidTurn mid)
 {
     auto editor = owned.unwrap;
-    import nano.commands : subagentIdSource;
-    auto ids = mid.subIds;
-    subagentIdSource = () => atomicLoad(ids).get.dup;
+    installCompletions(mid);
     readTurnKeys(editor, console, done, held, questions, queue, mid);
     // Isolated: this thread got the editor isolated and kept no other reference.
     return Isolated!LineEditor.assumeIsolated(editor);
@@ -5088,12 +5099,12 @@ int runMain(string[] args)
     string styleProblem;
     // What `/output-style` completion offers: the names and descriptions of the
     // last read, so a keypress reads no files.
-    Suggestion[] styleChoices;
+    immutable(Suggestion)[] styleChoices;
     imported!"nano.output_style".Styles readStyles(string dir)
     {
         auto styles = stylesFor(cfg, dir);
         styleChoices = null;
-        foreach (ref s; styles.all) styleChoices ~= Suggestion(s.name, s.description);
+        foreach (ref s; styles.all) styleChoices ~= immutable Suggestion(s.name, s.description);
         return styles;
     }
     static string noStyle(string name, const imported!"nano.output_style".Styles styles)
@@ -5102,18 +5113,23 @@ int runMain(string[] args)
         return format("no output style named %s (available: %s)%s", oneLine(name), styles.names,
             styles.warnings.length ? "; " ~ styles.warnings.join("; ") : "");
     }
-    // Reads the style files; what it found, for a caller that lists them.
+    void useStyle(OutputStyle s, string problem = null)
+    {
+        activeStyle = s;
+        styleProblem = problem;
+        foreach (a; built) a.outputStyle = activeStyle;
+    }
+    // Reads the style files; what it found, for a caller that lists them (a
+    // headless session doesn't, and skips the read where it can).
     imported!"nano.output_style".Styles resolveStyle(string dir)
     {
-        styleProblem = null;
-        activeStyle = OutputStyle.init;
-        auto styles = readStyles(dir);
-        if (wantedStyle.length)
-            styles.find(wantedStyle).match!((s) { activeStyle = s; }, () { styleProblem = noStyle(wantedStyle, styles); });
-        foreach (a; built) a.outputStyle = activeStyle;
+        import nano.output_style : neededStyles = stylesFor;
+        auto styles = headless ? neededStyles(wantedStyle, () => readStyles(dir)) : readStyles(dir);
+        styles.find(wantedStyle.length ? wantedStyle : imported!"nano.output_style".defaultStyle)
+            .match!((s) { useStyle(s); }, () { useStyle(OutputStyle.init, noStyle(wantedStyle, styles)); });
         return styles;
     }
-    // The system prompt with the style last read (`systemFor` reads it first).
+    // The system prompt with the style last read.
     string promptFor(string dir, bool plan)
     {
         indexShown = null;
@@ -5129,11 +5145,6 @@ int runMain(string[] args)
         return buildSystemPrompt(cfg, dir, wallNow.toISOExtString[0 .. 10], plan, skills, index,
             instructions.match!(pi => pi.render, () => string.init),
             built.match!(a => a.name, () => string.init), activeStyle.section);
-    }
-    string systemFor(string dir, bool plan)
-    {
-        resolveStyle(dir);
-        return promptFor(dir, plan);
     }
     // Re-read the style so an edited, new or deleted file applies from the
     // next turn: the turn's one read, with what it found in `styles`. A notice
@@ -5378,7 +5389,8 @@ int runMain(string[] args)
             // facts; still resolved once per session, not per tool call.
             auto key = projectKey(dir);
             agent.recallRepo = key is null ? null : repoNameOf(key);
-            auto prompt = systemFor(dir, plan);
+            resolveStyle(dir);
+            auto prompt = promptFor(dir, plan);
             if (styleProblem.length) stdErr.writeln("nano-coder: output style: ", styleProblem, "; using default");
             return prompt;
         };
@@ -5398,7 +5410,7 @@ int runMain(string[] args)
         // Only the flag: an unknown `output_style` in the config is a warning.
         host.checkOutputStyle = (string dir) {
             if (!o.outputStyle.length) return null;
-            auto styles = stylesFor(cfg, dir);
+            auto styles = imported!"nano.output_style".stylesFor(o.outputStyle, () => stylesFor(cfg, dir));
             return styles.find(o.outputStyle).isSome ? null : "--output-style: " ~ noStyle(o.outputStyle, styles);
         };
         host.makeClient = (string s) {
@@ -5417,7 +5429,8 @@ int runMain(string[] args)
                 stdErr.writeln("nano-coder: model switch to ", spec, " failed: ", e.msg);
         };
         host.plan = plan;
-        host.modeSystemPrompt = (string dir, bool p) => systemFor(dir, p);
+        // Always the directory `systemPrompt` was last asked about.
+        host.modeSystemPrompt = (string dir, bool p) => promptFor(dir, p);
         host.savedModelKnown = (string s) => savedProviderKnown(s, cfg.providers);
         host.canonicalModel = (string s) { static import nano.recents; return nano.recents.canonical(s, cfg.providers, cfg.defaultProvider); };
         host.windowFor = (string s) => windowFor(cfg, resolve(cfg, s).config);
@@ -5579,7 +5592,7 @@ int runMain(string[] args)
         restored = Restored.init;
         releaseHeap();
         // The resumed session's handle (issue #300) is in its system prompt.
-        agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+        agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
         return notes;
     }
 
@@ -5606,7 +5619,7 @@ int runMain(string[] args)
         if (why !is null) dieOwned("--name " ~ o.name ~ ": " ~ why);
     }
     scope (exit) agent.releaseName();
-    if (agent.name.length) agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+    if (agent.name.length) agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
     agent.useHooks(loadHooks(cwd), o.hasResume);
 
     auto console = new Console(isTerminal(1) && environment.get("NO_COLOR") is null, isTerminal(1));
@@ -5877,17 +5890,34 @@ int runMain(string[] args)
         // Only after the write: a failed one is retried on the next sync.
         lastLoggedStyle = activeStyle.name;
     }
-    /// Switch to the style `name` from the next request; what to tell the user.
-    string switchStyle(string name)
+    /// `logStyleIfChanged` between turns, where a failed write (a full disk)
+    /// must not end the session: what to tell the user, or null. A turn
+    /// writes the record first, or doesn't start.
+    string styleLogProblem()
+    {
+        import std.exception : collectException;
+        if (auto e = collectException(logStyleIfChanged()))
+            return format("could not record the output style in the session log (%s); the next turn tries again", e.msg);
+        return null;
+    }
+    /// Switch to the style `name` from the next request; whether it is in use,
+    /// and in `said` what to tell the user.
+    bool switchStyle(string name, out string said)
     {
         auto styles = readStyles(cwd);
-        return styles.find(name).match!((s) {
+        bool switched;
+        string text;
+        styles.find(name).match!((s) {
             wantedStyle = s.name;
-            agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
-            logStyleIfChanged();
-            return format("Output style set to %s (%s), from the next request (the system prompt changes, so the "
+            useStyle(s);
+            agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
+            text = format("Output style set to %s (%s), from the next request (the system prompt changes, so the "
                 ~ "provider's prompt cache is rebuilt once); /settings saves it", s.name, s.origin);
-        }, () => format("No output style named %s (available: %s)", oneLine(name), styles.names));
+            if (auto why = styleLogProblem()) text ~= "\nWarning: " ~ why;
+            switched = true;
+        }, () { text = format("No output style named %s (available: %s)", oneLine(name), styles.names); });
+        said = text;
+        return switched;
     }
     imported!"nano.commands".outputStyleSource = () => styleChoices.dup;
     void syncMode()
@@ -6010,18 +6040,18 @@ int runMain(string[] args)
         if (explicitFlags && o.plan)
         {
             agent.control.mode = AgentMode.plan;
-            agent.syncModePrompt((bool plan) => systemFor(cwd, plan));
+            agent.syncModePrompt((bool plan) => promptFor(cwd, plan));
             updateStatus((ref Stats s) { s.mode = AgentMode.plan; });
         }
         else if (st.mode.length)
             parseMode(st.mode).match!((m) {
                 agent.control.mode = m;
-                agent.syncModePrompt((bool plan) => systemFor(cwd, plan));
+                agent.syncModePrompt((bool plan) => promptFor(cwd, plan));
                 updateStatus((ref Stats s) { s.mode = m; });
             }, (e) { notes ~= "the saved mode: " ~ e; });
         else
         {
-            agent.syncModePrompt((bool plan) => systemFor(cwd, plan));
+            agent.syncModePrompt((bool plan) => promptFor(cwd, plan));
             updateStatus((ref Stats s) { s.mode = agent.control.mode; });
         }
         if (st.verbosity.length && !(explicitFlags && o.verbosity.length))
@@ -6038,15 +6068,20 @@ int runMain(string[] args)
         // may set the style there.)
         if (!explicitFlags)
             wantedStyle = headless && o.outputStyle.length ? o.outputStyle : runtimeDefaults.outputStyle;
+        bool restoredStyle;
         if (st.outputStyle.length && !headless && !(explicitFlags && o.outputStyle.length))
-        {
-            if (readStyles(cwd).find(st.outputStyle).isSome) wantedStyle = st.outputStyle;
-            else notes ~= format("the session's output style %s is not available; using %s", oneLine(st.outputStyle),
-                wantedStyle.length ? wantedStyle : "default");
-        }
-        agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+            readStyles(cwd).find(st.outputStyle).match!((s) {
+                wantedStyle = s.name;
+                useStyle(s);
+                restoredStyle = true;
+            }, () {
+                notes ~= format("the session's output style %s is not available; using %s", oneLine(st.outputStyle),
+                    wantedStyle.length ? wantedStyle : "default");
+            });
+        if (!restoredStyle) resolveStyle(cwd);
+        agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
         lastLoggedStyle = st.outputStyle;
-        logStyleIfChanged();
+        if (auto why = styleLogProblem()) notes ~= why;
         if (st.thinking.length)
         {
             auto setting = sessionSetting(st.thinking);
@@ -6148,7 +6183,7 @@ int runMain(string[] args)
         if (o.verbosity.length) explicitSettings.verbosity = nano.ui.name(verbosity);
         if (explicitSettings.model.length || explicitSettings.mode.length || explicitSettings.verbosity.length)
             logSessionSettings(explicitSettings);
-        logStyleIfChanged();
+        if (auto why = styleLogProblem()) stdErr.writeln("nano-coder: ", why);
     }
 
 
@@ -6192,7 +6227,7 @@ int runMain(string[] args)
         h.outputStyles = () => readStyles(cwd).all;
         h.switchStyle = &switchStyle;
         h.listModels = (string name) => makeClient(resolve(cfg, name)).listModels();
-        h.refreshSystem = () { agent.messages[0].content = systemFor(cwd, agent.promptPlan); };
+        h.refreshSystem = () { agent.messages[0].content = promptFor(cwd, agent.promptPlan); };
         h.refreshClient = (string name) {
             import nano.settings : editRebuilds;
             // Sub-agents build clients from a config frozen at startup;
@@ -6265,7 +6300,7 @@ int runMain(string[] args)
                     ~ "(/queue lists, edits, removes), Esc Esc or Ctrl-C to cancel]"));
             refreshView();
             heldLines = Chan!string.make;
-            auto mid = MidTurn(agent.control, view, [frozenConfig(cfg)], subIds);
+            auto mid = MidTurn(agent.control, view, [frozenConfig(cfg)], subIds, styleChoices);
             // Isolated: `editor` is none until the join hands it back, and its
             // callbacks (built by `makeEditor`) reach only shared state.
             auto owned = Isolated!LineEditor.assumeIsolated(ed);
@@ -6325,8 +6360,9 @@ int runMain(string[] args)
         return ok;
     }
 
-    bool turn(string input, bool fromPeer = false, string peerSender = null, uint peerHop = 1,
-        string peerThread = null) @safe
+    /// Pick up what changed since the last turn (skills, output style,
+    /// instructions, mode) and record it. Throws when the log can't be written.
+    void prepareTurn()
     {
         auto skillChange = refreshSkills();
         if (skillChange.length) stdErr.writeln(console.dim("skills: " ~ skillChange));
@@ -6341,6 +6377,21 @@ int runMain(string[] args)
         auto reloaded = reloadInstructions();
         if (reloaded.length) stdErr.writeln(console.dim(reloaded));
         syncMode();
+    }
+
+    bool turn(string input, bool fromPeer = false, string peerSender = null, uint peerHop = 1,
+        string peerThread = null) @safe
+    {
+        import std.exception : collectException;
+        // A failure (a full disk) stops this turn before its input is
+        // recorded, not the session.
+        if (auto e = collectException(prepareTurn()))
+        {
+            agent.takenInput = null; // not the next input's: its file stays for a later start
+            agent.automaticInput = false;
+            stdErr.writeln(console.red("error: could not start the turn, so the message was not sent: " ~ e.msg));
+            return false;
+        }
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);
         nano.herdr.report(nano.herdr.State.working);
@@ -6973,7 +7024,7 @@ int runMain(string[] args)
                     import nano.session : newSessionId;
                     try agent.restartWith(() => o.noSession ? Option!SessionLog(none)
                             : some(new SessionLog(sessionDir, agent.client.providerName ~ "/" ~ agent.client.modelName, cwd, null, "interactive")),
-                        () => systemFor(cwd, false));
+                        () => promptFor(cwd, false));
                     catch (Exception e) { writeln(console.red("error: " ~ e.msg)); continue; }
                     auto log = agent.log;
                     {
@@ -7003,12 +7054,12 @@ int runMain(string[] args)
                     lastLoggedVerbosity = verbosity;
                     // `/restart` keeps the output style too.
                     lastLoggedStyle = null;
-                    logStyleIfChanged();
+                    if (auto why = styleLogProblem()) stdErr.writeln(console.red("error: " ~ why));
                     updateStatus((ref Stats s) { s.historySearches = s.historyReads = 0; });
                     agent.useHooks(loadHooks(cwd), false);
                     rebindPeerListener();
                     // A new session has no handle (issue #300): drop it from the prompt.
-                    agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+                    agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
                     nano.herdr.showName(null);
                     nano.progstatus.update((ref ProgSession s) { s = ProgSession.init; });
                     if (gFrame) gFrame.clear();
@@ -7077,6 +7128,17 @@ int runMain(string[] args)
                         continue;
                     }
                     auto note = exe != original ? relaunchFallbackNote(original, exe, installedVersion(exe)) : "";
+                    // The new process would refuse a name whose file is gone,
+                    // and this one would already have ended.
+                    if (headless && o.outputStyle.length)
+                    {
+                        auto styles = readStyles(cwd);
+                        if (styles.find(o.outputStyle).isNone)
+                        {
+                            writeln("Not relaunched: --output-style: ", noStyle(o.outputStyle, styles));
+                            continue;
+                        }
+                    }
                     // exec doesn't return, so the scope guard can't collect them.
                     agent.stopSubagents();
                     // Printed after the frame hands the terminal back, so it stays on screen.
@@ -7120,8 +7182,10 @@ int runMain(string[] args)
                             ~ "or set output_style in the config");
                         continue;
                     }
-                    writeln(escapeMarks(sanitizeBlock(arg.length ? switchStyle(arg)
-                        : readStyles(cwd).listing(activeStyle.name))));
+                    string styleText;
+                    if (arg.length) switchStyle(arg, styleText);
+                    else styleText = readStyles(cwd).listing(activeStyle.name);
+                    writeln(escapeMarks(sanitizeBlock(styleText)));
                     continue;
                 case "/compact":
                 {
@@ -7223,7 +7287,7 @@ int runMain(string[] args)
                     try writeln(nameCommand(agent, arg));
                     catch (Exception e) stdErr.writeln(console.red("error: can't change the handle: " ~ e.msg));
                     // The handle is in the system prompt, the status bar and Herdr's pane label.
-                    agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+                    agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
                     nano.herdr.showName(agent.name);
                     refreshStatus();
                     continue;
@@ -7430,7 +7494,7 @@ int runMain(string[] args)
                         writeln(runMemoryMigrate(memory.unwrap("checked above"), agent.client, ui, dry, migrated, &aroundAsk));
                         // Applied batches (even before a later failure) change the memory index in the
                         // system prompt and which ids it shows in full: reinstall it.
-                        if (!dry) agent.installSystem(systemFor(cwd, agent.promptPlan), indexShown);
+                        if (!dry) agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
                         continue;
                     }
                     {
@@ -7597,6 +7661,23 @@ unittest
     }
     assert(midTurnCommand("/mode bogus", ctx).canFind("bogus"), "a bad mode is reported");
     assert(midTurnCommand("/modex plan", ctx) is null, "not a setting: held for after the turn");
+}
+
+unittest // the turn's key reader, on its own thread, completes styles and sub-agent ids too
+{
+    import nano.commands : completeLine, outputStyleSource, subagentIdSource, Suggestion;
+    import nano.option : notNull;
+    auto wasStyles = outputStyleSource, wasIds = subagentIdSource;
+    scope (exit) { outputStyleSource = wasStyles; subagentIdSource = wasIds; }
+    outputStyleSource = null;
+    subagentIdSource = null;
+    Config c;
+    auto ids = notNull(new shared Locked!(immutable(Suggestion)[]));
+    atomicLoad(ids).update((ref immutable(Suggestion)[] v) { v = [immutable Suggestion("sub-7", "running")]; });
+    installCompletions(MidTurn(notNull(new shared TurnControl), LiveView.make, [frozenConfig(c)], ids,
+        [immutable Suggestion("default", ""), immutable Suggestion("concise", "")]));
+    assert(completeLine("/output-style c") == "/output-style concise");
+    assert(completeLine("/subagents stop s") == "/subagents stop sub-7");
 }
 
 // Read-only commands mid-turn show what the agent thread last rendered

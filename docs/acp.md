@@ -125,7 +125,8 @@ the system prompt for the session's `cwd` (see [Project Instructions](instructio
 `_meta.outputStyle` names the [output style](interactive.md#output-styles) in use, and
 `_meta.outputStyleWarning` (when present) says why the configured one is not.
 A name given with `--output-style` that the session's directory doesn't have fails `session/new` and
-`session/load` instead, and changes nothing.
+`session/load` instead, and changes nothing. Any other failure before the session is started or loaded also
+leaves the current session as it was, in its own directory.
 `_meta.skills` lists the skills found for it, and `_meta.skillWarnings` (when present) explains
 any that could not be loaded (see [Skills](instructions-skills.md#skills)).
 

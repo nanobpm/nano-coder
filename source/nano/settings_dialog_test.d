@@ -265,10 +265,11 @@ unittest // the output style (issue #90) switches at once and is saved
     string[] switched;
     h.outputStyles = () => discoverStyles(StyleDirs.init).all;
     bool gone;
-    h.switchStyle = (string name) {
+    h.switchStyle = (string name, out string said) {
         switched ~= name;
+        said = gone ? "gone" : "set";
         if (!gone) f.agent.outputStyle.name = name;
-        return "set";
+        return !gone;
     };
     // Output style(12) → Esc; again → concise(1) → Save(13) → Done(14)
     runSettings(new ScriptedUi(["12", "esc", "12", "1", "13", "14"]), h);
@@ -285,5 +286,9 @@ unittest // the output style (issue #90) switches at once and is saved
     gone = true;
     runSettings(new ScriptedUi(["12", "0", "14"]), h);
     assert(f.cfg.outputStyle == "concise");
+    // Nor is the one in use, when its file went while the picker was open.
+    ui = new ScriptedUi(["12", "2", "14"]);
+    runSettings(ui, h);
+    assert(f.agent.outputStyle.name == "explanatory" && f.cfg.outputStyle == "concise" && ui.said.canFind("gone"));
     rmdirRecurse(dir);
 }
