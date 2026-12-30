@@ -446,6 +446,16 @@ struct SubResult
     /// mask a later bare copy (issue #467).
     immutable(string)[] learned;
 
+    /// The child's loop was left early because of `why`. When the parent
+    /// `aborted` it, that is a cancel, as it is when the abort lands in a
+    /// model call (issue #676).
+    void stopped(string why, bool aborted) pure nothrow @nogc
+    {
+        truncated = true;
+        cancelled = aborted;
+        truncatedReason = aborted ? "stopped by the parent" : why;
+    }
+
     /// The tool result the parent's model reads.
     string toolText() pure const
     {
@@ -885,6 +895,33 @@ unittest
     assert(reminderCount[1] == 1, "the reminded request carries exactly one reminder");
 }
 
+// An abort that lands between the turn's cancel check and its model call leaves
+// the loop through SubStop: the child still ends as cancelled (issue #676).
+unittest
+{
+    import nano.agent : Agent;
+    import nano.tools : ToolRegistry;
+    import nano.permissions : Policy;
+    import nano.providers.mock : MockClient;
+    import nano.option : some;
+    immutable spec = SubSpec(0, "c", "t", "m", "s", null, SubLimits.init);
+    auto ab = SubAbort.make;
+    auto st = new ChildEvents(spec, Chan!SubMsg.make, Chan!ToolReply.make, ab);
+    auto client = new MockClient(null);
+    auto agent = new Agent(client, new ToolRegistry, Policy.init, "s");
+    st.agent = some(agent);
+    agent.onThresholdChecked = () { ab.abort(); };
+    SubSlot s;
+    s.started = s.finished = true;
+    try agent.run("go", st);
+    catch (SubStop e) s.result.stopped(e.msg, ab.aborted);
+    assert(!client.seen.length, "no model call after the abort");
+    assert(s.state == "cancelled" && s.result.truncatedReason == "stopped by the parent", s.state);
+    // A limit is not a cancel.
+    s.result.stopped("turn limit", false);
+    assert(s.state == "truncated" && s.result.truncatedReason == "turn limit");
+}
+
 /// The text of the child's latest assistant reply, for a partial report.
 private string lastAssistantText(const Message[] ms) pure
 {
@@ -1074,8 +1111,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         }
         catch (SubStop e)
         {
-            res.truncated = true;
-            res.truncatedReason = e.msg;
+            res.stopped(e.msg, abort.aborted);
             auto partial = lastAssistantText(agent.messages);
             answer = partial.length ? partial : "(no report: the sub-agent stopped before writing one)";
         }

@@ -154,7 +154,8 @@ hard link, is refused unless `instruction_imports_outside_project` is set, and a
 1024 directory entries are read from each directory. `/output-style` says which files were skipped and why.
 These rules also hold when the config file in use is itself in `<repo>/.nano-coder/`, even if that
 directory is a link: the styles beside it are that repository's, not yours, even when you work in
-another repository.
+another repository. A file in your own directory that links to one of the current repository's styles is
+that repository's too.
 
 The session log and `--trajectory` record the style in use, and an interactive `--resume` restores it.
 A headless run or an ACP session uses only the flag or the config; with piped input, `/output-style`

@@ -213,15 +213,15 @@ Styles discoverStyles(const StyleDirs dirs)
 {
     Styles r;
     if (dirs.projectRoot.length && !dirs.projectOff)
-        addDir(r, dirs.project, StyleSource.project, dirs.linksOutside ? null : dirs.projectRoot);
+        addDir(r, dirs.project, StyleSource.project, dirs.linksOutside ? null : dirs.projectRoot, dirs);
     // With a config in the repository's .nano-coder, or a link, your directory
     // is the repository's: only the scan above, with its checks, may read it.
     // A config in another repository's .nano-coder brings that one's rules.
     immutable own = sameDir(dirs.project, dirs.user);
     auto other = own ? null : configRepo(dirs.user);
-    if (!own && other is null) addDir(r, dirs.user, StyleSource.user, null);
+    if (!own && other is null) addDir(r, dirs.user, StyleSource.user, null, dirs);
     else if (!own && !dirs.projectOff)
-        addDir(r, dirs.user, StyleSource.project, dirs.linksOutside ? null : other);
+        addDir(r, dirs.user, StyleSource.project, dirs.linksOutside ? null : other, dirs);
     else if (dirs.projectOff)
         r.warnings ~= format("skipped %s: these are the repository's styles, and its instructions are off "
             ~ "(project_instructions)", oneLine(dirs.user, size_t.max));
@@ -238,18 +238,43 @@ private string configRepo(string user)
     import nano.gitroot : gitRoot;
     import nano.safeio : realPath;
     import std.file : exists;
-    import std.path : baseName, dirName;
+    import std.path : baseName, buildPath, dirName;
+    import std.uni : icmp;
     static string rootOf(string dir)
     {
-        if (dir.baseName != ".nano-coder") return null;
+        // A disk may ignore case in the name: `sameDir` has the last word.
+        if (icmp(dir.baseName, ".nano-coder") != 0) return null;
         auto root = realPath(dir.dirName);
-        return root !is null && gitRoot(root) == root ? root : null;
+        return root !is null && gitRoot(root) == root && sameDir(buildPath(root, ".nano-coder"), dir) ? root : null;
     }
     if (!user.length || !exists(user)) return null;
     auto given = user.dirName;
-    while (given.baseName == ".") given = given.dirName; // --config .nano-coder/./config.toml
-    auto root = rootOf(given);
-    return root is null ? rootOf(realPath(user.dirName)) : root;
+    // The path can go on after the `.nano-coder` and still end in it, as in
+    // `.nano-coder/./config.toml` or `.nano-coder/sub/../config.toml`.
+    for (auto d = given;; d = d.dirName)
+    {
+        if (sameDir(d, given))
+            if (auto root = rootOf(d)) return root;
+        if (d.dirName == d) break;
+    }
+    return rootOf(realPath(given));
+}
+
+/// Whether the link `path` leads, itself or through more links, to an entry of
+/// the directory `dir` (canonical), wherever that entry leads in turn.
+private bool linksInto(string path, string dir)
+{
+    import nano.paths : isSymlink, readLink;
+    import nano.safeio : realPath;
+    import std.path : buildPath, dirName;
+    enum maxHops = 40; // as the system's own limit: a longer chain can't be opened
+    foreach (_; 0 .. maxHops)
+    {
+        if (!isSymlink(path)) return false;
+        path = buildPath(path.dirName, readLink(path)); // an absolute target replaces it all
+        if (realPath(path.dirName) == dir) return true;
+    }
+    return false;
 }
 
 /// Whether both paths lead to the same existing directory, links followed.
@@ -262,8 +287,9 @@ private bool sameDir(string a, string b)
 }
 
 /// Add the style files in `dir`; with `confine`, only those whose real path is
-/// inside it.
-private void addDir(ref Styles r, string dir, StyleSource source, string confine)
+/// inside it. A file of yours that links to one of the styles of the session's
+/// repository (`dirs`) is that repository's, under its rules.
+private void addDir(ref Styles r, string dir, StyleSource source, string confine, const ref StyleDirs dirs)
 {
     import nano.safeio : eachDirEntry, fileFromFd, openOwnRegularNoFollow, readCapped, realPath;
     import nano.skills : within;
@@ -295,6 +321,7 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
     if (seen > maxDirEntries)
         r.warnings ~= format("read only the first %s entries of %s", maxDirEntries, oneLine(dir, size_t.max));
     files.sort();
+    immutable repoStyles = source == StyleSource.user && dirs.projectRoot.length ? realPath(dirs.project) : null;
     foreach (i, f; files)
     {
         auto shown = oneLine(f, size_t.max);
@@ -305,11 +332,23 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
                 oneLine(dir, size_t.max), maxStyleFiles);
             return;
         }
+        auto from = source;
+        string limit = confine;
+        if (repoStyles !is null && linksInto(f, repoStyles))
+        {
+            if (dirs.projectOff)
+            {
+                skip("it is the repository's style, and its instructions are off (project_instructions)");
+                continue;
+            }
+            from = StyleSource.project;
+            limit = dirs.linksOutside ? null : dirs.projectRoot;
+        }
         // Read what was checked: the resolved path, not the link again.
-        auto real_ = confine is null ? realPath(f) : within(confine, f);
+        auto real_ = limit is null ? realPath(f) : within(limit, f);
         if (real_ is null)
         {
-            skip(confine is null || realPath(f) is null ? "can't be read"
+            skip(limit is null || realPath(f) is null ? "can't be read"
                 : "links outside the repository (set instruction_imports_outside_project = true to allow)");
             continue;
         }
@@ -318,7 +357,7 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
         // of the file it checked. A hard link has no path to check, so a
         // confined file must have no other name.
         ulong size;
-        immutable fd = openOwnRegularNoFollow(real_, size, true, true, confine is null);
+        immutable fd = openOwnRegularNoFollow(real_, size, true, true, limit is null);
         if (fd < 0)
         {
             import core.stdc.errno : EINVAL, EMLINK, errno;
@@ -340,7 +379,7 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
             continue;
         }
         import nano.tools : lossyUtf8;
-        auto s = parseStyle(lossyUtf8(raw), f, source);
+        auto s = parseStyle(lossyUtf8(raw), f, from);
         if (sameName(s.name, defaultStyle)) skip("the name \"default\" is reserved");
         else if (!s.text.length) skip("it has no instructions");
         else if (auto why = clash(r, s)) skip(why);
@@ -537,11 +576,44 @@ unittest // your directory can be the repository's own, which stays under the re
     assert(discoverStyles(t.dirs).find("mine").isSome);
 }
 
+unittest // a file of yours that links to a repository's style stays under the repository's rules
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : symlink, write;
+    import std.path : buildPath;
+    auto t = Tree("filelink");
+    auto user = t.dirs.user;
+    write(buildPath(t.base, "secret.md"), "outside");
+    symlink(buildPath(t.base, "secret.md"), buildPath(t.dirs.project, "x.md"));
+    t.repo("y.md", "inside");
+    symlink(t.dirs.project, buildPath(t.base, "alias"));
+    // Straight there, by a relative link through another one, and through a linked directory.
+    symlink(buildPath(t.dirs.project, "y.md"), buildPath(user, "direct.md"));
+    symlink("direct.md", buildPath(user, "chain.md"));
+    symlink(buildPath(t.base, "alias", "y.md"), buildPath(user, "dir.md"));
+    // Its own link leads outside; yours to the same file is your choice.
+    symlink(buildPath(t.dirs.project, "x.md"), buildPath(user, "out.md"));
+    symlink(buildPath(t.base, "secret.md"), buildPath(user, "mine.md"));
+    auto on = discoverStyles(t.dirs);
+    foreach (name; ["direct", "chain", "dir"])
+        assert(on.find(name).unwrap("inside").source == StyleSource.project, name);
+    assert(on.find("out").isNone && on.find("mine").unwrap("yours").source == StyleSource.user);
+    assert(on.warnings.length == 2 && on.warnings[1].canFind("out.md: links outside"), format("%s", on.warnings));
+    t.dirs.linksOutside = true;
+    assert(discoverStyles(t.dirs).find("out").unwrap("allowed").source == StyleSource.project);
+    t.dirs.projectOff = true;
+    auto off = discoverStyles(t.dirs);
+    assert(off.names == "mine, default, concise, explanatory", off.names);
+    assert(off.warnings.length == 4, format("%s", off.warnings));
+    foreach (w; off.warnings) assert(w.canFind("project_instructions"), w);
+}
+
 unittest // a config in repository A's .nano-coder keeps A's rules in a session in repository B
 {
     import nano.option : unwrap;
     import std.algorithm : canFind;
-    import std.file : mkdir, mkdirRecurse, remove, rename, symlink, write;
+    import std.file : exists, mkdir, mkdirRecurse, remove, rename, symlink, write;
     import std.path : buildPath;
     auto t = Tree("two-repos"); // t.dirs.projectRoot is B
     auto a = buildPath(t.base, "a");
@@ -592,8 +664,14 @@ unittest // a config in repository A's .nano-coder keeps A's rules in a session 
         if (inside) rename(config, buildPath(t.base, "old-config"));
         else remove(config);
         symlink(target, config);
-        foreach (user; [aStyles, buildPath(config, ".", "output-styles"),
-            buildPath(t.base, "a-alias", ".nano-coder", "output-styles")])
+        mkdir(buildPath(target, "sub"));
+        auto users = [aStyles, buildPath(config, ".", "output-styles"),
+            buildPath(config, "sub", "..", "output-styles"), buildPath(config, "sub", "..", ".", "output-styles"),
+            buildPath(t.base, "a-alias", ".nano-coder", "output-styles")];
+        // The same directory in another spelling, on a disk that ignores case.
+        auto upper = buildPath(a, ".NANO-CODER", "output-styles");
+        if (exists(upper)) users ~= upper;
+        foreach (user; users)
         {
             t.dirs = StyleDirs(t.dirs.projectRoot, user);
             auto on = discoverStyles(t.dirs);
