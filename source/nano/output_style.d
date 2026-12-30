@@ -230,19 +230,26 @@ Styles discoverStyles(const StyleDirs dirs)
     return r;
 }
 
-/// The root of the repository whose `.nano-coder` directory, links followed,
-/// holds the existing style directory `user`; null when there is none.
+/// The root of the repository whose `.nano-coder` directory holds the existing
+/// style directory `user`; null when there is none. The directory counts by the
+/// path given, as `.nano-coder` can itself be a link, and by where links lead.
 private string configRepo(string user)
 {
     import nano.gitroot : gitRoot;
     import nano.safeio : realPath;
     import std.file : exists;
     import std.path : baseName, dirName;
+    static string rootOf(string dir)
+    {
+        if (dir.baseName != ".nano-coder") return null;
+        auto root = realPath(dir.dirName);
+        return root !is null && gitRoot(root) == root ? root : null;
+    }
     if (!user.length || !exists(user)) return null;
-    auto dir = realPath(user.dirName);
-    if (dir is null || dir.baseName != ".nano-coder") return null;
-    auto root = dir.dirName;
-    return gitRoot(root) == root ? root : null;
+    auto given = user.dirName;
+    while (given.baseName == ".") given = given.dirName; // --config .nano-coder/./config.toml
+    auto root = rootOf(given);
+    return root is null ? rootOf(realPath(user.dirName)) : root;
 }
 
 /// Whether both paths lead to the same existing directory, links followed.
@@ -573,6 +580,36 @@ unittest // a config in repository A's .nano-coder keeps A's rules in a session 
     remove(aStyles);
     t.dirs.projectOff = true;
     assert(!discoverStyles(t.dirs).warnings.length);
+    // A's .nano-coder can itself be a link: inside A its styles load, out of A none do.
+    auto config = buildPath(a, ".nano-coder");
+    symlink(a, buildPath(t.base, "a-alias"));
+    foreach (inside; [true, false])
+    {
+        auto target = buildPath(inside ? a : t.base, "tools", "nano");
+        mkdirRecurse(buildPath(target, "output-styles"));
+        write(buildPath(target, "output-styles", "y.md"), "linked");
+        symlink(buildPath(t.base, "secret.md"), buildPath(target, "output-styles", "x.md"));
+        if (inside) rename(config, buildPath(t.base, "old-config"));
+        else remove(config);
+        symlink(target, config);
+        foreach (user; [aStyles, buildPath(config, ".", "output-styles"),
+            buildPath(t.base, "a-alias", ".nano-coder", "output-styles")])
+        {
+            t.dirs = StyleDirs(t.dirs.projectRoot, user);
+            auto on = discoverStyles(t.dirs);
+            assert(on.find("x").isNone && on.find("y").isSome == inside, user);
+            if (inside) assert(on.find("y").unwrap("inside A").source == StyleSource.project, user);
+            assert(on.warnings.length == 1 && on.warnings[0].canFind("outside the repository"),
+                format("%s", on.warnings));
+            t.dirs.linksOutside = true;
+            assert(discoverStyles(t.dirs).find("x").unwrap("allowed").text == "outside", user);
+            t.dirs.projectOff = true;
+            auto off = discoverStyles(t.dirs);
+            assert(off.names == "default, concise, explanatory", user ~ ": " ~ off.names);
+            assert(off.warnings.length == 1 && off.warnings[0].canFind("project_instructions"),
+                format("%s", off.warnings));
+        }
+    }
 }
 
 unittest // the size limit, empty files and duplicates are skipped with a reason
