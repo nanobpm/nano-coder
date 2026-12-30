@@ -9,7 +9,9 @@
 /// A repository's style is untrusted text that enters the system prompt, so it
 /// follows the rules of the other instruction files: it is off with
 /// `project_instructions = false`, and a link out of the repository is refused
-/// unless `instruction_imports_outside_project` is set. Every file is capped.
+/// unless `instruction_imports_outside_project` is set. That holds for any
+/// repository whose `.nano-coder` holds the config in use, not only for the
+/// one the session is in. Every file is capped.
 module nano.output_style;
 
 @safe:
@@ -214,13 +216,33 @@ Styles discoverStyles(const StyleDirs dirs)
         addDir(r, dirs.project, StyleSource.project, dirs.linksOutside ? null : dirs.projectRoot);
     // With a config in the repository's .nano-coder, or a link, your directory
     // is the repository's: only the scan above, with its checks, may read it.
-    if (dirs.user.length && !sameDir(dirs.project, dirs.user)) addDir(r, dirs.user, StyleSource.user, null);
-    else if (dirs.user.length && dirs.projectOff)
+    // A config in another repository's .nano-coder brings that one's rules.
+    immutable own = sameDir(dirs.project, dirs.user);
+    auto other = own ? null : configRepo(dirs.user);
+    if (!own && other is null) addDir(r, dirs.user, StyleSource.user, null);
+    else if (!own && !dirs.projectOff)
+        addDir(r, dirs.user, StyleSource.project, dirs.linksOutside ? null : other);
+    else if (dirs.projectOff)
         r.warnings ~= format("skipped %s: these are the repository's styles, and its instructions are off "
             ~ "(project_instructions)", oneLine(dirs.user, size_t.max));
     foreach (ref b; builtinStyles)
         if (r.find(b.name).isNone) r.all ~= b;
     return r;
+}
+
+/// The root of the repository whose `.nano-coder` directory, links followed,
+/// holds the existing style directory `user`; null when there is none.
+private string configRepo(string user)
+{
+    import nano.gitroot : gitRoot;
+    import nano.safeio : realPath;
+    import std.file : exists;
+    import std.path : baseName, dirName;
+    if (!user.length || !exists(user)) return null;
+    auto dir = realPath(user.dirName);
+    if (dir is null || dir.baseName != ".nano-coder") return null;
+    auto root = dir.dirName;
+    return gitRoot(root) == root ? root : null;
 }
 
 /// Whether both paths lead to the same existing directory, links followed.
@@ -243,7 +265,7 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
     import std.file : DirEntry, exists, FileException;
     import std.path : baseName;
     import std.stdio : StdioException;
-    if (!exists(dir)) return;
+    if (!dir.length || !exists(dir)) return;
     if (confine !is null && within(confine, dir) is null)
     {
         r.warnings ~= format("skipped %s: links outside the repository (set instruction_imports_outside_project = "
@@ -319,12 +341,13 @@ private void addDir(ref Styles r, string dir, StyleSource source, string confine
     }
 }
 
-/// Why `s` can't be added next to a style of the same source, or null. A
-/// style shadowed by a more specific source is expected and not reported.
+/// Why `s` can't be added next to a style of the same directory, or null. A
+/// style shadowed by a more specific directory is expected and not reported.
 private string clash(const ref Styles r, const OutputStyle s) pure
 {
+    import std.path : dirName;
     foreach (ref o; r.all)
-        if (o.source == s.source && sameName(o.name, s.name))
+        if (o.path.dirName == s.path.dirName && sameName(o.name, s.name))
             return format("%s already defines \"%s\"", o.path, o.name);
     return null;
 }
@@ -505,6 +528,51 @@ unittest // your directory can be the repository's own, which stays under the re
     // As it is in a repository without styles.
     remove(t.dirs.project);
     assert(discoverStyles(t.dirs).find("mine").isSome);
+}
+
+unittest // a config in repository A's .nano-coder keeps A's rules in a session in repository B
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : mkdir, mkdirRecurse, remove, rename, symlink, write;
+    import std.path : buildPath;
+    auto t = Tree("two-repos"); // t.dirs.projectRoot is B
+    auto a = buildPath(t.base, "a");
+    auto aStyles = buildPath(a, ".nano-coder", "output-styles");
+    mkdirRecurse(aStyles);
+    mkdir(buildPath(a, ".git"));
+    write(buildPath(t.base, "secret.md"), "outside");
+    symlink(buildPath(t.base, "secret.md"), buildPath(aStyles, "x.md"));
+    write(buildPath(aStyles, "y.md"), "from A");
+    write(buildPath(aStyles, "both.md"), "from A");
+    t.repo("both.md", "from B");
+    symlink(buildPath(a, ".nano-coder"), buildPath(t.base, "alias"));
+    foreach (user; [aStyles, buildPath(t.base, "alias", "output-styles")])
+    {
+        t.dirs = StyleDirs(t.dirs.projectRoot, user);
+        auto on = discoverStyles(t.dirs);
+        assert(on.find("y").unwrap("inside A").source == StyleSource.project, user);
+        assert(on.find("both").unwrap("B's wins").text == "from B", user);
+        assert(on.find("x").isNone && on.warnings.length == 1
+            && on.warnings[0].canFind("outside the repository"), format("%s", on.warnings));
+        t.dirs.linksOutside = true;
+        assert(discoverStyles(t.dirs).find("x").unwrap("allowed").text == "outside", user);
+        t.dirs.projectOff = true;
+        auto off = discoverStyles(t.dirs);
+        assert(off.names == "default, concise, explanatory", off.names);
+        assert(off.warnings.length == 1 && off.warnings[0].canFind("project_instructions"), format("%s", off.warnings));
+    }
+    // A's style directory can't be a link out of A either.
+    t.dirs = StyleDirs(t.dirs.projectRoot, aStyles);
+    auto moved = buildPath(t.base, "moved");
+    rename(aStyles, moved);
+    symlink(moved, aStyles);
+    auto linked = discoverStyles(t.dirs);
+    assert(linked.find("y").isNone && linked.warnings.length == 1, format("%s", linked.warnings));
+    // Without styles in A there is nothing to skip or report.
+    remove(aStyles);
+    t.dirs.projectOff = true;
+    assert(!discoverStyles(t.dirs).warnings.length);
 }
 
 unittest // the size limit, empty files and duplicates are skipped with a reason
