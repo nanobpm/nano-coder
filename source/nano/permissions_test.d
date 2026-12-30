@@ -1017,6 +1017,7 @@ unittest
         "d=([ 0 ]=/etc)", "d=([$i]=/etc)", "d=([1]=x [0]+=/etc)", "d=({/etc,x})", "d+=(/etc)", "d=(); d+=(/etc)",
         // What may expand to nothing leaves the next word first.
         "d=({,/etc})", "d=({,{/etc,x}})", "d=({,\"/etc\"})", "d=({,}/etc)", "d=({,} /etc)", "d=({$x,/etc} y)", "d=({x*,/etc} y)",
+        "d=({\"b\"*,/etc,z})", "d=({$x,\"/etc\"})", "d=({{,x}/etc/../etc})",
         "d=([x] /etc)", "d=([1]={a,b} /etc)", "d=([ x ]* /etc)", "d=([0]\\\n=/etc)", "d=([ 0 ]=/etc x[1]=y)",
         "declare -a d=(/etc)", "export x d=(/etc)", "f() { local d=(/etc); }; f", "eval d=(/etc)", "eval 'd=(/etc)'",
         "bash -c 'd=(/etc)'", "if x; then d=(/etc); fi", "e=($(d=(/etc)))",
@@ -1044,6 +1045,9 @@ unittest
         `d=build; d=(/etc); rm -rf build`, `d=build; echo d[ 0 ]=/etc; rm -rf "$d"`, `d[ 0 ]=x rm -rf build`,
         `args=(-l /etc); ls "${args[@]}"; rm -rf build`, `d=build; d=([ 0 ]=out); rm -rf "$d"`,
         `d=({build,out} /etc); rm -rf "$d"`, `d=({"build",/etc}); rm -rf "$d"`, `d=("{,/etc}"); rm -rf "$d"`,
+        // Quotes and wildcards count only in the alternative they are in.
+        `d=build; d=({"build*",/etc,x*}); rm -rf "$d"`, `d=build; d=({\?,/etc,x?}); rm -rf "$d"`, `d=build; d=({"[a",/etc,[b]}); rm -rf "$d"`,
+        `d=build; d=({,"x"}); rm -rf "$d"/etc`, `d=build; d=({x,""}); rm -rf "$d"/etc`,
         `d=build; d=([1]={x} /etc); rm -rf "$d"`, `d=build; d=("[0]=/etc"); rm -rf "$d"`, `d=build; d=([0]"="/etc); rm -rf "$d"`, `d=build; d=(\[0]=/etc); rm -rf "$d"`,
         `d=build; d[ 1 ]=a[0]=/etc; rm -rf "$d"`, `d=build; d[ 0 ]=a[0]=/etc; rm -rf "$d"`, `d=build; d=([ 1 ]=a[0]=/etc); rm -rf "$d"`,
         `d=build; [[ x =~ d=(/etc) ]]; rm -rf "$d"`,

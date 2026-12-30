@@ -15,7 +15,7 @@ module nano.guardvalues;
 
 @safe:
 
-import std.algorithm : all, any, canFind, countUntil, filter, startsWith, endsWith;
+import std.algorithm : all, any, canFind, count, countUntil, filter, map, startsWith, endsWith;
 import std.array : array, replicate;
 import std.conv : to;
 import std.format : format;
@@ -131,12 +131,14 @@ private struct Alternative
 {
     string text;
     immutable(size_t)[] dollars; /// offsets in `text` where an expansion starts
+    bool glob; /// has an unquoted wildcard
+    bool quoted; /// some part of it was quoted, if only `""`
 
     Alternative opBinary(string op : "~")(const Alternative next) const pure
     {
         immutable(size_t)[] moved = dollars;
         foreach (at; next.dollars) moved ~= at + text.length;
-        return Alternative(text ~ next.text, moved);
+        return Alternative(text ~ next.text, moved, glob || next.glob, quoted || next.quoted);
     }
 }
 
@@ -176,10 +178,22 @@ private struct BraceExpander
     private Alternative slice(size_t from, size_t to) const pure
     {
         immutable(size_t)[] dollars;
-        foreach (at; word.expansionDollars)
-            if (at >= from && at < to) dollars ~= at - from;
-        return Alternative(word.text[from .. to], dollars);
+        foreach (at; within(word.expansionDollars, from, to)) dollars ~= at - from;
+        return Alternative(word.text[from .. to], dollars, within(word.wildcards, from, to).length > 0, hasQuotes(from, to));
     }
+
+    /// Those of `offsets`, which are in order, in `[from, to)`. Found without
+    /// reading the others: a word may have thousands of groups.
+    private static immutable(size_t)[] within(immutable(size_t)[] offsets, size_t from, size_t to) pure
+    {
+        import std.range : assumeSorted;
+        auto sorted = offsets.assumeSorted;
+        return offsets[sorted.lowerBound(from).length .. sorted.lowerBound(to).length];
+    }
+
+    /// Whether something is quoted in `[from, to)`. Quotes at `to` count: they
+    /// stand before the brace or comma there (`{"",x}`).
+    private bool hasQuotes(size_t from, size_t to) const pure => within(word.quotes, from, to + 1).length > 0;
 
     /// Each of `heads` before each of `tails`.
     private Alternative[] product(const Alternative[] heads, const Alternative[] tails) pure
@@ -203,11 +217,26 @@ private struct BraceExpander
         if (depth > maxDepth) failed = true;
         auto out_ = [Alternative.init];
         size_t done = from; // up to here the text is in `out_`
+        // The last outermost group that is literal but has others in it, and
+        // whether it has a `..`. `bash` takes such a group for a range when one
+        // in it expands, and may drop its braces: `{{,x}/etc/../etc}`.
+        size_t literalEnd;
+        bool dotted;
         for (size_t i = first; i < last && !failed;)
         {
             immutable end = closing[i];
             auto items = end ? group(i, end, depth) : null;
-            if (!items.length) { ++i; continue; } // a literal character
+            if (!items.length) // a literal character
+            {
+                if (end > i + 1 && end > literalEnd)
+                {
+                    literalEnd = end;
+                    dotted = word.text[word.braces[i] .. word.braces[end]].canFind("..");
+                }
+                ++i;
+                continue;
+            }
+            if (dotted && i < literalEnd) { failed = true; break; }
             out_ = product(product(out_, [slice(done, word.braces[i])]), items);
             done = word.braces[end] + 1;
             i = end + 1;
@@ -234,9 +263,13 @@ private struct BraceExpander
             else if (word.text[word.braces[i]] == ',') item(i);
         }
         if (first > open + 1) { item(end); return items; }
-        auto whole = slice(word.braces[open], word.braces[end] + 1);
-        string[] range; // `{1..3}`
-        if (end == open + 1 && !whole.dollars.length && whole.text.canFind("..") && braceExpand(whole.text, range))
+        if (end != open + 1) return null;
+        // `{1..3}`, which nothing quoted or expanded can be part of.
+        immutable start = word.braces[open], stop = word.braces[end];
+        auto whole = word.text[start .. stop + 1];
+        string[] range;
+        if (whole.canFind("..") && !hasQuotes(start + 1, stop) && !within(word.expansionDollars, start, stop).length
+            && braceExpand(whole, range))
             foreach (r; range) items ~= Alternative(r);
         return items;
     }
@@ -261,7 +294,13 @@ unittest
     assert(texts(`{"a,b",c}`) == ["a,b", "c"] && texts(`{a,b\}`) == ["{a,b}"] && texts(`{"{,",c}`) == ["{,", "c"]);
     assert(texts("{a{,/etc}") == ["{a", "{a/etc"] && texts("{x}{a,b}}") == ["{x}a}", "{x}b}"]);
     assert(texts("{1..3}x") == ["1x", "2x", "3x"] && texts("x") == ["x"]);
+    assert(texts(`{"1"..3}`) == ["{1..3}"] && texts(`{1..3\}`) == ["{1..3}"] && texts(`""{1..2}""`) == ["1", "2"]);
     assert(of("a{$x,b$y}").all == [Alternative("a$x", [1]), Alternative("ab$y", [2])]);
+    // Wildcards and quotes count only for the alternatives they are in.
+    assert(of(`{"*",*,,"",\?}`).all == [Alternative("*", null, false, true), Alternative("*", null, true),
+        Alternative(""), Alternative("", null, false, true), Alternative("?", null, false, true)]);
+    assert(of(`{a,b*}""{"c",d}`).all.map!(a => a.glob).array == [false, false, true, true]);
+    assert(of(`{a,b}""`).all.all!(a => a.quoted) && !of(`{a,b}{c,"d"}`).all[0].quoted);
     // Large ones are cut or given up on, not worked out.
     auto many = of("{a,b}".replicate(12));
     assert(many.all.length == maxKnownValues && many.cut && !many.failed);
@@ -269,6 +308,19 @@ unittest
     {
         auto expander = of(big);
         assert(!expander.all.length && expander.failed);
+    }
+    // `bash` may drop the outer braces of these.
+    foreach (odd; ["{{,x}/etc/../etc}", "{a,{..{b,c}}}", "{{{1..2}}..}"])
+    {
+        auto expander = of(odd);
+        assert(!expander.all.length && expander.failed, odd);
+    }
+    assert(texts("{..{x}}{a,b}") == ["{..{x}}a", "{..{x}}b"]);
+    // Literal groups cost no more than their own text, side by side or nested.
+    foreach (big; ["{$x}".replicate(16_000), "{$x".replicate(10_000) ~ "}".replicate(10_000)])
+    {
+        auto all = of(big).all;
+        assert(all.length == 1 && all[0].text == big && all[0].dollars.length == big.count('$'));
     }
 }
 
@@ -315,17 +367,16 @@ private bool collectFirst(string prefix, const Word e, ref Values[string] out_, 
     auto alternatives = expander.all;
     foreach (a; alternatives)
     {
-        // An alternative without any text is dropped, unless it has quotes
-        // (`{"",x}`). Which one has them isn't known.
-        if (!a.text.length && !e.quoted) continue;
+        // An alternative without any text is dropped, unless it has quotes (`{"",x}`).
+        if (!a.text.length && !a.quoted) continue;
         Word word;
         word.text = a.text;
         word.expansionDollars = a.dollars;
         word.dynamic = a.dollars.length > 0;
-        word.glob = (e.glob || e.indexed) && a.text.any!(c => "*?[".canFind(c));
+        word.glob = a.glob;
         collectAssignment(prefixed(prefix, word), out_);
-        if (a.text.length && !word.dynamic && !word.glob) return true;
-        if (word.dynamic && e.quoted) mayBeEmpty = true;
+        if (!word.dynamic && !word.glob) return true;
+        if (word.dynamic && a.quoted) mayBeEmpty = true;
     }
     if (expander.cut || expander.failed) out_.require(assignedName(prefix)).truncated = true;
     return false;
@@ -903,7 +954,8 @@ unittest
     // An alternative that may vanish leaves the next one first; a literal one ends the search.
     foreach (e; ["{,/}", "{,{/,x}}", "{,}/", "{,/} y"]) assert(d("d=(" ~ e ~ ")") == Values(["/"]), e);
     assert(d("d=({$x,/} y)") == Values(["/"], true) && d("d=({x*,/} y)") == Values(["x*", "/"], true));
-    assert(d(`d=({"",/})`) == Values(["", "/"]) && d(`d=({,"/"})`) == Values(["", "/"]));
+    assert(d(`d=({"",/})`) == Values([""]) && d(`d=({,"/"})`) == Values(["/"]));
+    assert(d(`d=({"x*",/,y*})`) == Values(["x*"]) && d(`d=({$x,"/"})`) == Values(["/"], true));
     assert(d("d=({a,b} /)") == Values(["a"]) && d("d=({{,/})") == Values(["{"]));
     assert(d(`d=("$x" /)`) == Values([""], true) && d(`d=("[0]=/")`) == Values(["[0]=/"]));
     assert(d("d=([x] /)") == Values(["[x]", "/"], true) && d("d=x; d[ 1 ]=a[0]=/").known);

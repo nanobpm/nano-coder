@@ -85,8 +85,22 @@ struct Word
     /// `"[0]=x"` has the same `text` but is an ordinary value.
     bool indexed;
     /// Byte offsets in `text` of every unquoted `{`, `,` and `}` that may take
-    /// part in a brace expansion.
+    /// part in a brace expansion. Like the two below it stays as parsed when a
+    /// loop value changes `text`; `nano.guardvalues` reads them in `elements`,
+    /// which no loop value is put in.
     immutable(size_t)[] braces;
+    /// Those of every unquoted `*`, `?` and `[`: `glob` for each part of a word.
+    immutable(size_t)[] wildcards;
+    /// Where in `text` something quoted or escaped starts, even an empty `""`:
+    /// `quoted` for each part of a word.
+    immutable(size_t)[] quotes;
+
+    /// Something quoted or escaped starts at the end of `text`.
+    void markQuoted() pure nothrow
+    {
+        quoted = true;
+        if (!quotes.length || quotes[$ - 1] != text.length) quotes ~= text.length;
+    }
 }
 
 /// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be
@@ -812,6 +826,7 @@ private struct Parser
             if (quotedOrDynamic(word)) continue;
             auto c = chars[pos++];
             if (c == '{' || c == ',' || c == '}') word.braces ~= word.text.length;
+            else if (c == '*' || c == '?' || c == '[') word.wildcards ~= word.text.length;
             word.text ~= c;
             if (c == '[') ++level;
             else if (c == ']' && --level == 0) return split;
@@ -862,6 +877,7 @@ private struct Parser
                 // The shell reads up to the `]`, blanks included, whether or not
                 // an assignment follows. Without one it is a glob, which may
                 // match nothing.
+                w.wildcards = [0];
                 w.text = "[";
                 subscriptText(w);
                 w.indexed = atAssignOperator();
@@ -1324,7 +1340,7 @@ private struct Parser
     void singleQuote(ref Word word) pure
     {
         immutable opened = pos++;
-        word.quoted = true;
+        word.markQuoted();
         for (;;)
         {
             if (atEnd) unterminated(singleQuoteName, opened);
@@ -1337,7 +1353,7 @@ private struct Parser
     void doubleQuote(ref Word word) pure
     {
         immutable opened = pos++;
-        word.quoted = true;
+        word.markQuoted();
         for (;;)
         {
             if (atEnd) unterminated(doubleQuoteName, opened);
@@ -1370,7 +1386,7 @@ private struct Parser
     {
         immutable opened = pos;
         pos += 2;
-        word.quoted = true;
+        word.markQuoted();
         for (;;)
         {
             if (atEnd) unterminated(ansiCStringName, opened);
@@ -1389,8 +1405,8 @@ private struct Parser
         if (n == '\n') ++pos;
         else if (n != none)
         {
+            word.markQuoted();
             word.text ~= n;
-            word.quoted = true;
             ++pos;
         }
         else word.text ~= '\\';
@@ -1442,6 +1458,7 @@ private struct Parser
             case '*', '?', '[':
                 word.glob = true;
                 word.splits = true;
+                word.wildcards ~= word.text.length;
                 word.text ~= c;
                 ++pos;
                 break;
@@ -1455,8 +1472,13 @@ private struct Parser
         }
         // Every `$` not recorded as the start of a real expansion is a literal
         // character, however the lexer produced it.
+        size_t next; // in `expansionDollars`, which are in order
         foreach (i, ch; word.text)
-            if (ch == '$' && !word.expansionDollars.canFind(i)) word.literalDollars ~= i;
+        {
+            if (ch != '$') continue;
+            if (next < word.expansionDollars.length && word.expansionDollars[next] == i) ++next;
+            else word.literalDollars ~= i;
+        }
     }
 
     /// Unquoted brace expansion (`{a,b}`, `{1..9}`), parsed with the normal
@@ -1510,6 +1532,7 @@ private struct Parser
             case '*', '?', '[':
                 word.glob = true;
                 word.splits = true;
+                word.wildcards ~= word.text.length;
                 word.text ~= c;
                 ++pos;
                 break;
@@ -1920,6 +1943,10 @@ unittest // an array assignment keeps its elements, next to the words as before
     foreach (c; ["d=([x] y)", "d=([ x ]z y)"]) assert(element(c).glob && element(c).splits, c);
     assert(!element("d=([0]=x)").glob);
     assert(element(`d=(a{b,"{,}",$x}\{,)`).braces == [1, 3, 7, 10]);
+    assert(element(`d=(*{"*?",\[[}'?'?)`).wildcards == [0, 6, 9]);
+    assert(element("d=([a*]x)").wildcards == [0, 2] && element("d=(x[?])").wildcards == [1, 2]);
+    assert(element(`d=(a""''{\b,$'c'"$x"})`).quotes == [1, 2, 4, 5] && !element("d=(a$x)").quotes.length);
+    assert(element(`d=(\$a$b'$c'"$d"$)`).literalDollars == [0, 4, 8]);
     assert(elements("d=($(x) <(y) `z`)") == ["$(...)", "/dev/fd/63", "$(...)"]);
     assert(elements("d=()") == [] && elements("d= (a)") == [] && elements("d=(a;b)") == [] && elements("'d'=(a)") == []);
     assert(wordAt("[[ x =~ d=(a) ]]", 0, 3).elements.length == 0);

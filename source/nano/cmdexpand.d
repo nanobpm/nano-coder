@@ -925,6 +925,8 @@ Word copyWord(const Word w) pure
     r.fragment = w.fragment;
     r.indexed = w.indexed;
     r.braces = w.braces;
+    r.wildcards = w.wildcards;
+    r.quotes = w.quotes;
     return r;
 }
 
@@ -969,7 +971,13 @@ private immutable(Dollars) moveDollars(const Word word, const size_t[size_t] mov
 unittest
 {
     import nano.option : unwrap;
-    Word w(string c) { return parse(c).toOption.unwrap("test line parses")[$ - 1].words[0]; }
+    // Without the offsets that stay as parsed: only those of `$` move.
+    Word w(string c)
+    {
+        auto r = parse(c).toOption.unwrap("test line parses")[$ - 1].words[0];
+        r.quotes = null;
+        return r;
+    }
     // A loop value put in place of a variable moves the ones after it, but not
     // in the offsets the guard itself reads.
     auto source = w(`"$x"'$b'"$c"d`);
