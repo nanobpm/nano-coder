@@ -833,6 +833,7 @@ JSONValue messageRecord(const ref Message m) pure
     if (m.secretsUsed.length) j["secrets_used"] = JSONValue(m.secretsUsed);
     if (m.declaredSecretMasked) j["declared_secret_masked"] = m.declaredSecretMasked;
     if (m.reminders.length || m.remindersTagged) j["reminders"] = m.reminders.length ? JSONValue(m.reminders) : JSONValue(JSONValue[].init);
+    if (m.shadows.length) j["shadows"] = JSONValue(m.shadows);
     return j;
 }
 
@@ -909,6 +910,10 @@ Message messageFromRecord(JSONValue j) pure
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.reminders ~= r.str;
             break;
+        case "shadows":
+            if (v.type == JSONType.array)
+                foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.shadows ~= r.str;
+            break;
         case "redactions":
             if (v.type == JSONType.array)
                 foreach (r; v.arrayNoRef) if (r.type == JSONType.string) m.redactions ~= r.str;
@@ -954,6 +959,9 @@ unittest // a tool result's reminder kinds round-trip through the log record (is
     m.reminders = ["plan_nudge", "memory_recall"];
     auto back = messageFromRecord(messageRecord(m));
     assert(back.reminders == ["plan_nudge", "memory_recall"]);
+    assert(("shadows" in messageRecord(m)) is null, "written only when a reminder was suppressed");
+    m.shadows = ["plan_suggest/holdout"];
+    assert(messageFromRecord(messageRecord(m)).shadows == ["plan_suggest/holdout"]);
     m.redactions = ["key_name/token"];
     assert(messageFromRecord(messageRecord(m)).redactions == ["key_name/token"]);
     // Per-tag counts round-trip only when some tag stands for several copies.

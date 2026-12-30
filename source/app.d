@@ -5141,6 +5141,7 @@ int runMain(string[] args)
     agent.outcomeTool = cfg.outcomeTool;
     agent.remindersEnabled = cfg.reminders;
     agent.reminderKinds = cfg.reminderKinds;
+    agent.reminderHoldout = cfg.reminderHoldout;
     {
         import std.process : environment;
         agent.secretMask = cfg.maskOptions(environment.toAA);

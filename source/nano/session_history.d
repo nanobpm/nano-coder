@@ -49,7 +49,8 @@ bool looksFailed(string tool, bool ok, string result) pure @safe
 /// Whether this message already consumed the one-time post-compaction hint.
 bool consumesHint(const ref Message m) pure @safe
 {
-    if (m.role == Role.tool) return m.content.canFind(failedToolHint) || isHistoryTool(m.toolName);
+    if (m.role == Role.tool) return m.content.canFind(failedToolHint) || isHistoryTool(m.toolName)
+        || m.shadows.canFind!(s => s.startsWith("history_hint/")); // suppressed is spent too (issue #672)
     if (m.role == Role.assistant)
         foreach (ref c; m.toolCalls) if (isHistoryTool(c.name)) return true;
     return false;
@@ -702,6 +703,10 @@ unittest
     auto withHint = Message.toolResult("c2", "bash", "Exit code: 1\n\n" ~ failedToolHint, true);
     log.append(withHint);
     assert(restore(log.path).historyHintConsumed);
+    withHint.content = "Exit code: 1";
+    assert(!consumesHint(withHint));
+    withHint.shadows = ["history_hint/holdout"];
+    assert(consumesHint(withHint), "a suppressed hint is spent too");
     log.replace([Message.system("sys")], 0, 0, "standard", null);
     assert(!restore(log.path).historyAvailable, "a standard replace drops the history tools");
 
