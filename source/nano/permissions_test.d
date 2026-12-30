@@ -809,17 +809,19 @@ unittest
         allowed(c);
     blocked(`rm -rf "$PWD"`);
 
-    // Only the second check knows that the `$` is literal and the `cd` fails.
+    // Only the second check knows that this `$s` is literal and the `cd` fails:
+    // the first one follows it to `build/sub`.
+    enum failedCd = `b=build; s=sub; cd "$b/"'$s'; `;
     auto dir = tmpDir("nano-perm-unknown-pwd");
     scope (exit) rmrf(dir);
     mkdirRecurse(joinPath(dir, "build/sub"));
     bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), dir).isOk; }
     foreach (c; [`rm -rf "$PWD"`, `rm -rf $PWD`, `find "$PWD" -name x -delete`, `mv "$PWD" /tmp/x`])
     {
-        assert(!ok("d=build/sub; cd '$d'; " ~ c), c);
+        assert(!ok(failedCd ~ c), c);
         if (!c.canFind("find")) assert(ok(`d=build/sub; cd "$d"; ` ~ c), c);
     }
-    assert(ok(`d=build/sub; cd '$d'; rm -f "$PWD/x"`));
+    assert(ok(failedCd ~ `rm -f "$PWD/x"`));
 
     // Nor does text around `$PWD`, or an operator on it, make the path known.
     mkdirRecurse(joinPath(dir, ".git"));
@@ -830,13 +832,26 @@ unittest
         `mv /tmp/x "/$PWD/a/b/c"`, `mv -t "/$PWD/a/b/c" /tmp/x`, `mv -t"/$PWD/a/b/c" /tmp/x`,
         `mv --target-directory="/$PWD/a/b/c" /tmp/x`])
     {
-        auto r = Policy.init.checkIn("bash", cmdArgs(`d=build/sub; cd '$d'; ` ~ c), dir);
+        auto r = Policy.init.checkIn("bash", cmdArgs(failedCd ~ c), dir);
         assert(!r.isOk, c);
     }
+    // Nor does a `$PWD` nested in another expansion, whose own `$` the parser
+    // doesn't list, when text after it keeps the path from being a top-level one.
+    foreach (e; ["${UNSET_NANO_VAR:-$PWD}", "${UNSET_NANO_VAR-${PWD}}", "${UNSET_NANO_VAR:-${UNSET_NANO_B:-$PWD}}",
+        "${UNSET_NANO_VAR:=$PWD}", "${HOME:+$PWD}", "${HOME/*/$PWD}", "${UNSET_NANO_VAR:-${PWD%/x}}", "${UNSET_NANO_VAR:-'$PWD'}"])
+        foreach (c; [`find "/` ~ e ~ `/build/sub" -path '*/.git/HEAD' -delete`, `rm -rf "/` ~ e ~ `/build/sub"`,
+            `mv -t "/` ~ e ~ `/build/sub" /tmp/x`])
+        {
+            auto r = Policy.init.checkIn("bash", cmdArgs(failedCd ~ c), dir);
+            assert(!r.isOk, c);
+        }
+    foreach (c; [`rm -rf "/${UNSET_NANO_VAR:-\$PWD}/build/sub"`, `rm -rf /${UNSET_NANO_VAR:-'$PWD'}/build/sub`,
+        `find /tmp/scratch -newer "/${UNSET_NANO_VAR:-$PWD}/x" -delete`, `rm -f "/${UNSET_NANO_VAR:-$PWD}/build/x"`])
+        assert(ok(failedCd ~ c), c);
     foreach (c; [`ls "/$PWD"`, `rm -f "/$PWD/x"`, `find /tmp/scratch -newer "/$PWD/x" -delete`,
         `find /tmp/scratch -path "/$PWD/x" -delete`, `find "/$PWD" -name HEAD`, `chmod -R --reference="/$PWD/x" /tmp/scratch`,
         `rm -rf '/tmp/scratch/$PWD'`])
-        assert(ok(`d=build/sub; cd '$d'; ` ~ c), c);
+        assert(ok(failedCd ~ c), c);
 }
 
 // Issue #668: a second assignment, or one in a child shell, doesn't hide the

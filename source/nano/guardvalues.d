@@ -473,13 +473,14 @@ struct ValueGuard
     }
 
     /// Whether `word` expands `$PWD`, in any form (`/$PWD`, `${PWD%/*}`,
-    /// `${x:-$PWD}`), while the directory is unknown: the shell may still be in
-    /// the workspace, so no text stands for the path (issue #673).
+    /// `${x:-$PWD}` at any depth), while the directory is unknown: the shell may
+    /// still be in the workspace, so no text stands for the path (issue #673).
     private bool unknownPwd(const Word word) const
     {
         import std.regex : matchAll;
         static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
         if (judge.base !is null || "PWD" in values) return false;
+        if (word.braceVars.canFind("PWD")) return true;
         const w = withMovedDollars(word);
         foreach (m; matchAll(w.text, re))
             if (!w.literalDollars.canFind(m.pre.length) && bareName(w, m.pre.length, m[1]) == "PWD") return true;
