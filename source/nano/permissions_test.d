@@ -807,6 +807,7 @@ unittest
         `a["["]=c rm -rf /`,
         // Where the subscript ends isn't certain.
         `a=0; d=build; d[${a[0]=[}]=/etc; rm -rf "$d"`,
+        `a=; d=build; d[${a:+]=}]=/etc; rm -rf "$d"`,
         `d=build; d[${a[0]=]}]+=/etc; d[$((a[0]=0))]=/etc; rm -rf "$d"`,
         `for x in a; do d[${a[0]=[}PATH=0]=1; done`,
         // An unquoted expansion is split into words, and its globs expand.

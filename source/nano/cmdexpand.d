@@ -2803,7 +2803,7 @@ unittest
     foreach (index; ["$i", "${a[0]}", "a[0]", "$(echo 0)", "`echo 0`", "$((0))", "\"$i\""])
         assert(d("d=x; d[" ~ index ~ "]=/") == Known(["x", "/"], true), index);
     // Where the subscript ends isn't certain: each value it may leave counts.
-    foreach (index; ["b[0]=0", "${a[0]=[}", "${a[0]=]}", "$((a[0]=0))", "\"]=\""])
+    foreach (index; ["b[0]=0", "${a[0]=[}", "${a[0]=]}", "${a:+]=}", "$((a[0]=0))", "\"]=\""])
         assert(d("d=x; d[" ~ index ~ "]=/").values.canFind("/"), index);
     assert(d("d=x; d[0]=a[1]=/") == Known(["x", "a[1]=/"], true));
     assert(d("d=x; d[$i]+=/") == Known(["x", "x/"], true));
