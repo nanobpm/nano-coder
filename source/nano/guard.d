@@ -437,18 +437,27 @@ struct Guard
     /// refused too; with it, the sandbox confines the write (issue #617).
     void deviceWrite(const Word target)
     {
-        // A redirect target that splits into several words is an error.
+        // As one word: `sh` may not split a redirect target.
         foreach (e; expansions(target)) deviceWriteTo(target.text, e);
+        if (sandboxed && separatorsUnknown) return;
+        // `bash` splits it, which drops blanks around a path. Several words
+        // are an error there, so only a single one names a file.
+        foreach (way; splittings(target))
+            if (way.fields.length == 1) deviceWriteTo(target.text, Expanded(way.fields[0], way.whole.known));
     }
 
     /// `deviceWrite` for an operand, which the shell may split into several:
     /// each one that starts with `prefix` names a target after it.
     private void deviceOperand(const Word word, string prefix = null)
     {
+        auto target = word.text[prefix.length .. $];
         foreach (way; splittings(word))
-            foreach (field; way.fields)
-                if (field.startsWith(prefix))
-                    deviceWriteTo(word.text[prefix.length .. $], Expanded(field[prefix.length .. $], way.whole.known));
+        {
+            // Judged before the split: a computed text may leave no words.
+            if (!way.whole.known) deviceWriteTo(target, way.whole);
+            else foreach (field; way.fields)
+                if (field.startsWith(prefix)) deviceWriteTo(target, Expanded(field[prefix.length .. $], true));
+        }
     }
 
     /// `deviceWrite` for one text `target` may expand to.
@@ -613,9 +622,17 @@ struct Guard
         foreach (way; splittings(word))
         {
             if (!way.fields.length) out_ ~= Resolution(Res.none);
-            foreach (field; way.fields) out_ ~= resolveText(field, word.glob || way.whole.globs);
+            immutable glob = word.glob || way.whole.globs; // scans the whole text: once, not per word
+            foreach (field; way.fields) out_ ~= resolveText(field, glob);
         }
         return out_;
+    }
+
+    /// Whether the line gives `IFS` a value nano-coder can't determine.
+    private bool separatorsUnknown() const pure
+    {
+        auto ifs = "IFS" in assigned;
+        return ifs !is null && (ifs.computed || ifs.truncated);
     }
 
     /// Every way the shell may expand `word` and split it into words: each of
@@ -630,7 +647,7 @@ struct Guard
         string[] separators = [defaultIfs];
         if (ifs !is null && wholes.any!(e => e.splits))
         {
-            if (ifs.computed || ifs.truncated)
+            if (separatorsUnknown)
                 throw new Blocked(format("the shell splits `%s` at the characters in IFS, which nano-coder can't determine",
                     word.text), "Quote the variable, or set IFS to one literal value");
             separators ~= ifs.values.filter!(v => v != defaultIfs).array;

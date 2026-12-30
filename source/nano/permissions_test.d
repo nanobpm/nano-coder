@@ -858,6 +858,23 @@ unittest
         `d=x; d=/; find -L "$d" -delete`,
         `d=x; d=/dev/sda; echo y > "$d"`,
         `d=x; d=/dev/sda; dd if=y of=$d`,
+        // A redirect target is split too: the padding is dropped.
+        `d=x; d=' /dev/sda '; echo y > $d`,
+        `d=' /dev/sda'; echo y >> $d`,
+        `IFS=:; d=/dev/sda:; echo y > $d`,
+        `IFS=/; IFS=:; d=x; d=:/dev/sda; echo y &> $d`,
+        `IFS=$(x); d=/dev/sda:; echo y > $d`,
+        // A computed target is refused also when no text of it is known.
+        `shred "$(printf /dev/sda)"`,
+        `shred $(printf /dev/sda)`,
+        `blkdiscard "$(printf /dev/sda)"`,
+        `blkdiscard $(printf /dev/sda)`,
+        `shred $NANO_UNSET_VAR`,
+        `d=x; d=; shred $d`,
+        `shred "$NANO_UNSET_VAR"`,
+        `dd if=y of=$(printf /dev/sda)`,
+        `dd if=y of="$(printf /dev/sda)"`,
+        `echo y > $(printf /dev/sda)`,
     ])
         blocked(command);
     assert(blocked(`d=x; d=/; rm -rf "$d"`).canFind("filesystem root"));
@@ -889,6 +906,11 @@ unittest
         `d=/; rm -rf '$d'`,
         `d=/; e=x; rm -rf "$e"'$d'`,
         `d=/dev/sda; echo y > '$d'`,
+        `d=x; d=' /dev/sda '; echo y > "$d"`,
+        `d=x; d=' y '; echo z > $d`,
+        `d=x; d='y /dev/sda'; echo z > $d`, // an error in the shell
+        `d=x; d=' /dev/null '; echo z > $d`,
+        `IFS=$(x); d=out; echo y > "$d"`,
     ])
         allowed(command);
 
@@ -906,7 +928,9 @@ unittest
     p.sandbox.mode = SandboxMode.workspace;
     foreach (c; [`d=$(x); d=/dev/sda; echo y > "$d"`, `for d in a; do d=/dev/sda; done; echo y > "$d"`])
         assert(check(p, c).canFind("device"), c);
-    assert(check(p, `d=$(x); d=y; echo z > "$d"`).isOk);
+    assert(check(p, `d=x; d=' /dev/sda '; echo y > $d`).canFind("device"));
+    foreach (c; [`d=$(x); d=y; echo z > "$d"`, `IFS=$(x); d=y; echo z > $d`, `shred $(x)`, `shred "$(x)"`])
+        assert(check(p, c).isOk, c);
 
     // Too many values or combinations to check: refused, not guessed.
     string many, pairs;
