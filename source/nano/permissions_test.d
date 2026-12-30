@@ -900,6 +900,13 @@ unittest
         // A saved `IFS` put back doesn't hide the value in between.
         `o=$IFS; IFS=:; d=build:/etc; rm -rf $d; IFS=$o`,
         `o=$IFS; o=$x; IFS=$o; d=build:/etc; rm -rf $d`,
+        `f=-rf; d=x; d=/; rm $f "$d"`,
+        // Unlike the shell, the first check reads a single-quoted `$`, and
+        // takes a variable with two values, even equal ones, for unknown.
+        `d=/dev/sda; echo y > '$d'`,
+        `d=x; d=y; echo z > "$d"`,
+        `d=x; d=x; echo z > "$d"`,
+        `d=x; d=x; rm -rf "$d/.."`,
     ])
         blocked(command);
     assert(blocked(`d=x; d=/; rm -rf "$d"`).canFind("filesystem root"));
@@ -912,7 +919,6 @@ unittest
         `d=x; d=$(mktemp -d); rm -rf "$d"/*`,
         `d=/; d=x; rm -rf build`,
         `d=x; d[$i]=build; rm -rf "$d"`,
-        `d=x; d=y; echo z > "$d"`,
         `d=x; d=/tmp/y; find "$d" -delete`,
         // Quoted, a value stays one literal word.
         `d=x; d=./*; rm -rf "$d"`,
@@ -929,15 +935,14 @@ unittest
         `d="build /etc"; mv -t"$d" y`,
         `IFS=/; IFS=:; d="build:/etc"; rm -rf "$d"`,
         `IFS=:; d=build; rm -rf $d`,
+        // Without `-r` it can't matter how the value splits.
+        `IFS=$(x); d="a b"; rm -f $d`,
+        `IFS=$(x); d="a b"; find $d -name x`,
+        `IFS=$(x); m="u+x g+x"; chmod $m f`,
         `unset IFS; d=build; rm -rf $d`,
         // A single-quoted `$` is no expansion.
         `d=/; rm -rf '$d'`,
         `d=/; e=x; rm -rf "$e"'$d'`,
-        `d=/dev/sda; echo y > '$d'`,
-        `d=x; d=' /dev/sda '; echo y > "$d"`,
-        `d=x; d=' y '; echo z > $d`,
-        `d=x; d='y /dev/sda'; echo z > $d`, // an error in the shell
-        `d=x; d=' /dev/null '; echo z > $d`,
         `IFS=$(x); d=out; echo y > "$d"`,
         // Saving and restoring `IFS`, and a computed one with ordinary paths.
         `OLDIFS=$IFS; IFS=,; for x in $y; do echo $x; done; IFS=$OLDIFS; d=build; rm -rf $d`,
@@ -1523,156 +1528,147 @@ unittest // find_follow_and_mv_symlink_dest_are_resolved
     assert(find_default_ok);
 }
 
-// The shell ends the name in `"$d"etc` at the quote, and `'a$b'` holds no
-// variable. Such a path passes when it is certain and harmless; a dangerous one,
-// or a variable that may be unset or unknown, is refused (issue #668).
-unittest
-{
-    foreach (c; [`echo y > 'a$b'`, `d=x; echo y > "$d"out`, `d=x; echo y >> "$d"out`, `d=x; find "$d"etc -delete`,
-        `d=x; find -L "$d"etc -delete`, `d=/tmp/; echo y > "$d"out`, `d=x; dd if=y of="$d"out`, `d=x; shred "$d"out`,
-        `d=x; e=y; echo z > "$d"a"$e"b`, `d=x && echo y > "$d"out`, `find 'a$b' -delete`, `d=x; d=y; echo z > "$d"out`])
-        allowed(c);
-
-    // A dangerous real path.
-    foreach (set; ["d=/; ", "d=x; d=/; ", "d=/; d=x; "])
-        foreach (use; [`find "$d"etc -delete`, `find "$d"etc -name x -delete`, `find -L "$d"etc -delete`,
-            `rm -rf "$d"etc`, `mv "$d"etc x`, `mv x "$d"etc`, `chmod -R 777 "$d"etc`, `echo y > "$d"etc/passwd`,
-            `echo y >> "$d"etc/passwd`, `echo y > "$d"dev/sda`, `dd if=y of="$d"etc/passwd`, `shred "$d"etc/passwd`])
-            blocked(set ~ use);
-    foreach (c; [`echo y > '/etc/$b'`, `shred '/etc/$b'`, `d=.git/; echo y > "$d"config`, `d=x/../; find "$d".git -delete`,
-        `d=~/; echo y > "$d"etc`, `d=/etc; echo y > "$d"'/$b'`])
-        blocked(c);
-
-    // Unset, computed, or assigned where the value may not reach the use.
-    foreach (set; ["", "unset d; ", "read d; ", "d=$(x); ", "d=x; d=$(x); ", "d=x; read d; ", "d=x; unset d; ", "(d=x); ",
-        "bash -c 'd=x'; ", "d=x true; ", "d=x; . ./f; ", "[ -e y ] && d=x; ", "d=x | cat; ", "d=x & "])
-        foreach (use; [`find "$d"etc -delete`, `find -L "$d"etc -delete`, `echo y > "$d"etc/passwd`, `echo y > "$d"out`,
-            `echo y > "$d"dev/sda`, `dd if=y of="$d"etc/passwd`, `shred "$d"out`, `rm -rf "$d"etc/..`, `cd "$d"etc; rm -rf x`])
-            blocked(set ~ use);
-    foreach (c; [`d=x; bash -c 'find "$d"etc -delete'`, `d=x; bash -c 'echo y > "$d"out'`, `find "$d"'$e' -delete`])
-        blocked(c);
-
-    // Whether the misread `$detc` has a value of its own makes no difference.
-    foreach (own; ["detc=x; ", "detc=x; detc=y; ", "detc=x; detc=x; ", "detc=$(x); "])
-        foreach (set; ["d=/; ", "d=x; d=/; ", "[ -e y ] && d=/; ", "(d=/); "])
-            foreach (use; [`echo y > "$d"etc/passwd`, `echo y >> "$d"etc/passwd`, `dd if=y of="$d"etc/passwd`,
-                `shred "$d"etc/passwd`])
-            {
-                blocked(set ~ own ~ use);
-                blocked(own ~ set ~ use);
-            }
-    // Nor may the real path be known only until the shell splits it or expands
-    // its wildcards.
-    foreach (c; [`d=' /'; echo y > $d"etc"/passwd`, `d='x /'; shred $d"etc"/passwd`, `d='x of=/'; dd of=$d"etc"/passwd`,
-        `d='/et*/'; shred $d"ssl"/a`, `d='/et*/'; dd of=$d"ssl"/a`, `d='/et*/'; echo y > $d"ssl"/a`,
-        `d=/et; shred "$d"c*/ssl/a`, `d='/et*/ssl/'; find $d"a" -delete`, `d=/et; find "$d"c*/ssl/a -delete`,
-        `d=' /'; cd $d"etc"; rm -rf x`, `d='/et*/'; cd $d"ssl"; rm -rf x`, `IFS=x; d=x/; shred $d"etc"/passwd`])
-        blocked(c);
-    foreach (c; [`d=x; echo y > $d"out"`, `d=x; shred $d"out"`, `d=x; dout=y; dout=z; echo y > "$d"out`])
-        allowed(c);
-
-    // The sandbox confines such a write, as for any computed target.
-    import nano.sandbox : SandboxMode;
-    Policy p;
-    p.sandbox.mode = SandboxMode.workspace;
-    foreach (c; [`d=/; echo y > "$d"etc/passwd`, `echo y > "$d"out`]) assert(check(p, c).isOk, c);
-    assert(check(p, `d=/; echo y > "$d"dev/sda`).canFind("device"));
-}
-
-// Where `$d` may not hold the value the line gives it, `"$d"etc` names neither
-// the path with that value nor the one `$detc` reads. A `cd` there leaves the
-// directory unknown, and what `main` refused about `$detc` stays refused, with
-// and without the sandbox (issue #668).
+// Every command from the review threads of the pull request for issue #668, in
+// workspaces like theirs. The first two lists are what the guard refused before
+// it knew all values of a variable. `Guard` alone must still refuse them, so
+// nothing `ValueGuard` works out may ever reach it: a line moved out of these
+// lists is a regression.
 unittest
 {
     import nano.sandbox : SandboxMode;
-    auto dir = tmpDir("nano-perm-uncertain-cd");
+    static immutable string[] refusedBefore = [
+        `d=build; mv --target-directory='$d' file`,
+        `IFS=:; d=/dev/sda:; echo y > $d`,
+        `d='build/*/../../.git'; rm -rf $d`,
+        `mv -t build/*/../../.git y`,
+        `unset d; bash -c 'd=build/a; d=build/b'; find "$d/.." -delete`,
+        `d='/et*/ssl/'; find $d"a" -delete`,
+        `d=x; find "$d"etc -delete`,
+        `d=build/sub; u=un; "$u"set d; find "$d/.." -delete`,
+        `d=x; u=un; ${u}set d; find "$d"etc -delete`,
+        `unset d; detc=/etc; bash -c 'd=build/'; cd "$d"etc; rm -rf ssl`,
+        `unset d; ddev=/dev; bash -c 'd=x'; cd "$d"dev; echo y > sda`,
+        `unset d; dsda=/dev/sda; bash -c 'd=x'; echo y > "$d"sda`,
+        `d=build/sub; cd '$d'; find "$PWD/.." -delete`,
+        `d=build/sub; cd \$d; find "$PWD/.." -delete`,
+        `d=build/sub; cd '$d'; rm -rf "$PWD/.."`,
+        `d=build/sub; cd '$d'; git push --force`,
+        `d=build/sub; cd '$d'; git push -f origin HEAD`,
+        `d=build/; esub=sub; cd "$d"etc; cd "$e"sub; find "$PWD/.." -delete`,
+    ];
+    // With the sandbox on, it confines these writes.
+    static immutable string[] refusedBeforeWithoutSandbox = [
+        `d=x; d=' /dev/sda '; echo y > $d`,
+        `d=x; d=' /dev/sda '; echo y > "$d"`,
+        `shred "$(printf /dev/sda)"`,
+        `shred $(printf /dev/sda)`,
+        `blkdiscard "$(printf /dev/sda)"`,
+        `blkdiscard $(printf /dev/sda)`,
+        `dd if=y of=$(printf /dev/sda)`,
+        `dd if=y of="$(printf /dev/sda)"`,
+        `shred $NANO_UNSET_VAR`,
+        `d=/; detc=x; detc=y; echo y > "$d"etc/passwd`,
+        `d=/; detc=x; detc=y; dd if=y of="$d"etc/passwd`,
+        `d=/; detc=x; detc=y; shred "$d"etc/passwd`,
+        `d=' /'; echo y > $d"etc"/passwd`,
+        `d='/et*/'; shred $d"ssl"/a`,
+        `echo y > 'a$b'`,
+        `d=x; echo y > "$d"out`,
+    ];
+    static immutable string[] refusedNow = [
+        `i=0; d=build; d[$i]=/etc; rm -rf "$d"`,
+        `d=build; d[a[0]]=/etc; rm -rf "$d"`,
+        `d=build; d[${a[0]}]=/etc; rm -rf "$d"`,
+        `a[b[0]]=c rm -rf /`,
+        `d=/*; rm -rf $d`,
+        `d=link; d=; find -L $d -delete`,
+        `d=link; d=; find -H $d -delete`,
+        `d=link; d=; find -P $d -delete`,
+        `a=0; d=build; d[${a[0]=[}]=/etc; rm -rf "$d"`,
+        `d=build; d[$((a[0]=0))]=/etc; rm -rf "$d"`,
+        `a=; d=build; d[${a:+]=}]=/etc; rm -rf "$d"`,
+        `d=x; d=./*; rm -rf $d`,
+        `d="build /"; rm -rf $d`,
+        `d=/; rm -rf "$d"etc`,
+        `IFS=/; IFS=:; d="build:/etc"; rm -rf $d`,
+        `IFS=:; IFS=/; d="build:/etc"; rm -rf $d`,
+        `IFS=$(x); d="build:/etc"; rm -rf $d`,
+        `read IFS; d="build:/etc"; rm -rf $d`,
+        `printf -v IFS :; d="build:/etc"; rm -rf $d`,
+    ];
+    static immutable string[] stillAllowed = [
+        `d=build; d[${a[0]=]}]+=/etc; rm -rf "$d"`,
+        `d=x; d=./*; rm -rf "$d"`,
+        `d="build /"; rm -rf "$d"`,
+        `d="build /etc"; mv --target-directory="$d" y`,
+        `IFS=/; IFS=:; d="build:/etc"; rm -rf "$d"`,
+        `d='build build build'; rm -rf $d`,
+        `rm -rf build/*/../../.git`,
+    ];
+
+    auto dir = tmpDir("nano-perm-threads");
     scope (exit) rmrf(dir);
-    mkdirRecurse(joinPath(dir, "build/etc"));
-    mkdirRecurse(joinPath(dir, "build/dev"));
-    symlink("/etc", joinPath(dir, "etc"));
-    symlink("/dev", joinPath(dir, "dev"));
-    foreach (mode; [SandboxMode.off, SandboxMode.workspace])
-    {
-        Policy p;
-        p.sandbox.mode = mode;
-        bool refused(string c) { return p.checkIn("bash", cmdArgs(c), dir).isErr; }
-        foreach (set; ["bash -c 'd=build/'; ", "(d=build/); ", "[ -e y ] && d=build/; ", "d=build/ true; ", "d=build/ | cat; "])
-        {
-            foreach (cd; [`cd "$d"etc; `, `pushd "$d"etc; `, `cd "$d"'etc'; `, `cd -P "$d"etc; `, `cd "$d"etc; cd .; `])
-                foreach (use; ["rm -rf ssl", "find . -delete", "mv ssl x", "chmod -R 777 ssl", `rm -rf "$PWD/ssl/certs/a"`])
-                    assert(refused("unset d; detc=/etc; " ~ set ~ cd ~ use), set ~ cd ~ use);
-            foreach (use; [`cd "$d"dev; echo y > sda`, `cd "$d"dev; cd .; echo y > sda`, `cd "$d"dev; dd if=y of=sda`,
-                `cd "$d"dev; shred sda`, `cd "$d"dev; echo y > "$PWD/sda"`])
-                assert(refused("unset d; ddev=/dev; " ~ set ~ use), set ~ use);
-            foreach (use; [`echo y > "$d"sda`, `dd if=y of="$d"sda`, `shred "$d"sda`])
-                assert(refused("unset d; dsda=/dev/sda; " ~ set ~ use), set ~ use);
-        }
-        foreach (use; [`echo y > "$d"sda`, `dd if=y of="$d"sda`, `shred "$d"sda`])
-            assert(refused("dsda=/dev/sda; d=; cd /dev; " ~ use), use);
-        // `$PWD` is as unknown as the directory.
-        foreach (use; [`cd "$d"etc; cd "$PWD"; rm -rf ssl`, `cd "$d"etc; cd "$PWD/.."; find . -delete`])
-            assert(refused("detc=build; bash -c 'd=x'; " ~ use), use);
-        assert(refused(`detc=build; read d; cd "$d"etc; echo y > "$PWD/sda"`) == (mode == SandboxMode.off));
-        // Certain values, and names that read the same without the quotes.
-        foreach (c; [`d=build/; cd "$d"etc; rm -rf ssl`, `d=build/; detc=/etc; cd "$d"etc; rm -rf ssl`,
-            `bash -c 'd=build'; cd "$d/etc"; rm -rf ssl`, `[ -e y ] && d=build; cd "$d"; rm -rf etc`,
-            `[ -e y ] && d=build/; cd "${d}etc"; rm -rf ssl`, `cd build && rm -rf etc`])
-            assert(!refused(c), c);
-    }
-}
-
-// A failed `cd` leaves the directory unknown. What a wholly literal `$` would
-// expand to is no stand-in for it, nor is a directory only the exact quoting
-// led to: `$PWD` and the branch a push names must not come from there (issue #668).
-unittest
-{
-    import nano.sandbox : SandboxMode;
-    auto dir = tmpDir("nano-perm-literal-cd");
-    scope (exit) rmrf(dir);
+    auto ws = joinPath(dir, "ws");
     // Repositories laid out by hand, without a `git init` each.
     foreach (repo; ["", "build/sub/", "build/etc/sub/"])
     {
-        foreach (d; ["objects", "refs"]) mkdirRecurse(joinPath(dir, repo ~ ".git/" ~ d));
-        write(joinPath(dir, repo ~ ".git/HEAD"), "ref: refs/heads/" ~ (repo.length ? "feature" : "main") ~ "\n");
+        foreach (d; ["objects", "refs"]) mkdirRecurse(joinPath(ws, repo ~ ".git/" ~ d));
+        write(joinPath(ws, repo ~ ".git/HEAD"), "ref: refs/heads/" ~ (repo.length ? "feature" : "main") ~ "\n");
     }
+    symlink("/etc", joinPath(ws, "etc"));
+    symlink("/dev", joinPath(ws, "dev"));
+    symlink("build", joinPath(ws, "link"));
+    // The one thread about a symlink named `$d`; the others say there is none.
+    auto named = joinPath(ws, "named");
+    mkdirRecurse(named);
+    symlink("/etc", joinPath(named, "$d"));
+
     foreach (mode; [SandboxMode.off, SandboxMode.workspace])
     {
         Policy p;
         p.sandbox.mode = mode;
-        bool refused(string c) { return p.checkIn("bash", cmdArgs(c), dir).isErr; }
-        enum uses = [`find "$PWD/.." -delete`, `rm -rf "$PWD/.."`, "git push --force", "git push -f origin HEAD"];
-        foreach (use; uses)
+        bool refused(string c)
         {
-            foreach (cd; [`cd '$d'; `, `cd \$d; `, `pushd '$d'; `, `cd -P '$d'; `, `cd "\$d"; `, `cd '${d}'; `, `cd '$d'; cd .; `])
-                assert(refused("d=build/sub; " ~ cd ~ use), cd ~ use);
-            assert(refused(`d=build/; esub=sub; cd "$d"etc; cd "$e"sub; ` ~ use), use);
+            return p.checkIn("bash", cmdArgs(c), c.canFind("directory='$d'") ? named : ws) !is null;
         }
-        foreach (c; [`d=build/sub; cd "$d"; git push --force`, `d=build/; cd "$d"sub; git push --force`,
-            `d=build/sub; cd "$d"; find "$PWD/.." -delete`])
-            assert(!refused(c), c);
+        foreach (c; refusedBefore) assert(refused(c), c);
+        if (mode == SandboxMode.off) foreach (c; refusedBeforeWithoutSandbox) assert(refused(c), c);
+        foreach (c; refusedNow) assert(refused(c), c);
+        foreach (c; stillAllowed) assert(!refused(c), c);
     }
 }
 
-// A command name read from a variable may be a builtin that changes one, which
-// isn't tracked: it gets no benefit from exact quoting, and no variable counts
-// as certain on such a line (issue #668).
+// The first check reads `"$d"etc` as `$detc` and a quoted `$` as an expansion,
+// and is final when it refuses. The path the shell really makes of it is
+// checked too, and only adds refusals (issue #668).
 unittest
 {
-    foreach (c; [`d=build/sub; u=un; "$u"set d; find "$d/.." -delete`, `d=build/sub; r=re; "$r"ad d; rm -rf "$d/.."`,
-        `u=un; d=build/sub; command "$u"set d; find "$d/.." -delete`, `u=r; "$u"m -rf build`, `u=r; "$u"m -rf /`,
-        `u=un; uset=echo; "$u"set d; find "$d/.." -delete`, `uset=echo; u=un; "$u"set d; ls`])
+    foreach (c; [`d=x; echo y >> "$d"out`, `d=x; find -L "$d"etc -delete`, `d=/tmp/; echo y > "$d"out`,
+        `d=x; dd if=y of="$d"out`, `d=x; shred "$d"out`, `d=x; e=y; echo z > "$d"a"$e"b`, `d=x; echo y > $d"out"`,
+        `d=/; echo y > "$d"etc/passwd`, `d=/; dd if=y of="$d"dev/sda`])
         blocked(c);
-    foreach (name; [`${u}set`, `"${u}"set`, `$u's'et`, `$u"$s"`, `$u$s`, `command ${u}set`, `builtin ${u}set`, `un\set`,
-        `"un"set`, `X=1 ${u}set`, `if true; then ${u}set d; fi; :`])
-        foreach (use; [`find "$d"etc -delete`, `echo y > "$d"out`, `shred "$d"out`, `cd "$d"etc; rm -rf x`])
-            blocked(`d=x; u=un; s=set; ` ~ name ~ ` d; ` ~ use);
-    foreach (c; [`r=re; d=x; ${r}ad d; find "$d"etc -delete`, `d=x; $NANO_UNSET_VAR d; find "$d"etc -delete`,
-        `d=x; u=un; trap "${u}set d" DEBUG; find "$d"etc -delete`])
+    // The flat reading is harmless or known here; the real path is not.
+    foreach (set; ["d=/; ", "d=x; d=/; ", "d=/; d=x; "])
+        foreach (use; [`find "$d"etc -delete`, `find "$d"etc -name x -delete`, `rm -rf "$d"etc`, `mv "$d"etc x`,
+            `mv x "$d"etc`, `chmod -R 777 "$d"etc`, `cd "$d"etc; rm -rf ssl`])
+            foreach (flat; ["", "detc=build; "]) blocked(flat ~ set ~ use);
+    foreach (c; [`dsda=x; d=/dev/; echo y > "$d"sda`, `dsda=x; d=/dev/; dd if=y of="$d"sda`,
+        `dsda=x; d=/dev/; shred "$d"sda`, `detc=x; d=.git/; rm -rf "$d"etc`])
+        blocked(c);
+    foreach (c; [`dout=y; d=x; echo z > "$d"out`, `dout=y; d=x; shred "$d"out`, `dout=build; d=x; find "$d"out -delete`,
+        `find 'a$b' -delete`])
+        allowed(c);
+}
+
+// A command name spelled `"$u"set` must read the same with and without its
+// quotes, and what it runs is checked with every value too (issue #668).
+unittest
+{
+    foreach (c; [`u=r; "$u"m -rf /`, `um=rm; u=r; "$u"m -rf /`, `uset=echo; u=un; "$u"set d; ls`,
+        `c="rm -rf"; $c /`, `c=rm; d=x; d=/; $c -rf "$d"`])
         blocked(c);
     foreach (c; [`c=ls; $c build`, `c=ls; "$c" build; rm -rf build`, `b=node_modules/.bin; "$b/eslint" .`,
-        `c=l; ${c}s build`, `u=l; us=ls; "$u"s; d=x; rm -rf "$d"`, `c=ls; d=build; $c; rm -rf "$d"`,
-        `d=x; ls "$d"; echo y > "$d"out`, `d=x; [ -e y ]; echo y > "$d"out`, `d=x; [[ -e y ]]; echo y > "$d"out`])
+        `c=l; ${c}s build`, `c=ls; d=build; $c; rm -rf "$d"`])
         allowed(c);
 }
 
@@ -1691,6 +1687,10 @@ unittest
         `mv file '$d'`, `x=a; mv --target-directory="$x"'$d' file`, `for x in a; do mv -t"$x"'$d' file; done`,
         `find -L '$d' -delete`, `echo y > '$e'`, `dd if=y of='$e'`, `shred '$e'`])
         assert(!ok("d=build; e=build; " ~ c), c);
+    // The first check doesn't look past the quotes here, so it refuses the
+    // expansion too while such a symlink exists.
+    assert(!ok(`d=build; mv --target-directory="$d" file`));
+    { import std.file : remove; remove(joinPath(dir, "$d")); }
     assert(ok(`d=build; mv --target-directory="$d" file`));
 }
 

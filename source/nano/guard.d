@@ -7,14 +7,13 @@ module nano.guard;
 
 @safe:
 
-import std.algorithm : canFind, any, filter, startsWith, endsWith, all;
-import std.array : array;
+import std.algorithm : canFind, any, startsWith, endsWith, all;
+import std.array : join;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex, replaceAll;
 import std.string : strip, toLower, indexOf;
 import std.uni : asLowerCase;
 import nano.shell;
-import nano.option : Option, some, match;
 import nano.result : orThrow;
 import nano.cmdexpand;
 import nano.paths;
@@ -68,19 +67,17 @@ void splitFlags(const Word[] args, out string[] flags, out const(Word)[] operand
 }
 
 /// The `mv`/`cp` destination given via `-t DIR`, `-tDIR` or `--target-directory[=]DIR`.
-Option!Word mvTargetDir(const Word[] args) pure
+string mvTargetDir(const Word[] args) pure nothrow
 {
-    enum attached = "--target-directory=";
     foreach (i, arg; args)
     {
         auto t = arg.text;
         if (t == "--") break;
-        if (t.startsWith(attached)) return some(sliceWord(arg, attached.length));
-        if (t == "--target-directory" || t == "-t")
-            return i + 1 < args.length ? some(copyWord(args[i + 1])) : Option!Word.init;
-        if (t.length > 2 && t.startsWith("-t") && !t.startsWith("--")) return some(sliceWord(arg, 2));
+        if (t.startsWith("--target-directory=")) return t["--target-directory=".length .. $];
+        if (t == "--target-directory" || t == "-t") return i + 1 < args.length ? args[i + 1].text : null;
+        if (t.length > 2 && t.startsWith("-t") && !t.startsWith("--")) return t[2 .. $];
     }
-    return Option!Word.init;
+    return null;
 }
 
 /// The checked-out branch in `dir`, or null.
@@ -107,80 +104,6 @@ private struct Resolved
 /// Result of `resolve`: undeterminable, empty (expands to nothing), or a path.
 private enum Res { err, none, some }
 
-/// One thing a path word may resolve to; `at` is set only for `Res.some`.
-private struct Resolution
-{
-    Res kind;
-    Resolved at;
-    /// Its variables with several values were left undetermined.
-    bool undetermined;
-}
-
-/// One text a word may expand to; `known` as in `Guard.substitute`.
-private struct Expanded
-{
-    string text;
-    bool known;
-    /// `[start, end)` spans of `text` that came from unquoted expansions: the
-    /// shell splits them into words and expands their globs.
-    size_t[2][] open;
-
-    /// Whether an unquoted expansion brought in a wildcard.
-    bool globs() const pure => open.any!(s => text[s[0] .. s[1]].any!(c => "*?[".canFind(c)));
-
-    /// Whether an unquoted expansion left text for the shell to split.
-    bool splits() const pure nothrow => open.any!(s => s[1] > s[0]);
-
-    /// Whether all text the shell may split is an ordinary path, without a
-    /// character a line would plausibly put in `IFS`.
-    bool plain() const pure
-    {
-        import std.ascii : isAlphaNum;
-        return open.all!(s => text[s[0] .. s[1]].all!(c => c.isAlphaNum || c > 0x7F || "._-/~*?[]".canFind(c)));
-    }
-
-    /// The words the shell splits it into at `separators`; none when it is blank.
-    string[] fields(string separators) const pure
-    {
-        string[] out_;
-        size_t from;
-        void end(size_t to) { if (to > from) out_ ~= text[from .. to]; }
-        foreach (s; open)
-            foreach (i; s[0] .. s[1])
-                if (separators.canFind(text[i])) { end(i); from = i + 1; }
-        end(text.length);
-        return out_;
-    }
-}
-
-unittest
-{
-    auto e = Expanded("a b c d", true, [[2, 5]]); // `"a "$x" d"` with x="b c"
-    assert(e.fields(" ") == ["a b", "c d"] && !e.globs);
-    assert(Expanded("a b", true).fields(" ") == ["a b"]);
-    assert(Expanded(" ", true, [[0, 1]]).fields(" ") == []);
-    assert(Expanded("a b/c-1.o", true, [[2, 9]]).plain && !Expanded("a b", true, [[0, 3]]).plain);
-    assert(!Expanded("a:/etc", true, [[0, 6]]).plain);
-    assert(Expanded("*/*", true, [[2, 3]]).globs && !Expanded("*/x", true, [[2, 3]]).globs);
-}
-
-/// One way the shell may expand a word and split it.
-private struct Splitting
-{
-    Expanded whole;
-    string[] fields;
-}
-
-private Blocked tooManyValues(const Word word) pure
-{
-    return new Blocked(format("the variables in `%s` may hold too many different values to check", word.text),
-        "Use a literal path, or split the line into separate commands");
-}
-
-/// Most texts one word is checked for. A word whose variables may hold more
-/// combinations of values is refused.
-private enum maxExpansions = 256;
-
 struct Guard
 {
     /// Working directory, symlink-resolved.
@@ -203,14 +126,10 @@ struct Guard
     /// or an expansion assigns a variable it computes (`${!ref:=/}`): every
     /// variable is then unknown to the guard (issue #617).
     bool varsUnknown;
-    /// The variables whose values on the line are surely in force wherever it
-    /// uses them (`settledVars`).
-    bool[string] settled;
-    /// The directory the flat readings of all the line's `cd`s lead to (see
-    /// `flatReading`), tracked apart from `base`; null once unknown. Used only
-    /// while `base` is unknown, to keep the refusals that rest on it:
-    /// `detc=/dev; cd "$d"etc; echo y > sda`.
-    string flatBase;
+    /// Every word this guard is given is already what the shell makes of it, so
+    /// a `$` in it is just a character. Set only on the copy `ValueGuard`
+    /// judges with, never on the one that checks the line as written.
+    bool literal;
 
     void check(string raw, const Simple[] commands)
     {
@@ -219,13 +138,13 @@ struct Guard
         foreach (cmd; commands)
         {
             foreach (r; cmd.redirects)
-                if (writesFile(r)) deviceWrite(r.target);
+                if (writesFile(r)) deviceWrite(r.target.text);
             if (!cmd.words.length) continue;
             auto first = cmd.words[0];
             if (first.dynamic && !first.glob)
             {
                 bool known;
-                auto resolved = commandName(first, known);
+                auto resolved = substitute(first.text, known).strip;
                 if (!known) throw new Blocked(format("`%s` runs a command computed at run time", first.text), programHint(first.text));
                 if (resolved != first.text)
                 {
@@ -257,7 +176,7 @@ struct Guard
             switch (program)
             {
             case "cd", "pushd": changeDir(args); break;
-            case "popd": base = flatBase = null; break;
+            case "popd": base = null; break;
             default: command(program, args);
             }
         }
@@ -268,59 +187,22 @@ struct Guard
         }
     }
 
-    /// The program a computed command name runs. Unlike a path it must read the
-    /// same with and without its quotes: `u=un; "$u"set d` changes `d`, and what
-    /// a resolved command does to variables isn't tracked (issue #668).
-    private string commandName(const Word word, out bool known)
-    {
-        auto name = substitute(word, known).strip;
-        foreach (flat; flatReading(word))
-        {
-            auto misread = expand(flat, null);
-            known = known && misread.known && misread.text.strip == name;
-        }
-        return name;
-    }
-
     void changeDir(const Word[] args)
     {
         ptrdiff_t ti = -1;
         foreach (i, a; args)
             if (!(a.text.startsWith("-") && a.text.length > 1 && !a.quoted)) { ti = i; break; }
-        string next(bool flat)
-        {
-            string dir;
-            if (ti < 0) dir = home;
-            else if (args[ti].text == "-") dir = null;
-            else dir = resolveDir(args[ti], flat);
-            return dir !is null && isDir(dir) ? dir : null;
-        }
-        auto flatFrom = flatBase;
-        flatBase = null; // no stand-in for `$PWD` in the directory itself
-        auto actual = next(false);
-        base = flatFrom;
-        flatBase = next(true);
-        base = actual;
+        string next;
+        if (ti < 0) next = home;
+        else if (args[ti].text == "-") next = null;
+        else next = resolveDir(args[ti]);
+        base = (next !is null && !isDir(next)) ? null : next;
     }
 
-    /// The directory `word` names from `base`, or null when that isn't
-    /// certain; with `flat`, the one its flat reading names. A wholly literal
-    /// word (`cd '$d'`) has no other reading: when that directory is missing,
-    /// the `cd` fails and `$d` says nothing about where the line goes on.
-    private string resolveDir(const Word word, bool flat)
+    string resolveDir(const Word word)
     {
         bool known = true;
-        string text = word.text;
-        if (word.dynamic)
-        {
-            text = substitute(word, known);
-            if (flat) foreach (misread; flatReading(word))
-            {
-                auto e = expand(misread, null);
-                text = e.text;
-                known = e.known;
-            }
-        }
+        string text = word.dynamic ? substitute(word.text, known) : word.text;
         if (!known || word.glob) return null;
         text = expandHome(text);
         if (text is null || base is null) return null;
@@ -354,22 +236,19 @@ struct Guard
             break;
         case "mv":
             splitFlags(args, flags, targets);
-            const(Word)[] sources = targets;
-            auto dest = mvTargetDir(args).match!((Word dir) {
-                if (!dir.glob) return [dir];
-                // The path as text too, as `resolve` does for a value: the
-                // wildcard's parent hides what follows the wildcard.
-                auto written = copyWord(dir);
-                written.glob = false;
-                return [dir, written];
-            }, () {
-                if (!targets.length) return null;
-                sources = targets[0 .. $ - 1];
-                return [copyWord(targets[$ - 1])];
-            });
-            foreach (source; sources) protect(source, true, "mv");
-            foreach (dir; dest)
-                foreach (d; followSymlink(dir)) protect(d, false, "mv");
+            auto dir = mvTargetDir(args);
+            if (dir !is null)
+            {
+                foreach (s; targets) protect(s, true, "mv");
+                Word dest;
+                dest.text = dir;
+                protect(followSymlink(dest), false, "mv");
+            }
+            else if (targets.length)
+            {
+                foreach (s; targets[0 .. $ - 1]) protect(s, true, "mv");
+                protect(followSymlink(targets[$ - 1]), false, "mv");
+            }
             break;
         case "chmod", "chown", "chgrp":
             splitFlags(args, flags, targets);
@@ -387,11 +266,11 @@ struct Guard
             break;
         case "dd":
             foreach (a; args)
-                if (a.text.startsWith("of=")) deviceOperand(a, "of=");
+                if (a.text.startsWith("of=")) deviceWrite(a.text[3 .. $]);
             break;
         case "shred", "blkdiscard":
             splitFlags(args, flags, targets);
-            foreach (t; targets) deviceOperand(t);
+            foreach (t; targets) deviceWrite(t.text);
             break;
         case "mke2fs", "mkswap", "wipefs", "fdisk", "sfdisk", "gdisk", "sgdisk", "cfdisk", "parted":
             throw new Blocked(format("`%s` rewrites disk partitions or filesystems", program), destructiveHint);
@@ -453,44 +332,48 @@ struct Guard
         }
         if (s > args.length) s = args.length;
         Word[] starts;
-        // Every start path may expand to nothing. Asked of each operand as
-        // written: `followSymlink` splits one into its alternatives.
-        bool mayVanish = true;
         foreach (a; args[s .. $])
         {
             if (a.text.startsWith("-") || a.text == "(" || a.text == "!") break;
-            if (!resolve(a).any!(r => r.kind == Res.none)) mayVanish = false;
-            starts ~= follow ? followSymlink(a) : [copyWord(a)];
+            starts ~= follow ? followSymlink(a) : Word(a.text, a.dynamic, a.glob, a.quoted, a.splits, a.assigns);
         }
         Word implicit;
         implicit.text = ".";
+        if (!starts.length) starts = [follow ? followSymlink(implicit) : implicit];
         Word[] kept;
         foreach (w; starts)
-            if (resolve(w).any!(r => r.kind != Res.none)) kept ~= w;
-        if (mayVanish) kept ~= follow ? followSymlink(implicit) : [implicit];
+        {
+            Resolved r;
+            if (resolve(w, r) != Res.none) kept ~= w;
+        }
+        if (!kept.length) kept = [implicit];
         if (narrowed)
         {
             foreach (st; kept)
             {
-                if (resolve(st).any!(r => r.kind == Res.err))
+                Resolved r;
+                if (resolve(st, r) == Res.err)
                     throw loopBlocked(format("`find -delete` start path `%s` expands a loop variable whose value cannot be "
                         ~ "determined", st.text));
             }
             foreach (st; kept)
-                foreach (r; resolve(st))
+            {
+                Resolved r;
+                if (resolve(st, r) == Res.some)
                 {
-                    if (r.kind != Res.some) continue;
-                    auto what = catastrophicRoot(r.at.path);
+                    auto what = catastrophicRoot(r.path);
                     if (what !is null)
-                        throw new Blocked(format("`find -delete` under %s (%s) can remove protected files", what,
-                            r.at.path), destructiveHint);
+                        throw new Blocked(format("`find -delete` under %s (%s) can remove protected files", what, r.path), destructiveHint);
                 }
+            }
             if (findPredicateReachesGit(args))
                 foreach (st; kept)
-                    foreach (r; resolve(st))
-                        if (r.kind == Res.some && containsGitDir(r.at.path))
-                            throw new Blocked(format("`find -delete` under %s can recurse into a git repository's .git "
-                                ~ "directory", r.at.path), destructiveHint);
+                {
+                    Resolved r;
+                    if (resolve(st, r) == Res.some && containsGitDir(r.path))
+                        throw new Blocked(format("`find -delete` under %s can recurse into a git repository's .git directory",
+                            r.path), destructiveHint);
+                }
         }
         else
             foreach (st; kept) protect(st, true, "find -delete");
@@ -499,95 +382,11 @@ struct Guard
     /// Refuse a write to a device. Without the sandbox a target nano-coder
     /// can't resolve (a variable it can't determine, a substitution) is
     /// refused too; with it, the sandbox confines the write (issue #617).
-    void deviceWrite(const Word target)
+    void deviceWrite(string target)
     {
-        immutable loose = looseWrite(target);
-        // As one word: `sh` may not split a redirect target.
-        foreach (e; expansions(target)) deviceWriteTo(target.text, e, loose);
-        if (sandboxed && separatorsUnknown) return;
-        // `bash` splits it, which drops blanks around a path. Several words
-        // are an error there, so only a single one names a file.
-        foreach (way; splittings(target))
-            if (way.fields.length == 1) deviceWriteTo(target.text, Expanded(way.fields[0], way.whole.known), loose);
-    }
-
-    /// `deviceWrite` for an operand, which the shell may split into several:
-    /// each one that starts with `prefix` names a target after it.
-    private void deviceOperand(const Word word, string prefix = null)
-    {
-        auto target = word.text[prefix.length .. $];
-        immutable loose = looseWrite(prefix.length ? sliceWord(word, prefix.length) : word);
-        foreach (way; splittings(word))
-        {
-            // Judged before the split: a computed text may leave no words.
-            if (!way.whole.known) deviceWriteTo(target, way.whole, loose);
-            else foreach (field; way.fields)
-                if (field.startsWith(prefix)) deviceWriteTo(target, Expanded(field[prefix.length .. $], true), loose);
-        }
-    }
-
-    /// Whether `target` is a path like `"$d"etc` or `'a$b'` that is written
-    /// without the sandbox: every path it may name must then be harmless, not
-    /// only no device. Unless its values are certain, its flat text, which
-    /// reads a variable that isn't there (`$detc`), is checked here as well: it
-    /// must name no device and, without the sandbox, be known. That refuses a
-    /// `$d` that may be unset.
-    private bool looseWrite(const Word target)
-    {
-        bool loose = false;
-        foreach (flat; flatReading(target))
-        {
-            loose = !sandboxed;
-            // With the sandbox an unknown (empty) value goes unchecked below.
-            if (exact(target) && (!sandboxed || expansions(target).all!(e => e.known))) continue;
-            // Without a choice: one with several values is not known.
-            deviceWriteTo(target.text, expand(flat, null));
-            if (!sandboxed) foreach (e; expansions(flat)) deviceWriteTo(target.text, e);
-        }
-        return loose;
-    }
-
-    /// `word` as its text alone reads when that differs from what the shell
-    /// does: `"$d"etc` as `$detc`, and `'$d'` as an expansion.
-    private static Option!Word flatReading(const Word word) pure
-    {
-        import std.ascii : isAlphaNum;
-        immutable differs = word.literalDollars.length || word.expansionSpans.any!(span => span[1] < word.text.length
-            && (word.text[span[1]].isAlphaNum || word.text[span[1]] == '_'));
-        if (!differs) return Option!Word.init;
-        auto flat = copyWord(word);
-        flat.quotedDollars ~= flat.literalDollars; // a value is not split here
-        flat.literalDollars = null;
-        flat.expansionSpans = null;
-        flat.dynamic = true;
-        return some(flat);
-    }
-
-    /// Whether the texts `word` may expand to are known, surely in force and
-    /// the very paths it names: the shell expands no wildcard and splits
-    /// nothing in them.
-    private bool exact(const Word word) const pure
-    {
-        if (word.glob || word.text.canFind('`')) return false;
-        if (!word.expansionDollars.length) return true;
-        return !varsUnknown && !envUntrusted && word.expansionDollars.all!((at) {
-            auto rest = word.text[at + 1 .. $];
-            immutable close = rest.indexOf('}');
-            auto name = !rest.startsWith("{") ? bareName(word, at, null) : close > 0 ? rest[1 .. close] : null;
-            if (name !in settled || name in loopBound) return false;
-            auto a = name in assigned;
-            if (a is null || !a.values.length || a.computed || a.truncated) return false;
-            return word.quotedDollars.canFind(at) || ("IFS" !in assigned
-                && a.values.all!(v => !v.any!(c => (defaultIfs ~ "*?[").canFind(c))));
-        });
-    }
-
-    /// `deviceWrite` for one text `target` may expand to. With `loose` it must
-    /// not name a dangerous path either.
-    private void deviceWriteTo(string target, Expanded expanded, bool loose = false)
-    {
-        auto t = expanded.text;
-        if (!expanded.known)
+        bool known = literal || (!target.canFind('`') && !(varsUnknown && target.canFind('$')));
+        auto t = known && !literal && target.canFind('$') ? substitute(target, known) : target;
+        if (!known)
         {
             if (sandboxed) return;
             throw new Blocked(format("it redirects to `%s`, a target computed at run time", target), redirectHint(target));
@@ -598,39 +397,23 @@ struct Guard
         {
             if (base is null)
             {
-                if (sandboxed)
-                {
-                    if (flatBase !is null) deviceWriteAt(t, flatBase);
-                    return;
-                }
+                if (sandboxed) return;
                 throw new Blocked(format("it redirects to `%s`, relative to a directory nano-coder can't determine", target), redirectHint(target));
             }
             b = base;
         }
         deviceWriteAt(t, b);
-        if (!loose) return;
-        auto path = resolveTarget(t, b);
-        auto what = danger(path, false);
-        if (what !is null)
-            throw new Blocked(format("it writes to `%s`, which is %s (%s)", target, what, path),
-                "Write inside the workspace, or name the path without a variable or a quoted `$`");
     }
 
     /// Refuse to delete, move or recursively re-permission a catastrophic path.
     void protect(const Word word, bool protectCwd, string action)
     {
-        foreach (r; resolve(word)) protectOne(word, r, protectCwd, action);
-    }
-
-    /// `protect` for one path `word` may resolve to.
-    private void protectOne(const Word word, Resolution found, bool protectCwd, string action)
-    {
-        auto r = found.at;
-        final switch (found.kind)
+        Resolved r;
+        final switch (resolve(word, r))
         {
         case Res.none: return;
         case Res.err:
-            if (word.dynamic && referencesVars(word, loopBound))
+            if (word.dynamic && referencesVars(word.text, loopBound))
                 throw loopBlocked(format("cannot allow a loop: `%s %s` depends on a loop variable whose value nano-coder "
                     ~ "cannot determine after the loop (the shell leaves it holding the last iterated value)",
                     action, word.text));
@@ -638,7 +421,7 @@ struct Guard
                 throw new Blocked(format("`%s %s` depends on a variable, and a loop, child-process script or "
                     ~ "`${...}` expansion on this line may rebind variables, so nano-coder can't determine the path", action,
                     word.text), "Use a literal path, or move the loop or expansion to its own command");
-            if (word.dynamic && envUntrusted && referencesInherited(word))
+            if (word.dynamic && envUntrusted && referencesInherited(word.text))
                 throw new Blocked(format("`%s %s` depends on a variable the line may rebind with a builtin "
                     ~ "(`read`, `printf -v`, ...), so nano-coder can't determine the path", action, word.text),
                     "Assign the variable a literal value on this line, or use a literal path");
@@ -723,132 +506,45 @@ struct Guard
         return null;
     }
 
-    /// Follow a command-line symlink operand to its real path: the real path
-    /// of every symlink `word` may name, and `word` itself when it may name
-    /// something else.
-    Word[] followSymlink(const Word word)
+    /// Follow a command-line symlink operand to its real path.
+    Word followSymlink(const Word word)
     {
-        Word[] out_;
-        bool other;
-        foreach (r; resolve(word))
+        Resolved r;
+        if (resolve(word, r) == Res.some && !r.glob && isSymlink(r.path))
         {
-            auto canon = r.kind == Res.some && !r.at.glob && isSymlink(r.at.path) ? canonicalize(r.at.path) : null;
-            if (canon !is null) out_ ~= Word(canon);
-            // Not as the word itself: that would name the symlinks again.
-            else if (r.undetermined && r.kind == Res.some && !r.at.glob) out_ ~= Word(r.at.path);
-            else if (r.undetermined && r.kind == Res.none) continue; // names nothing
-            else other = true;
-        }
-        if (other) out_ ~= copyWord(word);
-        return out_;
-    }
-
-    /// Everything a path word may resolve to (never empty): one entry for each
-    /// combination of values its variables may hold (issue #668), for each word
-    /// an unquoted one splits into, and with those variables undetermined.
-    private Resolution[] resolve(const Word word)
-    {
-        if (!word.dynamic) return [resolveText(word.text, word.glob)];
-        // An inherited value a builtin may have rebound is unknown, not
-        // empty: the path fails closed (issue #617).
-        if (referencesVars(word, loopBound) || (varsUnknown && word.text.canFind('$'))
-            || (envUntrusted && referencesInherited(word)))
-            return [Resolution(Res.err)];
-        Resolution[] out_;
-        foreach (way; splittings(word))
-        {
-            if (!way.fields.length) out_ ~= Resolution(Res.none);
-            // Scans the whole text: once, not per word.
-            immutable globs = !word.glob && way.whole.globs;
-            foreach (field; way.fields)
+            auto canon = canonicalize(r.path);
+            if (canon !is null)
             {
-                out_ ~= resolveText(field, word.glob);
-                // A wildcard from a value adds the parent it empties. The path
-                // as text stays checked: the parent alone would hide what
-                // follows the wildcard (`build/*/../../.git`).
-                if (globs) out_ ~= resolveText(field, true);
+                Word w;
+                w.text = canon;
+                return w;
             }
         }
-        // The values are checked on top of the path with such a variable
-        // undetermined, never instead of it: an assignment in a child shell may
-        // not reach this word, and `$d/..` is `/..` when `d` is then unset.
-        const undetermined = undeterminedPick(word);
-        if (undetermined.length)
-        {
-            auto r = resolveText(expand(word, undetermined).text, word.glob);
-            r.undetermined = true;
-            out_ ~= r;
-        }
-        // Likewise the flat text's path, unless the real one is certain: `find
-        // "$d"etc -delete` is refused while `d` may be unset.
-        if (!exact(word))
-            foreach (flat; flatReading(word))
-                foreach (r; resolve(flat))
-                {
-                    r.undetermined = true;
-                    out_ ~= r;
-                }
-        return out_;
+        return Word(word.text, word.dynamic, word.glob, word.quoted, word.splits, word.assigns);
     }
 
-    /// The `pick` for `expand` that leaves every variable of `word` with
-    /// several literal values undetermined; empty when there is none.
-    private size_t[string] undeterminedPick(const Word word)
+    /// Resolve a path word: known variables and `~` substituted, unknown ones
+    /// empty; a trailing all-wildcard component is a glob over its parent.
+    private Res resolve(const Word word, out Resolved r)
     {
-        size_t[string] pick;
-        foreach (name; referencedVarNames(word))
-            if (auto a = name in assigned)
-                if (a.values.length > 1) pick[name] = a.values.length;
-        return pick;
-    }
-
-    /// Whether the line gives `IFS` a value nano-coder can't determine.
-    private bool separatorsUnknown() const pure
-    {
-        auto ifs = "IFS" in assigned;
-        return ifs !is null && (ifs.computed || ifs.truncated);
-    }
-
-    /// Every way the shell may expand `word` and split it into words: each of
-    /// its `expansions`, split at the default separators and at each value the
-    /// line gives `IFS`. One value at a time: `IFS=/` splits `x:/etc` into
-    /// harmless words that hide the `/etc` that `IFS=:` leaves. Throws
-    /// `Blocked` when there are too many ways, or the separators aren't known
-    /// and the text holds more than an ordinary path.
-    private Splitting[] splittings(const Word word)
-    {
-        auto wholes = expansions(word);
-        auto ifs = "IFS" in assigned;
-        string[] separators = [defaultIfs];
-        if (ifs !is null && wholes.any!(e => e.splits))
-        {
-            if (separatorsUnknown && !wholes.all!(e => e.plain))
-                throw new Blocked(format("the shell splits `%s` at the characters in IFS, which nano-coder can't determine",
-                    word.text), "Quote the variable, or set IFS to one literal value");
-            separators ~= ifs.values.filter!(v => v != defaultIfs).array;
-            if (wholes.length * separators.length > maxExpansions) throw tooManyValues(word);
-        }
-        Splitting[] out_;
-        foreach (e; wholes)
-            foreach (at; e.splits ? separators : separators[0 .. 1]) out_ ~= Splitting(e, e.fields(at));
-        return out_;
-    }
-
-    /// Resolve one expansion `text` of a path word: `~` is expanded, and with
-    /// `glob` a trailing all-wildcard component is a glob over its parent.
-    private Resolution resolveText(string text, bool glob)
-    {
+        if (word.dynamic && referencesVars(word.text, loopBound)) return Res.err;
+        if (word.dynamic && varsUnknown && word.text.canFind('$')) return Res.err;
+        // An inherited value a builtin may have rebound is unknown, not
+        // empty: the path fails closed (issue #617).
+        if (word.dynamic && envUntrusted && referencesInherited(word.text)) return Res.err;
+        bool known = true;
+        string text = word.dynamic ? substitute(word.text, known) : word.text;
         text = expandHome(text);
-        if (text is null || !text.length) return Resolution(Res.none);
+        if (text is null || !text.length) return Res.none;
         string b = base;
         if (b is null)
         {
             if (text.startsWith("/")) b = "/";
-            else return Resolution(Res.err);
+            else return Res.err;
         }
         auto raw = joinPath(b, text);
         auto path = text.endsWith("/") ? resolveSymlinks(raw) : resolveParent(raw);
-        if (glob)
+        if (word.glob)
         {
             string[] prefix;
             foreach (part; components(text))
@@ -857,92 +553,37 @@ struct Guard
                 {
                     bool all_ = part.all!(c => c == '*' || c == '?' || c == '.');
                     auto par = resolveSymlinks(joinPath(b, fromComponents(prefix)));
-                    return Resolution(Res.some, all_ ? Resolved(par, true) : Resolved(path, false));
+                    r = all_ ? Resolved(par, true) : Resolved(path, false);
+                    return Res.some;
                 }
                 prefix ~= part;
             }
         }
-        return Resolution(Res.some, Resolved(path, false));
+        r = Resolved(path, false);
+        return Res.some;
     }
 
-    /// Whether `word` references a variable whose value would come from the
-    /// inherited environment (not assigned on the line, not PWD or HOME). In
-    /// `"$d"etc` the flat text's `$detc` counts as well as `$d`: a builtin may
-    /// have rebound `d`, and this keeps such a word refused.
-    bool referencesInherited(const Word word)
+    /// Whether `text` references a variable whose value would come from the
+    /// inherited environment (not assigned on the line, not PWD or HOME).
+    bool referencesInherited(string text)
     {
-        bool inherited(string name)
-        {
-            if (name == "PWD" || name == "HOME") return false;
-            auto known = name in assigned;
-            return known is null || known.elementsOnly;
-        }
-        return referencedVarNames(word).any!inherited || referencedVarNames(Word(word.text)).any!inherited;
-    }
-
-    /// Every text `word` may expand to: `substitute` for each combination of
-    /// the values its variables may hold (issue #668). A variable that may
-    /// also hold a computed value gets a placeholder as one of its values.
-    /// Throws `Blocked` when there are too many combinations to check.
-    private Expanded[] expansions(const Word word)
-    {
-        if (!word.dynamic) return [Expanded(word.text, true)];
-        size_t[string][] picks = [null];
-        bool[string] seen;
-        if (!varsUnknown) foreach (name; referencedVarNames(word))
-        {
-            auto a = name in assigned;
-            if (a is null || name in seen) continue;
-            seen[name] = true;
-            if (a.truncated) throw tooManyValues(word);
-            immutable choices = a.values.length + (a.computed ? 1 : 0);
-            if (choices < 2) continue; // `substitute` finds the only one itself
-            if (picks.length * choices > maxExpansions) throw tooManyValues(word);
-            size_t[string][] next;
-            foreach (pick; picks)
-                foreach (i; 0 .. choices)
-                {
-                    auto p = pick.dup;
-                    p[name] = i;
-                    next ~= p;
-                }
-            picks = next;
-        }
-        Expanded[] out_;
-        foreach (pick; picks) out_ ~= expand(word, pick);
-        return out_;
+        import std.regex : matchAll;
+        static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
+        foreach (m; matchAll(text, re))
+            if (m[1] !in assigned && m[1] != "PWD" && m[1] != "HOME") return true;
+        return false;
     }
 
     /// Substitute variables; `known` is false when a value is not known
-    /// (unset ones become empty, as the shell would make them), or when the
-    /// real value isn't certain and the flat text has an unknown one or reads
-    /// differently: the shell may then use neither text.
-    string substitute(const Word word, out bool known)
-    {
-        auto e = expand(word, null);
-        known = e.known;
-        if (known && !exact(word))
-            foreach (flat; flatReading(word))
-            {
-                auto misread = expand(flat, null);
-                known = misread.known && misread.text == e.text;
-            }
-        return e.text;
-    }
-
-    /// `substitute`, where `pick` chooses the value of a variable that may hold
-    /// several, as an index into its `Known.values` (past the end: the computed
-    /// one); without a choice such a variable is not known. A `$` the lexer
-    /// found to be literal (`'$d'`) stays.
-    private Expanded expand(const Word word, const size_t[string] pick)
+    /// (unset ones become empty, as the shell would make them).
+    string substitute(string text, out bool known)
     {
         import std.process : environment;
         static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)`);
-        auto text = word.text;
-        bool k = !text.canFind('`'); // left only inside a `${...}`
-        string replace(Captures)(Captures caps, string bare)
+        bool k = true;
+        string replace(Captures)(Captures caps)
         {
-            string name = caps[1].length ? caps[1] : bare;
+            string name = caps[1].length ? caps[1] : caps[3];
             if (!name.length)
             {
                 k = false;
@@ -959,20 +600,10 @@ struct Guard
             bool have = false;
             if (auto a = name in assigned)
             {
-                auto chosen = name in pick;
-                have = true;
-                if (chosen !is null && *chosen < a.values.length) value = a.values[*chosen];
-                else if (a.known) value = a.values[0];
-                else { k = false; value = "__" ~ name ~ "__"; }
+                if (a.known) { value = a.value; have = true; }
+                else { k = false; value = "__" ~ name ~ "__"; have = true; }
             }
-            else if (name == "PWD")
-            {
-                // The flat directory only adds refusals: without the sandbox,
-                // where a write to an unknown path is refused, it stays unknown.
-                value = base !is null ? base : flatBase;
-                have = value !is null;
-                if (base is null && !sandboxed) k = false;
-            }
+            else if (name == "PWD") { if (base !is null) { value = base; have = true; } }
             else if (name == "HOME") { if (home !is null) { value = home; have = true; } }
             else
             {
@@ -992,33 +623,23 @@ struct Guard
             if (mm.startsWith("-") || mm.startsWith("=")) return mm[1 .. $];
             return "";
         }
+        import std.regex : matchAll;
         string out_;
-        size_t[2][] open;
-        size_t pos = 0; // up to here `text` is in `out_`
-        size_t from = 0;
-        while (true)
+        size_t pos = 0;
+        foreach (m; matchAll(text, re))
         {
-            auto m = matchFirst(text[from .. $], re);
-            if (m.empty) break;
-            immutable start = from + m.pre.length;
-            from = start + 1;
-            if (word.literalDollars.canFind(start)) continue;
-            // `"$d"etc` reads `$detc`: the lexer knows where the name ends.
-            auto bare = m[3].length ? bareName(word, start, m[3]) : null;
-            from = start + (bare.length ? 1 + bare.length : m.hit.length);
-            out_ ~= text[pos .. start];
-            immutable at = out_.length;
-            out_ ~= replace(m, bare);
-            if (!word.quotedDollars.canFind(start)) open ~= [at, out_.length];
-            pos = from;
+            auto start = m.pre.length;
+            out_ ~= text[pos .. start] ~ replace(m);
+            pos = start + m.hit.length;
         }
         out_ ~= text[pos .. $];
-        return Expanded(out_, k, open);
+        known = k;
+        return out_;
     }
 
     void git(const Word[] args)
     {
-        string dir = base !is null ? base : flatBase !is null ? flatBase : cwd;
+        string dir = base !is null ? base : cwd;
         size_t i = 0;
         while (i < args.length)
         {
@@ -1145,7 +766,7 @@ unittest
     g.envUntrusted = true;
     assertThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));
     assertThrown!Blocked(g.protect(w("${NANO_GUARD_TEST_TARGET}/x"), true, "rm -r"));
-    g.assigned["T"] = Known(["/w/build"]);
+    g.assigned["T"] = Known(true, "/w/build");
     assertNotThrown!Blocked(g.protect(w("$T"), true, "rm -r"));
     g.envUntrusted = false;
     assertNotThrown!Blocked(g.protect(w("$NANO_GUARD_TEST_TARGET"), true, "rm -r"));

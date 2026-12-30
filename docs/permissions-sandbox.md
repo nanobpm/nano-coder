@@ -126,24 +126,20 @@ whenever confinement matters.
   or its top-level folders, the working directory or its parents, top-level and system
   directories, and `.git`. `rm -rf *` counts as the working directory. An unset variable counts
   as empty, so `rm -rf "$DIR/"*` is blocked unless written `"${DIR:?}/"*`. Paths follow a `cd` and
-  variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked). When a
-  command assigns a variable more than once, in a branch or a child shell (`bash -c 'd=x'`) too,
-  every literal value it is given is checked, whichever comes last: both `d=x; d=/; rm -rf "$d"` and
-  `d=/; d=x; rm -rf "$d"` are blocked. Use a second variable name if an earlier value gets in the way.
-  The path is also checked as if that variable had no known value, so `d=a; d=b; rm -rf "$d/.."` is
-  blocked.
+  variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked).
+  Two checks run, and either can block. The first reads the line simply: a variable assigned once
+  has that value, one assigned again (even to the same value) is unknown, and quotes don't end a
+  variable's name (`"$d"etc` reads as `$detc`). So `d=a; d=b; rm -rf "$d/.."` is blocked and,
+  without the sandbox, so are `d=a; d=b; echo y > "$d"` and `d=x; echo y > "$d"out`. Write
+  `"${d}out"`, or use a second variable name.
+  The second check looks at every literal value the command gives a variable, in a branch or a child
+  shell (`bash -c 'd=x'`) too, whichever comes last: both `d=x; d=/; rm -rf "$d"` and
+  `d=/; d=x; rm -rf "$d"` are blocked, as is `d=/; rm -rf "$d"etc`.
   Without quotes, a value is also split into words and its wildcards count: `d=./*; rm -rf $d` and
   `d="build /"; rm -rf $d` are blocked, `rm -rf "$d"` is not. The value is split at spaces and at
   each value the command gives `IFS`; if `IFS` is computed or read, an unquoted variable is refused
   unless its value is an ordinary path (letters, digits, `._-/~` and wildcards). Restoring a saved
   `IFS` (`OLDIFS=$IFS; ...; IFS=$OLDIFS`) is fine.
-  Quotes end a variable's name: `d=x; find "$d"etc -delete` is checked as `xetc`. When the
-  variable may be unset or computed there, is not assigned at the start of the command, or brings an
-  unquoted blank or wildcard, or when the line runs a command named by a variable (`$c`) or a `trap`,
-  the path is also read as `$detc`, so `find "$d"etc -delete` alone is blocked. Without the sandbox, a write
-  to a path spelled like this, or holding a quoted `$`, is blocked in a system directory too
-  (`d=/; echo y > "$d"etc/passwd`). A command name spelled like this (`u=un; "$u"set d`) is
-  blocked, unless it reads the same without the quotes.
   A value computed at run time (`d=$(mktemp -d)`) is not checked
 - `mkfs`, `fdisk`, `wipefs`, destructive `diskutil`, `dd of=/dev/...` and redirects to
   devices, fork bombs, `shutdown`/`reboot`

@@ -28,6 +28,14 @@ private class ShellParseError : Exception
     this(string msg) pure nothrow { super(msg); }
 }
 
+/// Where the `$` of a word are and what they mean: the `Word` fields
+/// `literalDollars`, `expansionDollars`, `quotedDollars` and `expansionSpans`.
+struct Dollars
+{
+    immutable(size_t)[] literal, expansion, quoted; ///
+    immutable(size_t[2])[] spans; ///
+}
+
 /// One word of a simple command, unquoted but not expanded.
 struct Word
 {
@@ -56,6 +64,11 @@ struct Word
     /// `[start, end)` byte spans of every bare `$name` expansion, so the real
     /// parameter name survives quote flattening (`"$d"etc` expands `$d`).
     immutable(size_t[2])[] expansionSpans;
+    /// Empty, or one entry once a loop value replaced a variable in `text`: the
+    /// offsets above moved along with it. They themselves stay as parsed, so
+    /// what the guard decides from them can't change; `nano.guardvalues` reads
+    /// these instead (issue #668).
+    immutable(Dollars)[] moved;
     /// The variables its expansions may assign (see `assigns`), at any level:
     /// `"${x:-${d:=/}}"` assigns `d`. `anyVariable` stands for all of them.
     immutable(string)[] assignedVars;
