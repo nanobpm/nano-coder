@@ -69,13 +69,14 @@ directory, with `?` as the project. Without a terminal, `--resume` prints the li
 `--list-sessions [--all] [--json]` prints the list for scripts (`--all`: every directory).
 
 A resumed session carries on with the runtime settings it stopped with, not the config defaults:
-the model (`/model`), the mode (`/mode`), verbosity (`/verbosity`), the thinking level
+the model (`/model`), the mode (`/mode`), verbosity (`/verbosity`), the output style
+(`/output-style`; interactive sessions only), the thinking level
 (`/thinking`), the sub-agents switch (`/subagents on|off`) and the context settings (compaction
 mode, auto-compact on/off and its threshold, and the context-window override, as changed in the
 `/settings` panel's Context section) and inter-session messages (`/messages on|off` and
 `/messages confirm on|off`, or the `/settings` panel). Each change is logged when it happens and the latest value
 wins; a session logged before this feature starts from the model its header recorded. Precedence:
-an explicit `-m`/`--model`, `--verbosity` or `--plan` on the resume command line wins, then the session's
+an explicit `-m`/`--model`, `--verbosity`, `--output-style` or `--plan` on the resume command line wins, then the session's
 last value, then the config default. Explicit startup flags are recorded too, so a later resume
 without them keeps them. If the session's provider or model is no longer available
 (the provider was removed or disabled), the resume falls back to the config default with a

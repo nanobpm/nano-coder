@@ -332,6 +332,16 @@ struct Host
     /// Returns a notice for the client (sent as `_nano/notice`, outside the
     /// model's context), or null when nothing changed.
     string delegate() beforePrompt;
+    /// Keep the state `systemPrompt` replaces (skills, instructions, output
+    /// style); the result puts it back as it was, reading no files. Null:
+    /// there is none.
+    void delegate() @safe delegate() @safe keepPromptState;
+    /// The output style in use (issue #90), recorded in each session's log.
+    /// Null: none is recorded.
+    string delegate() outputStyle;
+    /// Why a session in this directory can't start, when `--output-style`
+    /// names a style it doesn't have, or null. Asked before anything changes.
+    string delegate(string cwd) checkOutputStyle;
     /// `--name` (issue #300): the handle a new or loaded session takes.
     string name;
 }
@@ -807,9 +817,7 @@ final class AcpServer : AgentEvents
             ])));
             return;
         case "session/new":
-            if (auto e = applyCwd(params)) { reply(rpcError(id, -32602, e)); return; }
-            try
-            {
+            if (auto e = enterSession(params, {
                 Plan seed;
                 bool seeded;
                 if (params.type == JSONType.object)
@@ -833,20 +841,16 @@ final class AcpServer : AgentEvents
                 if (!agent.plan.empty) meta["plan"] = agent.plan.toJSON;
                 reply(rpcResult(id, JSONValue(["sessionId": JSONValue(sessionId), "_meta": meta])));
                 sendReleaseNotice();
-            }
-            catch (Exception e) reply(rpcError(id, -32603, e.msg));
+            })) reply(rpcError(id, e.code, e.why));
             return;
         case "session/load":
             auto want = getStr(params, "sessionId");
             if (want is null) { reply(rpcError(id, -32602, "session/load requires params.sessionId")); return; }
-            if (auto e = applyCwd(params)) { reply(rpcError(id, -32602, e)); return; }
-            try
-            {
+            if (auto e = enterSession(params, {
                 loadSession_(want);
                 reply(rpcResult(id, JSONValue(["sessionId": JSONValue(sessionId), "_meta": sessionMeta()])));
                 sendReleaseNotice();
-            }
-            catch (Exception e) reply(rpcError(id, -32603, e.msg));
+            })) reply(rpcError(id, e.code, e.why));
             return;
         case "session/set_name":
         {
@@ -864,10 +868,11 @@ final class AcpServer : AgentEvents
             if (n is null) { reply(rpcError(id, -32602, "params.name is required: a string, or null to clear")); return; }
             if (n.type == JSONType.string) handle = n.str;
             else if (n.type != JSONType.null_) { reply(rpcError(id, -32602, "params.name must be a string or null")); return; }
+            // The prompt it rebuilds would be another directory's.
+            if (workspaceLost) { reply(rpcError(id, -32603, workspaceLostWhy)); return; }
             string why;
             // A backstop: a failed rename is an error reply, never a dead server.
-            try why = renameSession(handle);
-            catch (Exception e) { reply(rpcError(id, -32603, e.msg)); return; }
+            if (auto e = failure({ why = renameSession(handle); })) { reply(rpcError(id, -32603, e)); return; }
             if (why !is null) { reply(rpcError(id, -32602, why)); return; }
             reply(rpcResult(id, JSONValue(["sessionId": JSONValue(sessionId),
                 "name": agent.name.length ? JSONValue(agent.name) : JSONValue(null)])));
@@ -885,7 +890,8 @@ final class AcpServer : AgentEvents
                     debugQuote(requested), sessionId is null ? "none" : sessionId)));
                 return;
             }
-            if (sessionId is null) newSession();
+            if (sessionId is null)
+                if (auto e = enterSession(JSONValue.init, &newSession)) { reply(rpcError(id, e.code, e.why)); return; }
             auto text = promptText(params);
             auto r = command(text.strip, id);
             if (r.type != JSONType.null_) { reply(r); return; }
@@ -898,7 +904,6 @@ final class AcpServer : AgentEvents
             // calls; release the previous turn's.
             subCalls = null;
             terminalCalls = null;
-            if (host.beforePrompt !is null) sendNotice(host.beforePrompt());
             runTurn(id, text, inputId(params));
             subCalls = null;
             terminalCalls = null;
@@ -949,6 +954,8 @@ final class AcpServer : AgentEvents
         {
             import nano.commands : parseCompactArgs;
             import nano.context : CompactionMode, modeName;
+            // Its hooks would run in another directory.
+            if (workspaceLost) return rpcError(id, -32603, workspaceLostWhy);
             CompactionMode mode;
             string focus;
             bool hasMode = parseCompactArgs(text["/compact".length .. $], mode, focus);
@@ -1112,14 +1119,84 @@ final class AcpServer : AgentEvents
         return JSONValue.init;
     }
 
+    /// Run `step`: null, or why it failed, for a request that reports it and
+    /// leaves the server running.
+    private static string failure(scope void delegate() @safe step)
+    {
+        try step();
+        catch (Exception e) return e.msg.length ? e.msg : "unknown error";
+        return null;
+    }
+
+    /// Why a request failed; false when it didn't.
+    private static struct Refusal
+    {
+        int code;
+        string why;
+        bool opCast(T : bool)() const pure { return why !is null; }
+    }
+
+    /// The session's directory was gone when a request that failed had
+    /// entered another one: the process is in the wrong place for its tools,
+    /// so nothing runs there until a session is started or loaded.
+    private bool workspaceLost;
+    private enum workspaceLostWhy = "the session's working directory no longer exists: start or load a session with "
+        ~ "params.cwd set to an existing directory";
+
+    /// Enter `params.cwd` and run `start`, which starts or loads a session
+    /// there. A failure before that session is adopted leaves the current one
+    /// as it was, its directory and prompt (skills, instructions, output
+    /// style) included; without that directory it takes no more turns
+    /// (`workspaceLost`).
+    private Refusal enterSession(JSONValue params, scope void delegate() @safe start)
+    {
+        import std.file : chdir, getcwd;
+        string was; // null when the directory is gone: there is none to go back to
+        failure({ was = getcwd(); });
+        if (auto why = applyCwd(params)) return Refusal(-32602, why);
+        auto log = agent.log;
+        immutable session = sessionId;
+        // Its system message stays too: only an adopted session replaces it.
+        auto putBack = host.keepPromptState !is null ? host.keepPromptState() : null;
+        auto why = failure(start);
+        immutable kept = why !is null && sessionId == session
+            && log.match!(l => agent.ownsLog(l), () => agent.log.isNone);
+        if (!kept) workspaceLost = false; // the new session is in its own directory
+        if (why is null) return Refusal.init;
+        if (kept)
+        {
+            if (putBack !is null) putBack();
+            if (auto e = was.length ? failure({ chdir(was); }) : "it no longer exists")
+            {
+                workspaceLost = true;
+                stdErr.writeln("nano-coder: ACP: could not go back to the session's directory: ", e);
+            }
+        }
+        return Refusal(-32603, why);
+    }
+
+    /// Check `params.cwd` and the output style there, then enter it; why not,
+    /// with nothing changed, or null.
     private string applyCwd(JSONValue params)
+    {
+        // The current directory may be gone: the client can choose another.
+        string why;
+        if (auto e = failure({ why = enterCwd(params); })) return "cannot use the working directory: " ~ e;
+        return why;
+    }
+
+    private string enterCwd(JSONValue params)
     {
         import std.file : exists, isDir, chdir;
         import std.path : isAbsolute;
+        import std.file : getcwd;
         auto cwd = getStr(params, "cwd");
-        if (!cwd.length) return null;
-        if (!cwd.isAbsolute || !cwd.exists || !cwd.isDir)
+        if (cwd.length && (!cwd.isAbsolute || !cwd.exists || !cwd.isDir))
             return format("cwd %s must be an existing absolute directory", debugQuote(cwd));
+        if (!cwd.length && workspaceLost) return workspaceLostWhy;
+        if (host.checkOutputStyle !is null)
+            if (auto e = host.checkOutputStyle(cwd.length ? cwd : getcwd())) return e;
+        if (!cwd.length) return null;
         try chdir(cwd);
         catch (Exception e) return format("cannot enter cwd %s: %s", debugQuote(cwd), e.msg);
         return null;
@@ -1226,6 +1303,21 @@ final class AcpServer : AgentEvents
         }
     }
 
+    /// The output style the session's log records last.
+    private string lastLoggedStyle;
+
+    /// Record the output style in use, so runs can be compared (issue #90).
+    private void logStyleIfChanged()
+    {
+        if (host.outputStyle is null) return;
+        auto style = host.outputStyle();
+        if (style == lastLoggedStyle) return;
+        SessionSettings s;
+        s.outputStyle = style;
+        agent.log.ifSome((SessionLog l) { l.settings(s); });
+        lastLoggedStyle = style; // only after the write
+    }
+
     private void newSession()
     {
         import std.file : getcwd;
@@ -1267,6 +1359,9 @@ final class AcpServer : AgentEvents
             s.mode = mname(AgentMode.plan);
             agent.log.ifSome((SessionLog l) { l.settings(s); });
         }
+        // Recorded by the first turn's guarded setup (`runTurn`): a failed
+        // write here would leave the adopted session half set up.
+        lastLoggedStyle = null;
         if (host.loadHooks !is null) agent.useHooks(host.loadHooks(cwd), false);
         if (host.name.length)
         {
@@ -1311,6 +1406,9 @@ final class AcpServer : AgentEvents
             agent.syncModePrompt((bool plan) => host.modeSystemPrompt(dir, plan));
         }
         sessionId = log.id;
+        // The style comes from the flag or config here, never from the log; a
+        // different one is recorded by the first turn, as in `newSession`.
+        lastLoggedStyle = restored.settings.outputStyle;
         // The restored handle (issue #300), or `--name`'s, goes in the prompt.
         // Always re-render: the prompt was built before the load and may
         // still carry the previous session's handle.
@@ -1493,13 +1591,34 @@ final class AcpServer : AgentEvents
     private void runTurn(JSONValue id, string text, string givenId = null, bool fromPeer = false,
         string peerSender = null, uint peerHop = 1, string peerThread = null)
     {
+        string response;
+        bool replayed;
+        // Between-turn changes, for a peer's message too. A failure (a full
+        // disk) fails this request before its input is recorded, not the server.
+        // A completed input needs none of it: its recorded response is the answer.
+        if (auto why = failure({
+            replayed = agent.replayCompleted(givenId, response);
+            if (replayed) return;
+            if (workspaceLost) throw new Exception(workspaceLostWhy);
+            if (host.beforePrompt !is null) sendNotice(host.beforePrompt());
+            logStyleIfChanged();
+        }))
+        {
+            agent.takenInput = null; // not the next input's: its file stays for a later start
+            if (id.type != JSONType.null_) send(rpcError(id, -32603, why));
+            else
+            {
+                stdErr.writeln("nano-coder: ACP: could not start the turn: ", why);
+                sendNotice("The message was not answered: " ~ why);
+            }
+            return;
+        }
         router.startTurn();
         peerRouter.midTurn(true);
         scope (exit) peerRouter.midTurn(false);
         immutable ulong[2] tokensBefore = [agent.meter.sessionInputTokens, agent.meter.sessionOutputTokens];
         immutable aicBefore = AicTotal(agent.meter.aicReports, agent.meter.sessionAic);
-        string response;
-        try response = agent.run(text, this, false, givenId, fromPeer, peerSender, peerHop, peerThread);
+        try if (!replayed) response = agent.run(text, this, false, givenId, fromPeer, peerSender, peerHop, peerThread);
         catch (Exception e)
         {
             response = "Error: " ~ e.msg;
@@ -1850,6 +1969,258 @@ unittest
     assert(path.length && exists(path));
     assert(readText(path).canFind(`"sys"`), "the adopted log kept its records");
     agent.log.ifSome((SessionLog l) { assert(l.isOpenForWrite, "the adopted log was not closed"); });
+}
+
+unittest // an unknown `--output-style` is refused before the workspace or session changes (issue #90)
+{
+    import std.algorithm : count;
+    import std.file : exists, getcwd, mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-check");
+    if (exists(dir)) rmdirRecurse(dir);
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("ok")]), new ToolRegistry, Policy.init, null);
+    string[] lines, checked;
+    auto host = Host(delegate string(string cwd) { assert(0, "no session is started"); }, null, dir, "test");
+    host.checkOutputStyle = (string cwd) { checked ~= cwd; return "no output style named nope"; };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    immutable was = getcwd();
+    auto cwd = JSONValue(dir).toString;
+    srv.receive(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":` ~ cwd ~ `}}`);
+    srv.receive(`{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"x","cwd":` ~ cwd ~ `}}`);
+    srv.receive(`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"hi"}]}}`);
+    srv.close();
+    assert(srv.run());
+    assert(lines.length == 3 && lines.count!(l => parseJSON(l)["error"]["message"].str.canFind("nope")) == 3,
+        format("%s", lines));
+    assert(checked == [dir, dir, was] && getcwd() == was);
+}
+
+unittest // a session that can't be loaded or started leaves the current one's directory, prompt and style (issue #90)
+{
+    import std.file : exists, getcwd, mkdirRecurse, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.safeio : realPath;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-load-fail");
+    if (exists(dir)) rmdirRecurse(dir);
+    immutable was = getcwd();
+    scope (exit) { import std.file : chdir; chdir(was); rmdirRecurse(dir); }
+    foreach (d; ["a", "b", "sessions"]) mkdirRecurse(buildPath(dir, d));
+    dir = realPath(dir);
+    immutable a = buildPath(dir, "a"), b = buildPath(dir, "b");
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, null);
+    string[] lines;
+    string style; // the last directory whose prompt was built, as the app's state is
+    string instructions = "first"; // read when a prompt is built, as AGENTS.md is
+    bool broken;
+    auto host = Host((string cwd) {
+        style = cwd;
+        if (broken && cwd == b) throw new Exception("no prompt");
+        return instructions ~ " prompt of " ~ cwd;
+    }, null, buildPath(dir, "sessions"), "test");
+    host.modeSystemPrompt = (string cwd, bool plan) => instructions ~ " prompt of " ~ cwd;
+    host.keepPromptState = () { auto s = style; return () { style = s; }; };
+    host.outputStyle = () => style;
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    JSONValue request(string method, string[string] params)
+    {
+        srv.handle(JSONValue(["jsonrpc": JSONValue("2.0"), "id": JSONValue(1), "method": JSONValue(method),
+            "params": JSONValue(params)]));
+        return parseJSON(lines[$ - 1]);
+    }
+    auto live = request("session/new", ["cwd": a])["result"]["sessionId"].str;
+    instructions = "edited"; // for sessions started from now on
+    auto other = new SessionLog(host.sessionDir, "mock/m", b, null, "acp");
+    immutable otherId = other.id, otherPath = other.path;
+    other.close();
+    void unchanged(JSONValue reply)
+    {
+        assert("error" in reply, reply.toString);
+        assert(style == a && agent.messages[0].content == "first prompt of " ~ a, agent.messages[0].content);
+        assert(srv.sessionId == live);
+        assert(!exists(a) || getcwd() == a);
+    }
+    unchanged(request("session/load", ["sessionId": "missing", "cwd": b]));
+    broken = true;
+    unchanged(request("session/load", ["sessionId": otherId, "cwd": b]));
+    unchanged(request("session/new", ["cwd": b]));
+    broken = false;
+    // Fails once B's prompt is built: the log can't be read back.
+    { import std.file : write; write(otherPath, "not a session\n"); }
+    unchanged(request("session/load", ["sessionId": otherId, "cwd": b]));
+
+    // The session's directory is gone, so there is no going back to it: the
+    // session answers what it already did and runs nothing in B.
+    JSONValue prompt(string id)
+    {
+        srv.handle(parseJSON(format(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"messageId":"%s",`
+            ~ `"prompt":[{"type":"text","text":"hi"}]}}`, id)));
+        return parseJSON(lines[$ - 1]);
+    }
+    assert(prompt("m1")["result"]["response"].str == "one");
+    rmdirRecurse(a);
+    unchanged(request("session/load", ["sessionId": "missing", "cwd": b]));
+    void refused(JSONValue reply)
+    {
+        unchanged(reply);
+        assert(reply["error"]["message"].str.canFind("working directory no longer exists"), reply.toString);
+    }
+    refused(prompt("m2"));
+    refused(request("session/set_name", ["name": "perf"]));
+    refused(request("session/new", null)); // B was never its directory
+    assert(srv.command("/compact", JSONValue(1))["error"]["message"].str.canFind("no longer exists"));
+    assert(prompt("m1")["result"]["response"].str == "one");
+    unchanged(request("session/load", ["sessionId": "missing", "cwd": b]));
+    refused(prompt("m2"));
+    assert("result" in request("session/new", ["cwd": b]));
+    assert(getcwd() == b && agent.messages[0].content == "edited prompt of " ~ b);
+    assert(prompt("m3")["result"]["response"].str == "two");
+    agent.log.ifSome((SessionLog l) { l.close(); });
+}
+
+unittest // starting or loading a session writes no style record that could leave it half set up (issue #90)
+{
+    import std.algorithm : count;
+    import std.file : exists, readText, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-setup");
+    if (exists(dir)) rmdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, null);
+    string[] lines;
+    string style = "concise";
+    bool fail = true;
+    auto host = Host((string cwd) => "sys", null, dir, "test");
+    host.outputStyle = () => style;
+    // Called once the session's log is adopted: the disk is full from here.
+    host.sessionWindowReset = () { if (fail) agent.log.ifSome((SessionLog l) { l.failNextWrite = true; }); };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    void request(string method, string params)
+    {
+        srv.handle(parseJSON(format(`{"jsonrpc":"2.0","id":1,"method":"%s","params":%s}`, method, params)));
+    }
+    enum prompt = `{"prompt":[{"type":"text","text":"hi"}]}`;
+    request("session/new", `{}`);
+    assert("result" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    // The first turn's record fails that request only; the next one writes it.
+    request("session/prompt", prompt);
+    assert("error" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    request("session/prompt", prompt);
+    assert(lines[$ - 1].canFind(`"response":"one"`), lines[$ - 1]);
+    string path, id;
+    agent.log.ifSome((SessionLog l) { path = l.path; id = l.id; });
+    assert(readText(path).count(`"output_style":"concise"`) == 1);
+    // Loaded under another style, after another session.
+    fail = false;
+    request("session/new", `{}`);
+    fail = true;
+    style = "explanatory";
+    request("session/load", `{"sessionId":"` ~ id ~ `"}`);
+    assert("result" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    request("session/prompt", prompt);
+    assert("error" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    request("session/prompt", prompt);
+    assert(lines[$ - 1].canFind(`"response":"two"`), lines[$ - 1]);
+    assert(readText(path).count(`"output_style":"explanatory"`) == 1);
+    agent.log.ifSome((SessionLog l) { l.close(); });
+}
+
+unittest // a failed style record fails its request before the input is logged, and the server goes on (issue #90)
+{
+    import std.algorithm : count;
+    import std.file : exists, readText, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-log");
+    if (exists(dir)) rmdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, null);
+    string[] lines;
+    string style = "default";
+    size_t refreshed;
+    auto host = Host((string cwd) => "sys", null, dir, "test");
+    host.outputStyle = () => style;
+    host.beforePrompt = () {
+        // The first prompt picks up a changed style, whose record can't be written.
+        if (++refreshed == 1)
+        {
+            style = "concise";
+            agent.log.ifSome((SessionLog l) { l.failNextWrite = true; });
+        }
+        return string.init;
+    };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    string path;
+    srv.newSession();
+    agent.log.ifSome((SessionLog l) { path = l.path; });
+    void prompt(int id, string text)
+    {
+        srv.handle(parseJSON(format(`{"jsonrpc":"2.0","id":%s,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"%s"}]}}`,
+            id, text)));
+    }
+    prompt(1, "first");
+    assert(parseJSON(lines[$ - 1])["id"].integer == 1 && "error" in parseJSON(lines[$ - 1]), lines[$ - 1]);
+    assert(!readText(path).canFind(`"first"`));
+    prompt(2, "second");
+    assert(lines.canFind!(l => l.canFind(`"response":"one"`)), format("%s", lines));
+    // A peer's message is refreshed too, and its failure has no request to fail.
+    style = "explanatory";
+    srv.runTurn(JSONValue.init, "from a peer", null, true, "peer");
+    assert(refreshed == 3 && readText(path).count(`"output_style":"explanatory"`) == 1, readText(path));
+    style = "default";
+    agent.takenInput = "/nowhere/message";
+    agent.log.ifSome((SessionLog l) { l.failNextWrite = true; });
+    srv.runTurn(JSONValue.init, "lost", null, true, "peer");
+    assert(agent.takenInput is null && lines[$ - 1].canFind("not answered"), lines[$ - 1]);
+    agent.log.ifSome((SessionLog l) { l.close(); });
+}
+
+unittest // a completed input is answered from its record, though the style's can't be written (issue #90)
+{
+    import std.file : exists, readText, rmdirRecurse, tempDir;
+    import std.path : buildPath;
+    import nano.permissions : Policy;
+    import nano.providers.mock;
+    import nano.tools;
+    auto dir = buildPath(tempDir, "nano-acp-style-replay");
+    if (exists(dir)) rmdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto agent = new Agent(new MockClient([LLMResponse("one"), LLMResponse("two")]), new ToolRegistry, Policy.init, null);
+    string[] lines;
+    string style = "concise";
+    size_t refreshed;
+    auto host = Host((string cwd) => "sys", null, dir, "test");
+    host.outputStyle = () => style;
+    host.beforePrompt = () { refreshed++; return string.init; };
+    auto srv = new AcpServer(agent, host, (string l) { lines ~= l; });
+    srv.newSession();
+    JSONValue prompt(string id)
+    {
+        srv.handle(parseJSON(format(`{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"messageId":"%s",`
+            ~ `"prompt":[{"type":"text","text":"text of %s"}]}}`, id, id)));
+        return parseJSON(lines[$ - 1]);
+    }
+    assert(prompt("m1")["result"]["response"].str == "one" && refreshed == 1);
+    style = "explanatory";
+    agent.log.ifSome((SessionLog l) { l.failNextWrite = true; });
+    assert(prompt("m1")["result"]["response"].str == "one" && refreshed == 1);
+    // A new input does need the record.
+    assert("error" in prompt("m2") && refreshed == 2);
+    agent.log.ifSome((SessionLog l) { assert(!readText(l.path).canFind("text of m2")); });
+    assert(prompt("m2")["result"]["response"].str == "two");
+    agent.log.ifSome((SessionLog l) { l.close(); });
 }
 
 // rust: acp.rs::escaped_prompts_steer_mid_turn_while_commands_defer

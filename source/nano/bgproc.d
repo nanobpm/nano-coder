@@ -1702,18 +1702,11 @@ private string readHead(string path, size_t n)
 /// (`openOwnRegularNoFollow`, issue #490). Throws `ErrnoException`.
 private File openLog(string path, out ulong size)
 {
-    import nano.safeio : openOwnRegularNoFollow, closeFd;
+    import nano.safeio : fileFromFd, openOwnRegularNoFollow;
     import std.exception : errnoEnforce;
     immutable fd = openOwnRegularNoFollow(path, size);
     errnoEnforce(fd >= 0, "can't open log " ~ path);
-    File f;
-    try f.fdopen(fd, "rb");
-    catch (ErrnoException e)
-    {
-        closeFd(fd);
-        throw e;
-    }
-    return f;
+    return fileFromFd(fd, "rb");
 }
 
 /// At most `n` bytes of `path` from `offset`: a fixed-size read, so output
@@ -1994,18 +1987,14 @@ private File startCollector(string exe, string logPath, size_t cap)
     import nano.safeio : pipeFds, fileFromFd, closeFd;
     int[2] fds;
     if (pipeFds(fds) != 0) throw new ToolError("process: can't make the log pipe");
-    File rd, wr;
-    try
-    {
-        rd = fileFromFd(fds[0], "rb");
-        wr = fileFromFd(fds[1], "wb");
-    }
+    File rd;
+    try rd = fileFromFd(fds[0], "rb"); // closes its own end when it fails
     catch (ErrnoException e)
     {
-        if (!rd.isOpen) closeFd(fds[0]);
         closeFd(fds[1]);
         throw e;
     }
+    auto wr = fileFromFd(fds[1], "wb");
     auto devnull = File("/dev/null", "w");
     scope (exit) lockOut.close();
     Config cc;

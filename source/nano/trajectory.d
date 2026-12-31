@@ -88,6 +88,8 @@ struct Turn
     size_t number; // 0 = preamble
     string input; // null = none
     string response;
+    /// The output style the turn ran with (issue #90); null in older logs.
+    string outputStyle;
     bool hasOutcome;
     string outcomeStatus, outcomeSummary;
     Row[] rows;
@@ -132,6 +134,7 @@ struct Turn
         if (outTok > 0) bits ~= formatTokens(outTok) ~ " out";
         if (dur > 0) bits ~= formatDuration(dur);
         if (hasOutcome) bits ~= outcomeStatus;
+        if (outputStyle.length && outputStyle != "default") bits ~= "style " ~ outputStyle;
         return bits.length ? bits.join(" · ") : "(no activity)";
     }
 }
@@ -157,6 +160,7 @@ struct Trajectory
         auto current = Turn(0);
         size_t next = 1;
         string prevTs;
+        string style; // the output style in use, as last recorded
         void flush(Turn turn)
         {
             if (turn.input !is null && !(turn.rows.length && turn.rows[0].kind == Kind.user))
@@ -178,9 +182,13 @@ struct Trajectory
                 t.sessionId = data["id"].str;
                 if (auto c = "created_at" in data) t.createdAt = c.str;
                 break;
+            case "settings":
+                style = str(data, "output_style", style);
+                break;
             case "input":
                 flush(current);
                 current = Turn(next++, data["text"].str);
+                current.outputStyle = style;
                 prevTs = null;
                 break;
             case "message":
@@ -188,6 +196,8 @@ struct Trajectory
                 break;
             case "turn_end":
                 current.response = str(data, "response", "");
+                // A turn retried under another style: the reply is the retry's.
+                if (current.input !is null) current.outputStyle = style;
                 if (auto o = "outcome" in data)
                     if (o.type == JSONType.object)
                     {
@@ -302,6 +312,7 @@ struct Trajectory
             tj.add("number", J.raw(turn.number.to!string));
             if (turn.input !is null) tj.add("input", J.s(turn.input));
             if (turn.response !is null) tj.add("response", J.s(turn.response));
+            if (turn.outputStyle !is null) tj.add("output_style", J.s(turn.outputStyle));
             if (turn.hasOutcome)
             {
                 J oj = J.obj;
@@ -1371,4 +1382,28 @@ unittest
     auto j = parseJSON(t.toJson);
     assert("totals" in j, t.toJson);
     assert(j["totals"]["main"]["input_tokens"].integer == 0);
+}
+
+unittest // each turn carries the output style it ran with (issue #90)
+{
+    auto recs = [
+        `{"type":"session","data":{"id":"s1","version":1}}`,
+        `{"type":"input","data":{"id":"i0","text":"old log"}}`,
+        `{"type":"settings","data":{"output_style":"default"}}`,
+        `{"type":"input","data":{"id":"i1","text":"one"}}`,
+        `{"type":"settings","data":{"output_style":"concise"}}`,
+        `{"type":"settings","data":{"mode":"plan"}}`,
+        `{"type":"input","data":{"id":"i2","text":"two"}}`,
+        `{"type":"input","data":{"id":"i3","text":"interrupted, then retried"}}`,
+        `{"type":"settings","data":{"output_style":"explanatory"}}`,
+        `{"type":"turn_end","data":{"id":"i3","response":"done"}}`,
+    ];
+    JSONValue[] parsed;
+    ulong[] lines;
+    foreach (i, l; recs) { parsed ~= parseJSON(l); lines ~= i + 1; }
+    auto t = Trajectory.fromRecords(parsed, lines, recs);
+    auto turns = parseJSON(t.toJson)["turns"].arrayNoRef;
+    assert(turns[3]["output_style"].str == "explanatory", "the style the reply was written with");
+    assert("output_style" !in turns[0] && turns[1]["output_style"].str == "default" && turns[2]["output_style"].str == "concise");
+    assert(t.toPlain.canFind("style concise") && !t.toPlain.canFind("style default"));
 }

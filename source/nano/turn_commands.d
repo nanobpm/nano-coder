@@ -44,6 +44,9 @@ Timing timing(string cmd) pure nothrow
         return Timing.immediate;
     if (name == "/trajectory" && ["", "--json", "--markdown", "--md"].canFind(arg)) return Timing.immediate;
     if (name == "/mode" || name == "/verbosity") return arg.length ? Timing.nextStep : Timing.immediate;
+    // `/output-style NAME` reads files and rebuilds the system prompt, so it
+    // waits for the turn; the listing was rendered when the turn started.
+    if (name == "/output-style") return arg.length ? Timing.afterTurn : Timing.immediate;
     if (name == "/model") return arg.length ? Timing.nextStep : Timing.afterTurn;
     // `/thinking LEVEL` applies from the agent's next step; bare `/thinking`
     // lists the levels of the model in use, after the turn.
@@ -106,6 +109,7 @@ unittest
         assert(timing("/trajectory --bogus") == afterTurn);
         assert(timing("/mode") == immediate && timing("/mode plan") == nextStep);
         assert(timing("/model") == afterTurn && timing("/model mock/x") == nextStep);
+        assert(timing("/output-style") == immediate && timing("/output-style concise") == afterTurn);
         assert(timing("/thinking") == afterTurn && timing("/thinking high") == nextStep);
         assert(timing("/subagents off") == nextStep && timing("/subagents on") == nextStep);
         assert(timing("/subagents off --save") == afterTurn && timing("/subagents") == afterTurn);
