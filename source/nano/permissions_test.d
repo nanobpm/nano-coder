@@ -1081,6 +1081,65 @@ unittest
     allowed(pairs ~ `rm -rf "$a" "$b"`);
 }
 
+// Issue #679: an array and a subscript with blanks set a variable, too.
+unittest
+{
+    foreach (set; [
+        "d=(/etc)", "d=( # it's\n  '/etc' x)", "d=(/etc x) true", "d=($x /etc)", "d=($(x) /etc)", "d=(x [0]=/etc)",
+        "d=([ 0 ]=/etc)", "d=([$i]=/etc)", "d=([1]=x [0]+=/etc)", "d=({/etc,x})", "d+=(/etc)", "d=(); d+=(/etc)",
+        // What may expand to nothing leaves the next word first.
+        "d=({,/etc})", "d=({,{/etc,x}})", "d=({,\"/etc\"})", "d=({,}/etc)", "d=({,} /etc)", "d=({$x,/etc} y)", "d=({x*,/etc} y)",
+        "d=({\"b\"*,/etc,z})", "d=({$x,\"/etc\"})", "d=({{,x}/etc/../etc})",
+        "d=([x] /etc)", "d=([1]={a,b} /etc)", "d=([ x ]* /etc)", "d=([0]\\\n=/etc)", "d=([ 0 ]=/etc x[1]=y)",
+        "declare -a d=(/etc)", "export x d=(/etc)", "f() { local d=(/etc); }; f", "eval d=(/etc)", "eval 'd=(/etc)'",
+        "bash -c 'd=(/etc)'", "if x; then d=(/etc); fi", "e=($(d=(/etc)))",
+        "d[ 0 ]=/etc", "d[0 ]=/etc", "d[ $i ]=/etc", "d[ 1 - 1 ]='/etc'", "d[ a[ 0 ] ]=/etc", "d[0 & 1]=/etc",
+        "d[(0)]=/etc", "d[1<0]=/etc", "d[ \"0\" ]=/etc", "d[\n0]=/etc", "x=1 d[ 0 ]=/etc", "e[ 1 ]=x d[ 0 ]=/etc",
+        "time d[ 0 ]=/etc", "time -p d[ 0 ]=/etc", "time d=/etc", "time -p -- d=/etc", "while d[ 0 ]=/etc; do break; done",
+        "until d=/etc; do x; done", "function f { d[ 0 ]=/etc; }; f", "function f { d=/etc; }; f",
+        "if x; then d[ 0 ]=/etc; fi", "eval 'd[ 0 ]=/etc'",
+    ])
+        foreach (before; ["d=build; ", "d=build\n"]) foreach (use; [`rm -rf "$d"`, `rm -rf $d`, `mv x "${d}"`, `find "$d" -delete`])
+            blocked(before ~ set ~ "; " ~ use);
+    foreach (c; [`d=/e; d[ 0 ]+=tc; rm -rf "$d"`, `d=build; d=(/*); rm -rf $d`, `d=build; d=(/*); rm -rf "$d"`, `d=(/); cd "$d"; rm -rf etc`,
+        `d=x; d=("build /"); rm -rf $d`, `IFS=(:); d=build:/etc; rm -rf $d`, `o=("$x"); IFS=$o; d=build:/etc; rm -rf $d`,
+        // A quoted element that is computed may be empty.
+        `x=yes; d=build; d=("${x:+}"); rm -rf "$d"/etc`, `d=build; d=({"$x",y}); rm -rf "$d"/etc`,
+        `d=build; d=($x"" y); rm -rf "$d"/etc`, `d=build; d=($x"" y); rm -rf "$d/etc"`,
+        `d=build; d=("$(x)" y); rm -rf "$d/etc"`,
+        // So may any array's first element: without a key 0, overwritten or unset.
+        `declare -A d; d=build; d=(key value); rm -rf "$d"/etc`, `declare -A d=(key value); rm -rf "$d"/etc`,
+        `x=; d=build; d=(build [0]="$x"); rm -rf "$d"/etc`, `x=; d=build; d=(build [ 0 ]=$x); rm -rf "$d"/etc`,
+        `x=; d=build; d+=([0]="$x"); rm -rf "$d"/etc`, `d=(build [$i]="$x"); rm -rf "$d"/etc`, `d=(build [0]=); rm -rf "$d"/etc`,
+        `d=(build x); unset "d[0]"; rm -rf "$d"/etc`, `d=(build); unset d; rm -rf "$d"/etc`,
+        `declare -A d; d=(0 /etc); rm -rf "$d"`, `declare -A d=(a b "0" /etc); rm -rf "$d"`, `declare -A d; d+=(0 /etc); rm -rf "$d"`,
+        // What a subscript with blanks stands before is checked.
+        `d[ 0 ]=x rm -rf /`, `x=1 d[ 0 ]=x e[ 0 ]+=y rm -rf /`, `d[0 & 1]=x rm -rf /`, `d[ 0 ]=x bash -c 'rm -rf /'`,
+        `time d[ 0 ]=x rm -rf /`, `time -p d[ 0 ]=x rm -rf /`, `time -- d[ 0 ]=x rm -rf /`, `time -p -- d[ 0 ]=x rm -rf /`,
+        `! time d[ 0 ]=x rm -rf /`, `time ! d[ 0 ]=x rm -rf /`, "ti\\\nme d[ 0 ]=x rm -rf /", `if time d[ 0 ]=x rm -rf /; then x; fi`,
+        `while d[ 0 ]=x rm -rf /; do x; done`, `until d[ 0 ]=x rm -rf /; do x; done`, `function f { d[ 0 ]=x rm -rf /; }; f`,
+        `coproc d[ 0 ]=x rm -rf /`,
+        `d[ 0 ]=$(rm -rf /)`, `d=($(rm -rf /))`, `d[ $(rm -rf /) ]=x`,
+        // Elements are still checked as the command they may become.
+        `d=(rm -rf /); "${d[@]}"`])
+        blocked(c);
+    foreach (c; [
+        `d=x; d=(build /etc); rm -rf "$d"`, `d=(build); rm -rf "$d"`, `d=build; d=([1]=/etc); rm -rf "$d"`,
+        `d=build; d=([1]=x /etc); rm -rf "$d"`, `d=build; d[ 1 ]=/etc; rm -rf "$d"`,
+        `d=build; d=(/etc); rm -rf build`, `d=build; echo d[ 0 ]=/etc; rm -rf "$d"`, `d[ 0 ]=x rm -rf build`, `time -p d[ 0 ]=x rm -rf build`,
+        `d=build; time echo d[ 0 ]=/etc; rm -rf "$d"`, `d=build; "time" d[ 0 ]=/etc; rm -rf "$d"`,
+        `args=(-l /etc); ls "${args[@]}"; rm -rf build`, `d=build; d=([ 0 ]=out); rm -rf "$d"`,
+        `d=({build,out} /etc); rm -rf "$d"`, `d=({"build",/etc}); rm -rf "$d"`, `d=("{,/etc}"); rm -rf "$d"`,
+        // Quotes and wildcards count only in the alternative they are in.
+        `d=build; d=({"build*",/etc,x*}); rm -rf "$d"`, `d=build; d=({\?,/etc,x?}); rm -rf "$d"`, `d=build; d=({"[a",/etc,[b]}); rm -rf "$d"`,
+        `declare -A d; d=build; d=(key /etc); rm -rf "$d"`, `d=(build [1]="$x"); rm -rf "$d"`, `d=build; d+=([1]="$x"); rm -rf "$d"/etc`,
+        `d=build; d=([1]={x} /etc); rm -rf "$d"`, `d=build; d=("[0]=/etc"); rm -rf "$d"`, `d=build; d=([0]"="/etc); rm -rf "$d"`, `d=build; d=(\[0]=/etc); rm -rf "$d"`,
+        `d=build; d[ 1 ]=a[0]=/etc; rm -rf "$d"`, `d=build; d[ 0 ]=a[0]=/etc; rm -rf "$d"`, `d=build; d=([ 1 ]=a[0]=/etc); rm -rf "$d"`,
+        `d=build; [[ x =~ d=(/etc) ]]; rm -rf "$d"`,
+    ])
+        allowed(c);
+}
+
 // rust: permissions.rs::workspace_under_a_system_directory
 unittest // workspace_under_a_system_directory
 {
@@ -1837,6 +1896,47 @@ unittest
         assert(ok("d=link; d=build; find " ~ flag ~ " $d -delete"), flag);
         assert(ok("d=link; d=; find " ~ flag ~ " build $d -delete"), flag);
     }
+}
+
+// An assignment that only `Reading.all` finds may never reach the rest of the
+// line. It must not hide what a plain reading of the line refuses (issue #679).
+unittest
+{
+    foreach (set; ["time d=x", "coproc d=x", "function f { d=x; }", "e[0 & 1]=y d=x"])
+    {
+        blocked(set ~ `; d+=/etc; rm -rf "$d"`);
+        blocked(set ~ `; rm -rf "$d"/etc`);
+        allowed(set ~ `; rm -rf "$d"`);
+        allowed(set ~ `; d=build; rm -rf "$d"/out`);
+    }
+    foreach (set; ["coproc o=$IFS", "function f { o=$IFS; }", "time o=$IFS"])
+        blocked(set ~ "; IFS=$o; d=build:/etc; rm -rf $d");
+    allowed("o=$IFS; IFS=$o; d=build; rm -rf $d");
+    blocked(`time d=x; rm -rf $HOME; HOME[0]="$x" HOME=(x)`);
+    // A subscript with quoted blanks isn't a certain one there, either.
+    foreach (index; [`" 1 "`, `\ 1`]) blocked("d[" ~ index ~ `]=/etc; rm -rf "$d"`);
+}
+
+// Nor is it one for the check of a loop's assignments, which has only one reading.
+unittest
+{
+    foreach (index; [`" 1 "`, `\ 1`, `1\ `, `' 1'`, `"	1"`])
+        blocked("for f in x; do a[" ~ index ~ "]=b[0]=c; done");
+    allowed("for f in x; do a[1]=b[0]=c; done");
+}
+
+// A `cd` to an array that may be empty may lead to a directory other than its
+// value: here `rm -rf ..` would delete the workspace (issue #679).
+unittest
+{
+    auto dir = tmpDir("nano-perm-emptycd");
+    scope (exit) rmrf(dir);
+    foreach (d; ["etc", "build/etc"]) mkdirRecurse(joinPath(dir, d));
+    bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), dir).isOk; }
+    foreach (set; [`d=(build/); unset "d[0]"`, "declare -A d=(build/ x)", "d[ 0 ]=build/"])
+        foreach (cd; [`cd "$d"etc`, `cd $d"etc"`, `pushd "$d"etc`])
+            assert(!ok("detc=build/etc; " ~ set ~ "; " ~ cd ~ "; rm -rf .."), set ~ "; " ~ cd);
+    assert(ok(`d=build/; detc=build/etc; cd "$d"etc; rm -rf ..`) && ok("cd build/etc; rm -rf .."));
 }
 
 // rust: permissions.rs::shred_normalizes_device_paths
