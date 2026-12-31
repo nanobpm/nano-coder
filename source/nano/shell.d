@@ -100,6 +100,14 @@ struct Heredoc
     bool expand;
 }
 
+/// A value a command gives a variable: `value` is the whole word it comes from,
+/// so `d=$PWD` for that assignment and `$PWD` for `for d in $PWD`.
+struct Binding
+{
+    string name; ///
+    Word value; ///
+}
+
 /// A simple command: words, redirections and here-document bodies.
 struct Simple
 {
@@ -108,6 +116,14 @@ struct Simple
     Heredoc[] heredocs;
     /// Lifted out of a loop header or loop condition's command substitution.
     bool loopHeaderSub;
+    /// The parser never sets this. `expandAll` drops the assignments before a
+    /// program and those of a computed value; it lists the ones that expand
+    /// something here, on the first command that is left, so that
+    /// `nano.guardvalues` meets them in the order they run (issue #686).
+    Binding[] bindings;
+    /// The parser never sets this. `expandAll` sets it on a command inside a
+    /// loop, which may run again after the commands that follow it there.
+    bool inLoop;
 }
 
 private bool isAlpha(dchar c) pure nothrow { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }

@@ -854,6 +854,39 @@ unittest
         assert(ok(failedCd ~ c), c);
 }
 
+// Issue #686: a variable set from an unknown `$PWD` is as unknown as `$PWD`.
+unittest
+{
+    enum lost = `cd ..; cd "$UNSET_NANO_VAR"; `;
+    blocked(lost ~ `d=$PWD; rm -rf "/$d/project"`);
+    foreach (set; ["d=$PWD", `d="$PWD"`, "d=${PWD}", "d=/$PWD", "d=${PWD%/x}", "d=${UNSET_NANO_VAR:-$PWD}", "d+=$PWD",
+        "d[0]=$PWD", "d[a[0]]=$PWD", "export d=$PWD", "export a=b d=$PWD", "declare -x d=$PWD", "command export d=$PWD",
+        "x=$PWD; d=$x", "x=$PWD; y=/$x; d=${y}", "x=$PWD d=$x", "d=$PWD; d=/tmp/y", "d=/tmp/y; d=$PWD",
+        "if d=$PWD; then :; fi", "true && d=$PWD", "{ d=$PWD; }", "eval 'd=$PWD'", `: "${x:=$PWD}"; d=$x`,
+        `for x in "$PWD"; do :; done; d=$x`, "d=$PWD; cd"])
+        foreach (c; [`rm -rf "/$d/project"`, `rm -rf /$d/project/x`, `rm -rf "/${UNSET_NANO_VAR:-$d}/project"`,
+            `mv "/$d/project" /tmp/x`, `mv -t "/$d/project" /tmp/x`, `chmod -R 700 "/$d/project"`,
+            `find "/$d/project" -name x -delete`, `bash -c 'rm -rf "/$d/project"'`])
+            blocked(lost ~ set ~ "; " ~ c);
+    blocked(lost ~ `PWD=$PWD; rm -rf "/$PWD/project"`);
+    blocked(lost ~ `d=$PWD eval 'rm -rf "/$d/project"'`);
+    // A later round of a loop starts where the first one ended.
+    foreach (body; ["d=$PWD; cd \"$UNSET_NANO_VAR\"", "d=$x; x=$PWD; cd \"$UNSET_NANO_VAR\""])
+        blocked("while true; do " ~ body ~ "; done; e=$d; rm -rf \"/$e/project/x\"");
+
+    // Set while the directory was known, or not from `$PWD` at all.
+    foreach (c; [`d=$PWD; rm -rf "/$d/project"`, `d=$PWD; e=$d; rm -rf "/$e/project"`, `d=$PWD; rm -rf "$d/build"`,
+        `cd /tmp; d=$PWD; rm -rf "/$d/scratch"`, `d=$PWD; cd "$UNSET_NANO_VAR"; rm -rf "/$d/project"`,
+        `d=$PWD; e=$d; cd "$UNSET_NANO_VAR"; f=$e; rm -rf "/$f/project"`,
+        `while true; do d=$PWD; done; cd "$UNSET_NANO_VAR"; e=$d; rm -rf "/$e/project"`,
+        `: "${d:=$PWD}"; cd "$UNSET_NANO_VAR"; e=$d; rm -rf "/$e/project"`])
+        allowed(c);
+    foreach (c; [`d='$PWD'; rm -rf "/tmp/$d/x"`, `d=$PWD; rm -f "/$d/x"`, `d=$PWD; ls "/$d"`, `d=$PWD; rm -rf /tmp/scratch`,
+        `d=$PWD; rm -rf '/tmp/scratch/$d'`, `d=$PWD; find /tmp/scratch -newer "/$d/x" -delete`,
+        `export d=$PWD e=/tmp/scratch; rm -rf "$e"`, `rm -rf "/tmp/$d/scratch"; d=$PWD`, `d=$(mktemp -d); rm -rf "/$d/x"`])
+        allowed(lost ~ c);
+}
+
 // Issue #668: a second assignment, or one in a child shell, doesn't hide the
 // first; every literal value the variable may hold is checked.
 unittest

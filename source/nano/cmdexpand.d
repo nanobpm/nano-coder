@@ -480,6 +480,8 @@ Simple withWords(const Simple s, const(Word)[] words) pure
     r.redirects = s.redirects.dup;
     r.heredocs = s.heredocs.dup;
     r.loopHeaderSub = s.loopHeaderSub;
+    r.bindings = s.bindings.dup;
+    r.inLoop = s.inLoop;
     return r;
 }
 
@@ -847,7 +849,16 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             auto kind = head;
             auto phase = (kind == "while" || kind == "until") ? "condition" : "header";
             checkLoopSideEffects(simple, kind, phase, ctx.writes);
-            if (kind == "for" || kind == "select") validateLoopHeader(simple, offset, kind);
+            if (kind == "for" || kind == "select")
+            {
+                validateLoopHeader(simple, offset, kind);
+                // The header itself isn't a command to check, but what it binds counts.
+                Simple header;
+                header.inLoop = true;
+                foreach (w; simple.words[offset + 1 .. $])
+                    if (w.dynamic) header.bindings ~= Binding(simple.words[offset + 1].text, copyWord(w));
+                if (header.bindings.length) out_ ~= header;
+            }
             loops ~= LoopFrame(kind, false);
             if ((kind == "while" || kind == "until") && offset + 1 < simple.words.length)
             {
@@ -2056,13 +2067,21 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx 
     scope (exit) ctx.recording = false;
     auto before = out_.length;
     expandCommand(simple, depth, out_, ctx);
-    foreach (c; out_[before .. $]) ctx.note(c);
+    foreach (ref c; out_[before .. $])
+    {
+        c.inLoop = true;
+        ctx.note(c);
+    }
 }
 
 /// `expand` without the loop recording.
 private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx ctx)
 {
     auto words = simple.words;
+    immutable before = out_.length;
+    Binding[] bindings;
+    scope (success)
+        if (bindings.length && out_.length > before) out_[before].bindings = bindings ~ out_[before].bindings;
     inspectHeredocs(simple, depth, out_, ctx);
     size_t i = 0;
     void push(size_t from) { out_ ~= withWords(simple, words[(from < words.length ? from : words.length) .. $]); }
@@ -2081,7 +2100,12 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
             return;
         }
         auto text = words[i].text;
-        if (isAssignment(text)) { ++i; continue; }
+        if (isAssignment(text))
+        {
+            if (words[i].dynamic) bindings ~= Binding(assignedName(text), copyWord(words[i]));
+            ++i;
+            continue;
+        }
         switch (basename(text))
         {
         case "[[":

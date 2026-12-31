@@ -306,6 +306,9 @@ struct ValueGuard
     /// lead to, and the guard that checks the line as written never sees them.
     private Guard judge;
     private const(Values)[string] values;
+    /// The variables that may hold a path made from `$PWD` while the directory
+    /// was unknown, so far. As for `values`, a later assignment removes none.
+    private bool[string] lost;
 
     /// `guard` as set up for the line, before it checked anything.
     this(Guard guard, const Simple[] source, const bool[string] loopBound)
@@ -320,8 +323,16 @@ struct ValueGuard
     /// Check every command of the line in order.
     void check(const Simple[] commands, size_t depth = 0)
     {
+        const(Simple)[] loop; // the commands of the loop being read
         foreach (cmd; commands)
         {
+            if (cmd.inLoop) loop ~= cmd;
+            else
+            {
+                repeatLoop(loop);
+                loop = null;
+            }
+            followBindings(cmd);
             foreach (r; cmd.redirects)
                 if (writesFile(r)) redirect(r.target);
             if (!cmd.words.length) continue;
@@ -354,6 +365,46 @@ struct ValueGuard
             else if (pathPrograms.canFind(program)) pathCommand(program, args);
             else judge.command(program, args);
         }
+    }
+
+    /// Note the variables `cmd` gives a value made from an unknown `$PWD`, or
+    /// from another such variable (`d=$PWD; e=$d`, issue #686).
+    private void followBindings(const Simple cmd)
+    {
+        void bind(string name, const Word value)
+        {
+            if (unknownPwd(value)) lost[name] = true;
+        }
+        void expansions(const Word w) // `${d:=$PWD}`
+        {
+            foreach (name; w.assignedVars) bind(name, w);
+        }
+        foreach (b; cmd.bindings)
+        {
+            expansions(b.value);
+            bind(b.name, b.value);
+        }
+        foreach (w; cmd.words) expansions(w);
+        foreach (r; cmd.redirects) expansions(r.target);
+        if (!cmd.words.length) return;
+        // `expandAll` takes `d[a[0]]=$PWD` for a program.
+        immutable declares = declBuiltins.canFind(basename(cmd.words[0].text));
+        foreach (w; declares ? cmd.words[1 .. $] : cmd.words[0 .. 1])
+            if (mayAssign(w.text)) bind(assignedName(w.text), w);
+    }
+
+    /// Follow the assignments of a finished loop again, as its later rounds do:
+    /// they start in the directory, and with the variables, the first one left.
+    private void repeatLoop(const Simple[] loop)
+    {
+        if (judge.base !is null) return;
+        size_t before;
+        do
+        {
+            before = lost.length;
+            foreach (cmd; loop) followBindings(cmd);
+        }
+        while (lost.length > before);
     }
 
     /// Check `cmd` as the command line `words`, seen through wrappers again.
@@ -475,15 +526,21 @@ struct ValueGuard
     /// Whether `word` expands `$PWD`, in any form (`/$PWD`, `${PWD%/*}`,
     /// `${x:-$PWD}` at any depth), while the directory is unknown: the shell may
     /// still be in the workspace, so no text stands for the path (issue #673).
+    /// Also whether it expands a variable set from such a `$PWD` (issue #686).
     private bool unknownPwd(const Word word) const
     {
         import std.regex : matchAll;
         static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
-        if (judge.base !is null || "PWD" in values) return false;
-        if (word.braceVars.canFind("PWD")) return true;
+        // A `PWD` the line gives a literal value is judged by it. One without
+        // (`PWD=$PWD`, or a `cd` in a loop) is no better known than before.
+        auto assigned = "PWD" in values;
+        immutable pwdLost = judge.base is null && (assigned is null || !assigned.values.length);
+        if (!pwdLost && !lost.length) return false;
+        bool unknown(string name) { return (pwdLost && name == "PWD") || name in lost; }
+        if (word.braceVars.any!unknown) return true;
         const w = withMovedDollars(word);
         foreach (m; matchAll(w.text, re))
-            if (!w.literalDollars.canFind(m.pre.length) && bareName(w, m.pre.length, m[1]) == "PWD") return true;
+            if (!w.literalDollars.canFind(m.pre.length) && unknown(bareName(w, m.pre.length, m[1]))) return true;
         return false;
     }
 
