@@ -3482,3 +3482,14 @@ unittest
         blocked("d=; s=abc; : <<EOF\nit's " ~ e ~ "\nEOF\nrm -rf \"${d:+/}\"");
     }
 }
+
+// Issue #688: past the cap on known values no more are worked out, so a very
+// long line is checked in time (the module's limit) and still refused. Other
+// such lines are in `nano.guardvalues`.
+unittest
+{
+    import std.array : replicate;
+    auto line = "d=" ~ "z".replicate(25_000) ~ ";" ~ "d+=y;".replicate(5_000);
+    assert(line.length >= 50_000);
+    assert(blocked(line ~ "rm -rf \"$d\"").canFind("too many different values"));
+}

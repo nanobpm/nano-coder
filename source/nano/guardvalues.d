@@ -52,6 +52,11 @@ struct Values
     /// Whether `values[0]` is the only value the line gives it.
     bool known() const pure nothrow => values.length == 1 && !computed && !truncated;
 
+    /// Whether `add` can change nothing any more, so that no value is worth
+    /// working out for it (issue #688). One may be truncated with room left:
+    /// the values it has still count as separators when it is `IFS`.
+    bool full() const pure nothrow => truncated && values.length >= maxKnownValues;
+
     /// Record one more literal value it may hold.
     void add(string value) pure
     {
@@ -457,15 +462,19 @@ private void collectAssignment(const Word w, ref Values[string] out_, bool empti
     // `d+=x` extends any value `d` may hold: one from this line, else the
     // inherited one (empty when unset). The shell ignores an inherited `IFS`.
     auto prior = name in out_;
-    auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
+    auto held = prior !is null ? (prior.full ? null : prior.values.dup) : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
     immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
     auto known = &out_.require(name);
     known.savesIfs = savesIfs;
     if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
-    // A subscript may name another element: `d` may keep what it held.
-    if (subscripted) foreach (v; held) known.add(v);
+    if (known.full) return;
+    // A subscript may name another element: `d` may keep what it held. That is
+    // recorded already unless it is the inherited value.
+    immutable inherited = prior is null;
+    if (subscripted && inherited) foreach (v; held) known.add(v);
     foreach (at; operators)
     {
+        if (known.full) return; // one word may have thousands of operators
         immutable append = w.text[at] == '+';
         immutable valueAt = at + (append ? 2 : 1);
         // Only an expansion in the value itself hides the value: one in the
@@ -476,7 +485,7 @@ private void collectAssignment(const Word w, ref Values[string] out_, bool empti
             continue;
         }
         auto value = w.text[valueAt .. $];
-        if (append) foreach (v; held) known.add(v ~ value);
+        if (append && (value.length || inherited)) foreach (v; held) known.add(v ~ value);
         if (!append || emptied) known.add(value);
     }
 }
@@ -1038,4 +1047,17 @@ unittest
     string many;
     foreach (i; 0 .. maxKnownValues + 1) many ~= "d=" ~ i.to!string ~ "; ";
     assert(d(many).truncated && d(many).values.length == maxKnownValues);
+    // Past the cap nothing is worked out, but what else is known still counts (issue #688).
+    foreach (more; ["d+=y;", "d[0]+=y;", "d=y;", "d=([0]+=y);"])
+        assert(d(many ~ more.replicate(1_000)).values == d(many).values && d(many ~ more).truncated, more);
+    assert(!d(many).computed && d(many ~ "d+=y").computed && d(many ~ "d=$x").computed);
+    assert(d("d+=y ".replicate(10_000)).full && d("d[" ~ "b]+=".replicate(12_500) ~ "x").full);
+    // Nor does an assignment that adds nothing copy the long values it finds below the cap.
+    foreach (nothing; ["d+=;", "d[0]=y;"])
+    {
+        // Each append doubles the values, many of one length: slow to copy and to compare.
+        auto below = "d=" ~ "z".replicate(25_000) ~ ";d+=a;d+=b;d+=c;d+=e;d+=f;d=y;";
+        assert(d(below).values.length == 33 && !d(below).truncated);
+        assert(d(below ~ nothing.replicate(15_000)).values == d(below).values, nothing);
+    }
 }
