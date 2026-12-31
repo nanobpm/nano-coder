@@ -915,6 +915,39 @@ unittest
         `export d=$PWD e=/tmp/scratch; rm -rf "$e"`, `rm -rf "/tmp/$d/scratch"; d=$PWD`, `d=$(mktemp -d); rm -rf "/$d/x"`])
         allowed(lost ~ c);
 
+    // An expansion that doesn't name the variable it reads may read any.
+    foreach (set; ["r=d; e=${!r}", `r=d; e="${!r%/x}"`, "r='d[0]'; e=${!r}", "r=d; e=${UNSET_NANO_VAR:-${!r}}",
+        `r=d; for e in "${!r}"; do :; done`, "r=d; cat <<EOF\n${x:=${!r}}\nEOF\ne=$x", "r='$PWD'; e=${r@P}",
+        "r=PWD; e=${!r}", "declare -n r=d; e=$r", "local -rn r=PWD; e=${r}", "declare -n r=x; r=$PWD; e=$x"])
+        blocked(lost ~ "d=$PWD; " ~ set ~ `; f=$e; rm -rf "/$f/project"`);
+    blocked(lost ~ `r=PWD; rm -rf "/${!r}/project"`);
+    foreach (c; [`r=d; d=$PWD; e=${!r}; rm -rf "/$e/project"`, `declare -n r=d; d=$PWD; e=$r; rm -rf "/$e/project"`,
+        `r=d; d=$PWD; e=${!r}; cd "$UNSET_NANO_VAR"; rm -rf "/$e/project"`])
+        allowed(c);
+    foreach (c; [`rm -rf "/tmp/${!NANO_UNSET@}/x"`, `r=d; e=${!r}; rm -rf /tmp/scratch`, `export -n d=x; rm -rf "/tmp/$d"`])
+        allowed(lost ~ c);
+
+    // Loops nested too deeply to follow every round are refused, not followed.
+    import std.array : replicate;
+    string nested(size_t n) { return "while true; do ".replicate(n) ~ "d=$PWD; " ~ "done; ".replicate(n) ~ "rm -rf /tmp/scratch"; }
+    allowed(nested(8));
+    assert(blocked(nested(20)).canFind("nested too deeply"));
+
+    // An inner loop starts anew in each round of the outer one: here the second
+    // time in the home directory, which has no `next`.
+    auto home = tmpDir("nano-perm-nested-loops");
+    scope (exit) rmrf(home);
+    auto project = joinPath(home, "project");
+    mkdirRecurse(project);
+    symlink(".", joinPath(project, "next"));
+    enum inner = `for j in "$PWD" x; do d=$PWD; cd next; done; `;
+    foreach (loops; [inner, `while true; do ` ~ inner ~ `done; `, inner ~ inner])
+    {
+        auto c = `for i in "$PWD" x; do ` ~ loops ~ `cd ..; done; `;
+        assert(!Policy.init.checkIn("bash", cmdArgs(c ~ `e=$d; rm -rf "/$e/project"`), project).isOk, c);
+        assert(Policy.init.checkIn("bash", cmdArgs(c ~ `rm -rf /tmp/scratch`), project).isOk, c);
+    }
+
     // Links that lead round in circles don't keep the check going round.
     auto dir = tmpDir("nano-perm-loop-links");
     scope (exit) rmrf(dir);

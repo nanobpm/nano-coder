@@ -260,6 +260,10 @@ private enum maxExpansions = 256;
 /// past it the directory is unknown.
 private enum maxLoopMoves = 8;
 
+/// Most commands followed again for the later rounds of a line's loops. Each
+/// level of nesting multiplies them, so past it the line is refused.
+private enum maxReplayed = 20_000;
+
 /// Programs whose operands are paths the guard judges.
 private immutable string[] pathPrograms = ["rm", "mv", "chmod", "chown", "chgrp", "find", "dd", "shred", "blkdiscard"];
 /// Those that write a device: like a redirect, a computed target is refused
@@ -313,10 +317,13 @@ struct ValueGuard
     /// The variables that may hold a path made from `$PWD` while the directory
     /// was unknown, so far. As for `values`, a later assignment removes none.
     private bool[string] lost;
+    /// The variables that may stand for another one (`declare -n r=d`).
+    private bool[string] references;
     /// The commands read so far of the outermost open loop, those of its inner
-    /// loops included, and where in them each open loop starts.
+    /// loops and their marks included, and where in them each open loop starts.
     private const(Simple)[] looped;
     private size_t[] loopStarts;
+    private size_t replayed; // commands, see `maxReplayed`
 
     /// `guard` as set up for the line, before it checked anything.
     this(Guard guard, const Simple[] source, const bool[string] loopBound)
@@ -338,7 +345,8 @@ struct ValueGuard
                 immutable start = loopStarts[$ - 1];
                 loopStarts = loopStarts[0 .. $ - 1];
                 repeatLoop(looped[start .. $]);
-                if (!loopStarts.length) looped = null;
+                if (loopStarts.length) looped ~= cmd;
+                else looped = null;
                 continue;
             }
             followBindings(cmd);
@@ -384,12 +392,18 @@ struct ValueGuard
     {
         void bind(string name, const Word value)
         {
-            if (unknownPwd(value)) lost[name] = true;
+            if (unknownPwd(value)) lost[name in references ? anyVariable : name] = true;
         }
         foreach (b; cmd.bindings) bind(b.name, b.value);
         if (!cmd.words.length) return;
         // `expandAll` takes `d[a[0]]=$PWD` for a program.
-        immutable declares = declBuiltins.canFind(basename(cmd.words[0].text));
+        auto program = basename(cmd.words[0].text);
+        immutable declares = declBuiltins.canFind(program);
+        // `export -n` is something else: it stops exporting.
+        if (["declare", "typeset", "local"].canFind(program)
+            && cmd.words[1 .. $].any!(w => w.text.startsWith("-") && !w.text.startsWith("--") && w.text.canFind('n')))
+            foreach (w; cmd.words[1 .. $])
+                if (!w.text.startsWith("-")) references[assignedName(w.text)] = true;
         foreach (w; declares ? cmd.words[1 .. $] : cmd.words[0 .. 1])
             if (mayAssign(w.text)) bind(assignedName(w.text), w);
     }
@@ -416,20 +430,50 @@ struct ValueGuard
         {
             immutable known = lost.length;
             auto from = judge.base;
-            foreach (cmd; loop)
-            {
-                followBindings(cmd);
-                if (!cmd.words.length) continue;
-                auto program = basename(cmd.words[0].text);
-                auto args = cmd.words[1 .. $];
-                if (!moves(program, args) && pathPrograms.canFind(program) && args.any!(a => unknownPwd(a)))
-                    pathCommand(program, args);
-            }
+            replay(loop);
             immutable moved = judge.base != from;
             // Links can lead round in circles: give up on the directory.
             if (moved && ++rounds == maxLoopMoves) judge.base = null;
             if (lost.length == known && (!moved || rounds > maxLoopMoves)) return;
         }
+    }
+
+    /// Follow one more round of a loop. A loop inside it starts anew, so all its
+    /// rounds are followed again.
+    private void replay(const Simple[] loop)
+    {
+        for (size_t i = 0; i < loop.length; ++i)
+        {
+            const cmd = loop[i];
+            if (++replayed > maxReplayed)
+                throw new Blocked("the line's loops are nested too deeply, or too long, to inspect", simplifyHint);
+            followBindings(cmd);
+            if (cmd.loop == LoopMark.start)
+            {
+                const inner = loopBody(loop[i + 1 .. $]);
+                replay(inner);
+                repeatLoop(inner);
+                i += inner.length + 1; // to its end mark
+                continue;
+            }
+            if (!cmd.words.length) continue;
+            auto program = basename(cmd.words[0].text);
+            auto args = cmd.words[1 .. $];
+            if (!moves(program, args) && pathPrograms.canFind(program) && args.any!(a => unknownPwd(a)))
+                pathCommand(program, args);
+        }
+    }
+
+    /// The commands of `rest` before the end mark of the loop they are in.
+    private static const(Simple)[] loopBody(return scope const(Simple)[] rest) pure nothrow
+    {
+        size_t open = 1;
+        foreach (i, cmd; rest)
+        {
+            if (cmd.loop == LoopMark.start) ++open;
+            else if (cmd.loop == LoopMark.end && --open == 0) return rest[0 .. i];
+        }
+        return rest;
     }
 
     /// Check `cmd` as the command line `words`, seen through wrappers again.
@@ -551,7 +595,8 @@ struct ValueGuard
     /// Whether `word` expands `$PWD`, in any form (`/$PWD`, `${PWD%/*}`,
     /// `${x:-$PWD}` at any depth), while the directory is unknown: the shell may
     /// still be in the workspace, so no text stands for the path (issue #673).
-    /// Also whether it expands a variable set from such a `$PWD` (issue #686).
+    /// Also whether it expands a variable set from such a `$PWD` (issue #686), or
+    /// one it doesn't name (`${!r}`), which may be either.
     private bool unknownPwd(const Word word) const
     {
         import std.regex : matchAll;
@@ -560,7 +605,11 @@ struct ValueGuard
         // overwrites it, and it may be set later or in a branch not taken.
         immutable pwdLost = judge.base is null;
         if (!pwdLost && !lost.length) return false;
-        bool unknown(string name) { return (pwdLost && name == "PWD") || name in lost || anyVariable in lost; }
+        bool unknown(string name)
+        {
+            return (pwdLost && name == "PWD") || name in lost || anyVariable in lost
+                || name == anyVariable || name in references;
+        }
         if (word.braceVars.any!unknown) return true;
         const w = withMovedDollars(word);
         foreach (m; matchAll(w.text, re))

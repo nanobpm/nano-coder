@@ -2107,6 +2107,7 @@ private Binding[] commandBindings(const Simple simple) pure
                 Word value;
                 value.text = h.body;
                 value.dynamic = true;
+                value.braceVars = heredocBraceVars(h.body);
                 out_ ~= Binding(name, value);
             }
     return out_;
