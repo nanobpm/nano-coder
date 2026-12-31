@@ -2086,7 +2086,7 @@ private Binding[] assignmentBindings(const Word[] words) pure
 {
     Binding[] out_;
     foreach (w; words)
-        if (w.dynamic && isAssignment(w.text))
+        if (w.dynamic && mayAssign(w.text))
             out_ ~= expansionBindings(w) ~ Binding(assignedName(w.text), copyWord(w));
     return out_;
 }
@@ -2134,6 +2134,7 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
     // Behind `env` a shell runs as a child process: the assignment dataflow
     // skips its script, so it counts as a child script too.
     bool underEnv;
+    size_t set; // the assignments before this word are in `bindings`
     while (true)
     {
         if (i >= words.length)
@@ -2151,6 +2152,10 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
             ++i;
             continue;
         }
+        // `d[a[0]]=$PWD/timeout` is read as the program `timeout` below, which
+        // may drop it and the assignments after it: keep what they set.
+        for (set = set > i ? set : i; set < words.length && mayAssign(words[set].text); ++set)
+            bindings ~= assignmentBindings(words[set .. set + 1]);
         switch (basename(text))
         {
         case "[[":

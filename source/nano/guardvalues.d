@@ -543,7 +543,8 @@ struct ValueGuard
         foreach (a; args)
         {
             auto e = expand(a, null);
-            if (!e.known) { judge.base = null; return; }
+            // A marked variable may hold more than the values known here.
+            if (!e.known || unknownPwd(a)) { judge.base = null; return; }
             words ~= literalWord(a, e.text, a.glob);
         }
         judge.changeDir(words);
@@ -607,6 +608,9 @@ struct ValueGuard
             foreach (field; way.fields) words ~= literalWord(field, word.glob);
             if (!words.length && (word.quoted && !word.splits)) words ~= literalWord("", false);
             out_ ~= words;
+            // The value that leaves no word may be out of date (`d=; v=d;
+            // export "$v=$PWD"`): it may also be a path from the unknown `$PWD`.
+            if (!words.length && lost) out_ ~= [literalWord("", false)];
             // A wildcard from a value also adds the parent it empties. The path
             // as text stays checked: the parent alone would hide what follows
             // the wildcard (`build/*/../../.git`).

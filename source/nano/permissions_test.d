@@ -943,6 +943,36 @@ unittest
         `v=d; export "$v"; e=scratch; rm -rf "/tmp/$e/x"`, `v=y; declare -x "d$v"; e=scratch; rm -rf "/tmp/$e/x"`])
         allowed(lost ~ c);
 
+    // An element assignment the first check takes for a program, even one it
+    // looks through (`timeout`) or drops (`env`, `eval`).
+    foreach (program; ["timeout", "env", "eval", "watch", "sudo", "nohup", "xargs", "exec", "command", "bash", "ls"])
+    {
+        blocked(lost ~ "d[a[0]]=$PWD/" ~ program ~ "; e=${d%/*}; rm -rf \"/$e/project\"");
+        blocked(lost ~ "if d[a[0]]=$PWD/" ~ program ~ "; then :; fi; e=${d%/*}; rm -rf \"/$e/project\"");
+        blocked(lost ~ "x[a[0]]=/" ~ program ~ " d=$PWD; e=$d; rm -rf \"/$e/project\"");
+        blocked(lost ~ "x[a[0]]=/" ~ program ~ " y[a[0]]=z d[a[0]]=$PWD; e=$d; rm -rf \"/$e/project\"");
+        // `bash` is refused either way: it is taken for a shell without a script.
+        if (program != "bash") allowed("d[a[0]]=$PWD/" ~ program ~ `; cd "$UNSET_NANO_VAR"; e=$d; rm -rf "/$e/project"`);
+    }
+    blocked(lost ~ `d[a[0]]=$PWD/command -v x; e=${d%/*}; rm -rf "/$e/project"`);
+
+    // A value from before a computed declaration doesn't hide that the variable
+    // may be marked: not an empty one, which leaves no word, nor a directory.
+    foreach (set; ["d=; v=d; ", "v=d; ", "d=' '; v=d; "])
+    {
+        foreach (c; ["rm -rf $d", "rm -rf /tmp/scratch $d", "mv $d /tmp/x", "mv -t $d /tmp/x", "chmod -R 700 $d", "find $d -name x -delete",
+            "rm -rf ${d}", "rm -rf $d$UNSET_NANO_VAR"])
+            blocked(lost ~ set ~ `export "$v=$PWD"; ` ~ c);
+        allowed(lost ~ set ~ `export "$v=$PWD"; rm -f $d; ls $d`);
+    }
+    allowed(lost ~ `d=; rm -rf /tmp/scratch $d`);
+    foreach (cd; ["cd $d", `cd "$d"`, "pushd $d"])
+    {
+        blocked(lost ~ `d=/tmp; v=d; export "$v=$PWD"; cd; ` ~ cd ~ `; rm -rf project`);
+        blocked(lost ~ `d=/tmp; v=d; export "$v=$PWD"; cd; ` ~ cd ~ `; rm -rf "$PWD/project"`);
+        allowed(lost ~ `d=/tmp; cd; ` ~ cd ~ `; rm -rf project`);
+    }
+
     // An escaped `$` in an assigning expansion reads nothing.
     foreach (set; ["cat <<EOF\n${d:=\\$PWD}\nEOF\n:", "cat <<EOF\n\\$PWD ${d:=x}\nEOF\n:", `: "${d:=\$PWD}"`, `: ${d:='$PWD'}`])
         allowed(lost ~ set ~ `; e=$d; rm -rf "/tmp/$e/x"`);
