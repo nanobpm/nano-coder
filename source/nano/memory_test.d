@@ -780,7 +780,8 @@ unittest // exact duplicates refused; near-duplicates and contradictions returne
     o.factKind = "fact";
     auto first = s.saveFact(Scope.user, "merlin runs the worker fleet on port 8080", null, null, null, null, false, o).entry;
     try { s.saveFact(Scope.user, "Merlin runs the  worker fleet on port 8080", null, null, null, null, false, o); assert(0); }
-    catch (Exception e) assert(e.msg.canFind(first.id) && !e.msg.canFind("8080"), e.msg);
+    // Not "8080": the random hex id can contain it.
+    catch (Exception e) assert(e.msg.canFind(first.id) && !e.msg.canFind("fleet"), e.msg);
     // Near-duplicate: most words shared.
     auto near = s.saveFact(Scope.user, "merlin runs the worker fleet on port 9090", null, null, null, null, false, o);
     assert(!near.saved && near.candidates.length == 1 && near.candidates[0].id == first.id
