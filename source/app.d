@@ -6102,17 +6102,18 @@ int runMain(string[] args)
         // may set the style there.)
         if (!explicitFlags)
             wantedStyle = headless && o.outputStyle.length ? o.outputStyle : runtimeDefaults.outputStyle;
-        bool restoredStyle;
+        bool restoredStyle, lostStyle;
         if (st.outputStyle.length && !headless && !(explicitFlags && o.outputStyle.length))
             readStyles(cwd).find(st.outputStyle).match!((s) {
                 wantedStyle = s.name;
                 useStyle(s);
                 restoredStyle = true;
-            }, () {
-                notes ~= format("the session's output style %s is not available; using %s", oneLine(st.outputStyle),
-                    wantedStyle.length ? wantedStyle : "default");
-            });
+            }, () { lostStyle = true; });
         if (!restoredStyle) resolveStyle(cwd);
+        // After resolving: the style wanted instead may be gone too.
+        if (lostStyle)
+            notes ~= format("the session's output style %s is not available; using %s", oneLine(st.outputStyle),
+                activeStyle.name);
         agent.installSystem(promptFor(cwd, agent.promptPlan), indexShown);
         lastLoggedStyle = st.outputStyle;
         if (auto why = styleLogProblem()) notes ~= why;

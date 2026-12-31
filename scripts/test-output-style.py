@@ -117,7 +117,10 @@ def interactive(args, steps):
                 wait(expect)
         enter("/exit")
         end = time.monotonic() + 30
-        while os.waitpid(pid, os.WNOHANG)[0] == 0:
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                break
             assert time.monotonic() < end, "did not exit"
             if select.select([fd], [], [], 0.1)[0]:
                 try:
@@ -125,6 +128,7 @@ def interactive(args, steps):
                 except OSError:
                     pass
         pid = 0
+        assert os.waitstatus_to_exitcode(status) == 0, ("exit status", os.waitstatus_to_exitcode(status), out[mark:])
     finally:
         if pid:
             os.kill(pid, 9)
@@ -317,6 +321,17 @@ try:
     # A headless run takes the config's, never the log's.
     run("--resume", sid)
     assert recorded(log)[1] == ["default", "concise", "explanatory", "default"], recorded(log)[1]
+
+    # The session's style and the config's are the same missing file: the notice names the style in use.
+    write(brief, "Be brief.\n")
+    set_config('output_style = "brief"\n')
+    run()
+    sid = json.loads(open(newest()).readline())["data"]["id"]
+    gone_note = "output style brief is not available; using default"
+    interactive([], [(None, "mock"), ("/context", "Output style: brief"), (lambda: os.remove(brief), None),
+                     ("/resume " + sid, gone_note), ("/context", "Output style: default")])
+    interactive(["--resume", sid], [(None, gone_note), ("/context", "Output style: default")])
+    set_config()
 
     # A log that can't be written: the switch says so, the next turn doesn't start, and the session goes on.
     sessions = os.path.join(root, "sessions")
