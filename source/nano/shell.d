@@ -147,6 +147,55 @@ private int digitValue(dchar c, int radix) pure nothrow
     return v < radix ? v : -1;
 }
 
+/// Follows the words a command starts with, up to where the shell accepts an
+/// assignment (`then ! time -p d=x`).
+private struct CommandHead
+{
+    private enum After { keyword, time, function_ }
+    private After after;
+
+    /// Whether an assignment may still follow `w`, the next word.
+    bool accept(const Word w) pure nothrow
+    {
+        immutable last = after;
+        after = After.keyword;
+        if (last == After.function_) return true; // its name
+        if (w.quoted || w.dynamic) return false;
+        if (last == After.time && w.text == "-p") { after = After.time; return true; }
+        if (last == After.time && w.text == "--") return true;
+        switch (w.text)
+        {
+        case "time": after = After.time; return true;
+        case "function": after = After.function_; return true;
+        case "!", "if", "then", "else", "elif", "while", "until", "do", "done", "{", "}", "fi", "esac", "coproc":
+            return true;
+        default: return false;
+        }
+    }
+}
+
+/// How many of `words` stand before the place where the shell accepts an
+/// assignment: keywords, `time` with its options, the name of a `function`.
+size_t assignmentOffset(const Word[] words) pure nothrow
+{
+    CommandHead head;
+    foreach (i, w; words) if (!head.accept(w)) return i;
+    return words.length;
+}
+
+unittest
+{
+    static size_t offset(string c)
+    {
+        import nano.result : toOption;
+        import nano.option : unwrap;
+        return assignmentOffset(parse(c).toOption.unwrap("test line parses")[0].words);
+    }
+    foreach (c, n; ["d=x": 0, "time d=x": 1, "time -p -- d=x": 3, "! time ! d=x": 3, "while d=x": 1, "function f { d=x": 3,
+        "function time { d=x": 3, "coproc d=x": 1, "if -p d=x": 1, "'time' d=x": 0, "\\time d=x": 0, "ti\\\nme d=x": 1, "env d=x": 0])
+        assert(offset(c) == n, c);
+}
+
 /// Whether the words parsed so far open a loop whose header or condition runs
 /// on the parent shell.
 private bool opensLoopHeader(const Word[] words) pure nothrow
@@ -644,6 +693,7 @@ private struct Parser
         size_t parens = 0;
         PendingHeredoc[] pending;
         bool mayBind; // the next word is where the shell accepts an assignment
+        CommandHead head;
         for (;;)
         {
             skipBlanks();
@@ -743,12 +793,13 @@ private struct Parser
                 }
                 bool inLoopHead = opensLoopHeader(current.words);
                 auto outStart = out_.length;
-                if (!current.words.length) mayBind = true;
+                if (!current.words.length) { mayBind = true; head = CommandHead.init; }
                 immutable start = pos;
                 immutable fragment = start < fragmentsTo;
                 immutable(Word)[] spaced;
-                if (mayBind && !fragment) mayBind = readSubscripted(spaced);
+                immutable assigns = mayBind && !fragment && readSubscripted(spaced);
                 auto w = word();
+                if (mayBind && !fragment && !assigns) mayBind = head.accept(w);
                 w.spaced = spaced;
                 w.fragment = fragment;
                 if (!matching && peek() == '(' && startsArray(chars[start .. pos]) && !inConditional(current.words))
@@ -764,19 +815,15 @@ private struct Parser
         }
     }
 
-    /// Whether the word at `pos` is an assignment, or a keyword that one may
-    /// follow. `spaced` gets the assignment when blanks or operators in its
-    /// subscript would split it. Doesn't move.
+    /// Whether the word at `pos` is an assignment. `spaced` gets it when blanks
+    /// or operators in its subscript would split it. Doesn't move.
     bool readSubscripted(out immutable(Word)[] spaced) pure
     {
         immutable end = skipName(chars, pos);
         auto name = chars[pos .. end];
         auto after = chars[end .. $];
         if (after.startsWith("="d) || after.startsWith("+="d)) return true;
-        if (!after.startsWith("["d))
-            return ["!"d, "if"d, "then"d, "else"d, "elif"d, "do"d, "{"d, "}"d, "fi"d, "esac"d].any!(k =>
-                chars[pos .. $].startsWith(k)
-                && (pos + k.length == chars.length || " \t\r\n"d.canFind(chars[pos + k.length])));
+        if (!after.startsWith("["d)) return false;
         // Each text is read ahead once, or `d[;d[;d[` takes quadratic time.
         if (!name.length || !isIdentStart(name[0]) || matching || ahead || unclosed || pos < readTo) return false;
         auto reader = Parser(chars, end + 1, depth);

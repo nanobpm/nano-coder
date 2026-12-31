@@ -1023,6 +1023,8 @@ unittest
         "bash -c 'd=(/etc)'", "if x; then d=(/etc); fi", "e=($(d=(/etc)))",
         "d[ 0 ]=/etc", "d[0 ]=/etc", "d[ $i ]=/etc", "d[ 1 - 1 ]='/etc'", "d[ a[ 0 ] ]=/etc", "d[0 & 1]=/etc",
         "d[(0)]=/etc", "d[1<0]=/etc", "d[ \"0\" ]=/etc", "d[\n0]=/etc", "x=1 d[ 0 ]=/etc", "e[ 1 ]=x d[ 0 ]=/etc",
+        "time d[ 0 ]=/etc", "time -p d[ 0 ]=/etc", "time d=/etc", "time -p -- d=/etc", "while d[ 0 ]=/etc; do break; done",
+        "until d=/etc; do x; done", "function f { d[ 0 ]=/etc; }; f", "function f { d=/etc; }; f",
         "if x; then d[ 0 ]=/etc; fi", "eval 'd[ 0 ]=/etc'",
     ])
         foreach (before; ["d=build; ", "d=build\n"]) foreach (use; [`rm -rf "$d"`, `rm -rf $d`, `mv x "${d}"`, `find "$d" -delete`])
@@ -1041,6 +1043,10 @@ unittest
         `declare -A d; d=(0 /etc); rm -rf "$d"`, `declare -A d=(a b "0" /etc); rm -rf "$d"`, `declare -A d; d+=(0 /etc); rm -rf "$d"`,
         // What a subscript with blanks stands before is checked.
         `d[ 0 ]=x rm -rf /`, `x=1 d[ 0 ]=x e[ 0 ]+=y rm -rf /`, `d[0 & 1]=x rm -rf /`, `d[ 0 ]=x bash -c 'rm -rf /'`,
+        `time d[ 0 ]=x rm -rf /`, `time -p d[ 0 ]=x rm -rf /`, `time -- d[ 0 ]=x rm -rf /`, `time -p -- d[ 0 ]=x rm -rf /`,
+        `! time d[ 0 ]=x rm -rf /`, `time ! d[ 0 ]=x rm -rf /`, "ti\\\nme d[ 0 ]=x rm -rf /", `if time d[ 0 ]=x rm -rf /; then x; fi`,
+        `while d[ 0 ]=x rm -rf /; do x; done`, `until d[ 0 ]=x rm -rf /; do x; done`, `function f { d[ 0 ]=x rm -rf /; }; f`,
+        `coproc d[ 0 ]=x rm -rf /`,
         `d[ 0 ]=$(rm -rf /)`, `d=($(rm -rf /))`, `d[ $(rm -rf /) ]=x`,
         // Elements are still checked as the command they may become.
         `d=(rm -rf /); "${d[@]}"`])
@@ -1048,7 +1054,8 @@ unittest
     foreach (c; [
         `d=x; d=(build /etc); rm -rf "$d"`, `d=(build); rm -rf "$d"`, `d=build; d=([1]=/etc); rm -rf "$d"`,
         `d=build; d=([1]=x /etc); rm -rf "$d"`, `d=build; d[ 1 ]=/etc; rm -rf "$d"`,
-        `d=build; d=(/etc); rm -rf build`, `d=build; echo d[ 0 ]=/etc; rm -rf "$d"`, `d[ 0 ]=x rm -rf build`,
+        `d=build; d=(/etc); rm -rf build`, `d=build; echo d[ 0 ]=/etc; rm -rf "$d"`, `d[ 0 ]=x rm -rf build`, `time -p d[ 0 ]=x rm -rf build`,
+        `d=build; time echo d[ 0 ]=/etc; rm -rf "$d"`, `d=build; "time" d[ 0 ]=/etc; rm -rf "$d"`,
         `args=(-l /etc); ls "${args[@]}"; rm -rf build`, `d=build; d=([ 0 ]=out); rm -rf "$d"`,
         `d=({build,out} /etc); rm -rf "$d"`, `d=({"build",/etc}); rm -rf "$d"`, `d=("{,/etc}"); rm -rf "$d"`,
         // Quotes and wildcards count only in the alternative they are in.
@@ -1817,6 +1824,20 @@ unittest
         assert(ok("d=link; d=build; find " ~ flag ~ " $d -delete"), flag);
         assert(ok("d=link; d=; find " ~ flag ~ " build $d -delete"), flag);
     }
+}
+
+// A `cd` to an array that may be empty may lead to a directory other than its
+// value: here `rm -rf ..` would delete the workspace (issue #679).
+unittest
+{
+    auto dir = tmpDir("nano-perm-emptycd");
+    scope (exit) rmrf(dir);
+    foreach (d; ["etc", "build/etc"]) mkdirRecurse(joinPath(dir, d));
+    bool ok(string c) { return Policy.init.checkIn("bash", cmdArgs(c), dir).isOk; }
+    foreach (set; [`d=(build/); unset "d[0]"`, "declare -A d=(build/ x)", "d[ 0 ]=build/"])
+        foreach (cd; [`cd "$d"etc`, `cd $d"etc"`, `pushd "$d"etc`])
+            assert(!ok("detc=build/etc; " ~ set ~ "; " ~ cd ~ "; rm -rf .."), set ~ "; " ~ cd);
+    assert(ok(`d=build/; detc=build/etc; cd "$d"etc; rm -rf ..`) && ok("cd build/etc; rm -rf .."));
 }
 
 // rust: permissions.rs::shred_normalizes_device_paths

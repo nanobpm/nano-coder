@@ -385,8 +385,7 @@ private bool collectFirst(string prefix, const Word e, ref Values[string] out_)
 /// Add what the assignments of `cmd` itself may set to `out_`.
 private void collectCommandValues(const Simple cmd, ref Values[string] out_)
 {
-    auto offset = loopCommandOffset(cmd.words);
-    auto words = rejoined(cmd.words[offset .. $]);
+    auto words = rejoined(cmd.words[assignmentOffset(cmd.words) .. $]);
     immutable forRead = readPrefix(words);
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
     foreach (name; expansionAssigned(cmd))
@@ -694,20 +693,14 @@ struct ValueGuard
             redirectHint(target.text));
     }
 
-    /// Follow a `cd`. The directory is unknown unless every word is certain. A
-    /// variable that may only be empty or one value has that value: `cd ""` goes
-    /// nowhere, and an array always may be empty.
+    /// Follow a `cd`. The directory is unknown unless every word is certain:
+    /// each value a variable may hold, also none, leads to another one.
     private void changeDir(const Word[] args)
     {
         Word[] words;
         foreach (a; args)
         {
-            size_t[string] pick;
-            foreach (name; variablesIn(a))
-                if (auto held = name in values)
-                    if (!held.computed && !held.truncated && held.values.count!(v => v.length > 0) == 1)
-                        pick[name] = held.values.countUntil!(v => v.length > 0);
-            auto e = expand(a, pick);
+            auto e = expand(a, null);
             if (!e.known) { judge.base = null; return; }
             words ~= literalWord(a, e.text, a.glob);
         }
