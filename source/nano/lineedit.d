@@ -316,7 +316,19 @@ Key parseEscape(string seq)
     {
         auto parts = splitNums(body_);
         if (!parts.length) return Key(K.ignored);
-        return modifiedKey(parts[0], parts.length > 1 ? parts[1] : 1);
+        import std.algorithm : findSplit, splitter;
+        import std.range : empty, front, popFront;
+        auto key = parts[0];
+        // On a non-Latin layout the key is a non-ASCII letter; its third
+        // field is the same key on a US layout, so Ctrl-C stays Ctrl-C.
+        auto fields = body_.findSplit(";")[0].splitter(':');
+        if (key > 0x7f && !fields.empty)
+        {
+            fields.popFront();
+            if (!fields.empty) fields.popFront();
+            if (!fields.empty) key = splitNums(fields.front)[0];
+        }
+        return modifiedKey(key, parts.length > 1 ? parts[1] : 1);
     }
     if ("ABCDHF".canFind(fin))
     {
@@ -342,9 +354,26 @@ private Key modifiedKey(uint key, uint modifier)
 {
     enum shift = 1, alt = 2, ctrl = 4, super_ = 8;
     auto bits = (modifier ? modifier - 1 : 0) & ~(64u | 128u);
+    // The keypad's non-text keys have their own kitty codes.
+    switch (key)
+    {
+        case 57_414: key = 13; break;
+        case 57_417: return Key(K.left);
+        case 57_418: return Key(K.right);
+        case 57_419: return Key(K.up);
+        case 57_420: return Key(K.down);
+        case 57_423: return Key(K.home);
+        case 57_424: return Key(K.end);
+        case 57_426: return Key(K.delete_);
+        default: break;
+    }
     if (key == 13 && (bits & (ctrl | super_ | alt | shift))) return Key(K.newline);
     if (key == 13 && bits == 0) return Key(K.submit);
     if (key == 27 && (bits & ~shift) == 0) return Key(K.escape);
+    if (key == '[' && bits == ctrl) return Key(K.escape);
+    if (key == 9 && (bits & ~shift) == 0) return Key(bits ? K.cycleMode : K.tab);
+    if (key == 127 || key == 8) return Key(bits & alt ? K.eraseWord : K.backspace);
+    if (key == ' ' && bits == shift) return Key(K.insert, " ");
     if (((key >= 0x41 && key <= 0x5a) || (key >= 0x61 && key <= 0x7a)) && (bits & ~shift) == ctrl)
     {
         ubyte[] one = [(key & 0x1f).to!ubyte];
@@ -1357,7 +1386,8 @@ version (Posix)
     private shared bool keyMode_;
 
     /// Key mode: no canonical input, echo or signals (Ctrl-C arrives as a
-    /// byte), and bracketed paste. Output processing stays on.
+    /// byte), bracketed paste and modified-key reports. Output processing
+    /// stays on.
     bool enterKeyMode(int fd)
     {
         if (atomicLoad(keyMode_)) return true;
@@ -1371,21 +1401,44 @@ version (Posix)
         t.c_cc[VTIME] = 0;
         if (!tcSet(fd, t)) return false;
         atomicStore(keyMode_, true);
-        writeFd(1, "\x1b[?2004h");
+        writeFd(ttyOut, "\x1b[?2004h");
+        reportKeys(true, ttyOut);
         static bool registered;
         if (!registered) { registered = true; atExit(&restoreAtExit); }
         return true;
     }
 
+    /// Asks the terminal to report modified keys (xterm modifyOtherKeys and
+    /// the kitty protocol, with the US-layout key), without which Ctrl-Enter
+    /// arrives as a plain Enter; and undoes it.
+    enum keyReportsOn = "\x1b[>4;1m\x1b[>5u";
+    /// ditto
+    enum keyReportsOff = "\x1b[<u\x1b[>4;0m";
+    private shared bool keyReports_;
+
+    /// Turns modified-key reports on (only in key mode) or off on `fd`. Off
+    /// while a child owns the terminal: Ctrl-C would reach it as an escape
+    /// sequence. Repeats write nothing, since the kitty protocol is a stack
+    /// and a second pop would undo the parent program's setting.
+    void reportKeys(bool on, int fd) nothrow
+    {
+        import core.atomic : cas;
+        if (on && !atomicLoad(keyMode_)) return;
+        if (cas(&keyReports_, !on, on)) writeFd(fd, on ? keyReportsOn : keyReportsOff);
+    }
+
     /// Restores the terminal settings on `fd` and writes the bracketed-paste
-    /// reset to `outFd` (the forced-exit path passes its prepared tty
-    /// descriptor so the reset cannot block, issue #499).
-    void leaveKeyMode(int fd = 0, int outFd = 1) nothrow
+    /// and key-report resets to `outFd` (-1: the terminal; the forced-exit
+    /// path passes its prepared tty descriptor so the reset cannot block,
+    /// issue #499).
+    void leaveKeyMode(int fd = 0, int outFd = -1) nothrow
     {
         if (!atomicLoad(keyMode_)) return;
         auto t = saved;
         tcSet(fd, t);
         atomicStore(keyMode_, false);
+        if (outFd < 0) outFd = ttyOut;
+        reportKeys(false, outFd);
         writeFd(outFd, "\x1b[?2004l");
     }
 
@@ -1908,6 +1961,19 @@ unittest // escape parsing
     assert(parseEscape("\x1b[<64;3;17M").kind == K.ignored && parseEscape("\x1b[<2;3;17M").kind == K.ignored);
     assert(parseEscape("\x1b[119;5u").kind == K.eraseWord); // kitty Ctrl-W
     assert(parseEscape("\x1b[27;6;87~").kind == K.eraseWord); // Ctrl-Shift-W
+}
+
+unittest // keys that only arrive as sequences once key reports are on
+{
+    K k(string s) { return parseEscape(s).kind; }
+    assert(k("\x1b[9;2u") == K.cycleMode && k("\x1b[27;2;9~") == K.cycleMode && k("\x1b[9u") == K.tab);
+    assert(k("\x1b[127;3u") == K.eraseWord && k("\x1b[127;2u") == K.backspace && k("\x1b[127;5u") == K.backspace);
+    assert(k("\x1b[106;5u") == K.newline && k("\x1b[91;5u") == K.escape);
+    assert(k("\x1b[57414u") == K.submit && k("\x1b[57414;5u") == K.newline && k("\x1b[57419u") == K.up);
+    assert(parseEscape("\x1b[32;2u") == Key(K.insert, " "));
+    // Ctrl-C on a Cyrillic layout: the third field is the US-layout key.
+    assert(k("\x1b[1089::99;5u") == K.interrupt && k("\x1b[1089;5u") == K.ignored);
+    assert(k("\x1b[99:67;6u") == K.interrupt);
 }
 
 // rust: lineedit.rs::parses_cursor_and_function_keys, lineedit.rs::kitty_lock_state_bits_are_ignored
