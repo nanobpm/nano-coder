@@ -104,6 +104,7 @@ struct Word
     /// The variables its `${...}` expansions read, at any level, except in a
     /// command substitution: `"${x:-${y:-$d}}"` reads `x`, `y` and `d`. A `$`
     /// inside a `${...}` is in `literalDollars`, whether or not it expands.
+    /// `anyVariable` stands for one that isn't named: `${!r}`, `${r@P}`.
     immutable(string)[] braceVars;
     /// The parser never sets this. `nano.guardvalues` sets it on a word it
     /// expanded from `$PWD` while the directory was unknown: `text` holds a
@@ -111,8 +112,8 @@ struct Word
     bool unknownDir;
 }
 
-/// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be
-/// any variable.
+/// In `Word.assignedVars` and `Word.braceVars`: the name isn't known
+/// (`${!ref:=/}`), so it may be any variable.
 enum string anyVariable = "*";
 
 struct Redirect
@@ -129,6 +130,17 @@ struct Heredoc
     bool expand;
 }
 
+/// A value a command gives a variable: `value` is the whole word it comes from,
+/// so `d=$PWD` for that assignment and `$PWD` for `for d in $PWD`.
+struct Binding
+{
+    string name; ///
+    Word value; ///
+}
+
+/// Whether a `Simple` stands for the start or the end of a loop.
+enum LoopMark { none, start, end }
+
 /// A simple command: words, redirections and here-document bodies.
 struct Simple
 {
@@ -137,6 +149,16 @@ struct Simple
     Heredoc[] heredocs;
     /// Lifted out of a loop header or loop condition's command substitution.
     bool loopHeaderSub;
+    /// The parser never sets this. `expandAll` drops the assignments before a
+    /// program, those of a computed value and some words that hold an
+    /// expansion; it lists what they assign here, on the first command that is
+    /// left or on one without words, so that `nano.guardvalues` meets the
+    /// assignments in the order they run (issue #686).
+    Binding[] bindings;
+    /// The parser never sets this. `expandAll` puts a command without words
+    /// at the start and the end of a loop it doesn't unroll: those between may
+    /// run again. The `bindings` of the start are the loop header's, made once.
+    LoopMark loop;
 }
 
 private bool isAlpha(dchar c) pure nothrow { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -326,6 +348,19 @@ private string operatorAssigns(const dchar[] body) pure
     return indirect ? anyVariable : body[start .. end].to!string;
 }
 
+/// Whether a `${ ... }` body reads a variable it doesn't name: the one whose
+/// name another holds (`!r`), or any in a value expanded again (`r@P`). Not
+/// `!prefix@` and `!array[@]`, which list names and subscripts.
+private bool readsIndirectly(const dchar[] body) pure
+{
+    immutable start = body.startsWith("!"d) ? 1 : 0;
+    immutable end = skipName(body, start);
+    if (end == start) return false;
+    const rest = body[end .. $];
+    if (start) return !["@"d, "*"d, "[@]"d, "[*]"d].canFind(rest);
+    return rest == "@P"d || (rest.length > 3 && rest[0] == '[' && rest[$ - 3 .. $] == "]@P"d);
+}
+
 /// Every identifier in an arithmetic text that assigns: which of them it
 /// assigns is not worked out.
 private immutable(string)[] identifiers(string text) pure
@@ -473,6 +508,17 @@ immutable(string)[] heredocAssignedVars(string body) pure
     try p.heredocExpansions();
     catch (ShellParseError) return [anyVariable];
     return p.assigned;
+}
+
+/// The variables the `${...}` expansions in an expanding here-document body
+/// read, as in `Word.braceVars`: any at all when it is malformed.
+immutable(string)[] heredocBraceVars(string body) pure
+{
+    if (!body.canFind('$')) return null;
+    auto p = Parser(body.to!(dchar[]), 0, 0);
+    try p.heredocExpansions();
+    catch (ShellParseError) return [anyVariable];
+    return p.braceVars;
 }
 
 /// The commands the shell runs while it expands a here-document body whose
@@ -1166,6 +1212,7 @@ private struct Parser
         out_ ~= body.out_;
         assigned ~= body.assigned;
         braceVars ~= body.braceVars;
+        if (readsIndirectly(chars[start .. pos - 1])) braceVars ~= anyVariable;
         auto name = operatorAssigns(chars[start .. pos - 1]);
         if (name !is null) assigned ~= name;
         return chars[start .. pos - 1].to!string;
@@ -1985,6 +2032,12 @@ unittest // the variables a `${...}` reads, at any level
     assert(vars(`"${x/a/$d}"`) == ["x", "d"] && vars(`"${x#${d}}"`) == ["x", "d"] && vars(`"${@:$d}"`) == ["d"]);
     assert(vars(`${x:-'$d'}`) == ["x"] && vars(`"${x:-'$d'}"`) == ["x", "d"] && vars(`"${x:-\$d}"`) == ["x"]);
     assert(vars(`'${x:-$d}'`) == [] && vars(`"${x:-$(echo ${d})}"`) == ["x"] && vars(`"${x:-$$d}"`) == ["x"]);
+    // One that isn't named may be any.
+    foreach (e; ["${!r}", "${!r%/x}", "${!r:-x}", "${!r[0]}", "${!r@Q}", `"${!r}"`]) assert(vars(e) == [anyVariable], e);
+    assert(vars("${x:-${!r}}") == ["x", anyVariable] && vars("${r@P}") == ["r", anyVariable]);
+    assert(vars("${r[0]@P}") == ["r", anyVariable] && vars("${r@Q}${r:-a@P}") == ["r", "r"]);
+    foreach (e; ["${!r@}", "${!r*}", "${!r[@]}", "${!r[*]}", "${!}", "${!:-x}", `'${!r}'`]) assert(vars(e) == [], e);
+    assert(heredocBraceVars("it's ${x:=${!r}}") == ["x", anyVariable] && heredocBraceVars("${x") == [anyVariable]);
 }
 
 unittest // the variables an expansion may assign, at any level
