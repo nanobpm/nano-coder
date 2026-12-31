@@ -1021,7 +1021,7 @@ private void git(string dir, string[] args)
             wait(pid);
             throw new Exception(format("git %s timed out", args.join(" ")));
         }
-        sleepFor(50.msecs);
+        sleepFor(5.msecs); // a local git command takes a few ms, and a fetch runs several
     }
 }
 

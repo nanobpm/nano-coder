@@ -19,3 +19,4 @@ nano.agent_process_test 3000 real background processes started, stopped at a res
 nano.tools.bash 2000 real shell commands run into their timeouts, some beside a deliberately slow memory scan (issue #601)
 nano.agentid_test 3000 real bash commands, background processes and hooks report their NANO_AGENT_ID
 nano.remotes_test 4000 real child processes stand in for ssh; one goes silent and is redialled after the backoff
+nano.skills 2000 real git processes create repositories and fetch locked skills from them (15-30 ms each on macOS)
