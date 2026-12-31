@@ -325,12 +325,16 @@ try:
     # The session's style and the config's are the same missing file: the notice names the style in use.
     write(brief, "Be brief.\n")
     set_config('output_style = "brief"\n')
-    run()
-    sid = json.loads(open(newest()).readline())["data"]["id"]
+    sids = []  # one session for each resume: a resume records the style it fell back to
+    for _ in range(2):
+        run()
+        assert recorded(newest())[1] == ["brief"], recorded(newest())[1]
+        sids.append(json.loads(open(newest()).readline())["data"]["id"])
+    assert sids[0] != sids[1], sids
     gone_note = "output style brief is not available; using default"
     interactive([], [(None, "mock"), ("/context", "Output style: brief"), (lambda: os.remove(brief), None),
-                     ("/resume " + sid, gone_note), ("/context", "Output style: default")])
-    interactive(["--resume", sid], [(None, gone_note), ("/context", "Output style: default")])
+                     ("/resume " + sids[0], gone_note), ("/context", "Output style: default")])
+    interactive(["--resume", sids[1]], [(None, gone_note), ("/context", "Output style: default")])
     set_config()
 
     # A log that can't be written: the switch says so, the next turn doesn't start, and the session goes on.

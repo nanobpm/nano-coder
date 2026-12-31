@@ -216,9 +216,12 @@ Styles discoverStyles(const StyleDirs dirs)
         addDir(r, dirs.project, StyleSource.project, dirs.linksOutside ? null : dirs.projectRoot, dirs);
     // With a config in the repository's .nano-coder, or a link, your directory
     // is the repository's: only the scan above, with its checks, may read it.
-    // A config in another repository's .nano-coder brings that one's rules.
-    immutable own = sameDir(dirs.project, dirs.user);
-    auto other = own ? null : configRepo(dirs.user);
+    // A config in another repository's .nano-coder brings that one's rules, also
+    // when this repository links to its styles and the scan above refused that.
+    import nano.skills : within;
+    auto other = configRepo(dirs.user);
+    immutable own = sameDir(dirs.project, dirs.user) && (other is null || other == dirs.projectRoot
+        || dirs.linksOutside || within(dirs.projectRoot, dirs.user) !is null);
     if (!own && other is null) addDir(r, dirs.user, StyleSource.user, null, dirs);
     else if (!own && !dirs.projectOff)
         addDir(r, dirs.user, StyleSource.project, dirs.linksOutside ? null : other, dirs);
@@ -688,6 +691,50 @@ unittest // a config in repository A's .nano-coder keeps A's rules in a session 
                 format("%s", off.warnings));
         }
     }
+}
+
+unittest // B's style directory can link to A's: refused by B's rules, the config still brings A's under A's
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : mkdir, mkdirRecurse, remove, rename, symlink, write;
+    import std.path : buildPath;
+    auto t = Tree("linked-repos"); // t.dirs.projectRoot is B
+    auto a = buildPath(t.base, "a");
+    auto aStyles = buildPath(a, ".nano-coder", "output-styles");
+    mkdirRecurse(aStyles);
+    mkdir(buildPath(a, ".git"));
+    write(buildPath(t.base, "secret.md"), "outside");
+    symlink(buildPath(t.base, "secret.md"), buildPath(aStyles, "x.md"));
+    write(buildPath(aStyles, "y.md"), "from A");
+    symlink(buildPath(a, ".nano-coder"), buildPath(t.base, "alias"));
+    auto bStyles = buildPath(t.base, "b-styles");
+    rename(t.dirs.project, bStyles);
+    symlink(aStyles, t.dirs.project);
+    foreach (user; [aStyles, buildPath(t.base, "alias", "output-styles")])
+    {
+        t.dirs = StyleDirs(t.dirs.projectRoot, user);
+        auto on = discoverStyles(t.dirs);
+        assert(on.find("y").unwrap("inside A").source == StyleSource.project, user);
+        assert(on.find("x").isNone && on.warnings.length == 2, format("%s", on.warnings));
+        foreach (w; on.warnings) assert(w.canFind("outside the repository"), w);
+        t.dirs.linksOutside = true;
+        auto open = discoverStyles(t.dirs);
+        assert(open.find("x").isSome && open.find("y").isSome && !open.warnings.length, format("%s", open.warnings));
+        t.dirs.projectOff = true;
+        auto off = discoverStyles(t.dirs);
+        assert(off.names == "default, concise, explanatory", off.names);
+        assert(off.warnings.length == 1 && off.warnings[0].canFind("project_instructions"), format("%s", off.warnings));
+    }
+    // The other way round, B's own scan has read the directory: nothing is refused.
+    remove(t.dirs.project);
+    rename(bStyles, t.dirs.project);
+    t.repo("b.md", "from B");
+    rename(aStyles, buildPath(t.base, "a-styles"));
+    symlink(t.dirs.project, aStyles);
+    t.dirs = StyleDirs(t.dirs.projectRoot, aStyles);
+    auto bs = discoverStyles(t.dirs);
+    assert(bs.find("b").unwrap("B's").text == "from B" && !bs.warnings.length, format("%s", bs.warnings));
 }
 
 unittest // the size limit, empty files and duplicates are skipped with a reason
