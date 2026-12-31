@@ -917,6 +917,7 @@ Word copyWord(const Word w) pure
     r.splits = w.splits;
     r.assigns = w.assigns;
     r.assignedVars = w.assignedVars;
+    r.braceVars = w.braceVars;
     r.literalDollars = w.literalDollars;
     r.expansionDollars = w.expansionDollars;
     r.quotedDollars = w.quotedDollars;
@@ -929,6 +930,7 @@ Word copyWord(const Word w) pure
     r.braces = w.braces;
     r.wildcards = w.wildcards;
     r.quotes = w.quotes;
+    r.unknownDir = w.unknownDir;
     return r;
 }
 

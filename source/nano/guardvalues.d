@@ -765,24 +765,46 @@ struct ValueGuard
     private const(Word)[][] wordWays(string program, const Word word)
     {
         immutable device = devicePrograms.canFind(program);
+        immutable lost = unknownPwd(word);
+        const(Word) literalWord(string text, bool glob)
+        {
+            auto w = ValueGuard.literalWord(word, text, glob);
+            w.unknownDir = lost;
+            return w;
+        }
         const(Word)[][] out_;
         foreach (way; splittings(word))
         {
             if (device && !way.whole.known && writesOperand(program, way.fields)) { refuseComputed(word); continue; }
             const(Word)[] words;
-            foreach (field; way.fields) words ~= literalWord(word, field, word.glob);
-            if (!words.length && (word.quoted && !word.splits)) words ~= literalWord(word, "", false);
+            foreach (field; way.fields) words ~= literalWord(field, word.glob);
+            if (!words.length && (word.quoted && !word.splits)) words ~= literalWord("", false);
             out_ ~= words;
             // A wildcard from a value also adds the parent it empties. The path
             // as text stays checked: the parent alone would hide what follows
             // the wildcard (`build/*/../../.git`).
             if (word.glob || !way.whole.globs) continue;
             const(Word)[] globs;
-            foreach (field; way.fields) globs ~= literalWord(word, field, true);
+            foreach (field; way.fields) globs ~= literalWord(field, true);
             out_ ~= globs;
         }
         if (!out_.length) out_ ~= (const(Word)[]).init;
         return out_;
+    }
+
+    /// Whether `word` expands `$PWD`, in any form (`/$PWD`, `${PWD%/*}`,
+    /// `${x:-$PWD}` at any depth), while the directory is unknown: the shell may
+    /// still be in the workspace, so no text stands for the path (issue #673).
+    private bool unknownPwd(const Word word) const
+    {
+        import std.regex : matchAll;
+        static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
+        if (judge.base !is null || "PWD" in values) return false;
+        if (word.braceVars.canFind("PWD")) return true;
+        const w = withMovedDollars(word);
+        foreach (m; matchAll(w.text, re))
+            if (!w.literalDollars.canFind(m.pre.length) && bareName(w, m.pre.length, m[1]) == "PWD") return true;
+        return false;
     }
 
     private static Word literalWord(const Word word, string text, bool glob) pure
@@ -896,7 +918,14 @@ struct ValueGuard
                 else if (a.known) value = a.values[0];
                 else { k = false; value = "__" ~ name ~ "__"; }
             }
-            else if (name == "PWD") { value = judge.base; have = value !is null; }
+            else if (name == "PWD")
+            {
+                // Unknown, not empty, after a `cd` that can't be followed: the
+                // guard refuses a path from this word (`unknownPwd`, issue #673).
+                have = true;
+                if (judge.base !is null) value = judge.base;
+                else { k = false; value = "__PWD__"; }
+            }
             else if (name == "HOME") { value = judge.home; have = value !is null; }
             else
             {

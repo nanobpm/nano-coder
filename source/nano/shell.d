@@ -101,6 +101,14 @@ struct Word
         quoted = true;
         if (!quotes.length || quotes[$ - 1] != text.length) quotes ~= text.length;
     }
+    /// The variables its `${...}` expansions read, at any level, except in a
+    /// command substitution: `"${x:-${y:-$d}}"` reads `x`, `y` and `d`. A `$`
+    /// inside a `${...}` is in `literalDollars`, whether or not it expands.
+    immutable(string)[] braceVars;
+    /// The parser never sets this. `nano.guardvalues` sets it on a word it
+    /// expanded from `$PWD` while the directory was unknown: `text` holds a
+    /// placeholder, so no path in it can be judged, absolute or not (issue #673).
+    bool unknownDir;
 }
 
 /// In `Word.assignedVars`: the name isn't known (`${!ref:=/}`), so it may be
@@ -548,6 +556,8 @@ private struct Parser
     /// The variables that the expansions parsed so far may assign, without
     /// those in a command substitution (a subshell).
     immutable(string)[] assigned;
+    /// The variables read by the `${...}` parsed so far (see `Word.braceVars`).
+    immutable(string)[] braceVars;
 
     this(dchar[] chars, size_t pos, size_t depth) pure nothrow
     {
@@ -1110,7 +1120,14 @@ private struct Parser
         if (eat('{')) braceExpansion(quoted, within);
         else if (peek() == '(' && peekAt(1) == '(') { pos += 2; arithmetic(); }
         else if (eat('(')) substitution();
-        else eat('$'); // `$$`: the second one starts nothing
+        else if (!eat('$')) readsVariable(); // `$$`: the second one starts nothing
+    }
+
+    /// Record the variable whose name starts at `pos`, if any, as read.
+    void readsVariable() pure
+    {
+        immutable end = skipName(chars, pos);
+        if (!matching && end > pos) braceVars ~= chars[pos .. end].to!string;
     }
 
     /// Skip a `${...}` (the `${` already consumed), returning its body (null when `matching`), while
@@ -1137,12 +1154,14 @@ private struct Parser
         finder.skipBraces(within);
         pos = finder.pos;
         auto body = Parser(chars[0 .. pos - 1], start, depth);
+        body.readsVariable();
         body.braceDepth = braceDepth;
         body.doubt = doubt;
         body.ahead = ahead;
         body.braceBody(quoted, within);
         out_ ~= body.out_;
         assigned ~= body.assigned;
+        braceVars ~= body.braceVars;
         auto name = operatorAssigns(chars[start .. pos - 1]);
         if (name !is null) assigned ~= name;
         return chars[start .. pos - 1].to!string;
@@ -1319,6 +1338,8 @@ private struct Parser
         auto c = peek();
         immutable at = word.text.length;
         immutable before = assigned.length;
+        immutable readBefore = braceVars.length;
+        scope (success) word.braceVars ~= braceVars[readBefore .. $];
         scope (success)
             if (assigned.length > before)
             {
@@ -1947,6 +1968,19 @@ unittest // an unterminated construct is reported where it opens
     assert(error("a\necho `ls 'x`") == "in the backtick command opened at line:col 2:6: "
         ~ "unterminated single quote opened at line:col 1:4");
     assert(isQuoteError(error("echo 'b")) && !isQuoteError(error("echo $(ls")));
+}
+
+unittest // the variables a `${...}` reads, at any level
+{
+    static immutable(string)[] vars(string word)
+    {
+        return parse("echo " ~ word).unwrap("a valid test command")[$ - 1].words[1].braceVars;
+    }
+    assert(vars(`"$a${x:-$d}"`) == ["x", "d"] && vars("${x:-$d}/${y}") == ["x", "d", "y"]);
+    assert(vars(`"${x:-${y:-a$d}}"`) == ["x", "y", "d"] && vars(`${x:-"$d"}`) == ["x", "d"]);
+    assert(vars(`"${x/a/$d}"`) == ["x", "d"] && vars(`"${x#${d}}"`) == ["x", "d"] && vars(`"${@:$d}"`) == ["d"]);
+    assert(vars(`${x:-'$d'}`) == ["x"] && vars(`"${x:-'$d'}"`) == ["x", "d"] && vars(`"${x:-\$d}"`) == ["x"]);
+    assert(vars(`'${x:-$d}'`) == [] && vars(`"${x:-$(echo ${d})}"`) == ["x"] && vars(`"${x:-$$d}"`) == ["x"]);
 }
 
 unittest // the variables an expansion may assign, at any level

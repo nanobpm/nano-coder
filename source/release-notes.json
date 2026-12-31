@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.83.2", "date": "2026-12-31", "items": [
+      {"type":"fix","scope":"guard","title":"treat $PWD as unknown after a cd that cannot be followed","pr":683}
+    ]},
     {"version": "1.83.1", "date": "2026-12-31", "items": [
       {"type":"fix","scope":"guard","title":"check every literal value a variable may hold","pr":675}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.40.0", "date": "2026-11-29", "items": [
       {"type":"feat","scope":"sandbox","title":"confine reads — keep sandboxed commands and file tools out of credentials","pr":339}
-    ]},
-    {"version": "1.39.2", "date": "2026-11-29", "items": [
-      {"type":"fix","scope":"headless","title":"fail a worker job started in an empty, unprovisioned workspace","pr":409}
     ]}
   ]
 }
