@@ -411,8 +411,8 @@ bool isAssignment(string text) pure
 /// quotes and an expansion may hold brackets of its own (`a[${b[0]=[}]=c`), so
 /// callers check each candidate instead of guessing one. An index of digits
 /// only is certain: nothing after it is looked at. With `trim` also when it has
-/// blanks around it.
-size_t[] subscriptEnds(string text, size_t open, bool trim = true) pure
+/// blanks around it: only for a check that adds refusals, as it finds fewer ends.
+size_t[] subscriptEnds(string text, size_t open, bool trim = false) pure
 {
     size_t[] ends;
     size_t start = open + 1;
@@ -432,8 +432,8 @@ size_t[] subscriptEnds(string text, size_t open, bool trim = true) pure
 unittest
 {
     assert(subscriptEnds("a[0]=b[1]=c", 1) == [3]);
-    assert(subscriptEnds("a[ 1\t]=b[0]=c", 1) == [5] && subscriptEnds("a[ ]=b[0]=c", 1) == [3, 8]);
-    assert(subscriptEnds("a[ 1 ]=b[0]=c", 1, false) == [5, 10] && subscriptEnds("a[1]=b[0]=c", 1, false) == [3]);
+    assert(subscriptEnds("a[ 1\t]=b[0]=c", 1, true) == [5] && subscriptEnds("a[ ]=b[0]=c", 1, true) == [3, 8]);
+    assert(subscriptEnds("a[ 1 ]=b[0]=c", 1) == [5, 10] && subscriptEnds("a[1]=b[0]=c", 1) == [3]);
     assert(subscriptEnds("a[b[0]]=c", 1) == [6]);
     assert(subscriptEnds("a[${b[0]=[}]=c", 1) == [7, 11]);
     assert(subscriptEnds("a[]=", 1) == [2]);

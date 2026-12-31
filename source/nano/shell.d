@@ -550,6 +550,7 @@ private struct Parser
     /// (`readSubscripted`, `readElements`): commands in it are left to that one.
     bool ahead;
     size_t readTo; /// Up to here an assignment was looked for already.
+    size_t elementsTo; /// Up to here an array was read ahead already.
     size_t fragmentsTo; /// Up to here words are part of `Word.spaced`.
     bool unclosed; /// A subscript was found to never end: don't look again.
     size_t braceDepth; /// `${` nested in each other around `pos`
@@ -896,9 +897,12 @@ private struct Parser
     /// would reject it. Doesn't move.
     immutable(Word)[] readElements() pure
     {
-        if (ahead) return null;
+        // As for `readTo`: a `d=(` in text read already is part of a subscript there
+        // (`d=([ d=(`). One in a substitution has a parser of its own.
+        if (ahead || pos < elementsTo) return null;
         auto reader = Parser(chars, pos + 1, depth);
         reader.ahead = true;
+        scope (exit) elementsTo = reader.pos;
         try return reader.elementList();
         catch (ShellParseError) return null; // not an array: nothing is assigned
     }
@@ -2035,6 +2039,8 @@ unittest // an array assignment keeps its elements, next to the words as before
     // The commands in it are found once, and arrays in those too.
     assert(words("d=($(e=(a)))") == [["d="], ["e="], ["a"], ["$(...)"]]);
     assert(wordAt("d=($(e=(a)))", 1, 0).elements[0].text == "a");
+    assert(wordAt("d=([ $(e=(a)) ]=x)", 1, 0).elements[0].text == "a");
+    assert(wordAt("d=(a); e=(b)", 2, 0).elements[0].text == "b");
 }
 
 unittest // an assignment whose subscript the words split
@@ -2060,6 +2066,8 @@ unittest // reading assignments ahead costs no more than the text times its dept
     import std.array : replicate;
     foreach (unit; ["d[;", "d[ 0 ];", "d[ 0 ]=x;", "d=(a);"]) assert(parse(unit.replicate(10_000)).isOk, unit);
     assert(parse("d=(a ".replicate(10_000)).isErr);
+    foreach (unit; ["d=([ ", "d=([d=([ ", "d=(a[ ", "d+=([ "]) assert(parse(unit.replicate(10_000)).isErr, unit);
+    assert(parse("d=([ ".replicate(10_000) ~ "]".replicate(10_000) ~ ")".replicate(10_000)).isOk);
     assert(parse("d[;".replicate(10_000) ~ "]=".replicate(10_000)).isOk);
     foreach (open; ["d=($(", "d[ $("])
     {

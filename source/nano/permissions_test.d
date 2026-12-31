@@ -1917,6 +1917,14 @@ unittest
     foreach (index; [`" 1 "`, `\ 1`]) blocked("d[" ~ index ~ `]=/etc; rm -rf "$d"`);
 }
 
+// Nor is it one for the check of a loop's assignments, which has only one reading.
+unittest
+{
+    foreach (index; [`" 1 "`, `\ 1`, `1\ `, `' 1'`, `"	1"`])
+        blocked("for f in x; do a[" ~ index ~ "]=b[0]=c; done");
+    allowed("for f in x; do a[1]=b[0]=c; done");
+}
+
 // A `cd` to an array that may be empty may lead to a directory other than its
 // value: here `rm -rf ..` would delete the workspace (issue #679).
 unittest
