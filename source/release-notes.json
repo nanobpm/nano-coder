@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.84.2", "date": "2026-12-31", "items": [
+      {"type":"fix","scope":"guard","title":"treat a variable set from an unknown $PWD as unknown","pr":687}
+    ]},
     {"version": "1.84.1", "date": "2026-12-31", "items": [
       {"type":"fix","scope":"guard","title":"stop working out values once a variable has too many","pr":689}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.40.4", "date": "2026-11-30", "items": [
       {"type":"fix","scope":"relaunch","title":"fall back to nano-coder on PATH when the original binary was removed","pr":419}
-    ]},
-    {"version": "1.40.3", "date": "2026-11-30", "items": [
-      {"type":"fix","scope":"sandbox","title":"grant cargo lock files as files, never create them as directories","pr":417}
     ]}
   ]
 }
