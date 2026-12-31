@@ -242,10 +242,13 @@ Styles discoverStyles(const StyleDirs dirs)
 /// The root of the repository whose `.nano-coder` directory holds the existing
 /// style directory `user`; null when there is none. The directory counts by the
 /// path given, as `.nano-coder` can itself be a link, and by where links lead.
+/// When that link leads into a repository nested in the one it is in, the inner
+/// one is returned: its files may not link out of it.
 private string configRepo(string user)
 {
     import nano.gitroot : gitRoot;
     import nano.safeio : realPath;
+    import nano.skills : within;
     import std.file : exists;
     import std.path : baseName, buildPath, dirName;
     import std.uni : icmp;
@@ -263,7 +266,11 @@ private string configRepo(string user)
     for (auto d = given;; d = d.dirName)
     {
         if (sameDir(d, given))
-            if (auto root = rootOf(d)) return root;
+            if (auto root = rootOf(d))
+            {
+                auto target = gitRoot(realPath(given));
+                return target !is null && within(root, target) !is null ? target : root;
+            }
         if (d.dirName == d) break;
     }
     return rootOf(realPath(given));
@@ -782,6 +789,47 @@ unittest // nested repositories that share a style directory: the inner one's li
     auto shared_ = discoverStyles(StyleDirs(outer, innerStyles));
     assert(shared_.find("x").isSome && shared_.find("y").isSome && !shared_.warnings.length,
         format("%s", shared_.warnings));
+}
+
+unittest // a config in the outer repository's .nano-coder, a link into a nested one: the inner one's link rules hold
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : mkdir, mkdirRecurse, remove, rename, symlink, write;
+    import std.path : buildPath;
+    auto t = Tree("nested-config");
+    auto outer = t.dirs.projectRoot;
+    auto inner = buildPath(outer, "vendor", "inner");
+    auto unrelated = buildPath(t.base, "unrelated");
+    auto config = buildPath(outer, ".nano-coder");
+    mkdir(buildPath(outer, ".git"));
+    mkdirRecurse(buildPath(inner, ".git"));
+    mkdirRecurse(buildPath(unrelated, ".git"));
+    write(buildPath(outer, "secret.md"), "outside inner");
+    rename(config, buildPath(t.base, "old-config"));
+    // The directory in the inner repository can have any name.
+    foreach (target; [buildPath(inner, ".nano-coder"), buildPath(inner, "tools", "nano")])
+    {
+        auto styles = buildPath(target, "output-styles");
+        mkdirRecurse(styles);
+        symlink(buildPath(outer, "secret.md"), buildPath(styles, "x.md"));
+        write(buildPath(styles, "y.md"), "from inner");
+        symlink(target, config);
+        scope (exit) remove(config);
+        foreach (session; [outer, unrelated])
+        {
+            auto dirs = StyleDirs(session, buildPath(config, "output-styles"));
+            auto on = discoverStyles(dirs);
+            assert(on.find("y").unwrap("inside both").source == StyleSource.project, session);
+            assert(on.find("x").isNone && on.warnings.length == 1
+                && on.warnings[0].canFind("outside the repository"), format("%s: %s", session, on.warnings));
+            dirs.linksOutside = true;
+            assert(discoverStyles(dirs).find("x").unwrap("allowed").text == "outside inner", session);
+            dirs.projectOff = true;
+            auto off = discoverStyles(dirs);
+            assert(off.names == "default, concise, explanatory", off.names);
+        }
+    }
 }
 
 unittest // the size limit, empty files and duplicates are skipped with a reason
