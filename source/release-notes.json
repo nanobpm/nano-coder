@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.84.4", "date": "2027-01-01", "items": [
+      {"type":"fix","scope":"build","title":"remove the deprecation warning and two local test failures","pr":692}
+    ]},
     {"version": "1.84.3", "date": "2027-01-01", "items": [
       {"type":"fix","scope":"tools","title":"give commands default SIGPIPE and SIGXFSZ handling","pr":691}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.41.0", "date": "2026-12-03", "items": [
       {"type":"feat","scope":"decide","title":"answer decision questions with --decide","pr":425}
-    ]},
-    {"version": "1.40.5", "date": "2026-12-02", "items": [
-      {"type":"fix","scope":"guard","title":"allow loop write redirects only to literal paths in the workspace or temp dir","pr":421}
     ]}
   ]
 }
