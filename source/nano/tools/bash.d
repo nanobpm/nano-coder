@@ -9,7 +9,7 @@ import std.algorithm : map;
 import std.array : array;
 import nano.clock : monoNow, sleepFor, stdTimeNow;
 
-import nano.safeio : killPid, readBytes;
+import nano.safeio : commandChildSetup, killPid, readBytes;
 
 import std.json;
 import std.format : format;
@@ -105,13 +105,6 @@ ToolDefinition definition(long defaultTimeout = defaultTimeoutSecs, string secre
             },
             "required": ["command"]
         }`, defaultTimeout, defaultMaxOutput, maxOutputLimit, secretsArg)));
-}
-
-extern (C) private int setsid() nothrow @nogc;
-
-private void newSession() nothrow @nogc
-{
-    setsid();
 }
 
 struct BashResult
@@ -315,7 +308,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     createPrivate(errPath);
     auto outF = File(outPath, "w"), errF = File(errPath, "w"), inF = File("/dev/null", "r");
     Config cfg;
-    cfg.preExecFunction = () nothrow @nogc { newSession(); return true; };
+    cfg.preExecFunction = &commandChildSetup;
     // The sandbox fails closed: ToolError when it can't be applied.
     string[] argv = ["bash", "-c", command];
     string[string] env;
@@ -1324,6 +1317,13 @@ unittest
     auto b = run(`sleep 300 & echo $!`, 5.seconds);
     assert(b.exitCode == 0);
     assert(gone(b.stdout_.strip.to!int), "background helper survived");
+}
+
+unittest // a command does not inherit an ignored SIGPIPE, so `| head` ends quietly (issue #690)
+{
+    import nano.safeio : withSigpipeIgnored;
+    auto r = withSigpipeIgnored(() => run("set -o pipefail; yes | head -1; echo ${PIPESTATUS[*]}", 5.seconds));
+    assert(r.stdout_ == "y\n141 0\n" && r.stderr_ == "", r.stdout_ ~ r.stderr_);
 }
 
 // rust: bash.rs::validates_arguments, output.rs::validates_limits

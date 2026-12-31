@@ -22,8 +22,6 @@ enum keyCommandTimeout = 120.seconds;
 /// How long descendants may outlive the leader before the key is refused.
 enum keyCommandDrainGrace = 500.msecs;
 
-extern (C) private int setsid() nothrow @nogc;
-
 /// The trimmed key `command` prints; throws with an actionable message.
 /// `withStderr: false` leaves the command's stderr out of a failure message,
 /// for a caller whose errors reach the conversation (stderr may hold secrets).
@@ -38,7 +36,7 @@ string runKeyCommand(string provider, string command, Duration timeout = keyComm
     import std.stdio : File;
     import std.string : strip;
     import nano.control : cancelRequested;
-    import nano.safeio : killPid, pollFds, readFd, setNonBlocking;
+    import nano.safeio : commandChildSetup, killPid, pollFds, readFd, setNonBlocking;
     import nano.tools : lossyUtf8;
 
     static shared size_t counter;
@@ -50,7 +48,7 @@ string runKeyCommand(string provider, string command, Duration timeout = keyComm
     auto outPipe = pipe();
     auto errF = File(errPath, "w"), inF = File("/dev/null", "r");
     Config cfg;
-    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    cfg.preExecFunction = &commandChildSetup;
     auto pid = spawnProcess(["sh", "-c", command], inF, outPipe.writeEnd, errF, null, cfg);
     outPipe.writeEnd.close();
     errF.close();
@@ -202,4 +200,10 @@ unittest
     scope (exit) c.startTurn();
     msg = collectExceptionMsg(runKeyCommand("cmd", e ~ " printf sk", 20.seconds));
     assert(msg.canFind("cancelled"), msg);
+}
+
+unittest // the command does not inherit an ignored SIGPIPE (issue #690)
+{
+    import nano.safeio : withSigpipeIgnored;
+    assert(withSigpipeIgnored(() => runKeyCommand("cmd", "sh -c 'kill -PIPE $$'; echo $?", 5.seconds)) == "141");
 }

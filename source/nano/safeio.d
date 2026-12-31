@@ -1736,6 +1736,30 @@ void onSignal(int sig, SignalHandler handler) @trusted nothrow @nogc
     sigaction(sig, &sa, null);
 }
 
+private extern (C) int setsid() nothrow @nogc @system;
+
+/// `Config.preExecFunction` for every command run on someone's behalf (bash
+/// tool, background process, hook, key or secret command, ssh link): it
+/// leads a session of its own and starts with the normal signal setup. An
+/// ignored signal and the signal mask survive `exec`, so without this a
+/// command inherits what nano-coder's parent ignored: node ignores SIGPIPE
+/// and SIGXFSZ, and `yes | head -1` then fails with "Broken pipe" instead
+/// of ending quietly (issue #690). SIGHUP and the like are left alone, so
+/// `nohup nano-coder` still covers its commands.
+bool commandChildSetup() @trusted nothrow @nogc
+{
+    // Runs in the forked child, on its only thread, just before `exec`: all
+    // the calls are async-signal-safe, and `none` is a local.
+    import core.sys.posix.signal : pthread_sigmask, sigemptyset, signal, sigset_t, SIG_DFL, SIG_SETMASK, SIGPIPE, SIGXFSZ;
+    setsid();
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGXFSZ, SIG_DFL);
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, null);
+    return true;
+}
+
 /// Restore `sig`'s default action and raise it: die of the signal as if it
 /// had never been handled. Async-signal-safe.
 void raiseDefault(int sig) @trusted nothrow @nogc

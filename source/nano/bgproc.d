@@ -921,7 +921,7 @@ struct ProcessTable
             outF = startCollector(collectorExe, logPath, logCap);
         }
         Config cfg;
-        cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+        cfg.preExecFunction = &imported!"nano.safeio".commandChildSetup;
         string[] argv = ["bash", "-c", command];
         string[string] env;
         if (sandbox.active)
@@ -1999,6 +1999,7 @@ private File startCollector(string exe, string logPath, size_t cap)
     scope (exit) lockOut.close();
     Config cc;
     cc.flags = Config.Flags.detached;
+    // Not `commandChildSetup`: this is nano-coder itself, not a command.
     cc.preExecFunction = () nothrow @nogc { setsid(); return true; };
     try spawnProcess([exe, collectLogArg, logPath, cap.to!string], rd, lockOut, devnull, null, cc);
     catch (ProcessException e)

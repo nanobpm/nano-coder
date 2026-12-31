@@ -296,8 +296,6 @@ private Result!(string, string) readSource(string name, string path)
     return R.ok(v);
 }
 
-extern (C) private int setsid() nothrow @nogc;
-
 private Result!(string, string) runSource(string name, string command)
 {
     import core.time : seconds, msecs;
@@ -306,14 +304,14 @@ private Result!(string, string) runSource(string name, string command)
     import nano.clock : monoNow, sleepFor;
     import nano.control : cancelRequested;
     import nano.procreap : track, untrack, sweepSession;
-    import nano.safeio : exitedUnreaped, killPid, readFd, setNonBlocking;
+    import nano.safeio : commandChildSetup, exitedUnreaped, killPid, readFd, setNonBlocking;
     alias R = Result!(string, string);
     auto p = pipe();
     // The source leads a session of its own, tracked at once, so a signal to
     // nano-coder kills it too and every descendant (`sleep 300 & wait`) is
     // swept when it ends, fails or is killed, as for a bash tool command.
     Config cfg;
-    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    cfg.preExecFunction = &commandChildSetup;
     // A failure to start throws a ProcessException naming bash, not the value.
     Pid pid = spawnProcess(["bash", "-c", command], File("/dev/null", "r"), p.writeEnd, File("/dev/null", "w"),
         null, cfg);
@@ -415,6 +413,13 @@ unittest // a command printing more than a pipe buffer is read while it runs
     assert(resolve(s[0]).orElse("").length == 20000);
     auto e = resolve(s[1]).unwrapErr("too big");
     assert(e.canFind("printed more than"), e);
+}
+
+unittest // the command does not inherit an ignored SIGPIPE (issue #690)
+{
+    import nano.safeio : withSigpipeIgnored;
+    auto s = parsed("[secrets.sig]\ncommand = \"sh -c 'kill -PIPE $$'; printf %s $?\"\n");
+    assert(withSigpipeIgnored(() => resolve(s[0]).orElse("")) == "141");
 }
 
 unittest // a relative file source is refused; an oversized env value is refused
