@@ -49,9 +49,14 @@ ubyte[] readBytes(string path) @trusted
 /// `cap` (checked while reading, so a growing file can't slip past).
 ubyte[] readCapped(string path, ulong cap) @safe
 {
-    import std.algorithm : min;
     import std.stdio : File;
-    auto f = File(path, "rb");
+    return readCapped(File(path, "rb"), cap);
+}
+
+/// `readCapped` of the open file `f`, from where it stands.
+ubyte[] readCapped(imported!"std.stdio".File f, ulong cap) @safe
+{
+    import std.algorithm : min;
     auto size = f.size; // a hint only: the file may grow while read
     auto buf = new ubyte[cast(size_t) min(cap + 1, size == ulong.max ? 64 * 1024 : size + 1)];
     size_t got;
@@ -389,13 +394,16 @@ version (linux) unittest
 /// swap in a symlink or a hard link to a file it may not read itself. The fd
 /// is close-on-exec and non-blocking (a planted FIFO can't hang the open);
 /// `size` is its size. The directory must be private to this user, unless
-/// `anyDir`. Returns the fd, or -1 with errno set.
-int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false) @trusted nothrow
+/// `anyDir`. With `anyOwner` the file may be another user's, and with
+/// `anyLinks` it may have more links. Returns the fd, or -1 with errno set
+/// (EMLINK: more links; EINVAL: otherwise not such a file).
+int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false, bool anyOwner = false,
+    bool anyLinks = false) @trusted nothrow
 {
     import core.sys.posix.fcntl : openat, O_RDONLY, O_NOFOLLOW, O_NONBLOCK;
     import core.sys.posix.sys.stat : fstat, stat_t, S_IFMT, S_IFREG;
     import core.sys.posix.unistd : close, getuid;
-    import core.stdc.errno : errno, EINVAL;
+    import core.stdc.errno : errno, EINVAL, EMLINK;
     import std.string : toStringz;
     string leaf;
     immutable dfd = parentFdNoFollow(path, leaf, anyDir);
@@ -405,10 +413,17 @@ int openOwnRegularNoFollow(string path, out ulong size, bool anyDir = false) @tr
     if (fd < 0) return -1;
     setCloexec(fd);
     stat_t st;
-    if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_nlink != 1 || st.st_uid != getuid())
+    if (fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG
+        || (!anyOwner && st.st_uid != getuid()))
     {
         close(fd);
         errno = EINVAL;
+        return -1;
+    }
+    if (!anyLinks && st.st_nlink != 1)
+    {
+        close(fd);
+        errno = EMLINK;
         return -1;
     }
     size = st.st_size;
@@ -594,13 +609,29 @@ private int openOwnRegularNoFollow(string path, int flags, bool chmod600) @trust
 }
 
 /// Wrap an open fd (from `openLogAppendNoFollow`) in a `File` that owns it.
+/// Takes the fd either way: it is closed when wrapping it throws.
 imported!"std.stdio".File fileFromFd(int fd, string mode) @trusted
 {
     import std.stdio : File;
     File f;
+    scope (failure) closeFd(fd);
     // fdopen takes ownership of a valid fd we just opened; nothing else holds it.
     f.fdopen(fd, mode);
     return f;
+}
+
+unittest // an fd that can't be wrapped is closed, not leaked
+{
+    import std.exception : assertThrown, ErrnoException;
+    int[2] fds;
+    assert(pipeFds(fds) == 0);
+    scope (exit) closeFd(fds[1]);
+    assertThrown!ErrnoException(fileFromFd(fds[0], "not a mode"));
+    // Its read end is gone, so the pipe has no reader. (Asked of the pipe: another
+    // test's thread may already have reused the number.)
+    import core.sys.posix.poll : pollfd, POLLERR, POLLHUP, POLLOUT;
+    auto p = [pollfd(fds[1], POLLOUT)];
+    assert(pollFds(p, 0) == 1 && (p[0].revents & (POLLERR | POLLHUP)) != 0);
 }
 
 private enum uint octal600 = 384; // 0600
@@ -3039,10 +3070,8 @@ File createScratch(string dir, string base, out string path) @trusted
             throw new FileException(tmp, errno);
         }
         fchmodFd(fd, octal!600); // never wider, whatever the umask
-        File f;
-        f.fdopen(fd, "wb");
         path = tmp;
-        return f;
+        return fileFromFd(fd, "wb");
     }
     throw new FileException(dir, "could not create a unique scratch file");
 }

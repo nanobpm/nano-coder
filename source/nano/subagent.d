@@ -446,6 +446,16 @@ struct SubResult
     /// mask a later bare copy (issue #467).
     immutable(string)[] learned;
 
+    /// The child's loop was left early because of `why`. When that was the
+    /// parent's abort (`byParent`), it is a cancel, as it is when the abort
+    /// lands in a model call (issue #676).
+    void stopped(string why, bool byParent) pure nothrow @nogc
+    {
+        truncated = true;
+        cancelled = byParent;
+        truncatedReason = byParent ? "stopped by the parent" : why;
+    }
+
     /// The tool result the parent's model reads.
     string toolText() pure const
     {
@@ -509,7 +519,14 @@ struct SubSpec
 /// Thrown out of the child's loop when it must stop now (limit or abort).
 private class SubStop : Exception
 {
-    this(string msg) pure { super(msg); }
+    /// The parent's abort caused it, not a limit. Recorded at the throw: the
+    /// abort flag can still change before the catch reads it.
+    immutable bool byParent;
+    this(string msg, bool byParent = false) pure
+    {
+        super(msg);
+        this.byParent = byParent;
+    }
 }
 
 /// Serialise a tool definition for a `SubSpec`.
@@ -613,6 +630,12 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
         up.put(m);
     }
 
+    /// Leave the loop if the parent aborted this child.
+    private void stopIfAborted()
+    {
+        if (abort.aborted) throw new SubStop("stopped by the parent", true);
+    }
+
     /// Run a tool call through the parent.
     string forward(string name, JSONValue args)
     {
@@ -620,7 +643,7 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
         checkLimits();
         if (limitHit !is null)
             throw new ToolError(format("not run: you reached your %s; call report_outcome now with your findings", limitHit));
-        if (abort.aborted) throw new SubStop("stopped by the parent");
+        stopIfAborted();
         SubMsg m;
         m.slot = spec.slot;
         m.kind = SubKind.tool;
@@ -670,7 +693,7 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
     void responseRestarted() {}
     void generationStart()
     {
-        if (abort.aborted) throw new SubStop("stopped by the parent");
+        stopIfAborted();
         if (limitHit is null)
         {
             // A limit (or the parent's cancel) first seen here arrived after
@@ -701,7 +724,7 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
     /// has gone out, nothing more runs.
     void summaryStart()
     {
-        if (abort.aborted) throw new SubStop("stopped by the parent");
+        stopIfAborted();
         checkLimits();
         if (limitHit !is null && gensSinceLimit >= 1) throw new SubStop(limitHit);
         generations++;
@@ -712,7 +735,7 @@ private final class ChildEvents : imported!"nano.agent".AgentEvents
     /// still gets its reminder into the grace request.
     void beforeFreshCall()
     {
-        if (abort.aborted) throw new SubStop("stopped by the parent");
+        stopIfAborted();
         checkLimits();
         if (limitHit !is null && gensSinceLimit == 0)
         {
@@ -883,6 +906,59 @@ unittest
     assert(reminded.length >= 2, "a tool-free reply must not end the turn before the reminder");
     assert(!reminded[0] && reminded[1], "the next request carries the report reminder");
     assert(reminderCount[1] == 1, "the reminded request carries exactly one reminder");
+}
+
+// An abort that lands between the turn's cancel check and its model call leaves
+// the loop through SubStop: the child still ends as cancelled (issue #676).
+unittest
+{
+    import nano.agent : Agent;
+    import nano.tools : ToolRegistry;
+    import nano.permissions : Policy;
+    import nano.providers.mock : MockClient;
+    import nano.option : some;
+    immutable spec = SubSpec(0, "c", "t", "m", "s", null, SubLimits.init);
+    auto ab = SubAbort.make;
+    auto st = new ChildEvents(spec, Chan!SubMsg.make, Chan!ToolReply.make, ab);
+    auto client = new MockClient(null);
+    auto agent = new Agent(client, new ToolRegistry, Policy.init, "s");
+    st.agent = some(agent);
+    agent.onThresholdChecked = () { ab.abort(); };
+    SubSlot s;
+    s.started = s.finished = true;
+    try agent.run("go", st);
+    catch (SubStop e) s.result.stopped(e.msg, e.byParent);
+    assert(!client.seen.length, "no model call after the abort");
+    assert(s.state == "cancelled" && s.result.truncatedReason == "stopped by the parent", s.state);
+}
+
+// A child that stopped at its limit keeps that reason when the parent aborts
+// it before the stop is handled, from a turn or a compaction's summary call.
+unittest
+{
+    static void check(void delegate(ChildEvents) @safe lastCall)
+    {
+        SubLimits lim;
+        lim.turns = 1;
+        immutable spec = SubSpec(0, "c", "t", "m", "s", null, lim);
+        auto ab = SubAbort.make;
+        auto st = new ChildEvents(spec, Chan!SubMsg.make, Chan!ToolReply.make, ab);
+        st.generationStart(); // the one allowed call
+        st.beforeFreshCall();
+        st.generationStart(); // the grace call
+        SubSlot s;
+        s.started = s.finished = true;
+        try lastCall(st);
+        catch (SubStop e)
+        {
+            ab.abort();
+            s.result.stopped(e.msg, e.byParent);
+        }
+        assert(s.state == "truncated" && s.result.truncatedReason == "turn limit (1 model calls)",
+            s.state ~ ": " ~ s.result.truncatedReason);
+    }
+    check((st) { st.generationStart(); });
+    check((st) { st.summaryStart(); });
 }
 
 /// The text of the child's latest assistant reply, for a partial report.
@@ -1074,8 +1150,7 @@ SubResult runChild(immutable SubSpec spec, immutable(SubClientFactory) factory, 
         }
         catch (SubStop e)
         {
-            res.truncated = true;
-            res.truncatedReason = e.msg;
+            res.stopped(e.msg, e.byParent);
             auto partial = lastAssistantText(agent.messages);
             answer = partial.length ? partial : "(no report: the sub-agent stopped before writing one)";
         }

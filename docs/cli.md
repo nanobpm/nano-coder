@@ -39,6 +39,7 @@ The most used flags: `--login github-copilot`, `--list-models PROVIDER`, `--traj
 | `--no-web` |  |  | Never offer the web tools |
 | `--wait-timers` |  |  | With `-p`: wait for the timers the agent set, running each as it fires |
 | `--verbosity` |  | `quiet\|normal\|verbose\|debug` | Output detail |
+| `--output-style` |  | `NAME` | Tone, length and format of replies: `default`, `concise`, `explanatory` or a style file's name (overrides `output_style`) |
 | `--verbose` | `-v` |  | Same as `--verbosity verbose` |
 | `--acp` |  |  | Serve the Agent Client Protocol (JSON-RPC 2.0, one message per line) on stdin/stdout |
 | `--session-messages` |  |  | Let an `--acp` session send and receive inter-session messages |

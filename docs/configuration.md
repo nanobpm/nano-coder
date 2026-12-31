@@ -46,6 +46,7 @@ compaction_mode = "smart"               # smart | standard | extract (see Smart 
 compaction_summary_dag = false          # layered, expandable summaries (see Smart compaction)
 # context_window = 128000               # override the window (providers can set it too)
 verbosity = "normal"                    # quiet | normal | verbose | debug (or --verbosity)
+output_style = "default"                # tone, length and format of replies (or --output-style; see Output styles)
 timestamps = true                       # prefix CLI messages with the local time (HH:MM:SS)
 project_instructions = true             # load AGENTS.md etc. (see Project Instructions)
 project_instruction_files = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", ".github/copilot-instructions.md"]
@@ -115,6 +116,7 @@ The default model is `gpt-4o-mini` on the `mock` provider, so the harness still 
 | `system_prompt` | string |  | Replace the built-in system prompt |
 | `batch_tool_calls_hint` | boolean | `true` | Ask the model to make independent tool calls in the same reply (kept with a custom `system_prompt`) |
 | `timestamps` | boolean | `true` | Prefix CLI messages with the local time (HH:MM:SS) |
+| `output_style` | string | `"default"` | Tone, length and format of replies: default \| concise \| explanatory \| a style file's name (or `--output-style`) |
 | `verbosity` | string | `"normal"` | quiet \| normal \| verbose \| debug (or `--verbosity`) |
 | `renderer` | string |  | Retired: only `"frame"` remains; any other value prints a warning |
 | `api_key` | string |  | Legacy: API key for the default provider (prefer `[providers.<name>]`) |

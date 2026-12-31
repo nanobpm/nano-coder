@@ -18,7 +18,7 @@ import nano.result : Result, orThrow, toOption, unwrap, unwrapErr;
 /// What a visit changed (each saved as its own key).
 struct Changes
 {
-    bool model, temperature, thinking, maxTokens, maxIterations, systemPrompt, compaction, verbosity, subagents,
+    bool model, temperature, thinking, maxTokens, maxIterations, systemPrompt, compaction, verbosity, outputStyle, subagents,
         sessionMessages, sessionMessagesConfirm, subagentModel, subagentLimits, subagentModels, webFetchPermission;
     bool[string] providerTemperatures, providerThinking, providers;
     /// "provider\0model" pairs.
@@ -27,7 +27,7 @@ struct Changes
     bool any() pure const
     {
         return model || temperature || thinking || maxTokens || maxIterations || systemPrompt || compaction
-            || verbosity || subagents || sessionMessages || sessionMessagesConfirm
+            || verbosity || outputStyle || subagents || sessionMessages || sessionMessagesConfirm
             || subagentModel || subagentLimits || subagentModels || webFetchPermission
             || providerTemperatures.length || providerThinking.length || providers.length
             || modelTemperatures.length || modelThinking.length;
@@ -342,6 +342,7 @@ string applyChanges(string doc, const ref Config c, const ref Changes ch, const 
     if (ch.maxIterations) doc = tomlSet(doc, [], "max_iterations", format("%s", c.maxIterations));
     if (ch.systemPrompt) doc = tomlSet(doc, [], "system_prompt", tomlString(c.systemPrompt));
     if (ch.verbosity) doc = tomlSet(doc, [], "verbosity", tomlString(c.verbosity.vname));
+    if (ch.outputStyle) doc = tomlSet(doc, [], "output_style", tomlString(c.outputStyle));
     if (ch.subagents) doc = tomlSet(doc, [], "subagents", c.subagents ? "true" : "false");
     if (ch.subagentModel) doc = tomlSet(doc, [], "subagent_model", c.subagentModel.length ? tomlString(c.subagentModel) : null);
     if (ch.subagentLimits)

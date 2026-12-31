@@ -1,5 +1,6 @@
 /// The system prompt: the base text, then the environment, project
-/// instructions, the skills index, the memory index and the plan-mode note.
+/// instructions, the skills index, the memory index, the output style and the
+/// plan-mode note.
 module nano.system_prompt;
 @safe:
 
@@ -14,9 +15,9 @@ enum batchToolCallsHint = "When several tool calls don't depend on each other's 
     ~ "make them all in the same reply instead of one per reply.";
 
 /// The prompt for `cwd` on the date `today` (YYYY-MM-DD); `instructions` and
-/// `memoryIndex` are pre-rendered.
+/// `memoryIndex` are pre-rendered, as is the output style's section `style`.
 string buildSystemPrompt(const ref Config c, string cwd, string today, bool plan, const Skills skills,
-    string memoryIndex = null, string instructions = null, string handle = null) pure
+    string memoryIndex = null, string instructions = null, string handle = null, string style = null) pure
 {
     auto base = c.systemPrompt.length ? c.systemPrompt : "You are a helpful assistant with access to tools.";
     version (OSX) enum os = "macOS";
@@ -31,6 +32,7 @@ string buildSystemPrompt(const ref Config c, string cwd, string today, bool plan
     s ~= instructions;
     s ~= skills.renderIndex;
     s ~= memoryIndex;
+    s ~= style;
     if (plan) s ~= planPromptNote;
     return s;
 }
@@ -44,6 +46,19 @@ unittest // the batching hint (issue #189) survives a custom prompt and can be t
     assert(s.canFind("custom\n\n" ~ batchToolCallsHint), s);
     c.batchToolCalls = false;
     assert(!buildSystemPrompt(c, "/w", "2026-01-02", false, new Skills).canFind(batchToolCallsHint));
+}
+
+unittest // an output style (issue #90) is added to the prompt and replaces none of it
+{
+    import std.algorithm : canFind;
+    import nano.output_style : builtinStyles;
+    Config c;
+    c.systemPrompt = "custom";
+    auto plain = buildSystemPrompt(c, "/w", "2026-01-02", false, new Skills, "MEM", "INS");
+    foreach (ref s; builtinStyles)
+        assert(buildSystemPrompt(c, "/w", "2026-01-02", false, new Skills, "MEM", "INS", null, s.section) == plain ~ s.section);
+    assert(buildSystemPrompt(c, "/w", "2026-01-02", true, new Skills, null, null, null, builtinStyles[1].section)
+        .canFind("# Output style: concise"));
 }
 
 unittest // the session's handle (issue #300) is in the prompt when set
