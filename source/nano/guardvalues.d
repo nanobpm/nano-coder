@@ -317,7 +317,8 @@ struct ValueGuard
     /// The variables that may hold a path made from `$PWD` while the directory
     /// was unknown, so far. As for `values`, a later assignment removes none.
     private bool[string] lost;
-    /// The variables that may stand for another one (`declare -n r=d`).
+    /// The variables that may stand for another one (`declare -n r=d`);
+    /// `anyVariable` when a declaration doesn't show which.
     private bool[string] references;
     /// The commands read so far of the outermost open loop, those of its inner
     /// loops and their marks included, and where in them each open loop starts.
@@ -392,7 +393,7 @@ struct ValueGuard
     {
         void bind(string name, const Word value)
         {
-            if (unknownPwd(value)) lost[name in references ? anyVariable : name] = true;
+            if (unknownPwd(value)) lost[isReference(name) ? anyVariable : name] = true;
         }
         foreach (b; cmd.bindings) bind(b.name, b.value);
         if (!cmd.words.length) return;
@@ -400,12 +401,38 @@ struct ValueGuard
         auto program = basename(cmd.words[0].text);
         immutable declares = declBuiltins.canFind(program);
         // `export -n` is something else: it stops exporting.
-        if (["declare", "typeset", "local"].canFind(program)
-            && cmd.words[1 .. $].any!(w => w.text.startsWith("-") && !w.text.startsWith("--") && w.text.canFind('n')))
+        if (["declare", "typeset", "local"].canFind(program) && cmd.words[1 .. $].any!mayMakeReference)
             foreach (w; cmd.words[1 .. $])
-                if (!w.text.startsWith("-")) references[assignedName(w.text)] = true;
+                // An unquoted `-$x` may split into the option and names.
+                if (!w.text.startsWith("-") || w.splits) references[computedArgument(w) ? anyVariable : assignedName(w.text)] = true;
         foreach (w; declares ? cmd.words[1 .. $] : cmd.words[0 .. 1])
+        {
             if (mayAssign(w.text)) bind(assignedName(w.text), w);
+            else if (declares && computedArgument(w)) bind(anyVariable, w);
+        }
+    }
+
+    /// Whether the variable `name` may stand for another one.
+    private bool isReference(string name) const pure nothrow
+    {
+        return name in references || anyVariable in references;
+    }
+
+    /// Whether the text of `w`, an argument of a declaration, doesn't show which
+    /// variable it sets, if any: `"$v=x"`, `$flags`, `{d,e}=x`.
+    private static bool computedArgument(const Word w) pure
+    {
+        return (w.dynamic || w.glob || w.splits) && !mayAssign(w.text);
+    }
+
+    /// Whether `w`, an argument of `declare`, may be or hold the option `-n`.
+    private static bool mayMakeReference(const Word w) pure
+    {
+        import std.ascii : isAlpha;
+        if (w.text.startsWith("--")) return false;
+        if (w.text.startsWith("-")) return w.text.canFind('n') || computedArgument(w);
+        // One that starts with a letter is a name, whatever follows.
+        return computedArgument(w) && !(w.text.length && (w.text[0].isAlpha || w.text[0] == '_'));
     }
 
     /// Follow `program` if it changes the directory.
@@ -608,7 +635,7 @@ struct ValueGuard
         bool unknown(string name)
         {
             return (pwdLost && name == "PWD") || name in lost || anyVariable in lost
-                || name == anyVariable || name in references;
+                || name == anyVariable || isReference(name);
         }
         if (word.braceVars.any!unknown) return true;
         const w = withMovedDollars(word);

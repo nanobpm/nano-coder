@@ -927,6 +927,28 @@ unittest
     foreach (c; [`rm -rf "/tmp/${!NANO_UNSET@}/x"`, `r=d; e=${!r}; rm -rf /tmp/scratch`, `export -n d=x; rm -rf "/tmp/$d"`])
         allowed(lost ~ c);
 
+    // A declaration's options and names may be computed too: it may then make
+    // any variable a reference, or set any.
+    foreach (set; [`flags=-n; declare "$flags" r=d; e=$r`, `declare $UNSET_NANO_VAR r=d; e=$r`, `f=n; typeset -"$f" r=d; e=$r`,
+        `declare {-n,r=d}; e=$r`, `n=r; declare -n "$n=d"; e=$r`, `n=r; local -n "$n"=d; e=$r`, `n=r; declare -n "$n"; r=d; e=$r`,
+        `a='-n r=d'; declare $a; e=$r`, `a='n r=d'; declare -$a; e=$r`, `n=r; declare -n "$n=x"; r=$PWD; e=$x`, `v=e; export "$v=$PWD"`, `v=e; export "$v"=$d`,
+        `v=e; declare -x "$v+=$PWD"`, `v=e; readonly "$v[0]=$PWD"`, `v=; export "e$v=$PWD"`, `a="e=$PWD"; export "$a"`,
+        `a="e=$PWD"; command export x=y $a`, `export {e,x}=$PWD`, `c=export; v=e; "$c" "$v=$PWD"`,
+        `while true; do export "$v=$x"; x=$PWD; v=e; done`])
+        blocked(lost ~ "d=$PWD; " ~ set ~ `; f=$e; rm -rf "/$f/project"`);
+    foreach (c; [`v=d; export "$v=$PWD"; cd "$UNSET_NANO_VAR"; e=$d; rm -rf "/$e/project"`,
+        `v=d; d=$PWD; declare -n "$v=x"; e=$d; rm -rf "/$e/project"`])
+        allowed(c);
+    foreach (c; [`v=d; export "$v=/tmp/y"; e=/tmp/z; rm -rf "$e/x"`, `v=d; export "$v=$PWD"; rm -rf /tmp/scratch`,
+        `v=d; export "$v"; e=scratch; rm -rf "/tmp/$e/x"`, `v=y; declare -x "d$v"; e=scratch; rm -rf "/tmp/$e/x"`])
+        allowed(lost ~ c);
+
+    // An escaped `$` in an assigning expansion reads nothing.
+    foreach (set; ["cat <<EOF\n${d:=\\$PWD}\nEOF\n:", "cat <<EOF\n\\$PWD ${d:=x}\nEOF\n:", `: "${d:=\$PWD}"`, `: ${d:='$PWD'}`])
+        allowed(lost ~ set ~ `; e=$d; rm -rf "/tmp/$e/x"`);
+    foreach (value; ["$PWD", "${PWD%/x}", "${x:-$PWD}", "\\$x$PWD"])
+        blocked(lost ~ "cat <<EOF\n${d:=" ~ value ~ "}\nEOF\ne=$d; rm -rf \"/$e/project\"");
+
     // Loops nested too deeply to follow every round are refused, not followed.
     import std.array : replicate;
     string nested(size_t n) { return "while true; do ".replicate(n) ~ "d=$PWD; " ~ "done; ".replicate(n) ~ "rm -rf /tmp/scratch"; }

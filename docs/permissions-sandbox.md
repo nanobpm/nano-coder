@@ -132,7 +132,9 @@ whenever confinement matters.
   variable set from `$PWD` there (`d=$PWD; e=$d`): use a literal absolute path. Assigning `PWD`
   yourself doesn't make it known again. In a loop, this also covers what a later round would do. An
   expansion that doesn't name the variable it reads (`${!r}`, `${r@P}`, or `$r` after `declare -n r`)
-  may read any, so a path using one there is blocked too.
+  may read any, so a path using one there is blocked too. If the options or names of a declaration are
+  themselves computed (`declare "$flags" r=d`, `export "$v=$PWD"`), it may make any variable such a
+  reference, or set any from `$PWD`: a path using any variable there is then blocked.
   Two checks run, and either can block. The first reads the line simply: a variable assigned once
   has that value, one assigned again (even to the same value) is unknown, and quotes don't end a
   variable's name (`"$d"etc` reads as `$detc`). So `d=a; d=b; rm -rf "$d/.."` is blocked and,

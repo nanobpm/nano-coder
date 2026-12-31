@@ -2104,8 +2104,9 @@ private Binding[] commandBindings(const Simple simple) pure
         if (h.expand)
             foreach (name; heredocAssignedVars(h.body))
             {
+                // Without the text, which doesn't say what is escaped: what an
+                // expansion assigns, it reads within its braces.
                 Word value;
-                value.text = h.body;
                 value.dynamic = true;
                 value.braceVars = heredocBraceVars(h.body);
                 out_ ~= Binding(name, value);
