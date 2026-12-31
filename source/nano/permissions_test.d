@@ -804,9 +804,12 @@ unittest
         }
     }
     blocked(`for f in a; do cd "$UNSET_NANO_VAR"; done; rm -rf "$PWD"`);
-    // A directory that is known, or an assigned `PWD`, is still followed.
-    foreach (c; [`rm -rf "$PWD/build"`, `cd /tmp; rm -rf "$PWD/scratch"`, `PWD=build; cd "$UNSET_NANO_VAR"; rm -rf "/tmp/$PWD"`])
+    // A directory that is known is still followed.
+    foreach (c; [`rm -rf "$PWD/build"`, `cd /tmp; rm -rf "$PWD/scratch"`, `PWD=build; rm -rf "/tmp/$PWD"`])
         allowed(c);
+    // Assigning `PWD` doesn't help: `cd` overwrites it, or the assignment never runs.
+    foreach (c; [`PWD=build; cd "$(cat dir)"; `, `cd "$(cat dir)"; false && PWD=build; `])
+        blocked(c ~ `rm -rf "/tmp/$PWD"`);
     blocked(`rm -rf "$PWD"`);
 
     // Only the second check knows that this `$s` is literal and the `cd` fails:
@@ -864,17 +867,43 @@ unittest
         "x=$PWD; d=$x", "x=$PWD; y=/$x; d=${y}", "x=$PWD d=$x", "d=$PWD; d=/tmp/y", "d=/tmp/y; d=$PWD",
         "if d=$PWD; then :; fi", "true && d=$PWD", "{ d=$PWD; }", "eval 'd=$PWD'", `: "${x:=$PWD}"; d=$x`,
         `for x in "$PWD"; do :; done; d=$x`, "d=$PWD; cd"])
-        foreach (c; [`rm -rf "/$d/project"`, `rm -rf /$d/project/x`, `rm -rf "/${UNSET_NANO_VAR:-$d}/project"`,
-            `mv "/$d/project" /tmp/x`, `mv -t "/$d/project" /tmp/x`, `chmod -R 700 "/$d/project"`,
-            `find "/$d/project" -name x -delete`, `bash -c 'rm -rf "/$d/project"'`])
-            blocked(lost ~ set ~ "; " ~ c);
+        blocked(lost ~ set ~ `; rm -rf "/$d/project"`);
+    foreach (c; [`rm -rf /$d/project/x`, `rm -rf "/${UNSET_NANO_VAR:-$d}/project"`,
+        `mv "/$d/project" /tmp/x`, `mv -t "/$d/project" /tmp/x`, `chmod -R 700 "/$d/project"`,
+        `find "/$d/project" -name x -delete`, `bash -c 'rm -rf "/$d/project"'`])
+        blocked(lost ~ "d=$PWD; " ~ c);
     blocked(lost ~ `PWD=$PWD; rm -rf "/$PWD/project"`);
     blocked(lost ~ `d=$PWD eval 'rm -rf "/$d/project"'`);
     // A later round of a loop starts where the first one ended.
     foreach (body; ["d=$PWD; cd \"$UNSET_NANO_VAR\"", "d=$x; x=$PWD; cd \"$UNSET_NANO_VAR\""])
         blocked("while true; do " ~ body ~ "; done; e=$d; rm -rf \"/$e/project/x\"");
 
+    // One replaying a later round, whatever directory the loop ends in.
+    blocked(lost ~ `for i in "$PWD" x; do d=$x; x=$PWD; cd; done; e=$d; rm -rf "/$e/project"`);
+    blocked(`while true; do d=$PWD; cd "$UNSET_NANO_VAR"; done; while true; do e=$d; done; rm -rf "/$e/project/x"`);
+    blocked(`while true; do while true; do d=$PWD; done; cd "$UNSET_NANO_VAR"; done; e=$d; rm -rf "/$e/project/x"`);
+    blocked(`while true; do for x in "$PWD"; do :; done; cd "$UNSET_NANO_VAR"; done; e=$x; rm -rf "/$e/project/x"`);
+    blocked(lost ~ `while true; do rm -rf "/$d/project"; d=$PWD; done`);
+    blocked(`eval 'while true; do d=$PWD; cd "$UNSET_NANO_VAR"; done'; e=$d; rm -rf "/$e/project/x"`);
+    // The assignments of words that are dropped from the commands to check.
+    foreach (set; [`command -v "${d:=$PWD}"`, `command -V x "${d:=$PWD}"`, `timeout "${d:=$PWD}" true`,
+        `sudo -u "${d:=$PWD}" true`, `env -u "${d:=$PWD}" true`, `env x="${d:=$PWD}" true`, `bash -c : "${d:=$PWD}"`,
+        `x="${d:=$PWD}" true`, `x="${d:=$PWD}"`, `true > "/tmp/${d:=$PWD}"`, `command -v x < "${d:=$PWD}"`,
+        "cat <<EOF\n${d:=$PWD}\nEOF\n:", `r=d; : "${!r:=$PWD}"`])
+        blocked(lost ~ set ~ `; e=$d; rm -rf "/$e/project"`);
+    blocked(lost ~ `env d=$PWD bash -c 'rm -rf "/$d/project"'`);
+    // A `PWD` assigned later doesn't change what was saved.
+    foreach (pwd; ["PWD=/tmp/y", "export PWD=/tmp/y", "PWD=/tmp/y true"])
+        blocked(lost ~ `d=$PWD; ` ~ pwd ~ `; rm -rf "/$d/project"`);
+
     // Set while the directory was known, or not from `$PWD` at all.
+    foreach (c; [`for x in "$PWD"; do cd "$UNSET_NANO_VAR"; done; d=$x; rm -rf "/$d/project"`,
+        `for i in a; do d=$PWD; cd "$UNSET_NANO_VAR"; done; e=$d; rm -rf "/$e/project"`,
+        `for i in "$PWD"; do d=$PWD; done; for j in "$PWD"; do cd "$UNSET_NANO_VAR"; done; e=$d; rm -rf "/$e/project"`,
+        `while true; do d=$PWD; done; while true; do cd "$UNSET_NANO_VAR"; done; e=$d; rm -rf "/$e/project"`,
+        `while true; do cd /tmp; cd; d=$PWD; cd "$UNSET_NANO_VAR"; done; e=$d; rm -rf "/$e/project"`,
+        `command -v "${d:=$PWD}"; cd "$UNSET_NANO_VAR"; e=$d; rm -rf "/$e/project"`])
+        allowed(c);
     foreach (c; [`d=$PWD; rm -rf "/$d/project"`, `d=$PWD; e=$d; rm -rf "/$e/project"`, `d=$PWD; rm -rf "$d/build"`,
         `cd /tmp; d=$PWD; rm -rf "/$d/scratch"`, `d=$PWD; cd "$UNSET_NANO_VAR"; rm -rf "/$d/project"`,
         `d=$PWD; e=$d; cd "$UNSET_NANO_VAR"; f=$e; rm -rf "/$f/project"`,
@@ -885,6 +914,16 @@ unittest
         `d=$PWD; rm -rf '/tmp/scratch/$d'`, `d=$PWD; find /tmp/scratch -newer "/$d/x" -delete`,
         `export d=$PWD e=/tmp/scratch; rm -rf "$e"`, `rm -rf "/tmp/$d/scratch"; d=$PWD`, `d=$(mktemp -d); rm -rf "/$d/x"`])
         allowed(lost ~ c);
+
+    // Links that lead round in circles don't keep the check going round.
+    auto dir = tmpDir("nano-perm-loop-links");
+    scope (exit) rmrf(dir);
+    foreach (d; ["a", "b"]) mkdirRecurse(joinPath(dir, d));
+    symlink(joinPath(dir, "b"), joinPath(dir, "a/next"));
+    symlink(joinPath(dir, "a"), joinPath(dir, "b/next"));
+    enum circle = `cd a; while true; do cd next; d=$PWD; done; e=$d; `;
+    assert(!Policy.init.checkIn("bash", cmdArgs(circle ~ `rm -rf "/$e/project"`), dir).isOk);
+    assert(Policy.init.checkIn("bash", cmdArgs(circle ~ `rm -rf /tmp/scratch`), dir).isOk);
 }
 
 // Issue #668: a second assignment, or one in a child shell, doesn't hide the

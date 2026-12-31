@@ -129,7 +129,8 @@ whenever confinement matters.
   variable assignments earlier in the same command (`cd .. && rm -rf project` is blocked). After a
   `cd` to a directory nano-coder can't determine (`cd "$UNSET"`, `cd "$(cmd)"`, `cd -`, `popd`, or
   one that doesn't exist yet), a relative path or any path using `$PWD` is blocked, as is one using a
-  variable set from `$PWD` there (`d=$PWD; e=$d`): use a literal absolute path.
+  variable set from `$PWD` there (`d=$PWD; e=$d`): use a literal absolute path. Assigning `PWD`
+  yourself doesn't make it known again. In a loop, this also covers what a later round would do.
   Two checks run, and either can block. The first reads the line simply: a variable assigned once
   has that value, one assigned again (even to the same value) is unknown, and quotes don't end a
   variable's name (`"$d"etc` reads as `$detc`). So `d=a; d=b; rm -rf "$d/.."` is blocked and,

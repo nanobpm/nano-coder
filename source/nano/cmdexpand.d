@@ -472,7 +472,8 @@ bool allDigits(string s) pure
     return true;
 }
 
-/// `s` with its words replaced (redirects, heredocs and flags kept).
+/// `s` with its words replaced (redirects, heredocs and flags kept, but not
+/// `loop`: a mark has no words).
 Simple withWords(const Simple s, const(Word)[] words) pure
 {
     Simple r;
@@ -481,7 +482,6 @@ Simple withWords(const Simple s, const(Word)[] words) pure
     r.heredocs = s.heredocs.dup;
     r.loopHeaderSub = s.loopHeaderSub;
     r.bindings = s.bindings.dup;
-    r.inLoop = s.inLoop;
     return r;
 }
 
@@ -849,16 +849,15 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
             auto kind = head;
             auto phase = (kind == "while" || kind == "until") ? "condition" : "header";
             checkLoopSideEffects(simple, kind, phase, ctx.writes);
+            Simple start;
+            start.loop = LoopMark.start;
             if (kind == "for" || kind == "select")
             {
                 validateLoopHeader(simple, offset, kind);
-                // The header itself isn't a command to check, but what it binds counts.
-                Simple header;
-                header.inLoop = true;
                 foreach (w; simple.words[offset + 1 .. $])
-                    if (w.dynamic) header.bindings ~= Binding(simple.words[offset + 1].text, copyWord(w));
-                if (header.bindings.length) out_ ~= header;
+                    if (w.dynamic) start.bindings ~= Binding(simple.words[offset + 1].text, copyWord(w));
             }
+            out_ ~= start;
             loops ~= LoopFrame(kind, false);
             if ((kind == "while" || kind == "until") && offset + 1 < simple.words.length)
             {
@@ -880,6 +879,9 @@ void expandSequenceWith(const Simple[] parsed, size_t depth, ref Simple[] out_, 
                 throw loopBlocked(format("cannot inspect words after `done` in `%s`",
                     commandText(simple)));
             loops = loops[0 .. $ - 1];
+            Simple end;
+            end.loop = LoopMark.end;
+            out_ ~= end;
             continue;
         }
         auto phase = frame.inBody ? "body" : "condition";
@@ -2067,11 +2069,47 @@ void expand(const Simple simple, size_t depth, ref Simple[] out_, ref ExpandCtx 
     scope (exit) ctx.recording = false;
     auto before = out_.length;
     expandCommand(simple, depth, out_, ctx);
-    foreach (ref c; out_[before .. $])
-    {
-        c.inLoop = true;
-        ctx.note(c);
-    }
+    foreach (c; out_[before .. $])
+        if (c.loop == LoopMark.none) ctx.note(c);
+}
+
+/// What the expansions in `w` assign (`${d:=$PWD}`).
+private Binding[] expansionBindings(const Word w) pure
+{
+    Binding[] out_;
+    foreach (name; w.assignedVars) out_ ~= Binding(name, copyWord(w));
+    return out_;
+}
+
+/// What the assignment words among `words` give their variables, if computed.
+private Binding[] assignmentBindings(const Word[] words) pure
+{
+    Binding[] out_;
+    foreach (w; words)
+        if (w.dynamic && isAssignment(w.text))
+            out_ ~= expansionBindings(w) ~ Binding(assignedName(w.text), copyWord(w));
+    return out_;
+}
+
+/// What the expansions of `simple` assign, except those in the assignments it
+/// starts with: the shell expands all else before it makes these.
+private Binding[] commandBindings(const Simple simple) pure
+{
+    Binding[] out_;
+    size_t i;
+    while (i < simple.words.length && isAssignment(simple.words[i].text)) ++i;
+    foreach (w; simple.words[i .. $]) out_ ~= expansionBindings(w);
+    foreach (r; simple.redirects) out_ ~= expansionBindings(r.target);
+    foreach (h; simple.heredocs)
+        if (h.expand)
+            foreach (name; heredocAssignedVars(h.body))
+            {
+                Word value;
+                value.text = h.body;
+                value.dynamic = true;
+                out_ ~= Binding(name, value);
+            }
+    return out_;
 }
 
 /// `expand` without the loop recording.
@@ -2079,9 +2117,14 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
 {
     auto words = simple.words;
     immutable before = out_.length;
-    Binding[] bindings;
+    auto bindings = commandBindings(simple);
     scope (success)
-        if (bindings.length && out_.length > before) out_[before].bindings = bindings ~ out_[before].bindings;
+        if (bindings.length)
+        {
+            // `command -v "${d:=x}"` runs nothing, but still sets `d`.
+            if (out_.length == before) out_ ~= Simple.init;
+            out_[before].bindings = bindings ~ out_[before].bindings;
+        }
     inspectHeredocs(simple, depth, out_, ctx);
     size_t i = 0;
     void push(size_t from) { out_ ~= withWords(simple, words[(from < words.length ? from : words.length) .. $]); }
@@ -2102,7 +2145,7 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
         auto text = words[i].text;
         if (isAssignment(text))
         {
-            if (words[i].dynamic) bindings ~= Binding(assignedName(text), copyWord(words[i]));
+            bindings ~= assignmentBindings(words[i .. i + 1]);
             ++i;
             continue;
         }
@@ -2118,7 +2161,9 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
             i = skipWrapper(words, i);
             break;
         case "env":
+            immutable from = i;
             i = skipEnvOptions(words, i);
+            bindings ~= assignmentBindings(words[from .. i < words.length ? i : words.length]);
             underEnv = true;
             if (i >= words.length) break;
             // A split-string's script may be attached or `=`-joined.

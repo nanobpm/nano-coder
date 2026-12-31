@@ -108,6 +108,9 @@ struct Binding
     Word value; ///
 }
 
+/// Whether a `Simple` stands for the start or the end of a loop.
+enum LoopMark { none, start, end }
+
 /// A simple command: words, redirections and here-document bodies.
 struct Simple
 {
@@ -117,13 +120,15 @@ struct Simple
     /// Lifted out of a loop header or loop condition's command substitution.
     bool loopHeaderSub;
     /// The parser never sets this. `expandAll` drops the assignments before a
-    /// program and those of a computed value; it lists the ones that expand
-    /// something here, on the first command that is left, so that
-    /// `nano.guardvalues` meets them in the order they run (issue #686).
+    /// program, those of a computed value and some words that hold an
+    /// expansion; it lists what they assign here, on the first command that is
+    /// left or on one without words, so that `nano.guardvalues` meets the
+    /// assignments in the order they run (issue #686).
     Binding[] bindings;
-    /// The parser never sets this. `expandAll` sets it on a command inside a
-    /// loop, which may run again after the commands that follow it there.
-    bool inLoop;
+    /// The parser never sets this. `expandAll` puts a command without words
+    /// at the start and the end of a loop it doesn't unroll: those between may
+    /// run again. The `bindings` of the start are the loop header's, made once.
+    LoopMark loop;
 }
 
 private bool isAlpha(dchar c) pure nothrow { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
