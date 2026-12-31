@@ -30,6 +30,9 @@ The agent works through tools. This page describes them; the generated reference
   killed when nano-coder gets `SIGTERM`, `SIGHUP`, `SIGINT` or `SIGPIPE`, or when an `--acp`
   client closes stdin; `SIGKILL` can't be handled, so a supervisor should send
   `SIGTERM` and wait a moment before `SIGKILL`.
+  A command starts with the default action for `SIGPIPE` and `SIGXFSZ` and no blocked signals,
+  even when nano-coder's parent ignores them (node does), so `cmd | head` ends quietly.
+  The same holds for background processes, hooks, key and secret commands, and `ssh` links.
 - `read_file` - Numbered lines of a text file; `path`, optional `offset` (1-based) and `limit`
   (default 2000 lines). Refuses binary files.
 - `grep` - Search file contents for a regular expression (`pattern`, optional `path` — a file

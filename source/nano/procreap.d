@@ -630,6 +630,31 @@ unittest
     assert(gone(job), "a member in another group must die too");
 }
 
+unittest // an ssh link's command does not inherit an ignored SIGPIPE (issue #690)
+{
+    import core.time : msecs, seconds;
+    import nano.clock : monoNow, since, sleepFor;
+    import nano.remote_proto : Remote;
+    import nano.remotes : Remotes, Site;
+    import nano.safeio : withSigpipeIgnored;
+    import std.conv : to;
+    import std.file : exists, mkdirRecurse, readText, rmdirRecurse;
+    import std.path : buildPath;
+    import std.process : thisProcessID;
+    auto root = buildPath("/tmp", "nr-sigdfl-" ~ thisProcessID.to!string);
+    mkdirRecurse(root);
+    scope (exit) rmdirRecurse(root);
+    auto seen = buildPath(root, "seen");
+    withSigpipeIgnored(() {
+        auto links = Remotes.start(Site(buildPath(root, "p"), root, "here", "test", [Remote("there", "there")]),
+            ["sh", "-c", "sh -c 'kill -PIPE $$'; echo $? > " ~ seen ~ ".new; mv " ~ seen ~ ".new " ~ seen].idup);
+        scope (exit) links.close();
+        for (auto start = monoNow; !seen.exists; sleepFor(5.msecs)) assert(since(start) < 10.seconds);
+        return 0;
+    });
+    assert(readText(seen) == "141\n", readText(seen)); // 128 + SIGPIPE: it died of it
+}
+
 version (unittest) private shared int sigpipes;
 version (unittest) extern (C) private void countSigpipe(int) nothrow @nogc @system
 {

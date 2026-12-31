@@ -141,6 +141,9 @@ test_() {
     # sends real signals to a running nano-coder and checks no descendant
     # of its bash command survives, on each CI OS.
     python3 scripts/test-signal-reap.py ./nano-coder
+    step "commands get default signals under a parent that ignores SIGPIPE"
+    # Issue #690: node ignores SIGPIPE and SIGXFSZ, and a command inherited it.
+    python3 scripts/test-command-signals.py ./nano-coder
     step "messages between two machines (real binaries, a stand-in ssh)"
     python3 scripts/test-peer-bridge.py ./nano-coder
     step "output styles (real binary, offline model)"

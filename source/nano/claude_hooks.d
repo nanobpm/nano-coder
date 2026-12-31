@@ -16,7 +16,7 @@ import std.string : representation;
 import nano.safeio : jsonText, jsonPretty;
 import nano.clock : monoNow, sleepFor;
 
-import nano.safeio : killGroup, pollFds, readFd, setNonBlocking, writeNoSigpipe;
+import nano.safeio : commandChildSetup, killGroup, pollFds, readFd, setNonBlocking, writeNoSigpipe;
 
 import std.json;
 import std.algorithm : canFind, any, map, sort, uniq;
@@ -1050,8 +1050,6 @@ struct ProcessRun
     string stderr_;
 }
 
-extern (C) private int setsid() nothrow @nogc;
-
 /// Grace period after the deadline (or after the hook exits) for the pipes to
 /// close before the hook's process group is killed and the run fails closed.
 enum graceTime = 2.seconds;
@@ -1195,7 +1193,7 @@ private ProcessRun executeCommand(const ref Hook hook, string input, string proj
 
     auto inP = pipe(), outP = pipe(), errP = pipe();
     Config cfg;
-    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    cfg.preExecFunction = &commandChildSetup;
     Pid pid;
     string[string] env = ["CLAUDE_PROJECT_DIR": projectDir, "NANO_CODER": "1"];
     // A sandboxed hook reaches the network through the egress proxy too (issue #334).
@@ -1828,6 +1826,15 @@ unittest // unrepresentable_timeout_fails_closed_instead_of_panicking; new sessi
         auto ls = l.stdout_.strip.split(' ');
         assert(ls.length == 2 && ls[0] == ls[1], "setsid makes the hook its own session leader: " ~ l.stdout_);
     }
+}
+
+unittest // a hook does not inherit an ignored SIGPIPE (issue #690)
+{
+    import nano.safeio : withSigpipeIgnored;
+    auto dir = tdir("sigpipe");
+    auto h = cmd(Event.preToolUse, "sh -c 'kill -PIPE $$'; echo $?");
+    auto run = withSigpipeIgnored(() => execute(h, "{}", dir));
+    assert(run.stdout_ == "141\n", run.stdout_);
 }
 
 // rust: claude_hooks.rs::blank_if_filter_is_normalized_to_none

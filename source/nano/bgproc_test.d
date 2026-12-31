@@ -61,6 +61,25 @@ unittest // start, list, tail and stop an echo loop
     assert(t.execute(parseJSON(`{"action":"stop","id":1}`), dir).canFind("already stopped"));
 }
 
+unittest // a process does not inherit an ignored SIGPIPE (issue #690)
+{
+    import nano.safeio : withSigpipeIgnored;
+    auto dir = tmpDir("sigpipe");
+    scope (exit) rmDir(dir);
+    auto t = table(dir);
+    withSigpipeIgnored(() => t.execute(parseJSON(
+        `{"action":"start","command":"sh -c 'kill -PIPE $$'; echo status $?; sleep 30"}`), dir));
+    scope (exit) t.execute(parseJSON(`{"action":"stop","id":1,"signal":"KILL"}`), dir);
+    string log;
+    foreach (_; 0 .. 200)
+    {
+        log = t.execute(parseJSON(`{"action":"tail","id":1}`), dir);
+        if (log.canFind("status ")) break;
+        sleepFor(10.msecs);
+    }
+    assert(log.canFind("status 141"), log);
+}
+
 unittest // a process that ignores SIGTERM is killed after the grace period
 {
     auto dir = tmpDir("kill");

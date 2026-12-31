@@ -44,9 +44,6 @@ import nano.result : Result, unwrap, unwrapErr;
 import nano.safeio : Chan, ExclusiveLock, JoinHandle, LockResult, Shared, closeFd, jsonText,
     lockExclusive, pollFds, readFd, setCloexec, setNonBlocking, spawnDaemon, tryLockFile, writeNoSigpipe;
 
-// setsid(2) takes nothing and returns a pid.
-extern (C) private int setsid() nothrow @nogc;
-
 /// What a machine's end of any link needs to know; sendable to its threads.
 struct Site
 {
@@ -1116,7 +1113,7 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     Shared!bool stop, Shared!size_t busy, out bool live, out bool duplicate)
 {
     import nano.procreap : sweepSession, track, untrack;
-    import nano.safeio : exitedUnreaped;
+    import nano.safeio : commandChildSetup, exitedUnreaped;
     import std.process : Config, pipe, spawnProcess, wait;
     setState(site, name, LinkState("connecting", "out"));
     auto key = ownKey(site, name);
@@ -1125,7 +1122,7 @@ private string dialOnce(const ref Site site, string name, immutable(string)[] co
     Config cfg;
     // Its own session: Ctrl-C in the terminal must not reach it, ssh can't
     // prompt there, and the whole of it can be ended.
-    cfg.preExecFunction = () nothrow @nogc { setsid(); return true; };
+    cfg.preExecFunction = &commandChildSetup;
     auto pid = spawnProcess(command, inP.readEnd, outP.writeEnd, errP.writeEnd, null, cfg);
     immutable sid = pid.processID;
     track(sid);
