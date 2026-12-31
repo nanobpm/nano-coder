@@ -1826,6 +1826,25 @@ unittest
     }
 }
 
+// An assignment that only `Reading.all` finds may never reach the rest of the
+// line. It must not hide what a plain reading of the line refuses (issue #679).
+unittest
+{
+    foreach (set; ["time d=x", "coproc d=x", "function f { d=x; }", "e[0 & 1]=y d=x"])
+    {
+        blocked(set ~ `; d+=/etc; rm -rf "$d"`);
+        blocked(set ~ `; rm -rf "$d"/etc`);
+        allowed(set ~ `; rm -rf "$d"`);
+        allowed(set ~ `; d=build; rm -rf "$d"/out`);
+    }
+    foreach (set; ["coproc o=$IFS", "function f { o=$IFS; }", "time o=$IFS"])
+        blocked(set ~ "; IFS=$o; d=build:/etc; rm -rf $d");
+    allowed("o=$IFS; IFS=$o; d=build; rm -rf $d");
+    blocked(`time d=x; rm -rf $HOME; HOME[0]="$x" HOME=(x)`);
+    // A subscript with quoted blanks isn't a certain one there, either.
+    foreach (index; [`" 1 "`, `\ 1`]) blocked("d[" ~ index ~ `]=/etc; rm -rf "$d"`);
+}
+
 // A `cd` to an array that may be empty may lead to a directory other than its
 // value: here `rm -rf ..` would delete the workspace (issue #679).
 unittest

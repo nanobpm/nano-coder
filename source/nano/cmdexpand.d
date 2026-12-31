@@ -410,19 +410,20 @@ bool isAssignment(string text) pure
 /// assignment word: each one before a `=` or `+=`. `Word.text` has lost the
 /// quotes and an expansion may hold brackets of its own (`a[${b[0]=[}]=c`), so
 /// callers check each candidate instead of guessing one. An index of digits
-/// only, with or without blanks around it, is certain: nothing after it is looked at.
-size_t[] subscriptEnds(string text, size_t open) pure
+/// only is certain: nothing after it is looked at. With `trim` also when it has
+/// blanks around it.
+size_t[] subscriptEnds(string text, size_t open, bool trim = true) pure
 {
     size_t[] ends;
     size_t start = open + 1;
-    while (start < text.length && " \t\r\n".canFind(text[start])) ++start;
+    while (trim && start < text.length && " \t\r\n".canFind(text[start])) ++start;
     foreach (i; start .. text.length)
     {
         if (text[i] != ']') continue;
         auto rest = text[i + 1 .. $];
         if (!rest.startsWith("=") && !rest.startsWith("+=")) continue;
         ends ~= i;
-        auto index = text[start .. i].stripRight;
+        auto index = trim ? text[start .. i].stripRight : text[start .. i];
         if (index.length && allDigits(index)) break;
     }
     return ends;
@@ -432,6 +433,7 @@ unittest
 {
     assert(subscriptEnds("a[0]=b[1]=c", 1) == [3]);
     assert(subscriptEnds("a[ 1\t]=b[0]=c", 1) == [5] && subscriptEnds("a[ ]=b[0]=c", 1) == [3, 8]);
+    assert(subscriptEnds("a[ 1 ]=b[0]=c", 1, false) == [5, 10] && subscriptEnds("a[1]=b[0]=c", 1, false) == [3]);
     assert(subscriptEnds("a[b[0]]=c", 1) == [6]);
     assert(subscriptEnds("a[${b[0]=[}]=c", 1) == [7, 11]);
     assert(subscriptEnds("a[]=", 1) == [2]);

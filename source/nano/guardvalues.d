@@ -61,22 +61,32 @@ struct Values
     }
 }
 
+/// Which assignments of a line `ValueGuard` takes into account. Each reading may
+/// miss what the other refuses: an assignment that only `all` finds may never
+/// reach the rest of the line (`coproc d=x`), and then hides the inherited value.
+/// So a line is checked with every reading.
+enum Reading
+{
+    all, /// also those after `time` or `coproc`, in arrays and with blanks in a subscript
+    plain, /// only those that are one word in the usual place
+}
+
 /// Every literal value the assignments of `commands` (the guard's original
 /// source, as for `assignments`) give each variable, nested scripts included.
-Values[string] literalValues(const Simple[] commands)
+Values[string] literalValues(const Simple[] commands, Reading reading = Reading.all)
 {
     Values[string] out_;
-    collectValues(commands, 0, out_);
+    collectValues(commands, 0, reading, out_);
     return out_;
 }
 
-private void collectValues(const Simple[] commands, size_t depth, ref Values[string] out_)
+private void collectValues(const Simple[] commands, size_t depth, Reading reading, ref Values[string] out_)
 {
     foreach (cmd; commands)
     {
-        collectCommandValues(cmd, out_);
+        collectCommandValues(cmd, reading, out_);
         if (depth >= maxExpandDepth) continue;
-        foreach (inner; nestedCommands(cmd, depth, false)) collectValues(inner, depth + 1, out_);
+        foreach (inner; nestedCommands(cmd, depth, false)) collectValues(inner, depth + 1, reading, out_);
     }
 }
 
@@ -383,9 +393,10 @@ private bool collectFirst(string prefix, const Word e, ref Values[string] out_)
 }
 
 /// Add what the assignments of `cmd` itself may set to `out_`.
-private void collectCommandValues(const Simple cmd, ref Values[string] out_)
+private void collectCommandValues(const Simple cmd, Reading reading, ref Values[string] out_)
 {
-    auto words = rejoined(cmd.words[assignmentOffset(cmd.words) .. $]);
+    immutable all = reading == Reading.all;
+    auto words = all ? rejoined(cmd.words[assignmentOffset(cmd.words) .. $]) : cmd.words[loopCommandOffset(cmd.words) .. $];
     immutable forRead = readPrefix(words);
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
     foreach (name; expansionAssigned(cmd))
@@ -395,11 +406,11 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
         known.savesIfs = false;
     }
     // Wherever it stands (`eval d=(x)`): the shell accepts an array only where it assigns.
-    foreach (w; words)
+    if (all) foreach (w; words)
         if (w.elements.length) collectElements(w, out_);
     foreach (i, w; words)
     {
-        if (w.elements.length) continue;
+        if (all && w.elements.length) continue;
         if (!mayAssign(w.text))
         {
             if (w.text.startsWith("-")) continue;
@@ -413,14 +424,15 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
             break;
         }
         if (i < forRead && (w.text.startsWith("IFS=") || w.text.startsWith("IFS+="))) continue;
-        collectAssignment(w, out_);
+        collectAssignment(w, out_, false, reading);
     }
 }
 
 /// Add what the assignment word `w` may set to `out_`. `emptied`: `w` stands
 /// in an array, so an element it appends to (`d=([0]+=x)`) may hold nothing yet,
 /// and one it computes (`d+=([0]=$x)`) may be empty.
-private void collectAssignment(const Word w, ref Values[string] out_, bool emptied = false)
+private void collectAssignment(const Word w, ref Values[string] out_, bool emptied = false,
+    Reading reading = Reading.all)
 {
     import std.process : environment;
     auto name = assignedName(w.text);
@@ -428,9 +440,10 @@ private void collectAssignment(const Word w, ref Values[string] out_, bool empti
     immutable subscripted = w.text[name.length .. $].startsWith("[");
     size_t[] operators; // where the `=` or `+=` may be
     if (!subscripted) operators = [name.length];
-    else foreach (close; subscriptEnds(w.text, name.length))
+    else foreach (close; subscriptEnds(w.text, name.length, reading == Reading.all))
     {
-        auto index = w.text[name.length + 1 .. close].strip;
+        auto index = w.text[name.length + 1 .. close];
+        if (reading == Reading.all) index = index.strip;
         if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
         operators ~= close + 1;
     }
@@ -604,13 +617,15 @@ struct ValueGuard
     /// lead to, and the guard that checks the line as written never sees them.
     private Guard judge;
     private const(Values)[string] values;
+    private Reading reading;
 
     /// `guard` as set up for the line, before it checked anything.
-    this(Guard guard, const Simple[] source, const bool[string] loopBound)
+    this(Guard guard, const Simple[] source, const bool[string] loopBound, Reading reading)
     {
+        this.reading = reading;
         judge = guard;
         judge.literal = true;
-        auto found = literalValues(source);
+        auto found = literalValues(source, reading);
         foreach (name, _; loopBound) found.require(name).computed = true;
         values = found;
     }
@@ -624,7 +639,7 @@ struct ValueGuard
                 if (writesFile(r)) redirect(r.target);
             if (!cmd.words.length) continue;
             const first = cmd.words[0];
-            if (first.spaced.length || first.fragment)
+            if (reading == Reading.all && (first.spaced.length || first.fragment))
             {
                 // `d[ 0 ]=x rm -rf /`: the first check takes `d[` for the program.
                 recheck(cmd, rejoined(cmd.words)[first.spaced.length ? 1 : 0 .. $], depth);
