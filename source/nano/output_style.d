@@ -211,16 +211,22 @@ private string oneLine(string s, size_t max) pure
 /// Every style available with `dirs`, reading the disk.
 Styles discoverStyles(const StyleDirs dirs)
 {
+    import nano.skills : within;
     Styles r;
+    auto other = configRepo(dirs.user);
+    immutable shared_ = sameDir(dirs.project, dirs.user);
+    // Nested repositories can share the directory and both hold it: links are
+    // then checked against the inner one, whichever of them has the session.
+    immutable inner = shared_ && other !is null && within(dirs.projectRoot, other) !is null
+        && within(other, dirs.user) !is null;
     if (dirs.projectRoot.length && !dirs.projectOff)
-        addDir(r, dirs.project, StyleSource.project, dirs.linksOutside ? null : dirs.projectRoot, dirs);
+        addDir(r, dirs.project, StyleSource.project,
+            dirs.linksOutside ? null : inner ? other : dirs.projectRoot, dirs);
     // With a config in the repository's .nano-coder, or a link, your directory
     // is the repository's: only the scan above, with its checks, may read it.
     // A config in another repository's .nano-coder brings that one's rules, also
     // when this repository links to its styles and the scan above refused that.
-    import nano.skills : within;
-    auto other = configRepo(dirs.user);
-    immutable own = sameDir(dirs.project, dirs.user) && (other is null || other == dirs.projectRoot
+    immutable own = shared_ && (other is null || other == dirs.projectRoot
         || dirs.linksOutside || within(dirs.projectRoot, dirs.user) !is null);
     if (!own && other is null) addDir(r, dirs.user, StyleSource.user, null, dirs);
     else if (!own && !dirs.projectOff)
@@ -735,6 +741,47 @@ unittest // B's style directory can link to A's: refused by B's rules, the confi
     t.dirs = StyleDirs(t.dirs.projectRoot, aStyles);
     auto bs = discoverStyles(t.dirs);
     assert(bs.find("b").unwrap("B's").text == "from B" && !bs.warnings.length, format("%s", bs.warnings));
+}
+
+unittest // nested repositories that share a style directory: the inner one's link rules hold
+{
+    import nano.option : unwrap;
+    import std.algorithm : canFind;
+    import std.file : mkdir, mkdirRecurse, remove, rename, symlink, write;
+    import std.path : buildPath;
+    auto t = Tree("nested-repos");
+    auto outer = t.dirs.projectRoot;
+    auto inner = buildPath(outer, "vendor", "inner");
+    auto outerStyles = t.dirs.project;
+    auto innerStyles = buildPath(inner, ".nano-coder", "output-styles");
+    mkdir(buildPath(outer, ".git"));
+    mkdirRecurse(innerStyles);
+    mkdir(buildPath(inner, ".git"));
+    write(buildPath(outer, "secret.md"), "outside inner");
+    symlink(buildPath(outer, "secret.md"), buildPath(innerStyles, "x.md"));
+    write(buildPath(innerStyles, "y.md"), "from inner");
+    rename(outerStyles, buildPath(t.base, "old-styles"));
+    symlink(innerStyles, outerStyles);
+    // The session in one and the config in the other, both ways round.
+    foreach (dirs; [StyleDirs(outer, innerStyles), StyleDirs(inner, outerStyles)])
+    {
+        auto on = discoverStyles(dirs);
+        assert(on.find("y").unwrap("inside both").source == StyleSource.project, dirs.user);
+        assert(on.find("x").isNone && on.warnings.length == 1
+            && on.warnings[0].canFind("outside the repository"), format("%s", on.warnings));
+        dirs.linksOutside = true;
+        assert(discoverStyles(dirs).find("x").unwrap("allowed").text == "outside inner", dirs.user);
+        dirs.projectOff = true;
+        auto off = discoverStyles(dirs);
+        assert(off.names == "default, concise, explanatory", off.names);
+    }
+    // Only the outer one holds the directory: its rules hold, and nothing is refused.
+    remove(outerStyles);
+    rename(innerStyles, outerStyles);
+    symlink(outerStyles, innerStyles);
+    auto shared_ = discoverStyles(StyleDirs(outer, innerStyles));
+    assert(shared_.find("x").isSome && shared_.find("y").isSome && !shared_.warnings.length,
+        format("%s", shared_.warnings));
 }
 
 unittest // the size limit, empty files and duplicates are skipped with a reason
