@@ -15,8 +15,8 @@ module nano.guardvalues;
 
 @safe:
 
-import std.algorithm : all, any, canFind, countUntil, filter, startsWith, endsWith;
-import std.array : array;
+import std.algorithm : all, any, canFind, count, countUntil, filter, map, startsWith, endsWith;
+import std.array : array, replicate;
 import std.conv : to;
 import std.format : format;
 import std.regex : ctRegex, matchFirst;
@@ -61,22 +61,32 @@ struct Values
     }
 }
 
+/// Which assignments of a line `ValueGuard` takes into account. Each reading may
+/// miss what the other refuses: an assignment that only `all` finds may never
+/// reach the rest of the line (`coproc d=x`), and then hides the inherited value.
+/// So a line is checked with every reading.
+enum Reading
+{
+    all, /// also those after `time` or `coproc`, in arrays and with blanks in a subscript
+    plain, /// only those that are one word in the usual place
+}
+
 /// Every literal value the assignments of `commands` (the guard's original
 /// source, as for `assignments`) give each variable, nested scripts included.
-Values[string] literalValues(const Simple[] commands)
+Values[string] literalValues(const Simple[] commands, Reading reading = Reading.all)
 {
     Values[string] out_;
-    collectValues(commands, 0, out_);
+    collectValues(commands, 0, reading, out_);
     return out_;
 }
 
-private void collectValues(const Simple[] commands, size_t depth, ref Values[string] out_)
+private void collectValues(const Simple[] commands, size_t depth, Reading reading, ref Values[string] out_)
 {
     foreach (cmd; commands)
     {
-        collectCommandValues(cmd, out_);
+        collectCommandValues(cmd, reading, out_);
         if (depth >= maxExpandDepth) continue;
-        foreach (inner; nestedCommands(cmd, depth, false)) collectValues(inner, depth + 1, out_);
+        foreach (inner; nestedCommands(cmd, depth, false)) collectValues(inner, depth + 1, reading, out_);
     }
 }
 
@@ -99,12 +109,294 @@ private size_t readPrefix(const Word[] words) pure
     return count > 0 && words[count].text == "read" && !words[count].dynamic ? count : 0;
 }
 
-/// Add what the assignments of `cmd` itself may set to `out_`.
-private void collectCommandValues(const Simple cmd, ref Values[string] out_)
+/// `words` with an assignment that its subscript's blanks split up put back
+/// together (`d[ 0 ]=x`).
+private const(Word)[] rejoined(const Word[] words) pure
 {
-    import std.process : environment;
-    auto offset = loopCommandOffset(cmd.words);
-    auto words = cmd.words[offset .. $];
+    if (!words.any!(w => w.fragment || w.spaced.length)) return words;
+    const(Word)[] out_;
+    foreach (w; words)
+        if (!w.fragment) out_ ~= w.spaced.length ? w.spaced[0] : w;
+    return out_;
+}
+
+/// `w` with `prefix` before it, its expansions moved along.
+private Word prefixed(string prefix, const Word w) pure
+{
+    auto r = copyWord(w);
+    r.text = prefix ~ w.text;
+    r.expansionDollars = null;
+    foreach (at; w.expansionDollars) r.expansionDollars ~= at + prefix.length;
+    r.expansionSpans = null;
+    foreach (span; w.expansionSpans)
+    {
+        size_t[2] moved = [span[0] + prefix.length, span[1] + prefix.length];
+        r.expansionSpans ~= moved;
+    }
+    return r;
+}
+
+/// One of the words that brace expansion makes of a word.
+private struct Alternative
+{
+    string text;
+    immutable(size_t)[] dollars; /// offsets in `text` where an expansion starts
+    bool glob; /// has an unquoted wildcard
+    bool quoted; /// some part of it was quoted, if only `""`
+
+    Alternative opBinary(string op : "~")(const Alternative next) const pure
+    {
+        immutable(size_t)[] moved = dollars;
+        foreach (at; next.dollars) moved ~= at + text.length;
+        return Alternative(text ~ next.text, moved, glob || next.glob, quoted || next.quoted);
+    }
+}
+
+/// Expands the braces of a word as the shell does, in order. Unlike
+/// `braceExpand` it knows which braces and commas were quoted, and handles
+/// nested braces and expansions among the alternatives.
+private struct BraceExpander
+{
+    private enum maxDepth = 32;
+    private enum maxBytes = 1 << 16; // of text built for one word
+    private const Word word;
+    private size_t[] closing; // for each of `word.braces`, the index of its `}`, or 0
+    private size_t built;
+    /// Only the first `maxKnownValues` alternatives are there.
+    bool cut;
+    /// Too complex to expand: the alternatives mean nothing.
+    bool failed;
+
+    this(const Word word) pure
+    {
+        this.word = word;
+        closing = new size_t[word.braces.length];
+        size_t[] open;
+        foreach (i, at; word.braces)
+        {
+            if (word.text[at] == '{') open ~= i;
+            else if (word.text[at] == '}' && open.length)
+            {
+                closing[open[$ - 1]] = i;
+                open = open[0 .. $ - 1];
+            }
+        }
+    }
+
+    Alternative[] all() pure => span(0, word.text.length, 0, word.braces.length, 0);
+
+    private Alternative slice(size_t from, size_t to) const pure
+    {
+        immutable(size_t)[] dollars;
+        foreach (at; within(word.expansionDollars, from, to)) dollars ~= at - from;
+        return Alternative(word.text[from .. to], dollars, within(word.wildcards, from, to).length > 0, hasQuotes(from, to));
+    }
+
+    /// Those of `offsets`, which are in order, in `[from, to)`. Found without
+    /// reading the others: a word may have thousands of groups.
+    private static immutable(size_t)[] within(immutable(size_t)[] offsets, size_t from, size_t to) pure
+    {
+        import std.range : assumeSorted;
+        auto sorted = offsets.assumeSorted;
+        return offsets[sorted.lowerBound(from).length .. sorted.lowerBound(to).length];
+    }
+
+    /// Whether something is quoted in `[from, to)`. Quotes at `to` count: they
+    /// stand before the brace or comma there (`{"",x}`).
+    private bool hasQuotes(size_t from, size_t to) const pure => within(word.quotes, from, to + 1).length > 0;
+
+    /// Each of `heads` before each of `tails`.
+    private Alternative[] product(const Alternative[] heads, const Alternative[] tails) pure
+    {
+        Alternative[] out_;
+        foreach (h; heads)
+            foreach (t; tails)
+            {
+                if (out_.length >= maxKnownValues) { cut = true; return out_; }
+                built += h.text.length + t.text.length;
+                if (built > maxBytes) { failed = true; return null; }
+                out_ ~= h ~ t;
+            }
+        return out_;
+    }
+
+    /// The alternatives of the text `[from, to)`, whose braces are those at
+    /// `[first, last)` in `word.braces`.
+    private Alternative[] span(size_t from, size_t to, size_t first, size_t last, size_t depth) pure
+    {
+        if (depth > maxDepth) failed = true;
+        auto out_ = [Alternative.init];
+        size_t done = from; // up to here the text is in `out_`
+        // The last outermost group that is literal but has others in it, and
+        // whether it has a `..`. `bash` takes such a group for a range when one
+        // in it expands, and may drop its braces: `{{,x}/etc/../etc}`.
+        size_t literalEnd;
+        bool dotted;
+        for (size_t i = first; i < last && !failed;)
+        {
+            immutable end = closing[i];
+            auto items = end ? group(i, end, depth) : null;
+            if (!items.length) // a literal character
+            {
+                if (end > i + 1 && end > literalEnd)
+                {
+                    literalEnd = end;
+                    dotted = word.text[word.braces[i] .. word.braces[end]].canFind("..");
+                }
+                ++i;
+                continue;
+            }
+            if (dotted && i < literalEnd) { failed = true; break; }
+            out_ = product(product(out_, [slice(done, word.braces[i])]), items);
+            done = word.braces[end] + 1;
+            i = end + 1;
+        }
+        return failed ? null : product(out_, [slice(done, to)]);
+    }
+
+    /// What the braces at `open` and `end` in `word.braces` expand to; none
+    /// when they are literal (`{x}`).
+    private Alternative[] group(size_t open, size_t end, size_t depth) pure
+    {
+        Alternative[] items;
+        size_t from = word.braces[open] + 1, first = open + 1;
+        void item(size_t at)
+        {
+            if (items.length >= maxKnownValues) { cut = true; return; }
+            items ~= span(from, word.braces[at], first, at, depth + 1);
+            from = word.braces[at] + 1;
+            first = at + 1;
+        }
+        for (size_t i = open + 1; i < end && !failed; ++i)
+        {
+            if (closing[i]) i = closing[i];
+            else if (word.text[word.braces[i]] == ',') item(i);
+        }
+        if (first > open + 1) { item(end); return items; }
+        if (end != open + 1) return null;
+        // `{1..3}`, which nothing quoted or expanded can be part of.
+        immutable start = word.braces[open], stop = word.braces[end];
+        auto whole = word.text[start .. stop + 1];
+        string[] range;
+        if (whole.canFind("..") && !hasQuotes(start + 1, stop) && !within(word.expansionDollars, start, stop).length
+            && braceExpand(whole, range))
+            foreach (r; range) items ~= Alternative(r);
+        return items;
+    }
+}
+
+unittest
+{
+    import nano.option : unwrap;
+    import nano.result : toOption;
+    static BraceExpander of(string element)
+    {
+        return BraceExpander(parse("d=(" ~ element ~ ")").toOption.unwrap("test line parses")[0].words[0].elements[0]);
+    }
+    static string[] texts(string element)
+    {
+        string[] out_;
+        foreach (a; of(element).all) out_ ~= a.text;
+        return out_;
+    }
+    assert(texts("a{b,,c}d") == ["abd", "ad", "acd"] && texts("{a,b}{c,d}") == ["ac", "ad", "bc", "bd"]);
+    assert(texts("{,{/etc,x}}") == ["", "/etc", "x"] && texts("{{a,b}}") == ["{a}", "{b}"]);
+    assert(texts(`{"a,b",c}`) == ["a,b", "c"] && texts(`{a,b\}`) == ["{a,b}"] && texts(`{"{,",c}`) == ["{,", "c"]);
+    assert(texts("{a{,/etc}") == ["{a", "{a/etc"] && texts("{x}{a,b}}") == ["{x}a}", "{x}b}"]);
+    assert(texts("{1..3}x") == ["1x", "2x", "3x"] && texts("x") == ["x"]);
+    assert(texts(`{"1"..3}`) == ["{1..3}"] && texts(`{1..3\}`) == ["{1..3}"] && texts(`""{1..2}""`) == ["1", "2"]);
+    assert(of("a{$x,b$y}").all == [Alternative("a$x", [1]), Alternative("ab$y", [2])]);
+    // Wildcards and quotes count only for the alternatives they are in.
+    assert(of(`{"*",*,,"",\?}`).all == [Alternative("*", null, false, true), Alternative("*", null, true),
+        Alternative(""), Alternative("", null, false, true), Alternative("?", null, false, true)]);
+    assert(of(`{a,b*}""{"c",d}`).all.map!(a => a.glob).array == [false, false, true, true]);
+    assert(of(`{a,b}""`).all.all!(a => a.quoted) && !of(`{a,b}{c,"d"}`).all[0].quoted);
+    // Large ones are cut or given up on, not worked out.
+    auto many = of("{a,b}".replicate(12));
+    assert(many.all.length == maxKnownValues && many.cut && !many.failed);
+    foreach (big; ["{a,b}".replicate(5_000), "{a,".replicate(5_000) ~ "}".replicate(5_000)])
+    {
+        auto expander = of(big);
+        assert(!expander.all.length && expander.failed);
+    }
+    // `bash` may drop the outer braces of these.
+    foreach (odd; ["{{,x}/etc/../etc}", "{a,{..{b,c}}}", "{{{1..2}}..}"])
+    {
+        auto expander = of(odd);
+        assert(!expander.all.length && expander.failed, odd);
+    }
+    assert(texts("{..{x}}{a,b}") == ["{..{x}}a", "{..{x}}b"]);
+    // Literal groups cost no more than their own text, side by side or nested.
+    foreach (big; ["{$x}".replicate(16_000), "{$x".replicate(10_000) ~ "}".replicate(10_000)])
+    {
+        auto all = of(big).all;
+        assert(all.length == 1 && all[0].text == big && all[0].dollars.length == big.count('$'));
+    }
+}
+
+/// Add what the array assignment `w` (`d=(a b)`) may set to `out_`. `$d` is the
+/// element at index 0: the first one, or one with a subscript that may be 0. It
+/// always may be empty, too, whatever the elements are: an associative array may
+/// have no key 0, `unset "d[0]"` removes the element, and one may be computed.
+private void collectElements(const Word w, ref Values[string] out_)
+{
+    auto name = assignedName(w.text);
+    // `d+=(x)` sets it only when `d` had no elements: it may keep what it held.
+    auto prefix = w.text.endsWith("+=") ? name ~ "[0]=" : name ~ "=";
+    bool atZero = true; // the next element may be the first
+    foreach (i, e; w.elements)
+    {
+        if (e.indexed)
+        {
+            collectAssignment(prefixed(name, e), out_, true);
+            // With braces to expand (`[0]={a,b}`) `bash` takes it for an
+            // ordinary word instead, a glob that may match nothing.
+            if (!e.braces.length || BraceExpander(e).all.length == 1) atZero = false;
+        }
+        if (atZero && collectFirst(prefix, e, out_)) atZero = false;
+        // An associative array takes keys and values in turn: `d=(0 /etc)`.
+        if (i % 2 == 0 && e.text == "0" && i + 1 < w.elements.length)
+            collectAssignment(prefixed(prefix, w.elements[i + 1]), out_);
+    }
+    collectAssignment(w, out_); // as `d=`
+    // The words an `$IFS` splits into are no copy of it.
+    if (auto known = name in out_) known.savesIfs = false;
+}
+
+/// Add what `prefix` (`d=`) gets when the element `e` is the first of its
+/// array. Returns whether `e` certainly leaves an element, so that no later one
+/// is the first.
+private bool collectFirst(string prefix, const Word e, ref Values[string] out_)
+{
+    if (!e.braces.length)
+    {
+        collectAssignment(prefixed(prefix, e), out_);
+        return !e.splits; // `$x` may expand to no element at all
+    }
+    // Unlike in a plain assignment, the braces expand (`d=({/etc,x})`).
+    auto expander = BraceExpander(e);
+    auto alternatives = expander.all;
+    foreach (a; alternatives)
+    {
+        // An alternative without any text is dropped, unless it has quotes (`{"",x}`).
+        if (!a.text.length && !a.quoted) continue;
+        Word word;
+        word.text = a.text;
+        word.expansionDollars = a.dollars;
+        word.dynamic = a.dollars.length > 0;
+        word.glob = a.glob;
+        collectAssignment(prefixed(prefix, word), out_);
+        if (!word.dynamic && !word.glob) return true;
+    }
+    if (expander.cut || expander.failed) out_.require(assignedName(prefix)).truncated = true;
+    return false;
+}
+
+/// Add what the assignments of `cmd` itself may set to `out_`.
+private void collectCommandValues(const Simple cmd, Reading reading, ref Values[string] out_)
+{
+    immutable all = reading == Reading.all;
+    auto words = all ? rejoined(cmd.words[assignmentOffset(cmd.words) .. $]) : cmd.words[loopCommandOffset(cmd.words) .. $];
     immutable forRead = readPrefix(words);
     if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
     foreach (name; expansionAssigned(cmd))
@@ -113,8 +405,12 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
         known.computed = true;
         known.savesIfs = false;
     }
+    // Wherever it stands (`eval d=(x)`): the shell accepts an array only where it assigns.
+    if (all) foreach (w; words)
+        if (w.elements.length) collectElements(w, out_);
     foreach (i, w; words)
     {
+        if (all && w.elements.length) continue;
         if (!mayAssign(w.text))
         {
             if (w.text.startsWith("-")) continue;
@@ -128,45 +424,60 @@ private void collectCommandValues(const Simple cmd, ref Values[string] out_)
             break;
         }
         if (i < forRead && (w.text.startsWith("IFS=") || w.text.startsWith("IFS+="))) continue;
-        auto name = assignedName(w.text);
-        // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
-        immutable subscripted = w.text[name.length .. $].startsWith("[");
-        size_t[] operators; // where the `=` or `+=` may be
-        if (!subscripted) operators = [name.length];
-        else foreach (close; subscriptEnds(w.text, name.length))
+        collectAssignment(w, out_, false, reading);
+    }
+}
+
+/// Add what the assignment word `w` may set to `out_`. `emptied`: `w` stands
+/// in an array, so an element it appends to (`d=([0]+=x)`) may hold nothing yet,
+/// and one it computes (`d+=([0]=$x)`) may be empty.
+private void collectAssignment(const Word w, ref Values[string] out_, bool emptied = false,
+    Reading reading = Reading.all)
+{
+    import std.process : environment;
+    auto name = assignedName(w.text);
+    // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
+    immutable subscripted = w.text[name.length .. $].startsWith("[");
+    size_t[] operators; // where the `=` or `+=` may be
+    if (!subscripted) operators = [name.length];
+    else foreach (close; subscriptEnds(w.text, name.length, reading == Reading.all))
+    {
+        auto index = w.text[name.length + 1 .. close];
+        if (reading == Reading.all) index = index.strip;
+        if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
+        operators ~= close + 1;
+    }
+    if (!operators.length) return;
+    auto copied = subscripted ? null : soleVariable(w, name.length + 1);
+    // `IFS=$OLDIFS` restores a value `IFS` had, which already counts.
+    if (name == "IFS" && copied.length)
+        if (auto saved = copied in out_)
+            if (saved.savesIfs) return;
+    immutable appends = operators.any!(at => w.text[at] == '+');
+    // `d+=x` extends any value `d` may hold: one from this line, else the
+    // inherited one (empty when unset). The shell ignores an inherited `IFS`.
+    auto prior = name in out_;
+    auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
+    immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
+    auto known = &out_.require(name);
+    known.savesIfs = savesIfs;
+    if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
+    // A subscript may name another element: `d` may keep what it held.
+    if (subscripted) foreach (v; held) known.add(v);
+    foreach (at; operators)
+    {
+        immutable append = w.text[at] == '+';
+        immutable valueAt = at + (append ? 2 : 1);
+        // Only an expansion in the value itself hides the value: one in the
+        // subscript doesn't, and an assignment never expands a glob.
+        if (w.expansionDollars.any!(dollar => dollar >= valueAt))
         {
-            auto index = w.text[name.length + 1 .. close];
-            if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
-            operators ~= close + 1;
+            if (emptied && !append) known.add("");
+            continue;
         }
-        if (!operators.length) continue;
-        auto copied = subscripted ? null : soleVariable(w, name.length + 1);
-        // `IFS=$OLDIFS` restores a value `IFS` had, which already counts.
-        if (name == "IFS" && copied.length)
-            if (auto saved = copied in out_)
-                if (saved.savesIfs) continue;
-        immutable appends = operators.any!(at => w.text[at] == '+');
-        // `d+=x` extends any value `d` may hold: one from this line, else the
-        // inherited one (empty when unset). The shell ignores an inherited `IFS`.
-        auto prior = name in out_;
-        auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
-        immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
-        auto known = &out_.require(name);
-        known.savesIfs = savesIfs;
-        if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
-        // A subscript may name another element: `d` may keep what it held.
-        if (subscripted) foreach (v; held) known.add(v);
-        foreach (at; operators)
-        {
-            immutable append = w.text[at] == '+';
-            immutable valueAt = at + (append ? 2 : 1);
-            // Only an expansion in the value itself hides the value: one in the
-            // subscript doesn't, and an assignment never expands a glob.
-            if (w.expansionDollars.any!(dollar => dollar >= valueAt)) continue;
-            auto value = w.text[valueAt .. $];
-            if (append) foreach (v; held) known.add(v ~ value);
-            else known.add(value);
-        }
+        auto value = w.text[valueAt .. $];
+        if (append) foreach (v; held) known.add(v ~ value);
+        if (!append || emptied) known.add(value);
     }
 }
 
@@ -325,13 +636,15 @@ struct ValueGuard
     private const(Simple)[] looped;
     private size_t[] loopStarts;
     private size_t replayed; // commands, see `maxReplayed`
+    private Reading reading;
 
     /// `guard` as set up for the line, before it checked anything.
-    this(Guard guard, const Simple[] source, const bool[string] loopBound)
+    this(Guard guard, const Simple[] source, const bool[string] loopBound, Reading reading)
     {
+        this.reading = reading;
         judge = guard;
         judge.literal = true;
-        auto found = literalValues(source);
+        auto found = literalValues(source, reading);
         foreach (name, _; loopBound) found.require(name).computed = true;
         values = found;
     }
@@ -358,6 +671,12 @@ struct ValueGuard
                 if (writesFile(r)) redirect(r.target);
             if (!cmd.words.length) continue;
             const first = cmd.words[0];
+            if (reading == Reading.all && (first.spaced.length || first.fragment))
+            {
+                // `d[ 0 ]=x rm -rf /`: the first check takes `d[` for the program.
+                recheck(cmd, rejoined(cmd.words)[first.spaced.length ? 1 : 0 .. $], depth);
+                continue;
+            }
             if (!isAssignment(first.text) && mayAssign(first.text))
             {
                 // `a[b[0]]=c rm -rf /`: the first check takes the assignment
@@ -409,6 +728,7 @@ struct ValueGuard
         {
             if (mayAssign(w.text)) bind(assignedName(w.text), w);
             else if (declares && computedArgument(w)) bind(anyVariable, w);
+            foreach (e; w.elements) bind(assignedName(w.text), e);
         }
     }
 
@@ -536,7 +856,8 @@ struct ValueGuard
             redirectHint(target.text));
     }
 
-    /// Follow a `cd`. The directory is unknown unless every word is certain.
+    /// Follow a `cd`. The directory is unknown unless every word is certain:
+    /// each value a variable may hold, also none, leads to another one.
     private void changeDir(const Word[] args)
     {
         Word[] words;
@@ -837,6 +1158,27 @@ unittest
     assert(d("d=x; d[0]=a[1]=/") == Values(["x", "a[1]=/"], true));
     assert(d("d=x; d[$i]+=/") == Values(["x", "x/"], true));
     assert(d("d=x; d[$i]=$y") == Values(["x"], true));
+    // `$d` is the first element of an array, or the one its subscript puts there.
+    assert(d("d=(/ x)") == Values(["/", ""]) && d("d=('/' x) y") == Values(["/", ""]) && d("d=()") == Values([""]));
+    assert(d("d=x; d=(/ y)") == Values(["x", "/", ""]) && d("d=x; d=([1]=/)") == Values(["x", ""]));
+    assert(d("d=($x / y)") == Values(["/", ""], true) && d("d=({/,x})").values.canFind("/"));
+    // An alternative that may vanish leaves the next one first; a literal one ends the search.
+    foreach (e; ["{,/}", "{,{/,x}}", "{,}/", "{,/} y"]) assert(d("d=(" ~ e ~ ")") == Values(["/", ""]), e);
+    assert(d("d=({$x,/} y)") == Values(["/", ""], true) && d("d=({x*,/} y)") == Values(["x*", "/", ""], true));
+    assert(d(`d=({"",/})`) == Values([""]) && d(`d=({,"/"})`) == Values(["/", ""]));
+    assert(d(`d=({"x*",/,y*})`) == Values(["x*", ""]) && d(`d=({$x,"/"})`) == Values(["/", ""], true));
+    assert(d("d=({a,b} /)") == Values(["a", ""]) && d("d=({{,/})") == Values(["{", ""]));
+    assert(d(`d=("$x" /)`) == Values([""], true) && d(`d=("[0]=/")`) == Values(["[0]=/", ""]));
+    assert(d("d=([x] /)") == Values(["[x]", "/", ""], true) && d("d=x; d[ 1 ]=a[0]=/").known);
+    assert(d("d=([1]=a[0]=/)") == Values([""]) && d("d=([ 0 ]=a[1]=/)").values.canFind("a[1]=/"));
+    assert(d("d=(" ~ "{,}".replicate(7) ~ " /)").truncated);
+    assert(d("d=x; d+=(/)") == Values(["x", "/"], true));
+    assert(d("d=y; d=([ 0 ]+=/)") == Values(["y", "y/", "/", ""], true));
+    // A key 0 of an associative array; a key elsewhere is not one.
+    assert(d("d=(0 /)") == Values(["0", "/", ""]) && d("d=(a 0 /)") == Values(["a", ""]));
+    // An element with a subscript that is computed may be empty, unless it isn't the one at 0.
+    assert(d("d=x; d+=([0]=$y)") == Values(["x", ""], true) && d("d=x; d+=([1]=$y)") == Values(["x"], true));
+    assert(d("d=x; d[ 0 ]=/") == Values(["x", "/"], true) && d("d=x; d[ 1 ]=/").known);
     assert(d("d=x; d=/*") == Values(["x", "/*"], true));
     Values ifs(string c) { return literalValues(parse(c).toOption.unwrap("test line parses")).get("IFS", Values()); }
     assert(ifs("IFS=:; IFS=/") == Values([":", "/"]) && ifs("IFS=:") == Values([":"]));
@@ -851,7 +1193,7 @@ unittest
     // Putting a saved `IFS` back adds no value, unless the copy may have changed.
     foreach (c; ["o=$IFS; IFS=:; IFS=$o", `o="$IFS"; IFS=:; IFS="${o}"`, "local o=$IFS; IFS=:; local IFS=$o"])
         assert(ifs(c) == Values([":"]), c);
-    foreach (c; ["o=$IFS; o=$x; IFS=$o", "o=$x; o=$IFS; IFS=$o", "o=$IFS; read o; IFS=$o", "o=$IFS; o+=x; IFS=$o",
+    foreach (c; ["o=($IFS); IFS=$o", "o=$IFS; o[ 0 ]=x; IFS=$o", "o=$IFS; o=$x; IFS=$o", "o=$x; o=$IFS; IFS=$o", "o=$IFS; read o; IFS=$o", "o=$IFS; o+=x; IFS=$o",
         "o=$IFS; o[$i]=x; IFS=$o", "o=$IFS; echo ${o:=$x}; IFS=$o", "o=$IFS; IFS=$o$x", "o=$IFSx; IFS=$o",
         `o=$IFS; IFS="$o"x`, "IFS=$o"])
         assert(ifs(c).computed, c);

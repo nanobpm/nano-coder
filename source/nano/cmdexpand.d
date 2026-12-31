@@ -19,7 +19,7 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, map, filter;
 import std.array : join, split, array;
 import std.format : format;
 import std.regex : regex, matchFirst, ctRegex;
-import std.string : indexOf, lastIndexOf, stripLeft;
+import std.string : indexOf, lastIndexOf, stripLeft, stripRight;
 import nano.shell;
 import nano.result : orThrow, toOption, unwrap;
 
@@ -410,17 +410,21 @@ bool isAssignment(string text) pure
 /// assignment word: each one before a `=` or `+=`. `Word.text` has lost the
 /// quotes and an expansion may hold brackets of its own (`a[${b[0]=[}]=c`), so
 /// callers check each candidate instead of guessing one. An index of digits
-/// only is certain: nothing after it is looked at.
-size_t[] subscriptEnds(string text, size_t open) pure
+/// only is certain: nothing after it is looked at. With `trim` also when it has
+/// blanks around it: only for a check that adds refusals, as it finds fewer ends.
+size_t[] subscriptEnds(string text, size_t open, bool trim = false) pure
 {
     size_t[] ends;
-    foreach (i; open + 1 .. text.length)
+    size_t start = open + 1;
+    while (trim && start < text.length && " \t\r\n".canFind(text[start])) ++start;
+    foreach (i; start .. text.length)
     {
         if (text[i] != ']') continue;
         auto rest = text[i + 1 .. $];
         if (!rest.startsWith("=") && !rest.startsWith("+=")) continue;
         ends ~= i;
-        if (i > open + 1 && allDigits(text[open + 1 .. i])) break;
+        auto index = trim ? text[start .. i].stripRight : text[start .. i];
+        if (index.length && allDigits(index)) break;
     }
     return ends;
 }
@@ -428,6 +432,8 @@ size_t[] subscriptEnds(string text, size_t open) pure
 unittest
 {
     assert(subscriptEnds("a[0]=b[1]=c", 1) == [3]);
+    assert(subscriptEnds("a[ 1\t]=b[0]=c", 1, true) == [5] && subscriptEnds("a[ ]=b[0]=c", 1, true) == [3, 8]);
+    assert(subscriptEnds("a[ 1 ]=b[0]=c", 1) == [5, 10] && subscriptEnds("a[1]=b[0]=c", 1) == [3]);
     assert(subscriptEnds("a[b[0]]=c", 1) == [6]);
     assert(subscriptEnds("a[${b[0]=[}]=c", 1) == [7, 11]);
     assert(subscriptEnds("a[]=", 1) == [2]);
@@ -930,6 +936,13 @@ Word copyWord(const Word w) pure
     r.quotedDollars = w.quotedDollars;
     r.expansionSpans = w.expansionSpans;
     r.moved = w.moved;
+    r.elements = w.elements;
+    r.spaced = w.spaced;
+    r.fragment = w.fragment;
+    r.indexed = w.indexed;
+    r.braces = w.braces;
+    r.wildcards = w.wildcards;
+    r.quotes = w.quotes;
     r.unknownDir = w.unknownDir;
     return r;
 }
@@ -975,7 +988,13 @@ private immutable(Dollars) moveDollars(const Word word, const size_t[size_t] mov
 unittest
 {
     import nano.option : unwrap;
-    Word w(string c) { return parse(c).toOption.unwrap("test line parses")[$ - 1].words[0]; }
+    // Without the offsets that stay as parsed: only those of `$` move.
+    Word w(string c)
+    {
+        auto r = parse(c).toOption.unwrap("test line parses")[$ - 1].words[0];
+        r.quotes = null;
+        return r;
+    }
     // A loop value put in place of a variable moves the ones after it, but not
     // in the offsets the guard itself reads.
     auto source = w(`"$x"'$b'"$c"d`);
@@ -2085,9 +2104,23 @@ private Binding[] expansionBindings(const Word w) pure
 private Binding[] assignmentBindings(const Word[] words) pure
 {
     Binding[] out_;
-    foreach (w; words)
+    foreach (word; words)
+    {
+        // `d[ 0 ]=x`, which its blanks split into words.
+        const w = word.spaced.length ? word.spaced[0] : word;
         if (w.dynamic && mayAssign(w.text))
             out_ ~= expansionBindings(w) ~ Binding(assignedName(w.text), copyWord(w));
+        out_ ~= elementBindings(w);
+    }
+    return out_;
+}
+
+/// What the elements of `w` give the array it assigns (`d=(x "$PWD")`), if computed.
+private Binding[] elementBindings(const Word w) pure
+{
+    Binding[] out_;
+    foreach (e; w.elements)
+        if (e.dynamic) out_ ~= expansionBindings(e) ~ Binding(assignedName(w.text), copyWord(e));
     return out_;
 }
 
@@ -2098,7 +2131,7 @@ private Binding[] commandBindings(const Simple simple) pure
     Binding[] out_;
     size_t i;
     while (i < simple.words.length && isAssignment(simple.words[i].text)) ++i;
-    foreach (w; simple.words[i .. $]) out_ ~= expansionBindings(w);
+    foreach (w; simple.words[i .. $]) out_ ~= expansionBindings(w) ~ elementBindings(w);
     foreach (r; simple.redirects) out_ ~= expansionBindings(r.target);
     foreach (h; simple.heredocs)
         if (h.expand)
@@ -2154,7 +2187,8 @@ private void expandCommand(const Simple simple, size_t depth, ref Simple[] out_,
         }
         // `d[a[0]]=$PWD/timeout` is read as the program `timeout` below, which
         // may drop it and the assignments after it: keep what they set.
-        for (set = set > i ? set : i; set < words.length && mayAssign(words[set].text); ++set)
+        for (set = set > i ? set : i; set < words.length
+            && (mayAssign(words[set].text) || words[set].spaced.length || words[set].fragment); ++set)
             bindings ~= assignmentBindings(words[set .. set + 1]);
         switch (basename(text))
         {

@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.83.3", "date": "2026-12-31", "items": [
+      {"type":"fix","scope":"guard","title":"see the path an array assignment or spaced subscript hides","pr":684}
+    ]},
     {"version": "1.83.2", "date": "2026-12-31", "items": [
       {"type":"fix","scope":"guard","title":"treat $PWD as unknown after a cd that cannot be followed","pr":683}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.40.1", "date": "2026-11-30", "items": [
       {"type":"perf","scope":"sandbox","title":"discover writable roots once per command","pr":411}
-    ]},
-    {"version": "1.40.0", "date": "2026-11-29", "items": [
-      {"type":"feat","scope":"sandbox","title":"confine reads — keep sandboxed commands and file tools out of credentials","pr":339}
     ]}
   ]
 }

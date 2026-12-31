@@ -26,11 +26,12 @@ import std.algorithm : canFind, any, all, startsWith, endsWith, filter;
 import std.array : array, join, replace;
 import std.algorithm : map;
 import std.sumtype : SumType, match;
+import std.traits : EnumMembers;
 import nano.shell : anyVariable, parse, Simple, Word;
 import nano.result : orThrow, toOption;
 import nano.cmdexpand;
 import nano.guard;
-import nano.guardvalues : ValueGuard;
+import nano.guardvalues : Reading, ValueGuard;
 import nano.paths;
 import nano.sandbox : SandboxConfig, modeName, withinDenied;
 
@@ -616,9 +617,9 @@ struct Policy
             }
         }
         string ask = constructAsk;
-        // `guard` is the check that decides; `valueGuard` can only add refusals.
+        // `guard` is the check that decides; `valueGuards` can only add refusals.
         Guard guard;
-        ValueGuard valueGuard;
+        ValueGuard[] valueGuards; // one for each reading
         if (builtinRules)
         {
             auto realCwd = resolveSymlinks(cwd);
@@ -632,14 +633,14 @@ struct Policy
             guard = Guard(realCwd, homeDir(), protectedBranches, assigned, loopBound, resolveSymlinks(base), 0,
                 sandbox.active, rebindsVariables(e.guardSource ~ e.commands),
                 e.loopRebinds || (anyVariable in loopBound) !is null);
-            valueGuard = ValueGuard(guard, e.guardSource, loopBound);
+            foreach (reading; EnumMembers!Reading) valueGuards ~= ValueGuard(guard, e.guardSource, loopBound, reading);
             foreach (cmd; commands)
                 foreach (r; cmd.redirects)
-                    if (writesFile(r)) { guard.deviceWrite(r.target.text); valueGuard.redirect(r.target); }
+                    if (writesFile(r)) { guard.deviceWrite(r.target.text); foreach (ref v; valueGuards) v.redirect(r.target); }
             // A loop's closing redirect is not in `commands`: check it too,
             // or a construct that sends the line to a prompt would skip the
             // hard device-write denial (issue #605).
-            foreach (t; e.loopWrites) { guard.deviceWrite(t.text); valueGuard.redirect(t); }
+            foreach (t; e.loopWrites) { guard.deviceWrite(t.text); foreach (ref v; valueGuards) v.redirect(t); }
         }
         // An allow rule matching a loop command's placeholder text can't
         // cover every value the loop binds: such a line still faces the
@@ -658,7 +659,7 @@ struct Policy
             // unrolled loop cannot hide `DROP TABLE` behind its variable.
             auto scan = command ~ "\n" ~ commands.map!(c => commandText(c)).join("\n");
             guard.check(scan, commands);
-            valueGuard.check(commands);
+            foreach (ref v; valueGuards) v.check(commands);
         }
         return ask;
     }
