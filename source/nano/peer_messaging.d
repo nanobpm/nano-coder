@@ -157,7 +157,7 @@ struct PeerMessaging
     /// stays bounded.
     string rateRefusal(string sender, string target, long now) pure
     {
-        const key = sendKey(sender, target);
+        string key = sendKey(sender, target); // not const: `remove` would cast it, which is deprecated
         enum long hourTicks = 3600L * 10_000_000L;
         if (auto times = key in recentSends)
         {
