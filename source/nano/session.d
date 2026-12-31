@@ -1487,6 +1487,7 @@ class SessionLog
         if (s.model.length) d["model"] = s.model;
         if (s.mode.length) d["mode"] = s.mode;
         if (s.verbosity.length) d["verbosity"] = s.verbosity;
+        if (s.outputStyle.length) d["output_style"] = s.outputStyle;
         if (s.thinking.length) d["thinking"] = s.thinking;
         if (s.subagents >= 0) d["subagents"] = s.subagents != 0;
         if (s.compactionMode.length) d["compaction_mode"] = s.compactionMode;
@@ -1860,6 +1861,8 @@ struct SessionSettings
     string mode;
     /// `/verbosity` name (empty: unchanged).
     string verbosity;
+    /// `/output-style` name (issue #90; empty: unchanged).
+    string outputStyle;
     /// `/thinking`: "reset" (clear override), "default", "off" or a level name (empty: unchanged).
     string thinking;
     /// `/subagents`: 1 on, 0 off, -1 unchanged.
@@ -1886,7 +1889,7 @@ struct SessionSettings
     bool opEquals(const ref SessionSettings o) const pure nothrow @nogc
     {
         import std.math : isNaN;
-        return model == o.model && mode == o.mode && verbosity == o.verbosity && thinking == o.thinking
+        return model == o.model && mode == o.mode && verbosity == o.verbosity && outputStyle == o.outputStyle && thinking == o.thinking
             && subagents == o.subagents && compactionMode == o.compactionMode && autoCompact == o.autoCompact
             && (autoCompactThreshold == o.autoCompactThreshold
                 || (autoCompactThreshold.isNaN && o.autoCompactThreshold.isNaN))
@@ -2976,6 +2979,8 @@ private Restored restoreLog(string path, bool skipSuperseded, bool slimStash = t
                 if (v.type == JSONType.string) r.settings.mode = v.str;
             if (auto v = "verbosity" in data)
                 if (v.type == JSONType.string) r.settings.verbosity = v.str;
+            if (auto v = "output_style" in data)
+                if (v.type == JSONType.string) r.settings.outputStyle = v.str;
             if (auto v = "thinking" in data)
                 if (v.type == JSONType.string) r.settings.thinking = v.str;
             if (auto v = "subagents" in data)
@@ -3495,7 +3500,7 @@ private File openExistingForAppend(string path) { return openLog(path, false); }
 private File openLog(string path, bool create) @trusted
 {
     import core.sys.posix.fcntl : open, fcntl, O_RDWR, O_APPEND, O_CREAT, O_EXCL, F_SETFD, FD_CLOEXEC;
-    import nano.safeio : fchmodFd;
+    import nano.safeio : fchmodFd, fileFromFd;
     import std.string : toStringz;
     import core.stdc.errno : errno, ENOENT;
     import std.exception : ErrnoException;
@@ -3517,9 +3522,7 @@ private File openLog(string path, bool create) @trusted
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC); // also where O_CLOEXEC is unknown
     if (create) fchmodFd(fd, octal!600); // never wider, whatever the umask
-    File f;
-    f.fdopen(fd, "a+");
-    return f;
+    return fileFromFd(fd, "a+");
 }
 
 @("openExistingForAppend distinguishes a missing log from an access failure")
@@ -3941,6 +3944,7 @@ unittest
     s1.model = "mock/b";
     s1.mode = "plan";
     s1.verbosity = "verbose";
+    s1.outputStyle = "concise";
     s1.thinking = "high";
     s1.subagents = 0;
     s1.compactionMode = "smart";
@@ -3956,6 +3960,7 @@ unittest
     assert(r.model == "mock/a", "the header keeps the creation-time model");
     assert(r.settings.model == "mock/c", "the latest record wins");
     assert(r.settings.mode == "plan" && r.settings.verbosity == "verbose" && r.settings.thinking == "high");
+    assert(r.settings.outputStyle == "concise");
     assert(r.settings.subagents == 1 && r.settings.compactionMode == "smart");
     assert(r.settings.autoCompact == 1);
     // JSON text round-trips a double only approximately.

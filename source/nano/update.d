@@ -1106,18 +1106,23 @@ string[] relaunchArgv(const string[] argv, string session) pure
 /// `-v`/`--verbose`, `--plan`) replaced by the session's current values, so a
 /// `/relaunch` keeps a model, verbosity or mode switched mid-session instead
 /// of the stale startup flags overriding the session's settings (issue #297).
-string[] withCurrentSettings(const string[] argv, string model, string verbosity, bool plan) pure
+/// `--output-style` is dropped when `outputStyle` is empty: an interactive
+/// resume restores the style the session log records. A headless one ignores
+/// the log's, so it is given the name its own flag had; a style from the
+/// config stays the config's, whose missing file is only a warning.
+string[] withCurrentSettings(const string[] argv, string model, string verbosity, bool plan,
+    string outputStyle = null) pure
 {
     string[] out_;
     for (size_t i = 0; i < argv.length; ++i)
     {
         auto a = argv[i];
-        if (a == "--model" || a == "-m" || a == "--verbosity")
+        if (a == "--model" || a == "-m" || a == "--verbosity" || a == "--output-style")
         {
             if (i + 1 < argv.length) ++i;
             continue;
         }
-        if (a.startsWith("--model=") || a.startsWith("--verbosity=")
+        if (a.startsWith("--model=") || a.startsWith("--verbosity=") || a.startsWith("--output-style=")
             || a == "--verbose" || a == "-v" || a == "--plan")
             continue;
         out_ ~= a;
@@ -1125,6 +1130,7 @@ string[] withCurrentSettings(const string[] argv, string model, string verbosity
     if (model.length) out_ ~= "--model=" ~ model;
     if (verbosity.length) out_ ~= "--verbosity=" ~ verbosity;
     if (plan) out_ ~= "--plan";
+    if (outputStyle.length) out_ ~= "--output-style=" ~ outputStyle;
     return out_;
 }
 
@@ -1134,6 +1140,9 @@ unittest
         == ["--yolo", "--model=b/y", "--verbosity=normal"]);
     assert(withCurrentSettings(["--model=a/x", "--verbosity", "quiet"], "a/x", "verbose", true)
         == ["--model=a/x", "--verbosity=verbose", "--plan"]);
+    assert(withCurrentSettings(["--output-style", "concise", "--output-style=x", "--yolo"], "", "", false) == ["--yolo"]);
+    assert(withCurrentSettings(["--output-style", "x", "--yolo"], "", "", false, "concise")
+        == ["--yolo", "--output-style=concise"]);
     assert(withCurrentSettings([], "", "", false) == []);
 }
 

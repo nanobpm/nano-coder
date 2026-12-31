@@ -19,7 +19,7 @@ can fix it. To send a message that starts with `/`, such as a path, type `//`:
 Typing `/` at the prompt lists the commands under it, and each further character narrows the
 list. Tab completes the command, or the part all matches share. Esc hides the list. The
 list is built from the same table as `/help` (`nano/commands.d`). Commands with a known
-argument set (`/model`, `/mode`, `/verbosity`, `/thinking`) get the same treatment for their first
+argument set (`/model`, `/mode`, `/verbosity`, `/output-style`, `/thinking`) get the same treatment for their first
 argument: a type-ahead list narrows as you type and Tab completes it.
 
 - `/help` - Show available commands
@@ -28,7 +28,9 @@ argument: a type-ahead list narrows as you type and Tab completes it.
   compaction (see [Smart compaction](context-compaction.md#smart-compaction)). Optional text tells the
   summary what to focus on. Esc Esc or Ctrl-C cancels
 - `/verbosity [quiet|normal|verbose|debug]` - Show or set how much is printed (see below)
-- `/context` - Show context usage, window, the effective `max_tokens` and its source, session token totals, AI Credits (GitHub Copilot), auto-compaction state and the loaded instruction files
+- `/output-style [NAME]` - List the output styles, or switch the tone, length and format of replies
+  from the next request (see [Output styles](interactive.md#output-styles))
+- `/context` - Show context usage, window, the effective `max_tokens` and its source, session token totals, AI Credits (GitHub Copilot), auto-compaction state, the loaded instruction files, and the output style and where it comes from
 - `/settings` - Interactive settings menu:
   - **Model**: starts with the last four models you used, then pick a provider and a
     model from its live model list (or type an ID)
@@ -39,6 +41,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
   - **Turn cap** (`max_iterations`): LLM calls per input (0 = unbounded); a positive cap makes normal mode ask before stopping. In a headless (non-interactive) session an unbounded cap falls back to a 300-call safety net
   - **Context**: auto-compaction on/off, threshold, compaction mode, context-window override
   - **Verbosity**
+  - **Output style**: applies to this session at once
   - **Sub-agents**: on/off (as `/subagents on|off`, from the next request), the default
     model (`subagent_model`, or the session's), max concurrent, timeout, max turns and
     max tokens, and the candidate models (`[[subagent_models]]`): add, edit or remove
@@ -88,6 +91,7 @@ argument: a type-ahead list narrows as you type and Tab completes it.
 | `/context` |  | Show context-window use and token totals |
 | `/settings` |  | View/edit settings |
 | `/verbosity` | `[quiet\|normal\|verbose\|debug]` | Show or set output detail |
+| `/output-style` | `[NAME]` | List the output styles, or switch the tone, length and format of replies |
 | `/plan` |  | Show the agent's task plan with notes |
 | `/timers` |  | List the timers the agent set for itself |
 | `/processes` | `[stop ID\|all]` | List the session's background processes (the process tool), or stop one or all |

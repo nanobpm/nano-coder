@@ -143,6 +143,8 @@ test_() {
     python3 scripts/test-signal-reap.py ./nano-coder
     step "messages between two machines (real binaries, a stand-in ssh)"
     python3 scripts/test-peer-bridge.py ./nano-coder
+    step "output styles (real binary, offline model)"
+    python3 scripts/test-output-style.py ./nano-coder
     step "docs reference drift"
     # docs/{cli,commands,tools,configuration}.md hold blocks generated from
     # `nano-coder --dump-reference` (issue #397): a flag, command, tool or

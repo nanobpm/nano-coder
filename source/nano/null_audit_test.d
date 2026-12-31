@@ -67,6 +67,7 @@ static import nano.secretseed;
 static import nano.mode;
 static import nano.nullaudit;
 static import nano.option;
+static import nano.output_style;
 static import nano.outbox;
 static import nano.paths;
 static import nano.peers;
@@ -193,6 +194,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.mode,
     nano.nullaudit,
     nano.option,
+    nano.output_style,
     nano.outbox,
     nano.paths,
     nano.peers,

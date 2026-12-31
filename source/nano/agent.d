@@ -748,6 +748,41 @@ class Agent
     /// another machine sent (`outbox.remember`). Set just before `run`.
     string takenInput;
 
+    /// Whether the input `givenId` (null: none) already completed; then
+    /// `response`, `lastStop` and the outcome are what was recorded for it.
+    /// It changes nothing else, so a caller can ask before it prepares a turn.
+    bool replayCompleted(string givenId, out string response)
+    {
+        if (!givenId.length) return false;
+        void replay(string stop, Option!Outcome outcome)
+        {
+            stdErr.writefln("[agent] input %s already processed; returning recorded response", JSONValue(givenId).jsonText);
+            lastStop = stopReasonFrom(stop);
+            hasOutcome = outcome.isSome;
+            foreach (o; outcome) lastOutcome = o;
+        }
+        // A recorded outcome that no longer parses is treated as none.
+        if (auto done = givenId in completed.completedInputs)
+        {
+            auto st = givenId in completed.completedStops;
+            auto oc = givenId in completed.completedOutcomes;
+            replay(st is null ? StopReason.endTurn : *st, oc is null ? Option!Outcome.init : Outcome.fromArgs(*oc).toOption);
+            response = *done;
+            return true;
+        }
+        if (!completed.completedEvicted.mayContain(givenId)) return false;
+        Option!CompletedTurn found;
+        // Recover a removed or replaced log first: the lookup reads by path.
+        log.ifSome((SessionLog l) { l.revalidate(); found = findCompletedTurn(l.path, givenId); });
+        foreach (t; found)
+        {
+            replay(t.stopReason, t.outcome.type == JSONType.object ? Outcome.fromArgs(t.outcome).toOption : Option!Outcome.init);
+            response = t.response;
+            return true;
+        }
+        return false;
+    }
+
     /// Run one user input to completion. Returns the final assistant text,
     /// or `cancelledResponse` when the turn was cancelled. Steers that arrive
     /// too late for this turn stay in `control` for the caller to queue.
@@ -765,39 +800,8 @@ class Agent
         messaging.startTurn(fromPeer, peerSender, peerHop, peerThread);
         if (questions) answersSeen = questions.answered;
         answerSeqSeen = 0;
-        if (givenId.length)
-        {
-            if (auto done = givenId in completed.completedInputs)
-            {
-                import std.stdio : stderr;
-                stdErr.writefln("[agent] input %s already processed; returning recorded response", JSONValue(givenId).jsonText);
-                auto st = givenId in completed.completedStops;
-                lastStop = st is null ? StopReason.endTurn : stopReasonFrom(*st);
-                auto oc = givenId in completed.completedOutcomes;
-                // A recorded outcome that no longer parses is treated as none.
-                auto recorded = oc is null ? Option!Outcome.init : Outcome.fromArgs(*oc).toOption;
-                hasOutcome = recorded.isSome;
-                foreach (o; recorded) lastOutcome = o;
-                return *done;
-            }
-            else if (completed.completedEvicted.mayContain(givenId))
-            {
-                Option!CompletedTurn found;
-                // Recover a removed or replaced log first: the lookup reads by path.
-                log.ifSome((SessionLog l) { l.revalidate(); found = findCompletedTurn(l.path, givenId); });
-                foreach (t; found)
-                {
-                    stdErr.writefln("[agent] input %s already processed; returning recorded response",
-                        JSONValue(givenId).jsonText);
-                    lastStop = stopReasonFrom(t.stopReason);
-                    auto recorded = t.outcome.type == JSONType.object ? Outcome.fromArgs(t.outcome).toOption
-                        : Option!Outcome.init;
-                    hasOutcome = recorded.isSome;
-                    foreach (o; recorded) lastOutcome = o;
-                    return t.response;
-                }
-            }
-        }
+        string recorded;
+        if (replayCompleted(givenId, recorded)) return recorded;
         // This input's only: should it fail before it is logged, the next one
         // must not have the message forgotten.
         immutable kept = takenInput;
@@ -5592,6 +5596,8 @@ class Agent
         }
     }
 
+    /// The output style in the system prompt (issue #90), for `/context`.
+    imported!"nano.output_style".OutputStyle outputStyle;
     /// Read the session's verbosity (the UI owns it; null: not settable here).
     string delegate() verbosityNow;
     /// Set the session's verbosity by name (the UI logs the change).

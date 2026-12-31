@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.84.0", "date": "2026-12-31", "items": [
+      {"type":"feat","scope":"prompt","title":"add output styles","pr":677}
+    ]},
     {"version": "1.83.3", "date": "2026-12-31", "items": [
       {"type":"fix","scope":"guard","title":"see the path an array assignment or spaced subscript hides","pr":684}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.40.2", "date": "2026-11-30", "items": [
       {"type":"fix","scope":"sandbox","title":"resolve relative credential-dir variables against the launch cwd","pr":413}
-    ]},
-    {"version": "1.40.1", "date": "2026-11-30", "items": [
-      {"type":"perf","scope":"sandbox","title":"discover writable roots once per command","pr":411}
     ]}
   ]
 }

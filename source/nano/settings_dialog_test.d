@@ -8,6 +8,7 @@ version (unittest):
 import std.algorithm : canFind;
 import std.conv : to;
 import std.file : exists, mkdirRecurse, readText, rmdirRecurse, tempDir, write;
+import std.format : format;
 import std.path : buildPath;
 import nano.agent : Agent;
 import nano.config : Config, ProviderConfig, ProviderKind, SubagentModel;
@@ -22,6 +23,8 @@ import nano.tools : ToolRegistry;
 private final class ScriptedUi : SettingsUi
 {
     string[] script, said, prompts;
+    /// Every label offered, and `prompt=index` of each preselected one.
+    string[] shown, preselected;
     this(string[] script) { this.script = script; }
     private string next(string prompt)
     {
@@ -33,6 +36,8 @@ private final class ScriptedUi : SettingsUi
     }
     ptrdiff_t select(string prompt, const string[] labels, size_t initial)
     {
+        shown ~= labels;
+        preselected ~= format("%s=%s", prompt, initial);
         auto s = next(prompt);
         if (s == "esc") return -1;
         auto i = s.to!ptrdiff_t;
@@ -100,8 +105,8 @@ unittest
     auto f = new Fixture;
     auto h = host(f, path);
     f.agent.subagentsOn = false;
-    // main: Sub-agents(9) → Enabled(0) → Yes(0) → Back(7) → Save(12) → Done(13)
-    runSettings(new ScriptedUi(["9", "0", "0", "7", "12", "13"]), h);
+    // main: Sub-agents(9) → Enabled(0) → Yes(0) → Back(7) → Save(13) → Done(14)
+    runSettings(new ScriptedUi(["9", "0", "0", "7", "13", "14"]), h);
     assert(f.subCalls == ["on"] && f.agent.subagentsOn && f.cfg.subagents);
     assert(readText(path).canFind("subagents = true"), readText(path));
 
@@ -110,7 +115,7 @@ unittest
     auto h2 = host(g, buildPath(dir, "other.toml"));
     h2.subagentsCommand = (string arg) { g.subCalls ~= arg; return "not available"; };
     g.agent.subagentsOn = false;
-    runSettings(new ScriptedUi(["9", "0", "0", "7", "13"]), h2);
+    runSettings(new ScriptedUi(["9", "0", "0", "7", "14"]), h2);
     assert(g.subCalls == ["on"] && g.cfg.subagents && !exists(buildPath(dir, "other.toml")));
     rmdirRecurse(dir);
 }
@@ -122,7 +127,7 @@ unittest
     auto path = buildPath(dir, "config.toml");
     auto f = new Fixture;
     auto h = host(f, path);
-    auto ui = new ScriptedUi(["9", "2", "0", "x", "3", "7", "12", "13"]);
+    auto ui = new ScriptedUi(["9", "2", "0", "x", "3", "7", "13", "14"]);
     runSettings(ui, h);
     assert(ui.said.canFind("enter a whole number of at least 1"), ui.said.to!string);
     assert(f.cfg.subagentMaxConcurrency == 3 && f.reconfigured == 1);
@@ -144,7 +149,7 @@ unittest
     auto h = host(f, path);
     // Sub-agents → Candidates(6) → a/x(0) → Edit(0) → Keep(0) → use, 5, 0, 0
     // → b/y(1) → Remove(1) → Back(1) → Back(7) → Save → Done
-    runSettings(new ScriptedUi(["9", "6", "0", "0", "0", "quick", "5", "0", "0", "1", "1", "2", "7", "12", "13"]), h);
+    runSettings(new ScriptedUi(["9", "6", "0", "0", "0", "quick", "5", "0", "0", "1", "1", "2", "7", "13", "14"]), h);
     assert(f.reconfigured == 1 && f.cfg.subagentModels == [SubagentModel("a/x", "quick", 5, 0, 0)]);
     auto c = Config.load(path);
     assert(c.subagentModels == [SubagentModel("a/x", "quick", 5, 0, 0)], readText(path));
@@ -159,7 +164,7 @@ unittest
     auto dir = scratch("candidate-esc");
     auto h = host(f, buildPath(dir, "config.toml"));
     // Sub-agents → Candidates(6) → a/x(0) → Edit(0) → Esc → Back(2) → Back(7) → Done
-    runSettings(new ScriptedUi(["9", "6", "0", "0", "esc", "2", "7", "13"]), h);
+    runSettings(new ScriptedUi(["9", "6", "0", "0", "esc", "2", "7", "14"]), h);
     assert(f.cfg.subagentModels == [SubagentModel("a/x", "old", 0, 0, 0)] && f.reconfigured == 0);
     rmdirRecurse(dir);
 }
@@ -172,7 +177,7 @@ unittest
     auto f = new Fixture;
     auto h = host(f, path);
     // Messages(10) → Enabled(0) → Yes → Confirm(1) → No(1) → Back(2) → Save → Done
-    runSettings(new ScriptedUi(["10", "0", "0", "1", "1", "2", "12", "13"]), h);
+    runSettings(new ScriptedUi(["10", "0", "0", "1", "1", "2", "13", "14"]), h);
     assert(f.msgCalls == ["on", "confirm off"] && f.cfg.sessionMessages && !f.cfg.sessionMessagesConfirm);
     auto t = readText(path);
     assert(t.canFind("session_messages = true") && t.canFind("session_messages_confirm = false"), t);
@@ -180,7 +185,7 @@ unittest
     auto g = new Fixture;
     auto h2 = host(g, buildPath(dir, "other.toml"));
     h2.messagesCommand = (string arg) { g.msgCalls ~= arg; return "refused"; };
-    runSettings(new ScriptedUi(["10", "0", "0", "1", "1", "2", "13"]), h2);
+    runSettings(new ScriptedUi(["10", "0", "0", "1", "1", "2", "14"]), h2);
     assert(g.msgCalls == ["on", "confirm off"] && !exists(buildPath(dir, "other.toml")));
     rmdirRecurse(dir);
 }
@@ -193,7 +198,7 @@ unittest
     f.agent.subagentsOn = true;
     f.msgOn = true;
     // Sub-agents → Enabled → Esc → Back; Messages → Enabled → Esc → Confirm → Esc → Back; Done
-    runSettings(new ScriptedUi(["9", "0", "esc", "7", "10", "0", "esc", "1", "esc", "2", "13"]), h);
+    runSettings(new ScriptedUi(["9", "0", "esc", "7", "10", "0", "esc", "1", "esc", "2", "14"]), h);
     assert(f.subCalls.length == 0 && f.msgCalls.length == 0, f.msgCalls.to!string);
     assert(f.agent.subagentsOn && f.msgOn && f.msgConfirm);
 }
@@ -226,7 +231,7 @@ unittest
     auto h = host(f, buildPath(dir, "config.toml"));
     f.msgOn = false;
     // Messages(10) → Enabled(0) → No(1) → Back(2) → Save → Done
-    runSettings(new ScriptedUi(["10", "0", "1", "2", "12", "13"]), h);
+    runSettings(new ScriptedUi(["10", "0", "1", "2", "13", "14"]), h);
     assert(f.msgCalls == ["off"], f.msgCalls.to!string);
     rmdirRecurse(dir);
 }
@@ -240,12 +245,50 @@ unittest
     auto f = new Fixture;
     auto h = host(f, path);
     assert(f.cfg.web.fetchPermission == FetchDefault.allow);
-    // Web fetch(11) → ask(1) → Save(12) → Done(13)
-    runSettings(new ScriptedUi(["11", "1", "12", "13"]), h);
+    // Web fetch(11) → ask(1) → Save(13) → Done(14)
+    runSettings(new ScriptedUi(["11", "1", "13", "14"]), h);
     assert(f.cfg.web.fetchPermission == FetchDefault.ask);
     assert(Config.load(path).web.fetchPermission == FetchDefault.ask, readText(path));
     // Esc at the chooser changes nothing.
-    runSettings(new ScriptedUi(["11", "esc", "13"]), h);
+    runSettings(new ScriptedUi(["11", "esc", "14"]), h);
     assert(f.cfg.web.fetchPermission == FetchDefault.ask);
+    rmdirRecurse(dir);
+}
+
+unittest // the output style (issue #90) switches at once and is saved
+{
+    import nano.output_style : discoverStyles, StyleDirs;
+    auto dir = scratch("style");
+    auto path = buildPath(dir, "config.toml");
+    auto f = new Fixture;
+    auto h = host(f, path);
+    string[] switched;
+    h.outputStyles = () => discoverStyles(StyleDirs.init).all;
+    bool gone;
+    h.switchStyle = (string name, out string said) {
+        switched ~= name;
+        said = gone ? "gone" : "set";
+        if (!gone) f.agent.outputStyle.name = name;
+        return !gone;
+    };
+    // Output style(12) → Esc; again → concise(1) → Save(13) → Done(14)
+    runSettings(new ScriptedUi(["12", "esc", "12", "1", "13", "14"]), h);
+    assert(switched == ["concise"] && f.cfg.outputStyle == "concise");
+    assert(readText(path).canFind(`output_style = "concise"`), readText(path));
+    assert(Config.load(path).outputStyle == "concise");
+    // The session's style is shown and preselected, not the config's.
+    f.agent.outputStyle.name = "explanatory";
+    auto ui = new ScriptedUi(["12", "esc", "14"]);
+    runSettings(ui, h);
+    assert(ui.shown.canFind("Output style     explanatory"), ui.shown.to!string);
+    assert(ui.preselected.canFind("Output style=2"), ui.preselected.to!string);
+    // A style deleted since it was listed is not saved.
+    gone = true;
+    runSettings(new ScriptedUi(["12", "0", "14"]), h);
+    assert(f.cfg.outputStyle == "concise");
+    // Nor is the one in use, when its file went while the picker was open.
+    ui = new ScriptedUi(["12", "2", "14"]);
+    runSettings(ui, h);
+    assert(f.agent.outputStyle.name == "explanatory" && f.cfg.outputStyle == "concise" && ui.said.canFind("gone"));
     rmdirRecurse(dir);
 }

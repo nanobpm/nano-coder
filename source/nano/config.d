@@ -493,6 +493,8 @@ struct Config
     string retiredRenderer;
     /// Dim `HH:MM:SS` stamps on the prompt and transcript (`timestamps`).
     bool timestamps = true;
+    /// The output style new sessions start with (`output_style`, issue #90).
+    string outputStyle = "default";
     /// Output detail (`verbosity`): quiet, normal, verbose or debug.
     imported!"nano.ui".Verbosity verbosity = imported!"nano.ui".Verbosity.normal;
     /// Global thinking level and vision override.
@@ -759,6 +761,7 @@ struct Config
         if (auto v = "context_window" in doc) c.contextWindow = v.integer;
         if (auto v = "renderer" in doc) c.retiredRenderer = v.str;
         if (auto v = "system_prompt" in doc) c.systemPrompt = v.str;
+        if (auto v = "output_style" in doc) c.outputStyle = v.str;
         if (auto v = "verbosity" in doc) c.verbosity = imported!"nano.ui".parseVerbosity(v.str);
         if (auto v = "max_iterations" in doc) c.maxIterations = v.integer;
         if (auto v = "session_titles" in doc) c.sessionTitles = v.boolean;
