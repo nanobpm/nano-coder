@@ -1055,7 +1055,9 @@ unittest
     // Nor does an assignment that adds nothing copy the long values it finds below the cap.
     foreach (nothing; ["d+=;", "d[0]=y;"])
     {
-        auto below = "d=y;d=" ~ "z".replicate(25_000) ~ ";" ~ "d+=y;".replicate(40);
-        assert(d(below ~ nothing.replicate(5_000)).values == d(below).values, nothing);
+        // Each append doubles the values, many of one length: slow to copy and to compare.
+        auto below = "d=" ~ "z".replicate(25_000) ~ ";d+=a;d+=b;d+=c;d+=e;d+=f;d=y;";
+        assert(d(below).values.length == 33 && !d(below).truncated);
+        assert(d(below ~ nothing.replicate(15_000)).values == d(below).values, nothing);
     }
 }
