@@ -39,6 +39,7 @@ static import nano.decide;
 static import nano.goal;
 static import nano.session_settings;
 static import nano.guard;
+static import nano.guardvalues;
 static import nano.herdr;
 static import nano.jobguard;
 static import nano.progstatus;
@@ -165,6 +166,7 @@ private alias modules = imported!"std.meta".AliasSeq!(
     nano.goal,
     nano.session_settings,
     nano.guard,
+    nano.guardvalues,
     nano.herdr,
     nano.jobguard,
     nano.progstatus,

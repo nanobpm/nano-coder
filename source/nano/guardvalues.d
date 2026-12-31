@@ -1,0 +1,671 @@
+/// The second half of the destructive-command guard: every literal value a
+/// variable may hold (issue #668).
+///
+/// `nano.guard` reads a line the simple way: a variable assigned once has that
+/// value, one assigned twice is unknown, and quoting is flattened away. That
+/// check always runs first and is final when it refuses. This module then works
+/// out what the shell may really make of each word and hands those literal
+/// words to a separate copy of the same guard. A line runs only when both
+/// checks allow it, and nothing found here reaches the first check, so this
+/// one can only add refusals.
+///
+/// Where nothing certain can be said, this check adds nothing and leaves the
+/// verdict to the first one.
+module nano.guardvalues;
+
+@safe:
+
+import std.algorithm : all, any, canFind, countUntil, filter, startsWith, endsWith;
+import std.array : array;
+import std.conv : to;
+import std.format : format;
+import std.regex : ctRegex, matchFirst;
+import std.string : indexOf, strip;
+import nano.cmdexpand;
+import nano.guard;
+import nano.option : Option, some;
+import nano.paths;
+import nano.shell;
+
+/// Most literal values kept for one variable of a command line; past it the
+/// guard refuses a destructive use of the variable rather than miss one.
+enum maxKnownValues = 64;
+
+/// The characters the shell splits unquoted expansions at unless `IFS` is set.
+enum string defaultIfs = " \t\n";
+
+/// What a variable of a command line may hold, as far as static analysis
+/// knows. The analysis doesn't follow branches, subshells or child shells, so
+/// a later assignment never replaces an earlier one: any of them may be the
+/// value in force where the variable is used (issue #668).
+struct Values
+{
+    /// Every literal value it may hold, without duplicates.
+    string[] values;
+    /// It may also hold a value computed at run time.
+    bool computed;
+    /// It has more than `maxKnownValues` literal values; the rest are missing.
+    bool truncated;
+    /// It only ever holds a copy of `IFS` (`OLDIFS=$IFS`).
+    bool savesIfs;
+
+    /// Whether `values[0]` is the only value the line gives it.
+    bool known() const pure nothrow => values.length == 1 && !computed && !truncated;
+
+    /// Record one more literal value it may hold.
+    void add(string value) pure
+    {
+        if (values.canFind(value)) return;
+        if (values.length >= maxKnownValues) truncated = true;
+        else values ~= value;
+    }
+}
+
+/// Every literal value the assignments of `commands` (the guard's original
+/// source, as for `assignments`) give each variable, nested scripts included.
+Values[string] literalValues(const Simple[] commands)
+{
+    Values[string] out_;
+    collectValues(commands, 0, out_);
+    return out_;
+}
+
+private void collectValues(const Simple[] commands, size_t depth, ref Values[string] out_)
+{
+    foreach (cmd; commands)
+    {
+        collectCommandValues(cmd, out_);
+        if (depth >= maxExpandDepth) continue;
+        foreach (inner; nestedCommands(cmd, depth, false)) collectValues(inner, depth + 1, out_);
+    }
+}
+
+/// The variable whose expansion is all there is in `w` from `from` on (`$d`,
+/// `"${d}"`), or null.
+private string soleVariable(const Word w, size_t from) pure
+{
+    if (!w.expansionDollars.canFind(from)) return null;
+    auto name = w.text[from + 1 .. $];
+    if (name.startsWith("{") && name.endsWith("}")) name = name[1 .. $ - 1];
+    return isShellIdentifier(name) && bareName(w, from, name) == name ? name : null;
+}
+
+/// How many assignments stand before the literal `read` that `words` run; 0
+/// when they run anything else. Such an assignment is in force only for the
+/// `read`, so an `IFS` among them splits no expansion of the commands after it.
+private size_t readPrefix(const Word[] words) pure
+{
+    immutable count = words.countUntil!(w => !mayAssign(w.text));
+    return count > 0 && words[count].text == "read" && !words[count].dynamic ? count : 0;
+}
+
+/// Add what the assignments of `cmd` itself may set to `out_`.
+private void collectCommandValues(const Simple cmd, ref Values[string] out_)
+{
+    import std.process : environment;
+    auto offset = loopCommandOffset(cmd.words);
+    auto words = cmd.words[offset .. $];
+    immutable forRead = readPrefix(words);
+    if (words.length && declBuiltins.canFind(words[0].text)) words = words[1 .. $];
+    foreach (name; expansionAssigned(cmd))
+    {
+        auto known = &out_.require(name);
+        known.computed = true;
+        known.savesIfs = false;
+    }
+    foreach (i, w; words)
+    {
+        if (!mayAssign(w.text))
+        {
+            if (w.text.startsWith("-")) continue;
+            // `read IFS`, `printf -v IFS`: how values split is then unknown.
+            // (`unset IFS` restores the default, which is always checked.)
+            bool[string] written;
+            if (w.text != "unset") collectLoopBodyWrites(words[i .. $], written);
+            if ("IFS" in written) out_.require("IFS").computed = true;
+            foreach (name, _; written)
+                if (auto known = name in out_) known.savesIfs = false;
+            break;
+        }
+        if (i < forRead && (w.text.startsWith("IFS=") || w.text.startsWith("IFS+="))) continue;
+        auto name = assignedName(w.text);
+        // `$d` is `${d[0]}`, so `d[0]=/` may set it; `d[1]=/` doesn't.
+        immutable subscripted = w.text[name.length .. $].startsWith("[");
+        size_t[] operators; // where the `=` or `+=` may be
+        if (!subscripted) operators = [name.length];
+        else foreach (close; subscriptEnds(w.text, name.length))
+        {
+            auto index = w.text[name.length + 1 .. close];
+            if (index.length && allDigits(index) && index.any!(c => c != '0')) continue;
+            operators ~= close + 1;
+        }
+        if (!operators.length) continue;
+        auto copied = subscripted ? null : soleVariable(w, name.length + 1);
+        // `IFS=$OLDIFS` restores a value `IFS` had, which already counts.
+        if (name == "IFS" && copied.length)
+            if (auto saved = copied in out_)
+                if (saved.savesIfs) continue;
+        immutable appends = operators.any!(at => w.text[at] == '+');
+        // `d+=x` extends any value `d` may hold: one from this line, else the
+        // inherited one (empty when unset). The shell ignores an inherited `IFS`.
+        auto prior = name in out_;
+        auto held = prior !is null ? prior.values.dup : appends || subscripted ? [name == "IFS" ? defaultIfs : environment.get(name, "")] : null;
+        immutable savesIfs = copied == "IFS" && (prior is null || prior.savesIfs);
+        auto known = &out_.require(name);
+        known.savesIfs = savesIfs;
+        if (w.dynamic || w.glob || appends || subscripted) known.computed = true;
+        // A subscript may name another element: `d` may keep what it held.
+        if (subscripted) foreach (v; held) known.add(v);
+        foreach (at; operators)
+        {
+            immutable append = w.text[at] == '+';
+            immutable valueAt = at + (append ? 2 : 1);
+            // Only an expansion in the value itself hides the value: one in the
+            // subscript doesn't, and an assignment never expands a glob.
+            if (w.expansionDollars.any!(dollar => dollar >= valueAt)) continue;
+            auto value = w.text[valueAt .. $];
+            if (append) foreach (v; held) known.add(v ~ value);
+            else known.add(value);
+        }
+    }
+}
+
+/// Every variable name `word` may expand (`$d`, `${d}`, `${d:-x}`). A
+/// literal `$d` counts too.
+string[] variablesIn(const Word word)
+{
+    import std.regex : matchAll;
+    static re = ctRegex!(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`);
+    string[] names;
+    foreach (m; matchAll(word.text, re)) names ~= bareName(word, m.pre.length, m[1]);
+    return names;
+}
+
+/// The variable that the `$` at `at` of `word` expands: the lexer's name for a
+/// bare `$name`, since the flat text of `"$d"etc` reads `$detc`; else `name`.
+string bareName(const Word word, size_t at, string name) pure
+{
+    foreach (span; word.expansionSpans)
+        if (span[0] == at) return word.text[at + 1 .. span[1]];
+    return name;
+}
+
+/// One text a word may expand to; `known` is false when a
+/// variable in it has no value nano-coder can determine.
+private struct Expanded
+{
+    string text;
+    bool known;
+    /// `[start, end)` spans of `text` that came from unquoted expansions: the
+    /// shell splits them into words and expands their globs.
+    size_t[2][] open;
+
+    /// Whether an unquoted expansion brought in a wildcard.
+    bool globs() const pure => open.any!(s => text[s[0] .. s[1]].any!(c => "*?[".canFind(c)));
+
+    /// Whether an unquoted expansion left text for the shell to split.
+    bool splits() const pure nothrow => open.any!(s => s[1] > s[0]);
+
+    /// Whether all text the shell may split is an ordinary path, without a
+    /// character a line would plausibly put in `IFS`.
+    bool plain() const pure
+    {
+        import std.ascii : isAlphaNum;
+        return open.all!(s => text[s[0] .. s[1]].all!(c => c.isAlphaNum || c > 0x7F || "._-/~*?[]".canFind(c)));
+    }
+
+    /// The words the shell splits it into at `separators`; none when it is blank.
+    string[] fields(string separators) const pure
+    {
+        string[] out_;
+        size_t from;
+        void end(size_t to) { if (to > from) out_ ~= text[from .. to]; }
+        foreach (s; open)
+            foreach (i; s[0] .. s[1])
+                if (separators.canFind(text[i])) { end(i); from = i + 1; }
+        end(text.length);
+        return out_;
+    }
+}
+
+unittest
+{
+    auto e = Expanded("a b c d", true, [[2, 5]]); // `"a "$x" d"` with x="b c"
+    assert(e.fields(" ") == ["a b", "c d"] && !e.globs);
+    assert(Expanded("a b", true).fields(" ") == ["a b"]);
+    assert(Expanded(" ", true, [[0, 1]]).fields(" ") == []);
+    assert(Expanded("a b/c-1.o", true, [[2, 9]]).plain && !Expanded("a b", true, [[0, 3]]).plain);
+    assert(!Expanded("a:/etc", true, [[0, 6]]).plain);
+    assert(Expanded("*/*", true, [[2, 3]]).globs && !Expanded("*/x", true, [[2, 3]]).globs);
+}
+
+/// One way the shell may expand a word and split it.
+private struct Splitting
+{
+    Expanded whole;
+    string[] fields;
+}
+
+private Blocked tooManyValues(const Word word) pure
+{
+    return new Blocked(format("the variables in `%s` may hold too many different values to check", word.text),
+        "Use a literal path, or split the line into separate commands");
+}
+
+/// Most texts one word is checked for. A word whose variables may hold more
+/// combinations of values is refused.
+private enum maxExpansions = 256;
+
+/// Programs whose operands are paths the guard judges.
+private immutable string[] pathPrograms = ["rm", "mv", "chmod", "chown", "chgrp", "find", "dd", "shred", "blkdiscard"];
+/// Those that write a device: like a redirect, a computed target is refused
+/// unless the sandbox confines it.
+private immutable string[] devicePrograms = ["dd", "shred", "blkdiscard"];
+
+/// Whether `program`, one of `devicePrograms`, writes to an operand among the
+/// words `fields`: `dd` only to `of=`, the others to all but their flags. (What
+/// follows a `--` is for the first check, which sees the whole line.)
+private bool writesOperand(string program, const string[] fields) pure
+{
+    if (program == "dd") return fields.any!(f => f.startsWith("of="));
+    return !fields.length || fields.any!(f => !f.startsWith("-"));
+}
+
+unittest
+{
+    assert(writesOperand("dd", ["if=y", "of="]) && !writesOperand("dd", ["if="]) && !writesOperand("dd", null));
+    assert(writesOperand("shred", ["-n3", "x"]) && writesOperand("shred", null) && !writesOperand("shred", ["-n"]));
+}
+
+/// Whether the guard judges the operands of `program` when `arg` is one of its
+/// arguments: `rm`, `chmod` and `find` matter only with a flag.
+private bool makesDangerous(string program, string arg) pure
+{
+    switch (program)
+    {
+    case "find": return arg == "-delete";
+    case "rm", "chmod", "chown", "chgrp":
+        return arg == "--recursive" || arg == "--no-preserve-root"
+            || (arg.startsWith("-") && !arg.startsWith("--") && arg.any!(c => c == 'r' || c == 'R'));
+    default: return true;
+    }
+}
+
+unittest
+{
+    assert(makesDangerous("rm", "-fr") && makesDangerous("chmod", "--recursive") && makesDangerous("find", "-delete"));
+    assert(!makesDangerous("rm", "-f") && !makesDangerous("rm", "r") && !makesDangerous("find", "-name"));
+    assert(makesDangerous("mv", "x"));
+}
+
+/// Checks a line with the values its variables may hold. Run it after
+/// `Guard.check` allowed the line.
+struct ValueGuard
+{
+    /// Judges the expanded words. A copy: it follows the directories the values
+    /// lead to, and the guard that checks the line as written never sees them.
+    private Guard judge;
+    private const(Values)[string] values;
+
+    /// `guard` as set up for the line, before it checked anything.
+    this(Guard guard, const Simple[] source, const bool[string] loopBound)
+    {
+        judge = guard;
+        judge.literal = true;
+        auto found = literalValues(source);
+        foreach (name, _; loopBound) found.require(name).computed = true;
+        values = found;
+    }
+
+    /// Check every command of the line in order.
+    void check(const Simple[] commands, size_t depth = 0)
+    {
+        foreach (cmd; commands)
+        {
+            foreach (r; cmd.redirects)
+                if (writesFile(r)) redirect(r.target);
+            if (!cmd.words.length) continue;
+            const first = cmd.words[0];
+            if (!isAssignment(first.text) && mayAssign(first.text))
+            {
+                // `a[b[0]]=c rm -rf /`: the first check takes the assignment
+                // for the program.
+                recheck(cmd, cmd.words[1 .. $], depth);
+                continue;
+            }
+            if (first.dynamic && !first.glob)
+            {
+                bool known;
+                auto flat = judge.substitute(first.text, known).strip;
+                auto real_ = expand(first, null);
+                // What a resolved command does to variables isn't tracked, so
+                // `u=un; "$u"set d` must not pass as whatever `$uset` holds.
+                if (!known || !real_.known || real_.text.strip != flat)
+                    throw new Blocked(format("`%s` runs a command computed at run time", first.text), programHint(first.text));
+                const(Word)[] words;
+                foreach (part; real_.fields(defaultIfs)) words ~= literalWord(first, part, false);
+                recheck(cmd, words ~ cmd.words[1 .. $], depth);
+                continue;
+            }
+            auto program = basename(first.text);
+            auto args = cmd.words[1 .. $];
+            if (program == "cd" || program == "pushd") changeDir(args);
+            else if (program == "popd") judge.base = null;
+            else if (pathPrograms.canFind(program)) pathCommand(program, args);
+            else judge.command(program, args);
+        }
+    }
+
+    /// Check `cmd` as the command line `words`, seen through wrappers again.
+    private void recheck(const Simple cmd, const Word[] words, size_t depth)
+    {
+        if (depth >= maxExpandDepth) throw new Blocked("commands nest too deeply to inspect", simplifyHint);
+        auto rest = withWords(cmd, words);
+        rest.redirects = null; // checked already
+        if (words.length) check(expandAll([rest]), depth + 1);
+    }
+
+    /// Refuse a redirect to a device `target` may name.
+    void redirect(const Word target)
+    {
+        // As one word: `sh` may not split a redirect target.
+        foreach (e; expansions(target)) deviceWrite(target, e.text, e.known);
+        if (judge.sandboxed && separatorsUnknown) return;
+        // `bash` splits it, which drops blanks around a path. Several words
+        // are an error there, so only a single one names a file.
+        foreach (way; splittings(target))
+            if (way.fields.length == 1) deviceWrite(target, way.fields[0], way.whole.known);
+    }
+
+    private void deviceWrite(const Word target, string text, bool known)
+    {
+        if (known) judge.deviceWrite(text);
+        else refuseComputed(target);
+    }
+
+    private void refuseComputed(const Word target)
+    {
+        if (!judge.sandboxed) throw new Blocked(format("it writes to `%s`, a target computed at run time", target.text),
+            redirectHint(target.text));
+    }
+
+    /// Follow a `cd`. The directory is unknown unless every word is certain.
+    private void changeDir(const Word[] args)
+    {
+        Word[] words;
+        foreach (a; args)
+        {
+            auto e = expand(a, null);
+            if (!e.known) { judge.base = null; return; }
+            words ~= literalWord(a, e.text, a.glob);
+        }
+        judge.changeDir(words);
+    }
+
+    /// Judge a command whose operands are paths once for each way one of its
+    /// words may expand, with the others at one of theirs: a word is judged on
+    /// its own, only its position depends on the rest.
+    private void pathCommand(string program, const Word[] args)
+    {
+        const(Word)[][][] ways;
+        Option!Blocked undecided;
+        foreach (a; args)
+        {
+            try ways ~= wordWays(program, a);
+            catch (Blocked rule)
+            {
+                undecided = some(rule);
+                ways ~= [(const(Word)[]).init];
+            }
+        }
+        // `rm -f $files` can't reach a directory, however `$files` splits.
+        if (!args.any!(a => makesDangerous(program, a.text))
+            && !ways.any!(way => way.any!(words => words.any!(w => makesDangerous(program, w.text))))) return;
+        foreach (rule; undecided) throw rule;
+        // Operands that may vanish do: `find $d -delete` then starts at `.`.
+        const(Word)[][] usual;
+        foreach (way; ways)
+        {
+            auto empty = way.filter!(w => !w.length || (w.length == 1 && !w[0].text.length)).array;
+            usual ~= empty.length ? empty[0] : way[0];
+        }
+        void judgeWith(size_t at, const Word[] chosen)
+        {
+            const(Word)[] words;
+            foreach (i, u; usual) words ~= i == at ? chosen : u;
+            judge.command(program, words);
+        }
+        judgeWith(args.length, null);
+        foreach (i, way; ways)
+            if (way.length > 1) foreach (w; way) judgeWith(i, w);
+    }
+
+    /// The literal words each way of expanding `word`, an argument of
+    /// `program`, leaves; never empty. Refuses a device write to a computed target.
+    private const(Word)[][] wordWays(string program, const Word word)
+    {
+        immutable device = devicePrograms.canFind(program);
+        const(Word)[][] out_;
+        foreach (way; splittings(word))
+        {
+            if (device && !way.whole.known && writesOperand(program, way.fields)) { refuseComputed(word); continue; }
+            const(Word)[] words;
+            foreach (field; way.fields) words ~= literalWord(word, field, word.glob);
+            if (!words.length && (word.quoted && !word.splits)) words ~= literalWord(word, "", false);
+            out_ ~= words;
+            // A wildcard from a value also adds the parent it empties. The path
+            // as text stays checked: the parent alone would hide what follows
+            // the wildcard (`build/*/../../.git`).
+            if (word.glob || !way.whole.globs) continue;
+            const(Word)[] globs;
+            foreach (field; way.fields) globs ~= literalWord(word, field, true);
+            out_ ~= globs;
+        }
+        if (!out_.length) out_ ~= (const(Word)[]).init;
+        return out_;
+    }
+
+    private static Word literalWord(const Word word, string text, bool glob) pure
+    {
+        Word w;
+        w.text = text;
+        w.glob = glob;
+        w.quoted = word.quoted;
+        return w;
+    }
+
+    /// Whether the line gives `IFS` a value nano-coder can't determine.
+    private bool separatorsUnknown() const pure
+    {
+        auto ifs = "IFS" in values;
+        return ifs !is null && (ifs.computed || ifs.truncated);
+    }
+
+    /// Every way the shell may expand `word` and split it into words: each of
+    /// its `expansions`, split at the default separators and at each value the
+    /// line gives `IFS`. One value at a time: `IFS=/` splits `x:/etc` into
+    /// harmless words that hide the `/etc` that `IFS=:` leaves. Throws
+    /// `Blocked` when there are too many ways, or the separators aren't known
+    /// and the text holds more than an ordinary path.
+    private Splitting[] splittings(const Word word)
+    {
+        auto wholes = expansions(word);
+        auto ifs = "IFS" in values;
+        string[] separators = [defaultIfs];
+        if (ifs !is null && wholes.any!(e => e.splits))
+        {
+            if (separatorsUnknown && !wholes.all!(e => e.plain))
+                throw new Blocked(format("the shell splits `%s` at the characters in IFS, which nano-coder can't determine",
+                    word.text), "Quote the variable, or set IFS to one literal value");
+            separators ~= ifs.values.filter!(v => v != defaultIfs).array;
+            if (wholes.length * separators.length > maxExpansions) throw tooManyValues(word);
+        }
+        Splitting[] out_;
+        foreach (e; wholes)
+            foreach (at; e.splits ? separators : separators[0 .. 1]) out_ ~= Splitting(e, e.fields(at));
+        return out_;
+    }
+
+    /// Every text `word` may expand to: `expand` for each combination of
+    /// the values its variables may hold (issue #668). A variable that may
+    /// also hold a computed value gets a placeholder as one of its values.
+    /// Throws `Blocked` when there are too many combinations to check.
+    private Expanded[] expansions(const Word unrolled)
+    {
+        const word = withMovedDollars(unrolled);
+        if (!word.dynamic) return [Expanded(word.text, true)];
+        size_t[string][] picks = [null];
+        bool[string] seen;
+        if (!judge.varsUnknown) foreach (name; variablesIn(word))
+        {
+            auto a = name in values;
+            if (a is null || name in seen) continue;
+            seen[name] = true;
+            if (a.truncated) throw tooManyValues(word);
+            immutable choices = a.values.length + (a.computed ? 1 : 0);
+            if (choices < 2) continue; // `expand` finds the only one itself
+            if (picks.length * choices > maxExpansions) throw tooManyValues(word);
+            size_t[string][] next;
+            foreach (pick; picks)
+                foreach (i; 0 .. choices)
+                {
+                    auto p = pick.dup;
+                    p[name] = i;
+                    next ~= p;
+                }
+            picks = next;
+        }
+        Expanded[] out_;
+        foreach (pick; picks) out_ ~= expand(word, pick);
+        return out_;
+    }
+
+    /// Expand the variables of `word`, where `pick` chooses the value of a variable that may hold
+    /// several, as an index into its `Values.values` (past the end: the computed
+    /// one); without a choice such a variable is not known. A `$` the lexer
+    /// found to be literal (`'$d'`) stays.
+    private Expanded expand(const Word unrolled, const size_t[string] pick)
+    {
+        const word = withMovedDollars(unrolled);
+        import std.process : environment;
+        static re = ctRegex!(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[?\-=+][^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\$\([^)]*\)|\$\(\.\.\.\)`);
+        auto text = word.text;
+        bool k = !text.canFind('`'); // left only inside a `${...}`
+        string replace(Captures)(Captures caps, string bare)
+        {
+            string name = caps[1].length ? caps[1] : bare;
+            if (!name.length)
+            {
+                k = false;
+                return "";
+            }
+            // A loop or child script may have rebound any name: no value is
+            // trusted, for paths, directories and programs alike (issue #617).
+            if (judge.varsUnknown)
+            {
+                k = false;
+                return "__" ~ name ~ "__";
+            }
+            string value;
+            bool have = false;
+            if (auto a = name in values)
+            {
+                auto chosen = name in pick;
+                have = true;
+                if (chosen !is null && *chosen < a.values.length) value = a.values[*chosen];
+                else if (a.known) value = a.values[0];
+                else { k = false; value = "__" ~ name ~ "__"; }
+            }
+            else if (name == "PWD") { value = judge.base; have = value !is null; }
+            else if (name == "HOME") { value = judge.home; have = value !is null; }
+            else
+            {
+                value = judge.envUntrusted ? null : environment.get(name);
+                have = value !is null;
+            }
+            if (have && !value.length) have = false;
+            if (!have) k = false;
+            string m = caps[2];
+            string mm = m.startsWith(":") ? m[1 .. $] : m;
+            if (have)
+            {
+                if (mm.startsWith("+")) return mm[1 .. $];
+                return value;
+            }
+            if (mm.startsWith("?")) return "__" ~ name ~ "__";
+            if (mm.startsWith("-") || mm.startsWith("=")) return mm[1 .. $];
+            return "";
+        }
+        string out_;
+        size_t[2][] open;
+        size_t pos = 0; // up to here `text` is in `out_`
+        size_t from = 0;
+        while (true)
+        {
+            auto m = matchFirst(text[from .. $], re);
+            if (m.empty) break;
+            immutable start = from + m.pre.length;
+            from = start + 1;
+            if (word.literalDollars.canFind(start)) continue;
+            // `"$d"etc` reads `$detc`: the lexer knows where the name ends.
+            auto bare = m[3].length ? bareName(word, start, m[3]) : null;
+            from = start + (bare.length ? 1 + bare.length : m.hit.length);
+            out_ ~= text[pos .. start];
+            immutable at = out_.length;
+            out_ ~= replace(m, bare);
+            if (!word.quotedDollars.canFind(start)) open ~= [at, out_.length];
+            pos = from;
+        }
+        out_ ~= text[pos .. $];
+        return Expanded(out_, k, open);
+    }
+}
+
+/// Every literal value a variable may hold is kept (issue #668).
+unittest
+{
+    import nano.option : unwrap;
+    import nano.result : toOption;
+    Values d(string c) { return literalValues(parse(c).toOption.unwrap("test line parses"))["d"]; }
+    assert(d("d=x; d=/") == Values(["x", "/"]) && !d("d=x; d=/").known);
+    assert(d("d=x; d=x").known);
+    assert(d("d=/; bash -c 'd=x'") == Values(["/", "x"]));
+    assert(d("d=/; bash <<'EOF'\nd=x\nEOF") == Values(["/", "x"]));
+    assert(d("d=$(mktemp -d)") == Values(null, true));
+    assert(d("d=/; d=$(mktemp -d)") == Values(["/"], true));
+    assert(d("d=/; echo ${d:=x}") == Values(["/"], true));
+    assert(d("d=/u; d+=sr") == Values(["/u", "/usr"], true));
+    assert(d("d=$(mktemp -d); d+=/") == Values(null, true));
+    assert(d("d=x; d[0]=/") == Values(["x", "/"], true) && d("d=x; d[1]=/").known);
+    assert(d("d=x; d[i=0]+=/") == Values(["x", "x/"], true));
+    // An expansion in the subscript, or a glob, doesn't hide a literal value.
+    foreach (index; ["$i", "${a[0]}", "a[0]", "$(echo 0)", "`echo 0`", "$((0))", "\"$i\""])
+        assert(d("d=x; d[" ~ index ~ "]=/") == Values(["x", "/"], true), index);
+    // Where the subscript ends isn't certain: each value it may leave counts.
+    foreach (index; ["b[0]=0", "${a[0]=[}", "${a[0]=]}", "${a:+]=}", "$((a[0]=0))", "\"]=\""])
+        assert(d("d=x; d[" ~ index ~ "]=/").values.canFind("/"), index);
+    assert(d("d=x; d[0]=a[1]=/") == Values(["x", "a[1]=/"], true));
+    assert(d("d=x; d[$i]+=/") == Values(["x", "x/"], true));
+    assert(d("d=x; d[$i]=$y") == Values(["x"], true));
+    assert(d("d=x; d=/*") == Values(["x", "/*"], true));
+    Values ifs(string c) { return literalValues(parse(c).toOption.unwrap("test line parses")).get("IFS", Values()); }
+    assert(ifs("IFS=:; IFS=/") == Values([":", "/"]) && ifs("IFS=:") == Values([":"]));
+    // One set only for a `read` is gone after it.
+    foreach (c; ["IFS= read -r d", "IFS=$x read -r d", "a=b IFS+=: read d", "if IFS=, read d; then :; fi"])
+        assert(ifs(c) == Values(), c);
+    foreach (c; ["IFS=: eval x", "IFS=: true", "export IFS=: read", "IFS=:; IFS=. read d"]) assert(ifs(c) == Values([":"]), c);
+    assert(ifs("IFS=. read IFS") == Values(null, true));
+    assert(ifs("IFS+=:") == Values([defaultIfs ~ ":"], true));
+    foreach (c; ["read -r IFS", "printf -v IFS :", "command read a IFS"]) assert(ifs(c) == Values(null, true), c);
+    assert(ifs("unset IFS") == Values() && ifs("echo IFS") == Values());
+    // Putting a saved `IFS` back adds no value, unless the copy may have changed.
+    foreach (c; ["o=$IFS; IFS=:; IFS=$o", `o="$IFS"; IFS=:; IFS="${o}"`, "local o=$IFS; IFS=:; local IFS=$o"])
+        assert(ifs(c) == Values([":"]), c);
+    foreach (c; ["o=$IFS; o=$x; IFS=$o", "o=$x; o=$IFS; IFS=$o", "o=$IFS; read o; IFS=$o", "o=$IFS; o+=x; IFS=$o",
+        "o=$IFS; o[$i]=x; IFS=$o", "o=$IFS; echo ${o:=$x}; IFS=$o", "o=$IFS; IFS=$o$x", "o=$IFSx; IFS=$o",
+        `o=$IFS; IFS="$o"x`, "IFS=$o"])
+        assert(ifs(c).computed, c);
+    string many;
+    foreach (i; 0 .. maxKnownValues + 1) many ~= "d=" ~ i.to!string ~ "; ";
+    assert(d(many).truncated && d(many).values.length == maxKnownValues);
+}
