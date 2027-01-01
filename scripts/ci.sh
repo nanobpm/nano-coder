@@ -144,6 +144,9 @@ test_() {
     step "commands get default signals under a parent that ignores SIGPIPE"
     # Issue #690: node ignores SIGPIPE and SIGXFSZ, and a command inherited it.
     python3 scripts/test-command-signals.py ./nano-coder
+    step "background processes start after an upgrade deleted the binary"
+    # Issue #694: brew removes the versioned folder a running session started from.
+    python3 scripts/test-upgrade-collector.py ./nano-coder
     step "messages between two machines (real binaries, a stand-in ssh)"
     python3 scripts/test-peer-bridge.py ./nano-coder
     step "output styles (real binary, offline model)"

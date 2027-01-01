@@ -348,6 +348,56 @@ unittest // with a collector, the log stays under its cap with no refresh, and a
     assert(getSize(p) <= t.logCap + collectChunk, "the log stays within its cap");
 }
 
+/// Write an executable `/bin/sh` script at `path`.
+private void writeScript(string path, string body_)
+{
+    import std.file : write, setAttributes;
+    import std.conv : octal;
+    write(path, "#!/bin/sh\n" ~ body_ ~ "\n");
+    setAttributes(path, octal!700);
+}
+
+unittest // a collector binary an upgrade deleted is replaced by a compatible one, or the error says so (issue #694)
+{
+    import std.exception : collectExceptionMsg;
+    import std.file : exists, thisExePath;
+    import std.path : buildPath;
+    import std.process : escapeShellFileName;
+    import std.string : representation;
+    import nano.tools : ToolError;
+    auto dir = tmpDir("upgraded");
+    scope (exit) rmDir(dir);
+    auto gone = buildPath(dir, "Cellar/nano-coder/1.0.0/bin/nano-coder");
+    auto old = buildPath(dir, "old"), hung = buildPath(dir, "hung"), good = buildPath(dir, "good");
+    writeScript(old, "echo 'unknown argument' >&2; exit 2");
+    writeScript(hung, "exec sleep 30");
+    writeScript(good, format(`[ "$2" = %s ] && { echo '%s'; exit; }; : > "$0.ran"; exec %s "$@"`,
+        collectProtocolArg, collectProtocol, escapeShellFileName(thisExePath)));
+    assert(!speaksCollector(gone) && !speaksCollector(old) && speaksCollector(good));
+    assert(!speaksCollector(hung, 50.msecs), "a hung binary is given up on");
+
+    auto t = table(dir);
+    t.collectorExe = gone;
+    t.collectorFallbacks = [buildPath(dir, "missing"), old];
+    auto why = collectExceptionMsg!ToolError(t.start("echo hi", null, dir, false));
+    assert(why.canFind("nano-coder was upgraded under this session") && why.canFind(gone)
+        && why.canFind("/relaunch to continue"), why);
+
+    t.collectorFallbacks ~= good;
+    auto next = t.freshSession(); // the settings survive a session transition
+    next.logDir = dir;
+    next.start("echo hi", null, dir, false);
+    scope (exit) next.endSession();
+    bool copied;
+    foreach (_; 0 .. 200)
+    {
+        copied = readTail(next.items[0].logPath, 64).canFind("hi".representation);
+        if (copied) break;
+        sleepFor(10.msecs);
+    }
+    assert(copied && exists(good ~ ".ran"), "the fallback collected the output");
+}
+
 unittest // the start result masks the label too
 {
     import std.array : replace;
