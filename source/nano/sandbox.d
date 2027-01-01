@@ -290,10 +290,14 @@ string[string] sandboxCacheEnv()
 /// (`../offline`) resolving where they did, since NuGet normalises `..`
 /// before following links. Every failure is ignored and silent, so the
 /// command always runs. `ln -n` keeps a concurrent command's fresh link from
-/// being followed into the user's directory.
+/// being followed into the user's directory. Only the command that renames
+/// the `.nano-setup` marker away (an atomic rename only one can win) retires
+/// the marked directory, so a concurrent command can never move aside the
+/// link another one has just published.
 private enum nugetLinkScript = `from=$1 into=$2 mode=$3; shift 3; n=$into/NuGet; `
     ~ `{ mkdir -p "$into" && { if [ "$mode" = main ]; then `
-    ~ `if [ ! -L "$n" ] && [ -f "$n/.nano-setup" ]; then s=$into/.nano-stale.$$; mv "$n" "$s" && rm -rf "$s"; fi; `
+    ~ `if [ ! -L "$n" ] && mv "$n/.nano-setup" "$into/.nano-claim.$$"; then `
+    ~ `rm -f "$into/.nano-claim.$$"; s=$into/.nano-stale.$$; mv "$n" "$s" && rm -rf "$s"; fi; `
     ~ `[ -e "$n" ] || [ -L "$n" ] || ln -s -n "$from/NuGet" "$n"; `
     ~ `else `
     ~ `[ -L "$n" ] && [ "$(readlink "$n")" = "$from/NuGet" ] && rm -f "$n"; `
@@ -2401,6 +2405,10 @@ unittest // issue #696: parent-relative config paths and additional user-wide co
     r = run(nugetConfigSetup(envC, homeC), envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
     assert(r.output == "feed-c", r.output);
     assert(readLink(nugetC) == joinPath(homeC, ".nuget/NuGet"));
+    assert(!exists(joinPath(homeC, ".nuget/NuGet/.nano-setup")), "the marker claim never goes through the link");
+    // A second setup racing the transition keeps the published link.
+    r = run(nugetConfigSetup(envC, homeC), envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
+    assert(r.output == "feed-c" && readLink(nugetC) == joinPath(homeC, ".nuget/NuGet"), r.output);
     // And back: with the main config gone, our link gives way to a writable directory again.
     remove(joinPath(homeC, ".nuget/NuGet/NuGet.Config"));
     r = run(nugetConfigSetup(envC, homeC), envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/config/company.config"`);
