@@ -185,14 +185,21 @@ unittest
     assert(resolveLaunchExe(staged, &ex) == buildPath(liveDir, "nano-coder"));
 }
 
-/// This process's executable.
+/// The executable path `launchExe` last resolved. macOS can't resolve it any
+/// more once an upgrade has deleted the file (issue #694), so the path found
+/// at startup is kept for then.
+private string resolvedExe;
+
+/// This process's executable. Call it once at startup, so it is still known
+/// after an upgrade deleted it.
 string launchExe()
 {
     import std.file : thisExePath;
     import std.file : exists;
     string exe;
-    try exe = stripDeletedSuffix(thisExePath());
-    catch (Exception) return null; // no executable path: updates can't relaunch, the caller says so
+    try exe = resolvedExe = stripDeletedSuffix(thisExePath());
+    catch (Exception) exe = resolvedExe; // deleted (macOS): the path it had
+    if (!exe.length) return null; // never known: updates can't relaunch, the caller says so
     return resolveLaunchExe(exe, (string p) => p.exists);
 }
 
@@ -229,6 +236,38 @@ string[] relaunchCandidates(string exe, string name, const string[] pathDirs) pu
         out_ ~= buildPath(d, name);
     }
     return out_;
+}
+
+/// Where else the nano-coder started as `exe` may be once an upgrade deleted
+/// that path (issue #694), in order: the path it was invoked by (`argv0`,
+/// when it names one; relative to `cwd`), Homebrew's unversioned `opt` link,
+/// then `relaunchCandidates`. Absolute paths only: these run unasked, so a
+/// relative `PATH` entry must not pick a binary from the workspace.
+string[] collectorFallbacks(string exe, string argv0, string cwd, const string[] pathDirs) pure
+{
+    import std.algorithm.searching : canFind;
+    import std.path : baseName, buildNormalizedPath, isAbsolute;
+    string[] all;
+    if (argv0.canFind('/')) all ~= buildNormalizedPath(cwd, argv0);
+    all ~= brewOptExe(exe);
+    auto name = argv0.baseName;
+    all ~= relaunchCandidates(exe, name.startsWith("nano-coder") ? name : "nano-coder", pathDirs);
+    string[] out_;
+    foreach (c; all)
+        if (c.isAbsolute && c != exe && !out_.canFind(c)) out_ ~= c;
+    return out_;
+}
+
+unittest
+{
+    enum keg = "/opt/homebrew/Cellar/nano-coder/1.82.0/bin/nano-coder";
+    enum opt = "/opt/homebrew/opt/nano-coder/bin/nano-coder", link = "/opt/homebrew/bin/nano-coder";
+    assert(collectorFallbacks(keg, "nano-coder", "/w", ["/opt/homebrew/bin", "", "bin", "/opt/homebrew/bin"]) == [opt, link]);
+    assert(collectorFallbacks(keg, link, "/w", ["/usr/bin"]) == [link, opt, "/usr/bin/nano-coder"]);
+    // A relative invocation is resolved against the startup directory; the gone path itself is not retried.
+    assert(collectorFallbacks("/w/b/nano-coder", "./nano-coder", "/w", []) == ["/w/nano-coder"]);
+    assert(collectorFallbacks("/w/nano-coder", "./nano-coder", "/w", []).length == 0);
+    assert(collectorFallbacks("/x/other", "other", "/w", ["/a"]) == ["/a/nano-coder"]);
 }
 
 /// The first of `relaunchCandidates` that `isExecutable` accepts, or null

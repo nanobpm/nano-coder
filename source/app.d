@@ -60,7 +60,7 @@ import nano.peers : PeerListener, PeerRouter, Inbound, ListenError, settle, conf
 import nano.instructions : ProjectInstructions, InstructionOptions = Options, expandHome;
 import core.atomic : atomicLoad, atomicStore, cas;
 
-enum string packageVersion = "1.84.5";
+enum string packageVersion = "1.84.6";
 enum string versionString = "nano-coder " ~ packageVersion;
 
 enum string usage = `Usage: nano-coder [--model provider/model] [--config PATH] [-p PROMPT]
@@ -4469,6 +4469,14 @@ int appMain(string[] args)
     // A background process's log collector (issue #533): no UI, no session.
     if (args.length == 4 && args[1] == imported!"nano.bgproc".collectLogArg)
         return imported!"nano.bgproc".collectLogMain(args[2], args[3]);
+    // A session whose own binary an upgrade deleted asks whether this one's
+    // collector can stand in (issue #694).
+    if (args.length == 3 && args[1] == imported!"nano.bgproc".collectLogArg
+        && args[2] == imported!"nano.bgproc".collectProtocolArg)
+    {
+        writeln(imported!"nano.bgproc".collectProtocol);
+        return 0;
+    }
     // Running bash commands sit in sessions of their own: kill them when a
     // supervisor or terminal stops nano-coder (issue #436).
     import nano.procreap : reapOnSignals;
@@ -5206,7 +5214,21 @@ int runMain(string[] args)
         imported!"nano.named_secrets".envSourceVars(cfg.secretSpecs));
     // Each process's log is collected by this binary in `__collect-log`
     // mode, which keeps it under its cap for the process's life (issue #533).
-    agent.processes.collectorExe = imported!"std.file".thisExePath;
+    // An upgrade may delete that binary under a running session (issue #694).
+    // Linux names it through this process's exe link, which still reaches the
+    // running image; elsewhere the collector falls back to the upgraded one.
+    {
+        import nano.update : launchExe, collectorFallbacks;
+        import std.process : environment, thisProcessID;
+        import std.path : pathSeparator;
+        import std.array : split;
+        immutable startedAs = imported!"std.file".thisExePath;
+        launchExe(); // remembers the path, for `/relaunch` and `/update` after an upgrade
+        version (linux) agent.processes.collectorExe = imported!"nano.landlock".helperExeOf(thisProcessID);
+        else agent.processes.collectorExe = startedAs;
+        agent.processes.collectorFallbacks = collectorFallbacks(startedAs, args.length ? args[0] : null,
+            imported!"std.file".getcwd, environment.get("PATH", "").split(pathSeparator));
+    }
     void endOwnedProcesses()
     {
         // SessionEnd hooks first, while the session's processes still run.

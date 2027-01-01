@@ -763,6 +763,10 @@ struct ProcessTable
     /// With a collector the log keeps under its byte cap for the process's
     /// whole life, while the session idles and after it ends (`keep`).
     string collectorExe;
+    /// Where else nano-coder may be (issue #694), tried in order when
+    /// `collectorExe` is gone: an upgrade deleted the versioned path this
+    /// session started from. Each must pass `speaksCollector`.
+    string[] collectorFallbacks;
     /// The child handles of the processes this nano-coder started.
     private Pid[uint] children;
     /// Reap-only handles of kept children from earlier sessions (issue
@@ -791,6 +795,7 @@ struct ProcessTable
         t.ownerPoll = ownerPoll;
         t.ownerKillGrace = ownerKillGrace;
         t.collectorExe = collectorExe;
+        t.collectorFallbacks = collectorFallbacks.dup;
         // The children left here are kept ones still running: the new
         // session can't list them, but must still reap them.
         t.orphans = orphans.dup;
@@ -918,7 +923,7 @@ struct ProcessTable
         if (collectorExe.length)
         {
             outF.close();
-            outF = startCollector(collectorExe, logPath, logCap);
+            outF = startCollector(chooseCollector(collectorExe, collectorFallbacks), logPath, logCap);
         }
         Config cfg;
         cfg.preExecFunction = &imported!"nano.safeio".commandChildSetup;
@@ -1945,6 +1950,88 @@ private File openLog(string path)
 
 /// The argument that runs nano-coder as a log collector (`collectLogMain`).
 enum collectLogArg = "__collect-log";
+
+/// Asks a nano-coder binary which collector it runs: `nano-coder
+/// __collect-log --protocol` prints `collectProtocol` and exits (issue #694).
+enum collectProtocolArg = "--protocol";
+
+/// The answer to `collectProtocolArg`. Raise the number when the collector's
+/// arguments, lock or log files change, so a session never hands its log to
+/// another version's collector that treats them differently.
+enum collectProtocol = "nano-coder collect-log 1";
+
+/// Longest a fallback binary may take to answer `collectProtocolArg`.
+enum collectProtocolWait = 5.seconds;
+
+/// Longest answer read from a fallback binary: one that prints this much is no
+/// collector of ours, and is stopped rather than read on.
+private enum collectProtocolMax = 256;
+
+/// Whether `exe` is a nano-coder whose collector speaks `collectProtocol`.
+/// An older one rejects the argument. `exe` is unverified, so it runs like any
+/// command: in a tracked session of its own, which is killed whole (SIGKILL)
+/// when it takes over `wait_`, prints `collectProtocolMax` bytes or exits.
+bool speaksCollector(string exe, Duration wait_ = collectProtocolWait)
+{
+    import std.process : pipe;
+    import std.stdio : StdioException;
+    import std.string : strip;
+    import nano.procreap : sweepSession, track, untrack;
+    import nano.safeio : commandChildSetup, exitedUnreaped, readFd, setNonBlocking;
+    try
+    {
+        // A pipe rather than a file, so its output never reaches the disk.
+        auto p = pipe();
+        Config cfg;
+        cfg.preExecFunction = &commandChildSetup;
+        auto pid = spawnProcess([exe, collectLogArg, collectProtocolArg], File("/dev/null", "r"), p.writeEnd,
+            File("/dev/null", "w"), null, cfg);
+        immutable sid = pid.processID;
+        track(sid);
+        p.writeEnd.close();
+        setNonBlocking(p.readEnd.fileno);
+        auto buf = new ubyte[collectProtocolMax];
+        size_t got;
+        void drain()
+        {
+            while (got < buf.length)
+            {
+                immutable n = readFd(p.readEnd.fileno, buf[got .. $]);
+                if (n <= 0) return; // end of output, or nothing more yet
+                got += n;
+            }
+        }
+        immutable deadline = monoNow + wait_;
+        bool exited;
+        for (;;)
+        {
+            exited = exitedUnreaped(sid); // before the drain, which then reads all it printed
+            drain();
+            if (exited || got == buf.length || monoNow >= deadline) break;
+            sleepFor(5.msecs);
+        }
+        // Swept while the leader is unreaped: its pid can't name another session yet.
+        sweepSession(sid);
+        untrack(sid);
+        return wait(pid) == 0 && exited && got < buf.length && lossyUtf8(buf[0 .. got]).strip == collectProtocol;
+    }
+    catch (ProcessException) return false; // it can't be run: not a usable collector
+    catch (StdioException) return false; // no pipe to read the answer from: ditto
+    catch (ErrnoException) return false; // no /dev/null: ditto
+}
+
+/// The executable to run a log collector with: `exe` while it exists, else
+/// the first of `fallbacks` that is executable and passes `speaksCollector`
+/// (issue #694). Throws when an upgrade left none.
+private string chooseCollector(string exe, const string[] fallbacks)
+{
+    import nano.safeio : isExecutableFile;
+    if (isExecutableFile(exe)) return exe;
+    foreach (f; fallbacks)
+        if (isExecutableFile(f) && speaksCollector(f)) return f;
+    throw new ToolError(format("process: can't start the log collector: nano-coder was upgraded under this session "
+        ~ "(%s is gone, and no compatible nano-coder was found in its place); /relaunch to continue", exe));
+}
 
 /// Most bytes the collector reads before it checks the log's size: the log
 /// stays within `cap` plus this.
