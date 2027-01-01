@@ -14,12 +14,33 @@ Usage: scripts/test-upgrade-collector.py [path/to/nano-coder]
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def collected(result, wait=20):
+    """What the collector wrote to the started process's log, once it has a full line.
+
+    `start` itself waits only 300 ms for output, which a loaded machine can exceed.
+    The session stays open meanwhile: it is waiting for this model reply.
+    """
+    log = re.search(r"^Log: (.+)$", result, re.MULTILINE)
+    text = ""
+    deadline = time.monotonic() + wait
+    while log and "\n" not in text and time.monotonic() < deadline:
+        try:
+            with open(log.group(1)) as f:
+                text = f.read()
+        except FileNotFoundError:
+            pass
+        time.sleep(0.02)
+    return text
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,7 +57,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         last = body["messages"][-1]
         if last["role"] == "tool":
-            self.server.result = json.dumps(last["content"])
+            content = last["content"]
+            self.server.result = content if isinstance(content, str) else "\n".join(c["text"] for c in content)
+            self.server.output = collected(self.server.result)
             message, finish = {"role": "assistant", "content": "done"}, "stop"
         else:
             self.server.upgrade()
@@ -70,10 +93,10 @@ def install(root, version, binary):
 
 
 def run(binary, case):
-    """One session, upgraded as `case` says; the `process` tool's result."""
+    """One session, upgraded as `case` says; the `process` tool's result and the collected output."""
     work = os.path.realpath(tempfile.mkdtemp(prefix="nano-upgrade."))
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.result = None
+    server.result, server.output = None, ""
     started = False
     try:
         link = install(work, "1.0.0", binary)
@@ -104,7 +127,7 @@ def run(binary, case):
                             "--yolo", "--no-hooks"], executable=link, cwd=work, env=env,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         assert p.returncode == 0 and server.result, (case, p.returncode, p.stdout, p.stderr)
-        return server.result
+        return server.result, server.output
     finally:
         if started:  # shutdown() blocks forever on a server that never served
             server.shutdown()
@@ -133,9 +156,9 @@ def main():
     check_setup_failure()
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./nano-coder")
     for case in ("upgraded", "removed", "incompatible"):
-        result = run(binary, case)
+        result, output = run(binary, case)
         if case == "upgraded" or sys.platform == "linux":
-            assert "Started process 1" in result and "collected-output" in result, (case, result)
+            assert "Started process 1" in result and output == "collected-output\n", (case, result, output)
         else:
             assert "nano-coder was upgraded under this session" in result and "/relaunch" in result, (case, result)
     print("ok")
