@@ -283,11 +283,15 @@ string[string] sandboxCacheEnv()
 /// exported functions included.
 private enum nugetSetupScript = `(` ~ nugetLinkScript ~ `) >/dev/null 2>&1 || :; shift 3; exec "$@"`;
 
-/// The variables `bash` itself acts on or rewrites at startup even with `-p`:
-/// it replaces the shell options with its own, and warns on stderr about a
-/// bad locale, compatibility level or trace descriptor. The setup's `bash`
-/// runs without them and the command gets them back (see `shellHandover`).
-private immutable string[] shellStartupVars = ["SHELLOPTS", "BASHOPTS", "LC_ALL", "BASH_COMPAT", "BASH_XTRACEFD"];
+/// The variables one more `bash` before the command would change for it, even
+/// with `-p`: it replaces the shell options with its own, warns on stderr
+/// about a bad locale, compatibility level, trace descriptor or shell level,
+/// and exports its own `_`, `SHLVL` and `BASH_ARGV0`. The setup's `bash` runs
+/// without them and the command gets them back (see `shellHandover`). Found
+/// by comparing the command's environment with and without an extra `bash`
+/// for every variable bash knows; the others it resets the same way each time.
+private immutable string[] shellStartupVars = ["SHELLOPTS", "BASHOPTS", "LC_ALL", "BASH_COMPAT", "BASH_XTRACEFD",
+    "SHLVL", "BASH_ARGV0", "_"];
 
 /// The `env` prefix that gives the command its own `shellStartupVars`: the
 /// value in `env` (what the launcher sets), else the one in `inherited` unless
@@ -311,8 +315,8 @@ unittest // issue #696: a withheld variable is never handed back to the command
 {
     string[string] none;
     auto inherited = ["SHELLOPTS": "xtrace", "LC_ALL": "C", "BASH_ENV": "/secret"];
-    assert(shellHandover(none, inherited, ["SHELLOPTS"]) == ["/usr/bin/env", "-u", "SHELLOPTS",
-        "-u", "BASHOPTS", "-u", "BASH_COMPAT", "-u", "BASH_XTRACEFD", "LC_ALL=C"]);
+    assert(shellHandover(none, inherited, ["SHELLOPTS"]) == ["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS",
+        "-u", "BASH_COMPAT", "-u", "BASH_XTRACEFD", "-u", "SHLVL", "-u", "BASH_ARGV0", "-u", "_", "LC_ALL=C"]);
     // What the launcher sets itself wins over both.
     assert(shellHandover(["SHELLOPTS": ""], inherited, ["SHELLOPTS"])[$ - 2 .. $] == ["SHELLOPTS=", "LC_ALL=C"]);
 }
@@ -385,7 +389,8 @@ string[] nugetConfigSetup(ref string[string] env, string home, const string[] st
     foreach (k; shellStartupVars)
     {
         unset ~= ["-u", k];
-        if (auto v = environment.get(k)) inherited[k] = v;
+        // By presence: a variable set to nothing is handed over too.
+        if (k in environment) inherited[k] = environment.get(k, "");
     }
     // `LC_ALL=C` also keeps `bash` from trying (and warning about) LC_CTYPE and LANG.
     return ["/usr/bin/env"] ~ unset ~ ["LC_ALL=C", "bash", "-p", "-c", nugetSetupScript, "bash", from, into, mode]
@@ -2527,7 +2532,7 @@ unittest // issue #696: the setup passes the user's environment on unchanged and
     auto startup = joinPath(base, "bash env");
     write(startup, "echo startup\n");
     string[string] none;
-    enum show = `echo "$from $into $mode $n $e $m $SHLVL"; fn; printf '%s\n' "$BASH_ENV"; exec /usr/bin/env`;
+    enum show = `echo "$_ $from $into $mode $n $e $m $SHLVL"; fn; printf '%s\n' "$BASH_ENV"; exec /usr/bin/env`;
     // Runs `show` with and without the setup, given `extra` and nothing inherited.
     void same(string[string] extra, string expect = null)
     {
@@ -2561,6 +2566,10 @@ unittest // issue #696: the setup passes the user's environment on unchanged and
     same(["LC_ALL": "xx_XX.bad"]);
     same(["LC_CTYPE": "xx_XX.bad", "LANG": "xx_XX.bad"]);
     same(["BASH_COMPAT": "bad", "BASH_XTRACEFD": "99"]);
+    // What every bash rewrites for its children, even without a warning.
+    same(["_": "/usr/bin/nano-coder", "SHLVL": "-1", "BASH_ARGV0": "mine"]);
+    same(["_": "", "SHLVL": "", "BASH_ARGV0": "", "LC_ALL": ""]);
+    same(["SHLVL": "999"]);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes

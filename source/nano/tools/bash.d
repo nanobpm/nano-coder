@@ -1463,6 +1463,50 @@ unittest
     assert(r.exitCode == 0); // no crash, no output, no heartbeat
 }
 
+// issue #696: variables this process inherited reach a command run behind the
+// NuGet setup unchanged, whether they are set, set to nothing or absent.
+unittest
+{
+    import nano.sandbox : toolCacheEnv;
+    import std.algorithm : canFind;
+    import std.conv : to;
+    import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+    import std.path : buildPath;
+    import std.process : environment, execute, thisProcessID;
+    auto base = buildPath(tempDir, "nano-nuget-env-" ~ thisProcessID.to!string);
+    scope (exit) rmdirRecurse(base);
+    mkdirRecurse(buildPath(base, "h/.nuget/NuGet"));
+    write(buildPath(base, "h/.nuget/NuGet/NuGet.Config"), "feed");
+    static immutable names = ["LC_ALL", "SHLVL", "_", "BASH_ARGV0", "BASH_COMPAT"];
+    string[string] old, none;
+    foreach (k; names) if (k in environment) old[k] = environment.get(k, "");
+    scope (exit) foreach (k; names)
+    {
+        if (auto v = k in old) environment[k] = *v;
+        else environment.remove(k);
+    }
+    // `$_` first: any command before it would overwrite it.
+    enum show = `echo "[$_] ${LC_ALL+set}[$LC_ALL] $SHLVL ${BASH_COMPAT+set}"; /usr/bin/env | grep ^BASH_ARGV0=`;
+    void same(const string[string] vars, string expect)
+    {
+        foreach (k; names)
+        {
+            if (auto v = k in vars) environment[k] = *v;
+            else environment.remove(k);
+        }
+        auto env = toolCacheEnv(buildPath(base, "cache"), none);
+        auto setup = nugetConfigSetup(env, buildPath(base, "h"));
+        assert(setup.length);
+        auto plain = execute(["/usr/bin/env", "bash", "-c", show], env);
+        auto r = execute(setup ~ ["bash", "-c", show], env);
+        assert(plain.output.canFind(expect), plain.output);
+        assert(r == plain, r.output ~ "\n--- without the setup:\n" ~ plain.output);
+    }
+    same(["LC_ALL": "", "_": "", "BASH_ARGV0": ""], "[] set[] 1");
+    same(["LC_ALL": "C", "_": "/usr/bin/nano-coder", "SHLVL": "-1", "BASH_ARGV0": "mine"], "[/usr/bin/nano-coder] set[C] 0");
+    same(none, "[] 1");
+}
+
 // issue #491: a named secret reaches its command's environment only, the
 // sink learns the value, and refusals and failures never show it
 unittest
