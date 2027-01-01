@@ -110,7 +110,9 @@ def interactive(args, steps):
     try:
         for line, expect in steps:
             if callable(line):
-                line()
+                # False: not yet. The terminal is read meanwhile, or nano-coder blocks once its buffer is full.
+                ran = []  # it must not run again once it has succeeded, and read_until asks twice
+                read_until(lambda: ran or line() is not False and not ran.append(True), "end of the turn")
             elif line is not None:
                 enter(line)
             if expect is not None:
@@ -341,13 +343,9 @@ try:
     sessions = os.path.join(root, "sessions")
 
     def break_log():
-        end = time.monotonic() + 30
-        while True:  # not under the running turn's own records
-            with open(newest()) as f:
-                if '"turn_end"' in f.read():
-                    break
-            assert time.monotonic() < end, "the first turn did not end"
-            time.sleep(0.05)
+        with open(newest()) as f:
+            if '"turn_end"' not in f.read():
+                return False  # not under the running turn's own records
         os.rename(sessions, sessions + ".away")
         write(sessions, "not a directory")
 

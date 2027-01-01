@@ -31,7 +31,8 @@ turn is cancelled is dropped (with a note showing its text).
 Press **Ctrl-Enter** (or Cmd-Enter) instead to **queue** the message: it waits in a queue
 and runs as a later prompt — one per turn, in the order you sent them. Ctrl-Enter needs a
 terminal that reports modified keys (modifyOtherKeys or the kitty keyboard protocol, e.g.
-xterm, kitty, WezTerm, Ghostty, iTerm2); elsewhere use `/queue add message`. The status
+xterm, kitty, WezTerm, Ghostty, iTerm2), which nano-coder turns on while it reads keys;
+elsewhere press **Ctrl-J** or use `/queue add message`. The status
 line shows how many are waiting. Edit the queue at any time
 (even mid-turn) with `/queue`: `/queue` lists the waiting messages, `/queue remove N`
 drops one (or several, `/queue remove N M`), `/queue edit N new text` rewrites one, and
@@ -218,8 +219,8 @@ On a width change it re-renders the entire frame (clearing the screen and scroll
 of relying on the terminal's native reflow, and resizes are debounced (~40ms) so a drag
 settles on one clean redraw. The `/` command menu is drawn under the input editor as part of
 the frame. The prompt shows whose turn it is: a green `›` with a dim `ready` hint
-when nano-coder is waiting for you, and a spinner with `working 12s · Enter steers, Esc Esc
-cancels` while a turn runs (the hint shows while the input is empty). The `working` count is
+when nano-coder is waiting for you, and a spinner with `working 12s · Enter steers,
+Ctrl-Enter queues, Esc Esc cancels` while a turn runs (the hint shows while the input is empty). The `working` count is
 working time, not wall time: while the turn is blocked waiting for a picker — the agent
 asking a question, or the turn-cap prompt — the clock pauses, so the time you spend
 answering does not inflate it. It never captures the mouse. When stdout is not a terminal

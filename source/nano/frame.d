@@ -2523,7 +2523,7 @@ string promptGlyph(bool busy, long elapsedMs) pure
 /// The dim hint after the cursor of an empty editor: whose turn it is.
 string promptHint(bool busy, long elapsedMs) pure
 {
-    return busy ? "working " ~ elapsedText(elapsedMs) ~ " · Enter steers, Esc Esc cancels"
+    return busy ? "working " ~ elapsedText(elapsedMs) ~ " · Enter steers, Ctrl-Enter queues, Esc Esc cancels"
         : "ready · type a message, /help for commands";
 }
 
@@ -2589,7 +2589,7 @@ unittest // elapsed text, glyph and hint
     assert(elapsedText(4999) == "4s" && elapsedText(65_000) == "1m 05s");
     assert(promptGlyph(false, 0).canFind("›"));
     assert(promptGlyph(true, 0).canFind("⠋") && promptGlyph(true, 150).canFind("⠙"));
-    assert(promptHint(true, 12_000) == "working 12s · Enter steers, Esc Esc cancels");
+    assert(promptHint(true, 12_000) == "working 12s · Enter steers, Ctrl-Enter queues, Esc Esc cancels");
     assert(promptHint(false, 0)[0 .. 5] == "ready");
     assert(cellWidth('\uE000') == 1 && cellWidth('\uE001') == 1);
 }
