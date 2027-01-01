@@ -74,6 +74,7 @@ def run(binary, case):
     work = os.path.realpath(tempfile.mkdtemp(prefix="nano-upgrade."))
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.result = None
+    started = False
     try:
         link = install(work, "1.0.0", binary)
 
@@ -89,6 +90,7 @@ def run(binary, case):
                 install(work, "2.0.0", other)
         server.upgrade = upgrade
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        started = True
         config = os.path.join(work, "config.toml")
         with open(config, "w") as f:
             f.write('default_provider = "fake"\npersist_sessions = false\nproject_instructions = false\n'
@@ -104,12 +106,31 @@ def run(binary, case):
         assert p.returncode == 0 and server.result, (case, p.returncode, p.stdout, p.stderr)
         return server.result
     finally:
-        server.shutdown()
+        if started:  # shutdown() blocks forever on a server that never served
+            server.shutdown()
         server.server_close()
         shutil.rmtree(work, ignore_errors=True)
 
 
+def check_setup_failure():
+    """A failed install is reported; cleanup must not wait for a server that never served."""
+    errors = []
+
+    def attempt():
+        try:
+            run(os.path.join(os.path.dirname(os.path.abspath(__file__)), "no-such-binary"), "removed")
+        except FileNotFoundError as e:
+            errors.append(e)
+    # A daemon thread, so that a hang fails here instead of blocking the exit.
+    t = threading.Thread(target=attempt, daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), "run() hung after a setup failure"
+    assert errors, "run() did not report the setup failure"
+
+
 def main():
+    check_setup_failure()
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./nano-coder")
     for case in ("upgraded", "removed", "incompatible"):
         result = run(binary, case)
