@@ -316,7 +316,7 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         // Toolchain caches go to a writable per-run dir, not `$HOME` (#434).
         env = sandboxCacheEnv();
-        auto setup = nugetConfigSetup(env, imported!"nano.paths".homeDir());
+        auto setup = nugetConfigSetup(env, imported!"nano.paths".homeDir(), stripEnv);
         // Through the egress proxy when `allow_hosts` is set (issue #334).
         foreach (k, v; sandbox.egressEnv()) env[k] = v;
         import std.file : getcwd;

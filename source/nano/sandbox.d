@@ -274,15 +274,48 @@ string[string] sandboxCacheEnv()
     return env;
 }
 
-/// What `nugetConfigSetup` puts before the command: runs the link script `$1`
-/// with its three arguments, then execs the command. The user's environment
-/// must reach the command unchanged, so the script's variables stay in a
-/// `/bin/sh` child, and what execs is the `bash` that runs the command anyway:
-/// dash would drop exported bash functions and every variable whose name is no
-/// shell identifier. `$5` is the user's `BASH_ENV`, kept from this first
-/// `bash` so that the startup file runs once, in the command's own shell.
-private enum nugetSetupScript = `/bin/sh -c "$1" sh "$2" "$3" "$4" >/dev/null 2>&1 || :; `
-    ~ `[ -z "$5" ] || BASH_ENV=$5; shift 5; exec "$@"`;
+/// What `nugetConfigSetup` puts before the command: makes the links from its
+/// three arguments in a subshell, then execs the rest. It runs as `bash -p`,
+/// which neither runs `BASH_ENV` nor imports functions or shell options, yet
+/// leaves them in the environment: the command's own `bash` gets exactly what
+/// the launcher gave, and a value withheld as a secret is never read here.
+/// Not `/bin/sh`: dash drops every variable whose name is no shell identifier,
+/// exported functions included.
+private enum nugetSetupScript = `(` ~ nugetLinkScript ~ `) >/dev/null 2>&1 || :; shift 3; exec "$@"`;
+
+/// The variables `bash` itself acts on or rewrites at startup even with `-p`:
+/// it replaces the shell options with its own, and warns on stderr about a
+/// bad locale, compatibility level or trace descriptor. The setup's `bash`
+/// runs without them and the command gets them back (see `shellHandover`).
+private immutable string[] shellStartupVars = ["SHELLOPTS", "BASHOPTS", "LC_ALL", "BASH_COMPAT", "BASH_XTRACEFD"];
+
+/// The `env` prefix that gives the command its own `shellStartupVars`: the
+/// value in `env` (what the launcher sets), else the one in `inherited` unless
+/// `strip` names it, since a launcher withholds those (issue #491). Any other
+/// is unset.
+private string[] shellHandover(const string[string] env, const string[string] inherited, const string[] strip) pure
+{
+    import std.algorithm : canFind;
+    string[] unset, set;
+    foreach (k; shellStartupVars)
+    {
+        auto v = k in env;
+        if (v is null && !strip.canFind(k)) v = k in inherited;
+        if (v is null) unset ~= ["-u", k];
+        else set ~= k ~ "=" ~ *v;
+    }
+    return ["/usr/bin/env"] ~ unset ~ set;
+}
+
+unittest // issue #696: a withheld variable is never handed back to the command
+{
+    string[string] none;
+    auto inherited = ["SHELLOPTS": "xtrace", "LC_ALL": "C", "BASH_ENV": "/secret"];
+    assert(shellHandover(none, inherited, ["SHELLOPTS"]) == ["/usr/bin/env", "-u", "SHELLOPTS",
+        "-u", "BASHOPTS", "-u", "BASH_COMPAT", "-u", "BASH_XTRACEFD", "LC_ALL=C"]);
+    // What the launcher sets itself wins over both.
+    assert(shellHandover(["SHELLOPTS": ""], inherited, ["SHELLOPTS"])[$ - 2 .. $] == ["SHELLOPTS=", "LC_ALL=C"]);
+}
 
 /// The script that makes the links in the sandboxed child. `$1` is the
 /// user's `~/.nuget`, `$2` the relocated `.nuget`, `$3` what the parent found:
@@ -331,9 +364,9 @@ private enum nugetLinkScript = `from=$1 into=$2 mode=$3; n=$into/NuGet; `
 /// sibling for the layout found (`…-main` or `…-extra`), so a `NuGet`
 /// directory dotnet filled with defaults before the user added a config is
 /// never in the way of the link, and no command has to swap one for the other
-/// while another is using it. A `BASH_ENV` is emptied in `env` and restored by
-/// the setup (see `nugetSetupScript`).
-string[] nugetConfigSetup(ref string[string] env, string home)
+/// while another is using it. `strip` names the variables the launcher
+/// withholds from the command.
+string[] nugetConfigSetup(ref string[string] env, string home, const string[] strip = null)
 {
     import std.file : exists;
     import std.process : environment;
@@ -347,10 +380,16 @@ string[] nugetConfigSetup(ref string[string] env, string home)
     if (mode is null) return null;
     *cliHome ~= "-" ~ mode;
     auto into = joinPath(*cliHome, ".nuget");
-    auto given = "BASH_ENV" in env;
-    immutable bashEnv = given ? *given : environment.get("BASH_ENV");
-    if (bashEnv.length) env["BASH_ENV"] = "";
-    return ["bash", "-c", nugetSetupScript, "bash", nugetLinkScript, from, into, mode, bashEnv];
+    string[string] inherited;
+    string[] unset;
+    foreach (k; shellStartupVars)
+    {
+        unset ~= ["-u", k];
+        if (auto v = environment.get(k)) inherited[k] = v;
+    }
+    // `LC_ALL=C` also keeps `bash` from trying (and warning about) LC_CTYPE and LANG.
+    return ["/usr/bin/env"] ~ unset ~ ["LC_ALL=C", "bash", "-p", "-c", nugetSetupScript, "bash", from, into, mode]
+        ~ shellHandover(env, inherited, strip);
 }
 
 private struct PinnedTmp { string raw; string canon; }
@@ -2472,10 +2511,12 @@ unittest // issue #696: a child that can't list ~/.nuget still links NuGet, so i
     assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == joinPath(dotNuget, "NuGet"));
 }
 
-unittest // issue #696: the setup passes the user's environment on to the command unchanged
+unittest // issue #696: the setup passes the user's environment on unchanged and adds no output
 {
-    import std.file : write, mkdirRecurse;
+    import std.algorithm : canFind, sort;
+    import std.file : write, mkdirRecurse, readLink;
     import std.process : execute, Config, environment;
+    import std.string : splitLines;
     import core.sys.posix.unistd : getuid;
     auto base = outsideDir();
     scope (exit) rmTree(base);
@@ -2485,27 +2526,41 @@ unittest // issue #696: the setup passes the user's environment on to the comman
     assert(privateDir(root, getuid()));
     auto startup = joinPath(base, "bash env");
     write(startup, "echo startup\n");
-    // Names the link script uses, an exported bash function, a name that is no
-    // shell identifier, and a startup file, which must run once.
-    string[string] user = ["from": "u1", "into": "u2", "mode": "u3", "n": "u4", "e": "u5", "m": "u6",
-        "BASH_FUNC_fn%%": "() { echo function; }", "A-B": "dash", "BASH_ENV": startup,
-        "PATH": environment.get("PATH", "/usr/bin:/bin")];
     string[string] none;
-    auto env = toolCacheEnv(root, none, home);
-    foreach (k, v; user) env[k] = v;
-    auto setup = nugetConfigSetup(env, home);
     enum show = `echo "$from $into $mode $n $e $m $SHLVL"; fn; printf '%s\n' "$BASH_ENV"; exec /usr/bin/env`;
-    auto plainEnv = env.dup;
-    plainEnv["BASH_ENV"] = startup;
-    import std.algorithm : sort;
-    import std.string : splitLines;
-    auto plain = execute(["bash", "-c", show], plainEnv, Config.newEnv, size_t.max, base);
-    auto r = execute(setup ~ ["bash", "-c", show], env, Config.newEnv, size_t.max, base);
-    assert(plain.status == 0 && r.status == 0, r.output);
-    auto want = plain.output.splitLines, got = r.output.splitLines;
-    sort(want);
-    sort(got);
-    assert(got == want, r.output ~ "\n--- without the setup:\n" ~ plain.output);
+    // Runs `show` with and without the setup, given `extra` and nothing inherited.
+    void same(string[string] extra, string expect = null)
+    {
+        // Names the link script uses, an exported bash function, a name that is no
+        // shell identifier, and a startup file, which must run once.
+        auto env = toolCacheEnv(root, none, home);
+        foreach (k, v; ["from": "u1", "into": "u2", "mode": "u3", "n": "u4", "e": "u5", "m": "u6",
+            "BASH_FUNC_fn%%": "() { echo function; }", "A-B": "dash", "BASH_ENV": startup,
+            "PATH": environment.get("PATH", "/usr/bin:/bin")]) env[k] = v;
+        foreach (k, v; extra) env[k] = v;
+        auto setup = nugetConfigSetup(env, home, shellStartupVars);
+        // By name, as the sandbox launcher does: bash's warnings start with its argv[0].
+        auto plain = execute(["/usr/bin/env", "bash", "-c", show], env, Config.newEnv, size_t.max, base);
+        auto r = execute(setup ~ ["bash", "-c", show], env, Config.newEnv, size_t.max, base);
+        assert(plain.status == r.status, r.output);
+        assert(plain.output.canFind(expect), plain.output);
+        auto want = plain.output.splitLines, got = r.output.splitLines;
+        sort(want);
+        sort(got);
+        assert(got == want, r.output ~ "\n--- without the setup:\n" ~ plain.output);
+        // The links are there whatever the shell options say.
+        assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == joinPath(home, ".nuget/NuGet"));
+        rmTree(joinPath(root, "dotnet"));
+    }
+    same(none, "startup");
+    same(["SHELLOPTS": "xtrace"], "+ ");
+    same(["SHELLOPTS": "verbose:noglob:noexec"]);
+    same(["SHELLOPTS": "", "BASHOPTS": "failglob"]);
+    same(["CDPATH": "/", "GLOBIGNORE": "*", "POSIXLY_CORRECT": "1"]);
+    // Each bash may warn about these on stderr: only the command's own does.
+    same(["LC_ALL": "xx_XX.bad"]);
+    same(["LC_CTYPE": "xx_XX.bad", "LANG": "xx_XX.bad"]);
+    same(["BASH_COMPAT": "bad", "BASH_XTRACEFD": "99"]);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
