@@ -2173,12 +2173,28 @@ T withSigpipeIgnored(T)(scope T delegate() @safe dg) @trusted
 }
 
 import std.process : Pid;
-/// `std.process.kill(pid)`. It is @system only because of the `Pid` class
-/// handle; the signal goes to the pid it holds.
+/// SIGKILL `pid`, for a caller that gave up on it and reaps it next: a child
+/// can ignore SIGTERM, and the `wait` would then block for as long as it runs.
+/// `std.process.kill` is @system only because of the `Pid` class handle; the
+/// signal goes to the pid it holds.
 void killProcess(Pid pid) @trusted
 {
+    import core.sys.posix.signal : SIGKILL;
     import std.process : kill;
-    kill(pid);
+    kill(pid, SIGKILL);
+}
+
+unittest // a child that ignores SIGTERM can be killed and reaped at once (issue #694)
+{
+    import core.sys.posix.signal : SIGKILL;
+    import std.process : pipe, spawnProcess, wait;
+    auto p = pipe();
+    auto pid = spawnProcess(["sh", "-c", "trap '' TERM; echo ready; exec sleep 30"], File("/dev/null", "r"), p.writeEnd);
+    p.writeEnd.close();
+    ubyte[16] buf;
+    assert(readFd(p.readEnd.fileno, buf[]) > 0, "the trap is set");
+    killProcess(pid);
+    assert(wait(pid) == -SIGKILL);
 }
 
 /// `fsync(2)`.

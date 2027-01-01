@@ -12,7 +12,7 @@ import std.format : format;
 import std.json : parseJSON, JSONValue;
 
 import nano.bgproc;
-import nano.clock : sleepFor;
+import nano.clock : monoNow, sleepFor;
 
 private ProcessTable table(string dir)
 {
@@ -370,11 +370,13 @@ unittest // a collector binary an upgrade deleted is replaced by a compatible on
     auto gone = buildPath(dir, "Cellar/nano-coder/1.0.0/bin/nano-coder");
     auto old = buildPath(dir, "old"), hung = buildPath(dir, "hung"), good = buildPath(dir, "good");
     writeScript(old, "echo 'unknown argument' >&2; exit 2");
-    writeScript(hung, "exec sleep 30");
+    writeScript(hung, "trap '' TERM; exec sleep 30");
     writeScript(good, format(`[ "$2" = %s ] && { echo '%s'; exit; }; : > "$0.ran"; exec %s "$@"`,
         collectProtocolArg, collectProtocol, escapeShellFileName(thisExePath)));
     assert(!speaksCollector(gone) && !speaksCollector(old) && speaksCollector(good));
-    assert(!speaksCollector(hung, 50.msecs), "a hung binary is given up on");
+    immutable t0 = monoNow;
+    assert(!speaksCollector(hung, 100.msecs), "a hung binary is given up on");
+    assert(monoNow - t0 < 20.seconds, "though it ignores SIGTERM");
 
     auto t = table(dir);
     t.collectorExe = gone;
@@ -396,6 +398,34 @@ unittest // a collector binary an upgrade deleted is replaced by a compatible on
         sleepFor(10.msecs);
     }
     assert(copied && exists(good ~ ".ran"), "the fallback collected the output");
+}
+
+unittest // a fallback binary that floods its answer is stopped at the cap, with all it started (issue #694)
+{
+    import std.conv : to;
+    import std.file : readText;
+    import std.path : buildPath;
+    import std.string : strip;
+    import nano.safeio : processExists, processIsZombie;
+    auto dir = tmpDir("flood");
+    scope (exit) rmDir(dir);
+    auto flood = buildPath(dir, "flood"), chatty = buildPath(dir, "chatty");
+    writeScript(flood, `sleep 30 & echo $! > "$0.pid"; exec yes`);
+    immutable t0 = monoNow;
+    assert(!speaksCollector(flood, 60.seconds));
+    assert(monoNow - t0 < 20.seconds, "stopped by its output, not by the deadline");
+    immutable child = readText(flood ~ ".pid").strip.to!int;
+    bool alive = true;
+    foreach (_; 0 .. 200)
+    {
+        alive = processExists(child) && !processIsZombie(child);
+        if (!alive) break;
+        sleepFor(10.msecs);
+    }
+    assert(!alive, "what it started is killed too");
+    // The right answer followed by too much output is refused, even from one that exits.
+    writeScript(chatty, format("echo '%s'; printf '%%0300d' 0", collectProtocol));
+    assert(!speaksCollector(chatty));
 }
 
 unittest // the start result masks the label too

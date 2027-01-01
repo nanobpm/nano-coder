@@ -1962,42 +1962,61 @@ enum collectProtocol = "nano-coder collect-log 1";
 /// Longest a fallback binary may take to answer `collectProtocolArg`.
 enum collectProtocolWait = 5.seconds;
 
+/// Longest answer read from a fallback binary: one that prints this much is no
+/// collector of ours, and is stopped rather than read on.
+private enum collectProtocolMax = 256;
+
 /// Whether `exe` is a nano-coder whose collector speaks `collectProtocol`.
-/// An older one rejects the argument; a hung one is killed after `wait_`.
+/// An older one rejects the argument. `exe` is unverified, so it runs like any
+/// command: in a tracked session of its own, which is killed whole (SIGKILL)
+/// when it takes over `wait_`, prints `collectProtocolMax` bytes or exits.
 bool speaksCollector(string exe, Duration wait_ = collectProtocolWait)
 {
-    import std.process : tryWait;
+    import std.process : pipe;
+    import std.stdio : StdioException;
     import std.string : strip;
-    import nano.safeio : killProcess;
+    import nano.procreap : sweepSession, track, untrack;
+    import nano.safeio : commandChildSetup, exitedUnreaped, readFd, setNonBlocking;
     try
     {
-        // A file rather than a pipe, so no amount of output can block it.
-        auto out_ = File.tmpfile();
-        auto pid = spawnProcess([exe, collectLogArg, collectProtocolArg], File("/dev/null", "r"), out_,
-            File("/dev/null", "w"), null, Config.retainStdout);
-        auto deadline = monoNow + wait_;
+        // A pipe rather than a file, so its output never reaches the disk.
+        auto p = pipe();
+        Config cfg;
+        cfg.preExecFunction = &commandChildSetup;
+        auto pid = spawnProcess([exe, collectLogArg, collectProtocolArg], File("/dev/null", "r"), p.writeEnd,
+            File("/dev/null", "w"), null, cfg);
+        immutable sid = pid.processID;
+        track(sid);
+        p.writeEnd.close();
+        setNonBlocking(p.readEnd.fileno);
+        auto buf = new ubyte[collectProtocolMax];
+        size_t got;
+        void drain()
+        {
+            while (got < buf.length)
+            {
+                immutable n = readFd(p.readEnd.fileno, buf[got .. $]);
+                if (n <= 0) return; // end of output, or nothing more yet
+                got += n;
+            }
+        }
+        immutable deadline = monoNow + wait_;
+        bool exited;
         for (;;)
         {
-            auto w = tryWait(pid);
-            if (w.terminated)
-            {
-                if (w.status != 0) return false;
-                break;
-            }
-            if (monoNow >= deadline)
-            {
-                killProcess(pid);
-                wait(pid);
-                return false;
-            }
+            exited = exitedUnreaped(sid); // before the drain, which then reads all it printed
+            drain();
+            if (exited || got == buf.length || monoNow >= deadline) break;
             sleepFor(5.msecs);
         }
-        out_.rewind();
-        auto buf = new ubyte[256];
-        return lossyUtf8(out_.rawRead(buf)).strip == collectProtocol;
+        // Swept while the leader is unreaped: its pid can't name another session yet.
+        sweepSession(sid);
+        untrack(sid);
+        return wait(pid) == 0 && exited && got < buf.length && lossyUtf8(buf[0 .. got]).strip == collectProtocol;
     }
     catch (ProcessException) return false; // it can't be run: not a usable collector
-    catch (ErrnoException) return false; // no temp file to read the answer from: ditto
+    catch (StdioException) return false; // no pipe to read the answer from: ditto
+    catch (ErrnoException) return false; // no /dev/null: ditto
 }
 
 /// The executable to run a log collector with: `exe` while it exists, else
