@@ -24,6 +24,8 @@ import nano.arith : toLong;
 import std.string : representation;
 import nano.safeio : jsonText, jsonPretty;
 import nano.clock : monoNow, sleepFor;
+import core.time : Duration, seconds;
+import nano.safeio : stopChild, stopGrace;
 
 import nano.safeio : listDir, readBytes;
 
@@ -991,9 +993,13 @@ private void fetchCommit(string url, string sha, string dest)
     git(dest, ["-c", "advice.detachedHead=false", "checkout", "-q", "--detach", sha]);
 }
 
-private void git(string dir, string[] args)
+/// Run git in `dir`; past `timeout` (or, in tests, once `expireWhen` exists)
+/// it is stopped with SIGTERM, then SIGKILL after `grace`, so it can stop
+/// its own helpers.
+private void git(string dir, string[] args, Duration timeout = fetchTimeoutSecs.seconds,
+    Duration grace = stopGrace, string expireWhen = null)
 {
-    import std.process : pipeProcess, Redirect, tryWait, kill, wait, Config;
+    import std.process : tryWait, Config;
     import core.thread : Thread;
     import core.time : msecs, seconds, MonoTime;
     import std.stdio : File;
@@ -1005,7 +1011,7 @@ private void git(string dir, string[] args)
     scope (exit) collectException(remove(errPath));
     import std.process : spawnProcess;
     auto pid = spawnProcess(["git"] ~ args, devnull, File("/dev/null", "w"), errF, env, Config.none, dir);
-    auto deadline = monoNow + fetchTimeoutSecs.seconds;
+    auto deadline = monoNow + timeout;
     for (;;)
     {
         auto r = tryWait(pid);
@@ -1015,14 +1021,29 @@ private void git(string dir, string[] args)
             errF.close();
             throw new Exception(format("git %s: %s", args.join(" "), readText(errPath).strip));
         }
-        if (monoNow > deadline)
+        if (monoNow > deadline || (expireWhen !is null && exists(expireWhen)))
         {
-            { import nano.safeio : killProcess; killProcess(pid); }
-            wait(pid);
+            stopChild(pid, grace);
             throw new Exception(format("git %s timed out", args.join(" ")));
         }
         sleepFor(5.msecs); // a local git command takes a few ms, and a fetch runs several
     }
+}
+
+unittest // a timed-out git gets SIGTERM, so an alias can stop and reap its helper
+{
+    import core.thread : getpid;
+    import std.exception : collectExceptionMsg;
+    auto dir = buildPath(tempDir, format("nano-skills-git-timeout-%s", getpid()));
+    mkdirRecurse(dir);
+    scope (exit) rmdirRecurse(dir);
+    auto marker = buildPath(dir, "marker");
+    auto ready = buildPath(dir, "ready");
+    auto msg = collectExceptionMsg(git(dir, ["-c",
+        format(`alias.slow=!trap 'kill $c; wait $c; : > "%s"; exit 0' TERM; sleep 30 & c=$!; : > "%s"; wait`, marker, ready),
+        "slow"], 120.seconds, 20.seconds, ready));
+    assert(msg !is null && msg.canFind("timed out"), msg);
+    assert(marker.exists, "SIGTERM reached the alias and it reaped its helper");
 }
 
 // ---- tests (ported from skills.rs) ----

@@ -16,7 +16,7 @@ import nano.clock : monoNow, sleepFor, wallNow;
 import core.atomic : atomicLoad, atomicStore, cas;
 import core.time : Duration, MonoTime, msecs, seconds;
 import std.conv : to;
-import nano.safeio : Locked;
+import nano.safeio : Locked, stopChild;
 import std.stdio : File;
 
 private enum source = "nano-coder";
@@ -515,7 +515,6 @@ private void run(string bin, string[] args)
     import std.process : spawnProcess, tryWait, wait, Config, Pid;
     import std.stdio : File;
     import core.thread : Thread;
-    import nano.safeio : killProcess;
     Pid pid;
     try
     {
@@ -531,8 +530,7 @@ private void run(string bin, string[] args)
             if (tryWait(pid).terminated) return;
             if (monoNow >= deadline)
             {
-                killProcess(pid);
-                wait(pid);
+                stopChild(pid);
                 return;
             }
             sleepFor(10.msecs);
@@ -930,7 +928,6 @@ private string captureOrThrow(const string[] cmd, out string output)
     import std.process : spawnProcess, tryWait, wait, Config;
     import std.stdio : File;
     import std.format : format;
-    import nano.safeio : killProcess;
     // An anonymous temp file: no name another user could pre-plant as a symlink.
     auto outFile = File.tmpfile();
     // Retained: spawnProcess would otherwise close the parent's copy, which is read back below.
@@ -946,8 +943,7 @@ private string captureOrThrow(const string[] cmd, out string output)
         }
         if (monoNow >= deadline)
         {
-            killProcess(pid);
-            wait(pid);
+            stopChild(pid);
             return format("no answer in %s", timeout);
         }
         sleepFor(10.msecs);
