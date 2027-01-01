@@ -16,6 +16,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -79,6 +81,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
+class Server(ThreadingHTTPServer):
+    """The fake model's server, bound without a reverse DNS lookup."""
+
+    def server_bind(self):
+        # HTTPServer.server_bind calls socket.getfqdn, which can take over 30 s
+        # on the macOS Intel CI runner.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def install(root, version, binary):
     """Put `binary` in the Cellar as `version` and point the `bin` link at it."""
     keg = os.path.join(root, "Cellar", "nano-coder", version, "bin")
@@ -95,7 +107,7 @@ def install(root, version, binary):
 def run(binary, case):
     """One session, upgraded as `case` says; the `process` tool's result and the collected output."""
     work = os.path.realpath(tempfile.mkdtemp(prefix="nano-upgrade."))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     server.result, server.output = None, ""
     started = False
     try:
@@ -136,8 +148,16 @@ def run(binary, case):
 
 
 def check_setup_failure():
-    """A failed install is reported; cleanup must not wait for a server that never served."""
-    errors = []
+    """A failed install is reported; cleanup must not wait for a server that never served.
+
+    Nor may run() look up the host's name: that can take longer than the limit here.
+    """
+    errors, lookups = [], []
+    getfqdn = socket.getfqdn
+
+    def record(name=""):
+        lookups.append(name)
+        return name
 
     def attempt():
         try:
@@ -146,10 +166,15 @@ def check_setup_failure():
             errors.append(e)
     # A daemon thread, so that a hang fails here instead of blocking the exit.
     t = threading.Thread(target=attempt, daemon=True)
-    t.start()
-    t.join(30)
+    socket.getfqdn = record
+    try:
+        t.start()
+        t.join(30)
+    finally:
+        socket.getfqdn = getfqdn
     assert not t.is_alive(), "run() hung after a setup failure"
     assert errors, "run() did not report the setup failure"
+    assert not lookups, f"the fake model server did a reverse DNS lookup: {lookups}"
 
 
 def main():
