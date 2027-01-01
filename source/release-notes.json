@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.84.5", "date": "2027-01-01", "items": [
+      {"type":"fix","scope":"input","title":"make Ctrl-Enter queue again, and say so in the working hint","pr":693}
+    ]},
     {"version": "1.84.4", "date": "2027-01-01", "items": [
       {"type":"fix","scope":"build","title":"remove the deprecation warning and two local test failures","pr":692}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.41.1", "date": "2026-12-07", "items": [
       {"type":"fix","scope":"lineedit","title":"ignore Return on an empty prompt","pr":427}
-    ]},
-    {"version": "1.41.0", "date": "2026-12-03", "items": [
-      {"type":"feat","scope":"decide","title":"answer decision questions with --decide","pr":425}
     ]}
   ]
 }

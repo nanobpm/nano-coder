@@ -19,7 +19,7 @@ private TimeOfDay wallTime()
 
 import nano.option : NotNull;
 import nano.frame;
-import nano.lineedit : writeFd, ttyOut, terminalWidth, terminalHeight;
+import nano.lineedit : reportKeys, writeFd, ttyOut, terminalWidth, terminalHeight;
 import nano.option : Option, ifSome, unwrap, none, some;
 import nano.safeio : Shared, closeFd, dup2Fd, dupFd, lineBufferStdout, pipeFds, pollFds, readFd_ = readFd, setNonBlocking, stdErr, stdOut, Chan, Isolated, spawnDaemon;
 import std.sumtype : SumType, match;
@@ -198,6 +198,7 @@ struct FrameUi
         sendWait((Chan!bool d) => Request(Suspend(d)));
         dup2Fd(tty, 1);
         dup2Fd(tty, 2);
+        reportKeys(false, tty);
         writeFd(tty, "\x1b[?25h");
     }
 
@@ -207,6 +208,7 @@ struct FrameUi
         stdErr.flush();
         dup2Fd(writeEnd, 1);
         dup2Fd(writeEnd, 2);
+        reportKeys(true, tty);
         writeFd(tty, "\x1b[?25l");
         sendWait((Chan!bool d) => Request(Resume(d)));
     }
