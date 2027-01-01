@@ -341,7 +341,12 @@ unittest // issue #696: a withheld variable is never handed back to the command
 /// and `ln` let one win, and the loser finds the same entry in place. `ln -n`
 /// keeps the winner's link from being followed into the user's directory.
 /// Every failure is ignored and silent, so the command always runs.
-private enum nugetLinkScript = `from=$1 into=$2 mode=$3; n=$into/NuGet; `
+///
+/// Silent is also why `mkdir` and `ln` come from the system directories first:
+/// a toolchain `PATH` may lack them or have its own, and the config would be
+/// lost without a word. The user's `PATH` stays as the fallback for systems
+/// that keep them elsewhere (NixOS). Only the setup's subshell sees this.
+private enum nugetLinkScript = `PATH=/usr/bin:/bin${PATH:+:$PATH}; from=$1 into=$2 mode=$3; n=$into/NuGet; `
     // add <source> <destination>: links it unless something is there.
     ~ `add() { [ -e "$2" ] || [ -L "$2" ] || ln -s -n "$1" "$2"; }; `
     // all <source directory> <destination directory> <name to skip>: every entry, dotfiles included.
@@ -2522,6 +2527,51 @@ unittest // issue #696: a child that can't list ~/.nuget still links NuGet, so i
     auto r = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
     assert(r.status == 0 && r.output == "ran\n", r.output);
     assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == joinPath(dotNuget, "NuGet"));
+}
+
+unittest // issue #696: the links don't depend on the command's PATH, which it still gets unchanged
+{
+    import std.file : write, mkdirRecurse, readLink, symlink, remove;
+    import std.process : execute, Config;
+    import std.string : strip;
+    import core.sys.posix.unistd : getuid;
+    import nano.safeio : chmodPath;
+    import std.conv : octal;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto root = joinPath(base, "cache"), home = joinPath(base, "h"), bin = joinPath(base, "bin");
+    auto userNuget = joinPath(home, ".nuget/NuGet");
+    mkdirRecurse(joinPath(userNuget, "config"));
+    mkdirRecurse(bin);
+    assert(privateDir(root, getuid()));
+    auto bash = execute(["/usr/bin/env", "bash", "-c", "command -v bash"]).output.strip;
+    symlink(bash, joinPath(bin, "bash"));
+    string[string] none;
+    void linked(string entry)
+    {
+        auto env = toolCacheEnv(root, none, home);
+        env["PATH"] = bin;
+        auto setup = nugetConfigSetup(env, home);
+        auto r = execute(setup ~ ["bash", "-c", `echo "$PATH"`], env, Config.none, size_t.max, base);
+        assert(r.status == 0 && r.output == bin ~ "\n", r.output);
+        auto link = joinPath(env["DOTNET_CLI_HOME"], ".nuget/" ~ entry);
+        assert(readLink(link) == joinPath(home, ".nuget/" ~ entry));
+        rmTree(env["DOTNET_CLI_HOME"]);
+    }
+    void bothLayouts()
+    {
+        linked("NuGet/config");
+        write(joinPath(userNuget, "NuGet.Config"), "feed");
+        linked("NuGet");
+        remove(joinPath(userNuget, "NuGet.Config"));
+    }
+    bothLayouts(); // a toolchain PATH without mkdir and ln
+    foreach (tool; ["mkdir", "ln"]) // and one whose own versions do something else
+    {
+        write(joinPath(bin, tool), "#!/bin/sh\nexit 0\n");
+        chmodPath(joinPath(bin, tool), octal!755);
+    }
+    bothLayouts();
 }
 
 unittest // issue #696: the setup passes the user's environment on unchanged and adds no output
