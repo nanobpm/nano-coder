@@ -280,28 +280,23 @@ string[string] sandboxCacheEnv()
 /// additional user-wide configs). The `NuGet` entry is linked by name, never
 /// found by listing `$1`, so a child that may not read `~/.nuget` still gets
 /// the link and NuGet fails on it instead of silently using the public feed.
-/// In `extra` mode `NuGet` is a real directory, marked `.nano-setup`, so
-/// dotnet can write its default config there, with only `NuGet/config`
-/// linked. The mode is reconciled on every run: a marked directory gives way
-/// to the link once a `NuGet.Config` appears, and our own link to the user's
-/// `NuGet` gives way to the directory when it goes; anything else already at
-/// the path is left alone. The other entries (`plugins`, `offline`, …) are
-/// then linked too, which keeps config paths relative to `~/.nuget`
-/// (`../offline`) resolving where they did, since NuGet normalises `..`
-/// before following links. Every failure is ignored and silent, so the
-/// command always runs. `ln -n` keeps a concurrent command's fresh link from
-/// being followed into the user's directory. Only the command that renames
-/// the `.nano-setup` marker away (an atomic rename only one can win) retires
-/// the marked directory, so a concurrent command can never move aside the
-/// link another one has just published.
+/// In `extra` mode `NuGet` is a real directory, so dotnet can write its
+/// default config there, with only `NuGet/config` linked. The other entries
+/// (`plugins`, `offline`, …) are then linked too, which keeps config paths
+/// relative to `~/.nuget` (`../offline`) resolving where they did, since NuGet
+/// normalises `..` before following links.
+///
+/// The script only ever adds what is missing and never replaces or removes
+/// anything: each mode has its own home, so there is no transition that a
+/// concurrent command could see half done. When two commands race, `mkdir`
+/// and `ln` let one win, and the loser finds the same entry in place. `ln -n`
+/// keeps the winner's link from being followed into the user's directory.
+/// Every failure is ignored and silent, so the command always runs.
 private enum nugetLinkScript = `from=$1 into=$2 mode=$3; shift 3; n=$into/NuGet; `
     ~ `{ mkdir -p "$into" && { if [ "$mode" = main ]; then `
-    ~ `if [ ! -L "$n" ] && mv "$n/.nano-setup" "$into/.nano-claim.$$"; then `
-    ~ `rm -f "$into/.nano-claim.$$"; s=$into/.nano-stale.$$; mv "$n" "$s" && rm -rf "$s"; fi; `
     ~ `[ -e "$n" ] || [ -L "$n" ] || ln -s -n "$from/NuGet" "$n"; `
     ~ `else `
-    ~ `[ -L "$n" ] && [ "$(readlink "$n")" = "$from/NuGet" ] && rm -f "$n"; `
-    ~ `[ -e "$n" ] || [ -L "$n" ] || { mkdir "$n" && : > "$n/.nano-setup"; }; `
+    ~ `[ -e "$n" ] || [ -L "$n" ] || mkdir "$n"; `
     ~ `[ ! -L "$n" ] && [ -d "$n" ] && { [ -e "$n/config" ] || [ -L "$n/config" ] || ln -s -n "$from/NuGet/config" "$n/config"; }; `
     ~ `fi; `
     ~ `for e in "$from"/* "$from"/.[!.]* "$from"/..?*; do `
@@ -320,9 +315,14 @@ private enum nugetLinkScript = `from=$1 into=$2 mode=$3; shift 3; n=$into/NuGet;
 /// are links, not copies, because the config can hold feed credentials, and
 /// they grant nothing: when reads of `~/.nuget` are denied, NuGet fails as it
 /// would without the redirect instead of falling back to the public feed.
+///
 /// `env` is what `sandboxCacheEnv` returned: it has no `DOTNET_CLI_HOME` when
-/// the user set one.
-string[] nugetConfigSetup(const string[string] env, string home)
+/// the user set one. With a user config, its `DOTNET_CLI_HOME` is changed to a
+/// sibling for the layout found (`…-main` or `…-extra`), so a `NuGet`
+/// directory dotnet filled with defaults before the user added a config is
+/// never in the way of the link, and no command has to swap one for the other
+/// while another is using it.
+string[] nugetConfigSetup(ref string[string] env, string home)
 {
     import std.file : exists;
     auto cliHome = "DOTNET_CLI_HOME" in env;
@@ -333,6 +333,7 @@ string[] nugetConfigSetup(const string[string] env, string home)
     string mode = exists(joinPath(from, "NuGet/NuGet.Config")) ? "main"
         : exists(joinPath(from, "NuGet/config")) ? "extra" : null;
     if (mode is null) return null;
+    *cliHome ~= "-" ~ mode;
     return ["/bin/sh", "-c", nugetLinkScript, "sh", from, joinPath(*cliHome, ".nuget"), mode];
 }
 
@@ -2294,7 +2295,8 @@ unittest // issue #696: the user's NuGet config stays in effect under a redirect
     auto env = toolCacheEnv(root, none);
     assert(nugetConfigSetup(env, home) is null, "no user config: nothing to link");
     write(joinPath(real_, "NuGet.Config"), "private-feed");
-    assert(nugetConfigSetup(toolCacheEnv(root, ["DOTNET_CLI_HOME": "/mine"]), home) is null,
+    auto mine = toolCacheEnv(root, ["DOTNET_CLI_HOME": "/mine"]);
+    assert(nugetConfigSetup(mine, home) is null && "DOTNET_CLI_HOME" !in mine,
         "a DOTNET_CLI_HOME the user set is left alone");
     assert(nugetConfigSetup(env, null) is null);
     auto setup = nugetConfigSetup(env, home);
@@ -2315,12 +2317,12 @@ unittest // issue #696: the user's NuGet config stays in effect under a redirect
             {
                 auto r = execute(argv, env, Config.none, size_t.max, base);
                 assert(r.status == 3 && r.output == "private-feed[bash]\n", r.output);
-                rmTree(joinPath(root, "dotnet"));
+                rmTree(joinPath(root, "dotnet-main"));
             }
         }
     }
     // The same stage without the launcher, so it is covered where a sandbox can't nest.
-    auto link = joinPath(root, "dotnet/.nuget/NuGet");
+    auto link = joinPath(root, "dotnet-main/.nuget/NuGet");
     auto stage(const string[] s) { return execute(s ~ ["bash", "-c", show], env, Config.none, size_t.max, base); }
     foreach (i; 0 .. 2) // the second run finds the link and leaves it
     {
@@ -2339,8 +2341,8 @@ unittest // issue #696: the user's NuGet config stays in effect under a redirect
     assert(stage(setup).status == 3 && readLink(link) == "/nonexistent/nuget");
     // A link that can't be made neither fails the command nor adds output.
     remove(link);
-    rmTree(joinPath(root, "dotnet"));
-    write(joinPath(root, "dotnet"), "a file");
+    rmTree(joinPath(root, "dotnet-main"));
+    write(joinPath(root, "dotnet-main"), "a file");
     auto blocked = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
     assert(blocked.status == 0 && blocked.output == "ran\n", blocked.output);
 }
@@ -2366,8 +2368,12 @@ unittest // issue #696: parent-relative config paths and additional user-wide co
     auto root = joinPath(base, "cache");
     assert(privateDir(root, getuid()));
     string[string] none;
-    auto run(const string[] setup, string[string] env, string script)
+    string cliHome; // of the last run
+    auto run(string home, string script)
     {
+        auto env = toolCacheEnv(root, none, home);
+        auto setup = nugetConfigSetup(env, home);
+        cliHome = env["DOTNET_CLI_HOME"];
         return execute(setup ~ ["bash", "-c", script], env, Config.none, size_t.max, base);
     }
     // `../offline` from NuGet.Config resolves to ~/.nuget/offline through the relocated home.
@@ -2376,44 +2382,56 @@ unittest // issue #696: parent-relative config paths and additional user-wide co
     mkdirRecurse(joinPath(homeA, ".nuget/offline"));
     write(joinPath(homeA, ".nuget/NuGet/NuGet.Config"), "feed-a");
     write(joinPath(homeA, ".nuget/offline/pkg"), "offline-pkg");
-    auto envA = toolCacheEnv(root, none, homeA);
-    auto r = run(nugetConfigSetup(envA, homeA), envA,
+    auto r = run(homeA,
         `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config" "$DOTNET_CLI_HOME/.nuget/NuGet/../offline/pkg"`);
     assert(r.status == 0 && r.output == "feed-aoffline-pkg", r.output);
     // A second HOME sharing the cache root sees its own config, not A's.
     auto homeB = joinPath(base, "b");
     mkdirRecurse(joinPath(homeB, ".nuget/NuGet"));
     write(joinPath(homeB, ".nuget/NuGet/NuGet.Config"), "feed-b");
-    auto envB = toolCacheEnv(root, none, homeB);
-    r = run(nugetConfigSetup(envB, homeB), envB, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
+    r = run(homeB, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
     assert(r.output == "feed-b", r.output);
-    // Only additional configs: they are linked and NuGet stays a writable directory.
+    // No config yet: dotnet writes its defaults in the relocated home.
     auto homeC = joinPath(base, "c");
-    mkdirRecurse(joinPath(homeC, ".nuget/NuGet/config"));
-    write(joinPath(homeC, ".nuget/NuGet/config/company.config"), "company");
-    auto envC = toolCacheEnv(root, none, homeC);
-    auto setupC = nugetConfigSetup(envC, homeC);
-    assert(setupC.length, "an additional config alone is kept");
-    r = run(setupC, envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/config/company.config" && `
-        ~ `echo default > "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
+    auto userNuget = joinPath(homeC, ".nuget/NuGet");
+    mkdirRecurse(userNuget);
+    enum writeDefault = `mkdir -p "$DOTNET_CLI_HOME/.nuget/NuGet" && echo default > "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`;
+    enum showMain = `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`;
+    enum showExtra = `cat "$DOTNET_CLI_HOME/.nuget/NuGet/config/company.config"`;
+    r = run(homeC, writeDefault);
+    assert(r.status == 0, r.output);
+    // Only additional configs: they are linked and NuGet stays a writable directory.
+    mkdirRecurse(joinPath(userNuget, "config"));
+    write(joinPath(userNuget, "config/company.config"), "company");
+    r = run(homeC, showExtra ~ " && " ~ writeDefault);
     assert(r.status == 0 && r.output == "company", r.output);
-    auto nugetC = joinPath(envC["DOTNET_CLI_HOME"], ".nuget/NuGet");
-    assert(isDir(nugetC) && !isSymlink(nugetC));
-    assert(!exists(joinPath(homeC, ".nuget/NuGet/NuGet.Config")), "the default config lands in the relocated home");
-    // The user adds a NuGet.Config later: the setup-made directory gives way to the link.
-    write(joinPath(homeC, ".nuget/NuGet/NuGet.Config"), "feed-c");
-    r = run(nugetConfigSetup(envC, homeC), envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
-    assert(r.output == "feed-c", r.output);
-    assert(readLink(nugetC) == joinPath(homeC, ".nuget/NuGet"));
-    assert(!exists(joinPath(homeC, ".nuget/NuGet/.nano-setup")), "the marker claim never goes through the link");
-    // A second setup racing the transition keeps the published link.
-    r = run(nugetConfigSetup(envC, homeC), envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
-    assert(r.output == "feed-c" && readLink(nugetC) == joinPath(homeC, ".nuget/NuGet"), r.output);
-    // And back: with the main config gone, our link gives way to a writable directory again.
-    remove(joinPath(homeC, ".nuget/NuGet/NuGet.Config"));
-    r = run(nugetConfigSetup(envC, homeC), envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/config/company.config"`);
-    assert(r.output == "company", r.output);
-    assert(isDir(nugetC) && !isSymlink(nugetC));
+    auto extraNuget = joinPath(cliHome, ".nuget/NuGet");
+    assert(isDir(extraNuget) && !isSymlink(extraNuget));
+    assert(!exists(joinPath(userNuget, "NuGet.Config")), "the default config lands in the relocated home");
+    // The user adds a NuGet.Config: neither directory of defaults is in the way, and
+    // commands that start together all see the new config, never the cached defaults.
+    write(joinPath(userNuget, "NuGet.Config"), "feed-c");
+    {
+        import std.process : pipeProcess, Redirect, wait;
+        auto env = toolCacheEnv(root, none, homeC);
+        auto setup = nugetConfigSetup(env, homeC);
+        typeof(pipeProcess("")) [8] ps;
+        foreach (ref p; ps) p = pipeProcess(setup ~ ["bash", "-c", showMain], Redirect.stdout, env);
+        foreach (ref p; ps)
+        {
+            string got;
+            foreach (line; p.stdout.byLineCopy) got ~= line;
+            assert(wait(p.pid) == 0 && got == "feed-c", got);
+        }
+        assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == userNuget);
+    }
+    // A command still running with the earlier layout keeps its home untouched.
+    assert(isDir(extraNuget) && !isSymlink(extraNuget) && exists(joinPath(extraNuget, "NuGet.Config")));
+    assert(!exists(joinPath(userNuget, "NuGet")), "a racing link never lands in the user's directory");
+    // And back: with the main config gone, the additional ones are still seen.
+    remove(joinPath(userNuget, "NuGet.Config"));
+    r = run(homeC, showExtra);
+    assert(r.output == "company" && joinPath(cliHome, ".nuget/NuGet") == extraNuget, r.output);
 }
 
 unittest // issue #696: a child that can't list ~/.nuget still links NuGet, so it can't silently lose the config
