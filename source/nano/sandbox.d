@@ -328,10 +328,12 @@ unittest // issue #696: a withheld variable is never handed back to the command
 /// found by listing `$1`, so a child that may not read `~/.nuget` still gets
 /// the link and NuGet fails on it instead of silently using the public feed.
 /// In `extra` mode `NuGet` is a real directory, so dotnet can write its
-/// default config there, with only `NuGet/config` linked. The other entries
-/// (`plugins`, `offline`, …) are then linked too, which keeps config paths
-/// relative to `~/.nuget` (`../offline`) resolving where they did, since NuGet
-/// normalises `..` before following links.
+/// default config there, with `NuGet/config` linked by name and then the
+/// entries next to it, except a `NuGet.Config` added since the parent looked.
+/// The other entries of `~/.nuget` (`plugins`, `offline`, …) are linked too.
+/// Linking siblings keeps relative config paths (`../offline` in
+/// `NuGet.Config`, `../feed` in a file below `config`) resolving where they
+/// did, since NuGet normalises `..` before following links.
 ///
 /// The script only ever adds what is missing and never replaces or removes
 /// anything: each mode has its own home, so there is no transition that a
@@ -340,16 +342,16 @@ unittest // issue #696: a withheld variable is never handed back to the command
 /// keeps the winner's link from being followed into the user's directory.
 /// Every failure is ignored and silent, so the command always runs.
 private enum nugetLinkScript = `from=$1 into=$2 mode=$3; n=$into/NuGet; `
-    ~ `mkdir -p "$into" && { if [ "$mode" = main ]; then `
-    ~ `[ -e "$n" ] || [ -L "$n" ] || ln -s -n "$from/NuGet" "$n"; `
+    // add <source> <destination>: links it unless something is there.
+    ~ `add() { [ -e "$2" ] || [ -L "$2" ] || ln -s -n "$1" "$2"; }; `
+    // all <source directory> <destination directory> <name to skip>: every entry, dotfiles included.
+    ~ `all() { for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do `
+    ~ `[ -e "$e" ] || [ -L "$e" ] || continue; m=${e##*/}; [ "$m" = "$3" ] || add "$e" "$2/$m"; done; }; `
+    ~ `mkdir -p "$into" && { if [ "$mode" = main ]; then add "$from/NuGet" "$n"; `
     ~ `else `
     ~ `[ -e "$n" ] || [ -L "$n" ] || mkdir "$n"; `
-    ~ `[ ! -L "$n" ] && [ -d "$n" ] && { [ -e "$n/config" ] || [ -L "$n/config" ] || ln -s -n "$from/NuGet/config" "$n/config"; }; `
-    ~ `fi; `
-    ~ `for e in "$from"/* "$from"/.[!.]* "$from"/..?*; do `
-    ~ `[ -e "$e" ] || [ -L "$e" ] || continue; m=${e##*/}; [ "$m" = NuGet ] && continue; `
-    ~ `[ -e "$into/$m" ] || [ -L "$into/$m" ] || ln -s -n "$e" "$into/$m"; `
-    ~ `done; }`;
+    ~ `[ ! -L "$n" ] && [ -d "$n" ] && { add "$from/NuGet/config" "$n/config"; all "$from/NuGet" "$n" NuGet.Config; }; `
+    ~ `fi; all "$from" "$into" NuGet; }`;
 
 /// The argv prefix (for `SandboxConfig.command`'s `setup`) that keeps the
 /// user's NuGet configuration in effect under a redirected `DOTNET_CLI_HOME`,
@@ -2463,8 +2465,14 @@ unittest // issue #696: parent-relative config paths and additional user-wide co
     // Only additional configs: they are linked and NuGet stays a writable directory.
     mkdirRecurse(joinPath(userNuget, "config"));
     write(joinPath(userNuget, "config/company.config"), "company");
-    r = run(homeC, showExtra ~ " && " ~ writeDefault);
-    assert(r.status == 0 && r.output == "company", r.output);
+    // The entries next to `config` are linked too: a config there can name them as `../feed`.
+    mkdirRecurse(joinPath(userNuget, "feed"));
+    write(joinPath(userNuget, "feed/pkg"), "-pkg");
+    mkdirRecurse(joinPath(userNuget, ".feed"));
+    write(joinPath(userNuget, ".feed/pkg"), "-hidden");
+    r = run(homeC, showExtra ~ ` "$DOTNET_CLI_HOME/.nuget/NuGet/feed/pkg" "$DOTNET_CLI_HOME/.nuget/NuGet/.feed/pkg" && `
+        ~ writeDefault);
+    assert(r.status == 0 && r.output == "company-pkg-hidden", r.output);
     auto extraNuget = joinPath(cliHome, ".nuget/NuGet");
     assert(isDir(extraNuget) && !isSymlink(extraNuget));
     assert(!exists(joinPath(userNuget, "NuGet.Config")), "the default config lands in the relocated home");
@@ -2569,7 +2577,8 @@ unittest // issue #696: the setup passes the user's environment on unchanged and
     // What every bash rewrites for its children, even without a warning.
     same(["_": "/usr/bin/nano-coder", "SHLVL": "-1", "BASH_ARGV0": "mine"]);
     same(["_": "", "SHLVL": "", "BASH_ARGV0": "", "LC_ALL": ""]);
-    same(["SHLVL": "999"]);
+    // Not 999: at a level of exactly 1000 bash 3.2 (macOS) exports an uninitialised buffer.
+    same(["SHLVL": "1000"]);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
