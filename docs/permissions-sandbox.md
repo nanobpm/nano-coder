@@ -200,7 +200,10 @@ the sandboxed command first links each entry of your `~/.nuget` (`NuGet`, `plugi
 `.nuget` in the relocated home, skipping any path where something already exists. This happens
 when `~/.nuget/NuGet` holds a `NuGet.Config` or a `config` directory of additional user-wide
 configs. If there is only a `config` directory, just that directory is linked, so dotnet can
-still write its default `NuGet.Config` in the relocated home. Linking the entries keeps config
+still write its default `NuGet.Config` in the relocated home; when you later add a
+`~/.nuget/NuGet/NuGet.Config`, the next command replaces that directory with the link (and the
+other way round when you remove it). `NuGet` is linked by name, so it is linked even when the
+sandbox can't list `~/.nuget`. Linking the entries keeps config
 paths relative to `~/.nuget`, such as `../offline-packages`, pointing where they did. The
 relocated home has its own subdirectory per `HOME`, so sessions run with a different `HOME`
 never see each other's config. The config is never copied, and the links grant no access:
