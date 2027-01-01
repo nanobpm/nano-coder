@@ -209,14 +209,31 @@ immutable string[2][] sandboxToolSettings = [
 /// caches land under `root` (a writable per-run directory): each
 /// `redirectedCaches` entry not already in `current`, plus each
 /// `sandboxToolSettings` entry not already in `current`. Pure: nothing is created.
-string[string] toolCacheEnv(string root, const string[string] current) pure nothrow
+/// With `home`, `DOTNET_CLI_HOME` gets a subdirectory keyed by it: the root
+/// is shared by every session of the user with the same temp directory, and
+/// the NuGet links `nugetConfigSetup` makes there must not hand one `HOME`'s
+/// feeds and credentials to a session running with another.
+string[string] toolCacheEnv(string root, const string[string] current, string home = null) pure nothrow
 {
     string[string] env;
     foreach (e; redirectedCaches)
         if (e[0] !in current) env[e[0]] = joinPath(root, e[1]);
+    if (home.length)
+        if (auto d = "DOTNET_CLI_HOME" in env) *d = joinPath(*d, homeKey(home));
     foreach (e; sandboxToolSettings)
         if (e[0] !in current) env[e[0]] = e[1];
     return env;
+}
+
+/// A short, stable, path-safe key for `home` (hex of its SHA-256 prefix).
+string homeKey(string home) pure nothrow
+{
+    import std.digest.sha : sha256Of;
+    import std.ascii : lowerHexDigits;
+    auto h = sha256Of(home);
+    char[16] k;
+    foreach (i; 0 .. 8) { k[2 * i] = lowerHexDigits[h[i] >> 4]; k[2 * i + 1] = lowerHexDigits[h[i] & 15]; }
+    return k.idup;
 }
 
 /// `toolCacheEnv` for the current process, rooted in a private per-user
@@ -253,18 +270,29 @@ string[string] sandboxCacheEnv()
     auto root = joinPath(tmp, "nano-toolcache-" ~ uid.to!string);
     if (!privateDir(root, uid))
         foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
-    auto env = toolCacheEnv(root, current);
+    auto env = toolCacheEnv(root, current, homeDir());
     return env;
 }
 
-/// The script `nugetConfigSetup` runs in the sandboxed child: link `$1` (the
-/// user's NuGet directory) at `$2/NuGet` unless something is there, then exec
-/// the command that follows. Every failure is ignored and silent, so the
+/// The script `nugetConfigSetup` runs in the sandboxed child: for each entry
+/// of `$1` (the user's `~/.nuget`), link `$2/<entry>` to it unless something
+/// is there, then exec the command that follows. Linking the entries, not
+/// just `NuGet`, keeps config paths relative to `~/.nuget` (`../offline`)
+/// resolving where they did, since NuGet normalises `..` before following
+/// links. Without a `NuGet.Config`, `NuGet` becomes a real directory so dotnet
+/// can still create its default config, and only `NuGet/config` (additional
+/// user-wide configs) is linked. Every failure is ignored and silent, so the
 /// command always runs. `ln -n` keeps a concurrent command's fresh link from
 /// being followed into the user's directory.
 private enum nugetLinkScript = `from=$1 into=$2; shift 2; `
-    ~ `[ -e "$into/NuGet" ] || [ -L "$into/NuGet" ] || `
-    ~ `{ mkdir -p "$into" && ln -s -n "$from" "$into/NuGet"; } >/dev/null 2>&1; exec "$@"`;
+    ~ `{ mkdir -p "$into" && for e in "$from"/* "$from"/.[!.]* "$from"/..?*; do `
+    ~ `[ -e "$e" ] || [ -L "$e" ] || continue; n=${e##*/}; `
+    ~ `if [ "$n" = NuGet ] && [ ! -e "$e/NuGet.Config" ]; then `
+    ~ `[ -e "$e/config" ] && [ ! -L "$into/NuGet" ] && mkdir -p "$into/NuGet" && `
+    ~ `{ [ -e "$into/NuGet/config" ] || [ -L "$into/NuGet/config" ] || ln -s -n "$e/config" "$into/NuGet/config"; }; `
+    ~ `continue; fi; `
+    ~ `[ -e "$into/$n" ] || [ -L "$into/$n" ] || ln -s -n "$e" "$into/$n"; `
+    ~ `done; } >/dev/null 2>&1; exec "$@"`;
 
 /// The argv prefix (for `SandboxConfig.command`'s `setup`) that keeps the
 /// user's NuGet configuration in effect under a redirected `DOTNET_CLI_HOME`,
@@ -272,10 +300,10 @@ private enum nugetLinkScript = `from=$1 into=$2; shift 2; `
 /// that variable too, so without this a command would silently lose the
 /// user's private feeds, source restrictions and package source mapping.
 ///
-/// The link is made by the sandboxed child, never here in the unsandboxed
-/// parent, which a planted symlink could make write elsewhere (#434). It is a
-/// link, not a copy, because the config can hold feed credentials, and it
-/// grants nothing: when reads of `~/.nuget` are denied, NuGet fails as it
+/// The links are made by the sandboxed child, never here in the unsandboxed
+/// parent, which a planted symlink could make write elsewhere (#434). They
+/// are links, not copies, because the config can hold feed credentials, and
+/// they grant nothing: when reads of `~/.nuget` are denied, NuGet fails as it
 /// would without the redirect instead of falling back to the public feed.
 /// `env` is what `sandboxCacheEnv` returned: it has no `DOTNET_CLI_HOME` when
 /// the user set one.
@@ -284,9 +312,9 @@ string[] nugetConfigSetup(const string[string] env, string home)
     import std.file : exists;
     auto cliHome = "DOTNET_CLI_HOME" in env;
     if (cliHome is null || !home.length) return null;
-    auto from = joinPath(home, ".nuget/NuGet");
-    // Without a config there, NuGet would fail trying to create one.
-    if (!exists(joinPath(from, "NuGet.Config"))) return null;
+    auto from = joinPath(home, ".nuget");
+    // No user config (main or additional): nothing to keep.
+    if (!exists(joinPath(from, "NuGet/NuGet.Config")) && !exists(joinPath(from, "NuGet/config"))) return null;
     return ["/bin/sh", "-c", nugetLinkScript, "sh", from, joinPath(*cliHome, ".nuget")];
 }
 
@@ -2297,6 +2325,63 @@ unittest // issue #696: the user's NuGet config stays in effect under a redirect
     write(joinPath(root, "dotnet"), "a file");
     auto blocked = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
     assert(blocked.status == 0 && blocked.output == "ran\n", blocked.output);
+}
+
+unittest // issue #696: the dotnet home is per HOME, so sessions never share NuGet links
+{
+    string[string] none;
+    auto a = toolCacheEnv("/r", none, "/home/a"), b = toolCacheEnv("/r", none, "/home/b");
+    assert(a["DOTNET_CLI_HOME"] == "/r/dotnet/" ~ homeKey("/home/a"));
+    assert(a["DOTNET_CLI_HOME"] != b["DOTNET_CLI_HOME"]);
+    assert(homeKey("/home/a") == homeKey("/home/a") && homeKey("/home/a").length == 16);
+    assert(a["NUGET_PACKAGES"] == b["NUGET_PACKAGES"]);
+    assert("DOTNET_CLI_HOME" !in toolCacheEnv("/r", ["DOTNET_CLI_HOME": "/mine"], "/home/a"));
+}
+
+unittest // issue #696: parent-relative config paths and additional user-wide configs survive the redirect
+{
+    import std.file : write, exists, mkdirRecurse, readLink, isDir, isSymlink;
+    import std.process : execute, Config;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto root = joinPath(base, "cache");
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    auto run(const string[] setup, string[string] env, string script)
+    {
+        return execute(setup ~ ["bash", "-c", script], env, Config.none, size_t.max, base);
+    }
+    // `../offline` from NuGet.Config resolves to ~/.nuget/offline through the relocated home.
+    auto homeA = joinPath(base, "a");
+    mkdirRecurse(joinPath(homeA, ".nuget/NuGet"));
+    mkdirRecurse(joinPath(homeA, ".nuget/offline"));
+    write(joinPath(homeA, ".nuget/NuGet/NuGet.Config"), "feed-a");
+    write(joinPath(homeA, ".nuget/offline/pkg"), "offline-pkg");
+    auto envA = toolCacheEnv(root, none, homeA);
+    auto r = run(nugetConfigSetup(envA, homeA), envA,
+        `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config" "$DOTNET_CLI_HOME/.nuget/NuGet/../offline/pkg"`);
+    assert(r.status == 0 && r.output == "feed-aoffline-pkg", r.output);
+    // A second HOME sharing the cache root sees its own config, not A's.
+    auto homeB = joinPath(base, "b");
+    mkdirRecurse(joinPath(homeB, ".nuget/NuGet"));
+    write(joinPath(homeB, ".nuget/NuGet/NuGet.Config"), "feed-b");
+    auto envB = toolCacheEnv(root, none, homeB);
+    r = run(nugetConfigSetup(envB, homeB), envB, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
+    assert(r.output == "feed-b", r.output);
+    // Only additional configs: they are linked and NuGet stays a writable directory.
+    auto homeC = joinPath(base, "c");
+    mkdirRecurse(joinPath(homeC, ".nuget/NuGet/config"));
+    write(joinPath(homeC, ".nuget/NuGet/config/company.config"), "company");
+    auto envC = toolCacheEnv(root, none, homeC);
+    auto setupC = nugetConfigSetup(envC, homeC);
+    assert(setupC.length, "an additional config alone is kept");
+    r = run(setupC, envC, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/config/company.config" && `
+        ~ `echo default > "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
+    assert(r.status == 0 && r.output == "company", r.output);
+    auto nugetC = joinPath(envC["DOTNET_CLI_HOME"], ".nuget/NuGet");
+    assert(isDir(nugetC) && !isSymlink(nugetC));
+    assert(!exists(joinPath(homeC, ".nuget/NuGet/NuGet.Config")), "the default config lands in the relocated home");
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
