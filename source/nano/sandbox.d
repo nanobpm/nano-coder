@@ -186,25 +186,35 @@ immutable string[] toolCacheDirs = [
 
 /// Toolchain caches a sandboxed command is pointed at through its environment
 /// rather than granted under `$HOME` (issue #434): NuGet, uv and goose write
-/// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, which the sandbox
-/// denies. Each entry is a variable and the subdirectory of the per-run cache
+/// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, and the dotnet CLI
+/// keeps its first-run, telemetry and workload state in `~/.dotnet` (issue
+/// #696), all of which the sandbox denies. Each entry is a variable and the subdirectory of the per-run cache
 /// root it names; a variable the user already set is left alone.
 immutable string[2][] redirectedCaches = [
     ["NUGET_PACKAGES", "nuget/packages"], ["NUGET_HTTP_CACHE_PATH", "nuget/http-cache"],
     ["UV_CACHE_DIR", "uv/cache"], ["GOOSE_HOME", "goose"],
+    ["DOTNET_CLI_HOME", "dotnet"],
+];
+
+/// Fixed settings added to a sandboxed command's environment unless the user
+/// set them: uv uses the host Python instead of downloading one into `$HOME`,
+/// and dotnet skips its first-run experience and banner (issue #696).
+immutable string[2][] sandboxToolSettings = [
+    ["UV_PYTHON_DOWNLOADS", "never"],
+    ["DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"], ["DOTNET_NOLOGO", "1"],
 ];
 
 /// The variables to add to a sandboxed command's environment so toolchain
 /// caches land under `root` (a writable per-run directory): each
-/// `redirectedCaches` entry not already in `current`, plus
-/// `UV_PYTHON_DOWNLOADS=never` so uv uses the host Python instead of
-/// downloading one into `$HOME`. Pure: the caller creates the directories.
+/// `redirectedCaches` entry not already in `current`, plus each
+/// `sandboxToolSettings` entry not already in `current`. Pure: the caller creates the directories.
 string[string] toolCacheEnv(string root, const string[string] current) pure nothrow
 {
     string[string] env;
     foreach (e; redirectedCaches)
         if (e[0] !in current) env[e[0]] = joinPath(root, e[1]);
-    if ("UV_PYTHON_DOWNLOADS" !in current) env["UV_PYTHON_DOWNLOADS"] = "never";
+    foreach (e; sandboxToolSettings)
+        if (e[0] !in current) env[e[0]] = e[1];
     return env;
 }
 
@@ -225,7 +235,8 @@ string[string] sandboxCacheEnv()
     string[string] current;
     foreach (e; redirectedCaches)
         if (auto v = environment.get(e[0])) current[e[0]] = v;
-    if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
+    foreach (e; sandboxToolSettings)
+        if (auto v = environment.get(e[0])) current[e[0]] = v;
     immutable uid = getuid();
     import std.path : absolutePath, isAbsolute;
     import nano.safeio : realPath;
@@ -334,8 +345,21 @@ unittest // issue #434: caches are redirected under the run's root, user setting
     assert(env["UV_PYTHON_DOWNLOADS"] == "never");
     assert("UV_CACHE_DIR" !in env);
     foreach (k, v; env)
-        if (k != "UV_PYTHON_DOWNLOADS") assert(within(v, "/run/x/tmp/nano-toolcache"));
+        if (k == "NUGET_PACKAGES" || k == "NUGET_HTTP_CACHE_PATH" || k == "GOOSE_HOME") assert(within(v, "/run/x/tmp/nano-toolcache"));
     assert("UV_PYTHON_DOWNLOADS" !in toolCacheEnv("/r", ["UV_PYTHON_DOWNLOADS": "automatic"]));
+}
+
+unittest // issue #696: the dotnet CLI home is redirected, user settings win
+{
+    string[string] none;
+    auto env = toolCacheEnv("/run/x/tmp/nano-toolcache", none);
+    assert(env["DOTNET_CLI_HOME"] == "/run/x/tmp/nano-toolcache/dotnet");
+    assert(env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] == "1");
+    assert(env["DOTNET_NOLOGO"] == "1");
+    auto mine = toolCacheEnv("/r", ["DOTNET_CLI_HOME": "/home/me", "DOTNET_NOLOGO": "0"]);
+    assert("DOTNET_CLI_HOME" !in mine);
+    assert("DOTNET_NOLOGO" !in mine);
+    assert(mine["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] == "1");
 }
 
 /// Cache *files* under `$HOME` that build tools write to: cargo's lock files.

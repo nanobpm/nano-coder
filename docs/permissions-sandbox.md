@@ -188,8 +188,12 @@ such as `sips` and the `/usr/bin/git` shim write there regardless.
 
 Toolchains whose caches live elsewhere under `$HOME` are pointed into a writable per-run
 directory, `$TMPDIR/nano-toolcache-<uid>` (created 0700, and not used unless it is a real directory you own), instead: a sandboxed command gets `NUGET_PACKAGES`,
-`NUGET_HTTP_CACHE_PATH`, `UV_CACHE_DIR` and `GOOSE_HOME` set there, and
-`UV_PYTHON_DOWNLOADS=never` so uv uses the host Python. A variable you already set is kept.
+`NUGET_HTTP_CACHE_PATH`, `UV_CACHE_DIR`, `GOOSE_HOME` and `DOTNET_CLI_HOME` set there,
+`UV_PYTHON_DOWNLOADS=never` so uv uses the host Python, and `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1`
+and `DOTNET_NOLOGO=1` so dotnet doesn't fail writing `~/.dotnet`. A variable you already set is kept.
+With the relocated CLI home, `dotnet build` and local tools (`dotnet tool restore`, which uses the
+NuGet cache above) work as before; global tools already installed under `~/.dotnet/tools` still run
+from `PATH`, while a `dotnet tool install -g` inside the sandbox lands in the per-run directory.
 
 `read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
 `secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,
