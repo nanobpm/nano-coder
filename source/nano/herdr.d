@@ -513,15 +513,15 @@ private void worker(string bin, string pane)
 private enum stopGrace = 500.msecs;
 
 /// Stop and reap a timed-out child: SIGTERM first, so a wrapper can kill and
-/// reap what it started, then SIGKILL after `stopGrace` if it ignores that,
+/// reap what it started, then SIGKILL after `grace` if it ignores that,
 /// so the reap can't block for as long as it runs.
-private void stopChild(imported!"std.process".Pid pid)
+private void stopChild(imported!"std.process".Pid pid, Duration grace = stopGrace)
 {
     import core.sys.posix.signal : SIGTERM;
     import std.process : tryWait, wait;
     import nano.safeio : killProcess;
     killProcess(pid, SIGTERM);
-    immutable graceEnd = monoNow + stopGrace;
+    immutable graceEnd = monoNow + grace;
     while (!tryWait(pid).terminated)
     {
         if (monoNow >= graceEnd)
@@ -550,13 +550,15 @@ unittest // a timed-out wrapper gets SIGTERM first and can reap its child; one i
     ubyte[16] buf;
     import nano.safeio : readFd;
     assert(readFd(p.readEnd.fileno, buf[]) > 0);
-    stopChild(pid);
+    // Generous, so a stalled machine can't SIGKILL the wrapper before its trap
+    // has run; it returns as soon as the wrapper exits.
+    stopChild(pid, 20.seconds);
     assert(marker.exists, "the wrapper's TERM trap ran and reaped its child");
     auto p2 = pipe();
     auto stubborn = spawnProcess(["sh", "-c", "trap '' TERM; echo ready; exec sleep 30"], File("/dev/null", "r"), p2.writeEnd);
     p2.writeEnd.close();
     assert(readFd(p2.readEnd.fileno, buf[]) > 0);
-    stopChild(stubborn); // returns after the grace instead of blocking 30 s
+    stopChild(stubborn, 50.msecs); // returns after the grace instead of blocking 30 s
 }
 
 /// Run the Herdr CLI, ignoring its output and any failure, killing it after
