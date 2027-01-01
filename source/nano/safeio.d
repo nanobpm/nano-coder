@@ -2198,6 +2198,60 @@ unittest // a child that ignores SIGTERM can be killed and reaped at once (issue
     assert(wait(pid) == -SIGKILL);
 }
 
+/// How long a timed-out child (the Herdr CLI, a skills git) gets after SIGTERM to clean up its own
+/// children before it is SIGKILLed.
+enum stopGrace = imported!"core.time".msecs(500);
+
+/// Stop and reap a timed-out child: SIGTERM first, so a wrapper can kill and
+/// reap what it started, then SIGKILL after `grace` if it ignores that,
+/// so the reap can't block for as long as it runs.
+void stopChild(Pid pid, Duration grace = stopGrace)
+{
+    import core.sys.posix.signal : SIGTERM;
+    import std.process : tryWait, wait;
+    import nano.clock : monoNow, sleepFor;
+    import core.time : msecs;
+    killProcess(pid, SIGTERM);
+    immutable graceEnd = monoNow + grace;
+    while (!tryWait(pid).terminated)
+    {
+        if (monoNow >= graceEnd)
+        {
+            killProcess(pid);
+            wait(pid);
+            return;
+        }
+        sleepFor(10.msecs);
+    }
+}
+
+unittest // a timed-out wrapper gets SIGTERM first and can reap its child; one ignoring it is SIGKILLed
+{
+    import std.process : pipe, spawnProcess;
+    import std.file : exists, remove, tempDir;
+    import std.path : buildPath;
+    import std.conv : text;
+    import core.thread : getpid;
+    import core.time : seconds, msecs;
+    auto marker = buildPath(tempDir, text("nano-herdr-stop-", getpid()));
+    scope (exit) if (marker.exists) remove(marker);
+    auto p = pipe();
+    auto pid = spawnProcess(["sh", "-c", `sleep 30 & c=$!; trap 'kill $c; wait $c; : > "$0"; exit 0' TERM; echo ready; wait`, marker],
+        File("/dev/null", "r"), p.writeEnd);
+    p.writeEnd.close();
+    ubyte[16] buf;
+    assert(readFd(p.readEnd.fileno, buf[]) > 0);
+    // Generous, so a stalled machine can't SIGKILL the wrapper before its trap
+    // has run; it returns as soon as the wrapper exits.
+    stopChild(pid, 20.seconds);
+    assert(marker.exists, "the wrapper's TERM trap ran and reaped its child");
+    auto p2 = pipe();
+    auto stubborn = spawnProcess(["sh", "-c", "trap '' TERM; echo ready; exec sleep 30"], File("/dev/null", "r"), p2.writeEnd);
+    p2.writeEnd.close();
+    assert(readFd(p2.readEnd.fileno, buf[]) > 0);
+    stopChild(stubborn, 50.msecs); // returns after the grace instead of blocking 30 s
+}
+
 /// `fsync(2)`.
 int fsyncFd(int fd) @trusted nothrow @nogc
 {

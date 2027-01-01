@@ -16,7 +16,7 @@ import nano.clock : monoNow, sleepFor, wallNow;
 import core.atomic : atomicLoad, atomicStore, cas;
 import core.time : Duration, MonoTime, msecs, seconds;
 import std.conv : to;
-import nano.safeio : Locked;
+import nano.safeio : Locked, stopChild;
 import std.stdio : File;
 
 private enum source = "nano-coder";
@@ -506,59 +506,6 @@ private void worker(string bin, string pane)
         if (hasTimer) run(bin, timerArgs(pane, timerOn));
         if (hasModel || hasTimer) atomicLoad(gReporter).update((ref Reporter r) { r.modelInFlight = false; });
     }
-}
-
-/// How long a timed-out Herdr CLI gets after SIGTERM to clean up its own
-/// children before it is SIGKILLed.
-private enum stopGrace = 500.msecs;
-
-/// Stop and reap a timed-out child: SIGTERM first, so a wrapper can kill and
-/// reap what it started, then SIGKILL after `grace` if it ignores that,
-/// so the reap can't block for as long as it runs.
-private void stopChild(imported!"std.process".Pid pid, Duration grace = stopGrace)
-{
-    import core.sys.posix.signal : SIGTERM;
-    import std.process : tryWait, wait;
-    import nano.safeio : killProcess;
-    killProcess(pid, SIGTERM);
-    immutable graceEnd = monoNow + grace;
-    while (!tryWait(pid).terminated)
-    {
-        if (monoNow >= graceEnd)
-        {
-            killProcess(pid);
-            wait(pid);
-            return;
-        }
-        sleepFor(10.msecs);
-    }
-}
-
-unittest // a timed-out wrapper gets SIGTERM first and can reap its child; one ignoring it is SIGKILLed
-{
-    import std.process : pipe, spawnProcess;
-    import std.file : exists, remove, tempDir;
-    import std.path : buildPath;
-    import std.conv : text;
-    import core.thread : getpid;
-    auto marker = buildPath(tempDir, text("nano-herdr-stop-", getpid()));
-    scope (exit) if (marker.exists) remove(marker);
-    auto p = pipe();
-    auto pid = spawnProcess(["sh", "-c", `sleep 30 & c=$!; trap 'kill $c; wait $c; : > "$0"; exit 0' TERM; echo ready; wait`, marker],
-        File("/dev/null", "r"), p.writeEnd);
-    p.writeEnd.close();
-    ubyte[16] buf;
-    import nano.safeio : readFd;
-    assert(readFd(p.readEnd.fileno, buf[]) > 0);
-    // Generous, so a stalled machine can't SIGKILL the wrapper before its trap
-    // has run; it returns as soon as the wrapper exits.
-    stopChild(pid, 20.seconds);
-    assert(marker.exists, "the wrapper's TERM trap ran and reaped its child");
-    auto p2 = pipe();
-    auto stubborn = spawnProcess(["sh", "-c", "trap '' TERM; echo ready; exec sleep 30"], File("/dev/null", "r"), p2.writeEnd);
-    p2.writeEnd.close();
-    assert(readFd(p2.readEnd.fileno, buf[]) > 0);
-    stopChild(stubborn, 50.msecs); // returns after the grace instead of blocking 30 s
 }
 
 /// Run the Herdr CLI, ignoring its output and any failure, killing it after
