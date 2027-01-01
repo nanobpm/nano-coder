@@ -191,9 +191,19 @@ directory, `$TMPDIR/nano-toolcache-<uid>` (created 0700, and not used unless it 
 `NUGET_HTTP_CACHE_PATH`, `UV_CACHE_DIR`, `GOOSE_HOME` and `DOTNET_CLI_HOME` set there,
 `UV_PYTHON_DOWNLOADS=never` so uv uses the host Python, and `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1`
 and `DOTNET_NOLOGO=1` so dotnet doesn't fail writing `~/.dotnet`. A variable you already set is kept.
-With the relocated CLI home, `dotnet build` and local tools (`dotnet tool restore`, which uses the
-NuGet cache above) work as before; global tools already installed under `~/.dotnet/tools` still run
-from `PATH`, while a `dotnet tool install -g` inside the sandbox lands in the per-run directory.
+Global tools already installed under `~/.dotnet/tools` still run from `PATH`, while a
+`dotnet tool install -g` inside the sandbox lands in the per-run directory.
+
+NuGet looks for its user files below `DOTNET_CLI_HOME` too. So that restores (`dotnet build`,
+`dotnet tool restore`) keep your private feeds, source restrictions and package source mapping,
+the sandboxed command first links `.nuget/NuGet` in the relocated home to your `~/.nuget/NuGet`,
+when that holds a `NuGet.Config` and nothing is at the link's path yet. The config is never copied,
+and the link grants no access: changing the config (`dotnet nuget add source`) is still denied, and
+where the sandbox denies reading it (`read_confine = "workspace"`, or a `deny_read` entry), dotnet
+fails with an access error rather than using the public feed. Allow it with
+`readable = ["~/.nuget/NuGet"]` in `workspace` mode. Nothing else in `~/.nuget` is linked: for
+credential providers in `~/.nuget/plugins`, set `NUGET_PLUGIN_PATHS`, or set `DOTNET_CLI_HOME`
+yourself to a directory the sandbox can write.
 
 `read_confine` (default `secrets`, whenever the sandbox is on) also limits reads.
 `secrets` denies credentials and home secrets (`~/.ssh`, `~/.aws`, `~/.config/gh`,

@@ -21,7 +21,7 @@ import core.time : seconds, msecs, Duration;
 import nano.tools;
 import nano.control : cancelRequested;
 import nano.llm : ToolDefinition;
-import nano.sandbox : SandboxConfig, looksDenied, sandboxCacheEnv;
+import nano.sandbox : SandboxConfig, looksDenied, nugetConfigSetup, sandboxCacheEnv;
 import nano.config : defaultBashHeartbeatSecsValue;
 
 enum long defaultTimeoutSecs = 600;
@@ -316,10 +316,11 @@ private RunStatus runToFiles(string command, Duration timeout, string outPath, s
     {
         // Toolchain caches go to a writable per-run dir, not `$HOME` (#434).
         env = sandboxCacheEnv();
+        auto setup = nugetConfigSetup(env, imported!"nano.paths".homeDir());
         // Through the egress proxy when `allow_hosts` is set (issue #334).
         foreach (k, v; sandbox.egressEnv()) env[k] = v;
         import std.file : getcwd;
-        try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd());
+        try argv = sandbox.command("bash", command, cwd.length ? cwd : getcwd(), null, setup);
         catch (Exception e) throw new ToolError(e.msg);
     }
     // Which session is calling (issue #660); a label, never a credential.

@@ -188,8 +188,9 @@ immutable string[] toolCacheDirs = [
 /// rather than granted under `$HOME` (issue #434): NuGet, uv and goose write
 /// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, and the dotnet CLI
 /// keeps its first-run, telemetry and workload state in `~/.dotnet` (issue
-/// #696), all of which the sandbox denies. Each entry is a variable and the subdirectory of the per-run cache
-/// root it names; a variable the user already set is left alone.
+/// #696), all of which the sandbox denies. Each entry is a variable and the
+/// subdirectory of the per-run cache root it names; a variable the user
+/// already set is left alone.
 immutable string[2][] redirectedCaches = [
     ["NUGET_PACKAGES", "nuget/packages"], ["NUGET_HTTP_CACHE_PATH", "nuget/http-cache"],
     ["UV_CACHE_DIR", "uv/cache"], ["GOOSE_HOME", "goose"],
@@ -207,7 +208,7 @@ immutable string[2][] sandboxToolSettings = [
 /// The variables to add to a sandboxed command's environment so toolchain
 /// caches land under `root` (a writable per-run directory): each
 /// `redirectedCaches` entry not already in `current`, plus each
-/// `sandboxToolSettings` entry not already in `current`. Pure: the caller creates the directories.
+/// `sandboxToolSettings` entry not already in `current`. Pure: nothing is created.
 string[string] toolCacheEnv(string root, const string[string] current) pure nothrow
 {
     string[string] env;
@@ -254,6 +255,39 @@ string[string] sandboxCacheEnv()
         foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
     auto env = toolCacheEnv(root, current);
     return env;
+}
+
+/// The script `nugetConfigSetup` runs in the sandboxed child: link `$1` (the
+/// user's NuGet directory) at `$2/NuGet` unless something is there, then exec
+/// the command that follows. Every failure is ignored and silent, so the
+/// command always runs. `ln -n` keeps a concurrent command's fresh link from
+/// being followed into the user's directory.
+private enum nugetLinkScript = `from=$1 into=$2; shift 2; `
+    ~ `[ -e "$into/NuGet" ] || [ -L "$into/NuGet" ] || `
+    ~ `{ mkdir -p "$into" && ln -s -n "$from" "$into/NuGet"; } >/dev/null 2>&1; exec "$@"`;
+
+/// The argv prefix (for `SandboxConfig.command`'s `setup`) that keeps the
+/// user's NuGet configuration in effect under a redirected `DOTNET_CLI_HOME`,
+/// or null when there is nothing to do. NuGet looks for its user config below
+/// that variable too, so without this a command would silently lose the
+/// user's private feeds, source restrictions and package source mapping.
+///
+/// The link is made by the sandboxed child, never here in the unsandboxed
+/// parent, which a planted symlink could make write elsewhere (#434). It is a
+/// link, not a copy, because the config can hold feed credentials, and it
+/// grants nothing: when reads of `~/.nuget` are denied, NuGet fails as it
+/// would without the redirect instead of falling back to the public feed.
+/// `env` is what `sandboxCacheEnv` returned: it has no `DOTNET_CLI_HOME` when
+/// the user set one.
+string[] nugetConfigSetup(const string[string] env, string home)
+{
+    import std.file : exists;
+    auto cliHome = "DOTNET_CLI_HOME" in env;
+    if (cliHome is null || !home.length) return null;
+    auto from = joinPath(home, ".nuget/NuGet");
+    // Without a config there, NuGet would fail trying to create one.
+    if (!exists(joinPath(from, "NuGet.Config"))) return null;
+    return ["/bin/sh", "-c", nugetLinkScript, "sh", from, joinPath(*cliHome, ".nuget")];
 }
 
 private struct PinnedTmp { string raw; string canon; }
@@ -1381,15 +1415,18 @@ struct SandboxConfig
     /// The argv that runs `shell -c script` inside the sandbox; throws when the
     /// sandbox can't be applied here (fail closed). Grants come from `cwd`;
     /// `execCwd` (when the command runs elsewhere) adds its credential denials.
-    string[] command(string shell, string script, string cwd, string execCwd = null) const
+    /// `setup` is an argv prefix that runs first, inside the sandbox, and execs
+    /// the shell (see `nugetConfigSetup`).
+    string[] command(string shell, string script, string cwd, string execCwd = null, const string[] setup = null) const
     {
+        auto run = setup ~ [shell, "-c", script];
         version (OSX)
         {
             enum sandboxExec = "/usr/bin/sandbox-exec";
             import std.file : exists;
             if (!exists(sandboxExec)) throw new Exception("sandbox unavailable: " ~ sandboxExec ~ " not found");
             auto roots = writableRoots(cwd);
-            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots, execCwd)), shell, "-c", script];
+            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots, execCwd))] ~ run;
         }
         else version (linux)
         {
@@ -1408,7 +1445,7 @@ struct SandboxConfig
             auto writes = plan.confine == ReadConfine.off ? roots
                 : landlockWriteRoots(roots, plan.denied, (string d) => listDir(d),
                     (string d) => isDir(d), (string d) => isSymlink(d));
-            return argv(networkOpen, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, shell, script,
+            return argv(networkOpen, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, run,
                 egressPort);
         }
         else
@@ -2193,6 +2230,73 @@ version (HasOsSandbox) unittest // redirected toolchain caches are writable in t
         return;
     }
     assert(r.status == 0 && r.output.canFind("cache-writes-ok"), r.output);
+}
+
+unittest // issue #696: the user's NuGet config stays in effect under a redirected DOTNET_CLI_HOME
+{
+    import std.algorithm : endsWith;
+    import std.file : write, exists, mkdirRecurse, readLink, symlink, remove, dirEntries, SpanMode;
+    import std.process : execute, Config;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto home = joinPath(base, "ho me"), root = joinPath(base, "cache");
+    auto real_ = joinPath(home, ".nuget/NuGet");
+    mkdirRecurse(real_);
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    auto env = toolCacheEnv(root, none);
+    assert(nugetConfigSetup(env, home) is null, "no user config: nothing to link");
+    write(joinPath(real_, "NuGet.Config"), "private-feed");
+    assert(nugetConfigSetup(toolCacheEnv(root, ["DOTNET_CLI_HOME": "/mine"]), home) is null,
+        "a DOTNET_CLI_HOME the user set is left alone");
+    assert(nugetConfigSetup(env, null) is null);
+    auto setup = nugetConfigSetup(env, home);
+    assert(setup.length);
+
+    enum show = `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"; echo "[$0]"; exit 3`;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, writable: [root] };
+    version (HasOsSandbox)
+    {
+        import nano.safeio : processIsSandboxed;
+        if (unavailableReason(true) is null)
+        {
+            auto argv = c.command("bash", show, base, null, setup);
+            assert(argv.endsWith(setup ~ ["bash", "-c", show]), "the link is made behind the sandbox launcher");
+            assert(dirEntries(root, SpanMode.shallow).empty, "the parent creates nothing below the cache root");
+            import std.process : environment;
+            if (!processIsSandboxed() && environment.get("NANO_SKIP_UNAVAILABLE_SANDBOX_TESTS") is null)
+            {
+                auto r = execute(argv, env, Config.none, size_t.max, base);
+                assert(r.status == 3 && r.output == "private-feed[bash]\n", r.output);
+                rmTree(joinPath(root, "dotnet"));
+            }
+        }
+    }
+    // The same stage without the launcher, so it is covered where a sandbox can't nest.
+    auto link = joinPath(root, "dotnet/.nuget/NuGet");
+    auto stage(const string[] s) { return execute(s ~ ["bash", "-c", show], env, Config.none, size_t.max, base); }
+    foreach (i; 0 .. 2) // the second run finds the link and leaves it
+    {
+        auto r = stage(setup);
+        assert(r.status == 3 && r.output == "private-feed[bash]\n", r.output);
+        assert(readLink(link) == real_);
+    }
+    assert(!exists(joinPath(real_, "NuGet")), "an existing link is not followed");
+    // Anything already there stays: a directory, or a dangling link.
+    remove(link);
+    mkdirRecurse(link);
+    write(joinPath(link, "NuGet.Config"), "own");
+    assert(stage(setup).output == "own[bash]\n");
+    rmTree(link);
+    symlink("/nonexistent/nuget", link);
+    assert(stage(setup).status == 3 && readLink(link) == "/nonexistent/nuget");
+    // A link that can't be made neither fails the command nor adds output.
+    remove(link);
+    rmTree(joinPath(root, "dotnet"));
+    write(joinPath(root, "dotnet"), "a file");
+    auto blocked = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
+    assert(blocked.status == 0 && blocked.output == "ran\n", blocked.output);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
