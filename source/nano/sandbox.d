@@ -274,7 +274,17 @@ string[string] sandboxCacheEnv()
     return env;
 }
 
-/// The script `nugetConfigSetup` runs in the sandboxed child. `$1` is the
+/// What `nugetConfigSetup` puts before the command: runs the link script `$1`
+/// with its three arguments, then execs the command. The user's environment
+/// must reach the command unchanged, so the script's variables stay in a
+/// `/bin/sh` child, and what execs is the `bash` that runs the command anyway:
+/// dash would drop exported bash functions and every variable whose name is no
+/// shell identifier. `$5` is the user's `BASH_ENV`, kept from this first
+/// `bash` so that the startup file runs once, in the command's own shell.
+private enum nugetSetupScript = `/bin/sh -c "$1" sh "$2" "$3" "$4" >/dev/null 2>&1 || :; `
+    ~ `[ -z "$5" ] || BASH_ENV=$5; shift 5; exec "$@"`;
+
+/// The script that makes the links in the sandboxed child. `$1` is the
 /// user's `~/.nuget`, `$2` the relocated `.nuget`, `$3` what the parent found:
 /// `main` (a `NuGet.Config`) or `extra` (only a `config` directory of
 /// additional user-wide configs). The `NuGet` entry is linked by name, never
@@ -292,8 +302,8 @@ string[string] sandboxCacheEnv()
 /// and `ln` let one win, and the loser finds the same entry in place. `ln -n`
 /// keeps the winner's link from being followed into the user's directory.
 /// Every failure is ignored and silent, so the command always runs.
-private enum nugetLinkScript = `from=$1 into=$2 mode=$3; shift 3; n=$into/NuGet; `
-    ~ `{ mkdir -p "$into" && { if [ "$mode" = main ]; then `
+private enum nugetLinkScript = `from=$1 into=$2 mode=$3; n=$into/NuGet; `
+    ~ `mkdir -p "$into" && { if [ "$mode" = main ]; then `
     ~ `[ -e "$n" ] || [ -L "$n" ] || ln -s -n "$from/NuGet" "$n"; `
     ~ `else `
     ~ `[ -e "$n" ] || [ -L "$n" ] || mkdir "$n"; `
@@ -302,7 +312,7 @@ private enum nugetLinkScript = `from=$1 into=$2 mode=$3; shift 3; n=$into/NuGet;
     ~ `for e in "$from"/* "$from"/.[!.]* "$from"/..?*; do `
     ~ `[ -e "$e" ] || [ -L "$e" ] || continue; m=${e##*/}; [ "$m" = NuGet ] && continue; `
     ~ `[ -e "$into/$m" ] || [ -L "$into/$m" ] || ln -s -n "$e" "$into/$m"; `
-    ~ `done; }; } >/dev/null 2>&1; exec "$@"`;
+    ~ `done; }`;
 
 /// The argv prefix (for `SandboxConfig.command`'s `setup`) that keeps the
 /// user's NuGet configuration in effect under a redirected `DOTNET_CLI_HOME`,
@@ -321,10 +331,12 @@ private enum nugetLinkScript = `from=$1 into=$2 mode=$3; shift 3; n=$into/NuGet;
 /// sibling for the layout found (`…-main` or `…-extra`), so a `NuGet`
 /// directory dotnet filled with defaults before the user added a config is
 /// never in the way of the link, and no command has to swap one for the other
-/// while another is using it.
+/// while another is using it. A `BASH_ENV` is emptied in `env` and restored by
+/// the setup (see `nugetSetupScript`).
 string[] nugetConfigSetup(ref string[string] env, string home)
 {
     import std.file : exists;
+    import std.process : environment;
     auto cliHome = "DOTNET_CLI_HOME" in env;
     if (cliHome is null || !home.length) return null;
     auto from = joinPath(home, ".nuget");
@@ -334,7 +346,11 @@ string[] nugetConfigSetup(ref string[string] env, string home)
         : exists(joinPath(from, "NuGet/config")) ? "extra" : null;
     if (mode is null) return null;
     *cliHome ~= "-" ~ mode;
-    return ["/bin/sh", "-c", nugetLinkScript, "sh", from, joinPath(*cliHome, ".nuget"), mode];
+    auto into = joinPath(*cliHome, ".nuget");
+    auto given = "BASH_ENV" in env;
+    immutable bashEnv = given ? *given : environment.get("BASH_ENV");
+    if (bashEnv.length) env["BASH_ENV"] = "";
+    return ["bash", "-c", nugetSetupScript, "bash", nugetLinkScript, from, into, mode, bashEnv];
 }
 
 private struct PinnedTmp { string raw; string canon; }
@@ -2454,6 +2470,42 @@ unittest // issue #696: a child that can't list ~/.nuget still links NuGet, so i
     auto r = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
     assert(r.status == 0 && r.output == "ran\n", r.output);
     assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == joinPath(dotNuget, "NuGet"));
+}
+
+unittest // issue #696: the setup passes the user's environment on to the command unchanged
+{
+    import std.file : write, mkdirRecurse;
+    import std.process : execute, Config, environment;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto root = joinPath(base, "cache"), home = joinPath(base, "h");
+    mkdirRecurse(joinPath(home, ".nuget/NuGet"));
+    write(joinPath(home, ".nuget/NuGet/NuGet.Config"), "feed");
+    assert(privateDir(root, getuid()));
+    auto startup = joinPath(base, "bash env");
+    write(startup, "echo startup\n");
+    // Names the link script uses, an exported bash function, a name that is no
+    // shell identifier, and a startup file, which must run once.
+    string[string] user = ["from": "u1", "into": "u2", "mode": "u3", "n": "u4", "e": "u5", "m": "u6",
+        "BASH_FUNC_fn%%": "() { echo function; }", "A-B": "dash", "BASH_ENV": startup,
+        "PATH": environment.get("PATH", "/usr/bin:/bin")];
+    string[string] none;
+    auto env = toolCacheEnv(root, none, home);
+    foreach (k, v; user) env[k] = v;
+    auto setup = nugetConfigSetup(env, home);
+    enum show = `echo "$from $into $mode $n $e $m $SHLVL"; fn; printf '%s\n' "$BASH_ENV"; exec /usr/bin/env`;
+    auto plainEnv = env.dup;
+    plainEnv["BASH_ENV"] = startup;
+    import std.algorithm : sort;
+    import std.string : splitLines;
+    auto plain = execute(["bash", "-c", show], plainEnv, Config.newEnv, size_t.max, base);
+    auto r = execute(setup ~ ["bash", "-c", show], env, Config.newEnv, size_t.max, base);
+    assert(plain.status == 0 && r.status == 0, r.output);
+    auto want = plain.output.splitLines, got = r.output.splitLines;
+    sort(want);
+    sort(got);
+    assert(got == want, r.output ~ "\n--- without the setup:\n" ~ plain.output);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
