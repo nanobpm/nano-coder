@@ -508,6 +508,57 @@ private void worker(string bin, string pane)
     }
 }
 
+/// How long a timed-out Herdr CLI gets after SIGTERM to clean up its own
+/// children before it is SIGKILLed.
+private enum stopGrace = 500.msecs;
+
+/// Stop and reap a timed-out child: SIGTERM first, so a wrapper can kill and
+/// reap what it started, then SIGKILL after `stopGrace` if it ignores that,
+/// so the reap can't block for as long as it runs.
+private void stopChild(imported!"std.process".Pid pid)
+{
+    import core.sys.posix.signal : SIGTERM;
+    import std.process : tryWait, wait;
+    import nano.safeio : killProcess;
+    killProcess(pid, SIGTERM);
+    immutable graceEnd = monoNow + stopGrace;
+    while (!tryWait(pid).terminated)
+    {
+        if (monoNow >= graceEnd)
+        {
+            killProcess(pid);
+            wait(pid);
+            return;
+        }
+        sleepFor(10.msecs);
+    }
+}
+
+unittest // a timed-out wrapper gets SIGTERM first and can reap its child; one ignoring it is SIGKILLed
+{
+    import std.process : pipe, spawnProcess;
+    import std.file : exists, remove, tempDir;
+    import std.path : buildPath;
+    import std.conv : text;
+    import core.thread : getpid;
+    auto marker = buildPath(tempDir, text("nano-herdr-stop-", getpid()));
+    scope (exit) if (marker.exists) remove(marker);
+    auto p = pipe();
+    auto pid = spawnProcess(["sh", "-c", `sleep 30 & c=$!; trap 'kill $c; wait $c; : > "$0"; exit 0' TERM; echo ready; wait`, marker],
+        File("/dev/null", "r"), p.writeEnd);
+    p.writeEnd.close();
+    ubyte[16] buf;
+    import nano.safeio : readFd;
+    assert(readFd(p.readEnd.fileno, buf[]) > 0);
+    stopChild(pid);
+    assert(marker.exists, "the wrapper's TERM trap ran and reaped its child");
+    auto p2 = pipe();
+    auto stubborn = spawnProcess(["sh", "-c", "trap '' TERM; echo ready; exec sleep 30"], File("/dev/null", "r"), p2.writeEnd);
+    p2.writeEnd.close();
+    assert(readFd(p2.readEnd.fileno, buf[]) > 0);
+    stopChild(stubborn); // returns after the grace instead of blocking 30 s
+}
+
 /// Run the Herdr CLI, ignoring its output and any failure, killing it after
 /// `timeout`.
 private void run(string bin, string[] args)
@@ -515,7 +566,6 @@ private void run(string bin, string[] args)
     import std.process : spawnProcess, tryWait, wait, Config, Pid;
     import std.stdio : File;
     import core.thread : Thread;
-    import nano.safeio : killProcess;
     Pid pid;
     try
     {
@@ -531,8 +581,7 @@ private void run(string bin, string[] args)
             if (tryWait(pid).terminated) return;
             if (monoNow >= deadline)
             {
-                killProcess(pid);
-                wait(pid);
+                stopChild(pid);
                 return;
             }
             sleepFor(10.msecs);
@@ -930,7 +979,6 @@ private string captureOrThrow(const string[] cmd, out string output)
     import std.process : spawnProcess, tryWait, wait, Config;
     import std.stdio : File;
     import std.format : format;
-    import nano.safeio : killProcess;
     // An anonymous temp file: no name another user could pre-plant as a symlink.
     auto outFile = File.tmpfile();
     // Retained: spawnProcess would otherwise close the parent's copy, which is read back below.
@@ -946,8 +994,7 @@ private string captureOrThrow(const string[] cmd, out string output)
         }
         if (monoNow >= deadline)
         {
-            killProcess(pid);
-            wait(pid);
+            stopChild(pid);
             return format("no answer in %s", timeout);
         }
         sleepFor(10.msecs);

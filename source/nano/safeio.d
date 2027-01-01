@@ -2173,15 +2173,16 @@ T withSigpipeIgnored(T)(scope T delegate() @safe dg) @trusted
 }
 
 import std.process : Pid;
-/// SIGKILL `pid`, for a caller that gave up on it and reaps it next: a child
-/// can ignore SIGTERM, and the `wait` would then block for as long as it runs.
-/// `std.process.kill` is @system only because of the `Pid` class handle; the
-/// signal goes to the pid it holds.
-void killProcess(Pid pid) @trusted
+import core.sys.posix.signal : SIGKILL;
+/// Send `sig` (SIGKILL by default) to `pid`. SIGKILL is for a caller that gave
+/// up on it and reaps it next: a child can ignore SIGTERM, and the `wait` would
+/// then block for as long as it runs. Send SIGTERM first when the child may
+/// need to clean up its own children. `std.process.kill` is @system only
+/// because of the `Pid` class handle; the signal goes to the pid it holds.
+void killProcess(Pid pid, int sig = SIGKILL) @trusted
 {
-    import core.sys.posix.signal : SIGKILL;
     import std.process : kill;
-    kill(pid, SIGKILL);
+    kill(pid, sig);
 }
 
 unittest // a child that ignores SIGTERM can be killed and reaped at once (issue #694)
