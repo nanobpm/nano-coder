@@ -9,7 +9,9 @@ nano-coder has set, so it fails if nano-coder never asks, and checks that the
 reports are off whenever something else (a pager, the shell) reads the keys.
 """
 import fcntl, json, os, pty, re, select, shutil, struct, sys, tempfile, termios, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from fakeserver import FakeServer
 
 TIMEOUT = 30
 reply = threading.Event()  # the model answers once this is set
@@ -118,7 +120,7 @@ def messages(sessions):
 def main():
     binary = os.path.abspath(sys.argv[1])
     root = os.path.realpath(tempfile.mkdtemp(prefix="nano-keys-"))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = FakeServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     config, sessions = os.path.join(root, "config.toml"), os.path.join(root, "sessions")
     with open(config, "w") as f:

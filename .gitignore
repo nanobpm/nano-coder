@@ -14,3 +14,6 @@ states/
 # runtime peer locks
 peers/*.lock
 peers/.*.lock
+
+# Python bytecode of the test scripts' shared module
+__pycache__/

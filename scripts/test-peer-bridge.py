@@ -21,7 +21,9 @@ import threading
 import time
 import traceback
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from fakeserver import FakeServer
 
 TIMEOUT = 40
 RESULTS = {}  # prompt token -> what its tool answered
@@ -554,7 +556,7 @@ def asks(w):
 
 def main():
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./nano-coder")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = FakeServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ok = True
     names = sys.argv[2:]
