@@ -47,7 +47,7 @@ struct MessageQueue
         /// it too, so two threads can't both start again at 1.
         size_t takeId(shared TurnControl steers)
         {
-            if (!entries.length && !steers.pendingSteers.length) nextId = 1;
+            if (!entries.length && !steers.hasSteers) nextId = 1;
             return nextId++;
         }
     }
@@ -346,6 +346,9 @@ unittest // an unread steer keeps the ids going; once read, they start again
     assert(control.takePending.length == 2);
     assert(q.steer(atomicLoad(control), Steer("four")) == 1);
     assert(control.pendingSteers.length == 1 && control.pendingSteers[0].id == 1);
+    control.takePending;
+    control.steer("no id");
+    assert(q.push("five", atomicLoad(control)) == 2, "an unread steer without an id counts too");
 }
 
 unittest // threads that add at once never get the same id
