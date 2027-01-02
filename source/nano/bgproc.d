@@ -26,7 +26,7 @@ import nano.arith : saturatingSub;
 import std.exception : ErrnoException;
 import std.file : FileException;
 import nano.llm : ToolDefinition;
-import nano.sandbox : SandboxConfig, sandboxCacheEnv;
+import nano.sandbox : SandboxConfig, nugetConfigSetup, sandboxCacheEnv;
 import nano.tools : ToolError, requireString, optInt, lossyUtf8;
 
 /// The tool's name.
@@ -932,11 +932,12 @@ struct ProcessTable
         if (sandbox.active)
         {
             env = sandboxCacheEnv();
+            auto setup = nugetConfigSetup(env, imported!"nano.paths".homeDir(), stripEnv);
             // Through the egress proxy when `allow_hosts` is set (issue #334).
             foreach (k, v; sandbox.egressEnv()) env[k] = v;
             // Fails closed: an exception when the sandbox can't be applied.
             argv = sandbox.command("bash", command, sandboxRoot.length ? sandboxRoot : cwd,
-                cwd.length ? imported!"std.path".absolutePath(cwd) : null);
+                cwd.length ? imported!"std.path".absolutePath(cwd) : null, setup);
         }
         // Which session is calling (issue #660); a label, never a credential.
         imported!"nano.agentid".addAgentIdEnv(env, agentId);

@@ -275,16 +275,16 @@ unittest
     assert(viaWrapper(["bash", "-c", "x"], 7) == ["bash", "-c", "x"]);
 }
 
-/// The argv that runs `shell -c script` writing only to `roots` and, when
+/// The argv that runs `command` writing only to `roots` and, when
 /// `confineReads`, reading only `reads` (issue #333).
 /// Each command gets a private `/dev/shm` of at most `shmBytes` when the
 /// kernel allows it (issue #437).
 /// With `network` false and a `proxyPort`, the command may connect only to
 /// that TCP port (the egress proxy, issue #334).
 string[] argv(bool network, ulong shmBytes, const string[] roots, bool confineReads, const string[] reads,
-    string shell, string script, ushort proxyPort = 0)
+    const string[] command, ushort proxyPort = 0)
 {
-    return helperArgs(helperExe, network, shmBytes, roots, confineReads, reads, proxyPort) ~ [shell, "-c", script];
+    return helperArgs(helperExe, network, shmBytes, roots, confineReads, reads, proxyPort) ~ command;
 }
 
 /// The TCP ports a command may connect to when the network is blocked: the
@@ -481,7 +481,7 @@ unittest
 {
     // The helper runs through the magic link, never a resolved path that an
     // upgrade can turn into "… (deleted)".
-    assert(argv(false, 1, ["/w"], false, null, "bash", "true")[0] == "/proc/self/exe");
+    assert(argv(false, 1, ["/w"], false, null, ["bash", "-c", "true"])[0] == "/proc/self/exe");
 }
 
 // An executable deleted while running can still exec itself through

@@ -186,26 +186,54 @@ immutable string[] toolCacheDirs = [
 
 /// Toolchain caches a sandboxed command is pointed at through its environment
 /// rather than granted under `$HOME` (issue #434): NuGet, uv and goose write
-/// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, which the sandbox
-/// denies. Each entry is a variable and the subdirectory of the per-run cache
-/// root it names; a variable the user already set is left alone.
+/// to `~/.nuget`, `~/.local/share/uv` and `~/.goose`, and the dotnet CLI
+/// keeps its first-run, telemetry and workload state in `~/.dotnet` (issue
+/// #696), all of which the sandbox denies. Each entry is a variable and the
+/// subdirectory of the per-run cache root it names; a variable the user
+/// already set is left alone.
 immutable string[2][] redirectedCaches = [
     ["NUGET_PACKAGES", "nuget/packages"], ["NUGET_HTTP_CACHE_PATH", "nuget/http-cache"],
     ["UV_CACHE_DIR", "uv/cache"], ["GOOSE_HOME", "goose"],
+    ["DOTNET_CLI_HOME", "dotnet"],
+];
+
+/// Fixed settings added to a sandboxed command's environment unless the user
+/// set them: uv uses the host Python instead of downloading one into `$HOME`,
+/// and dotnet skips its first-run experience and banner (issue #696).
+immutable string[2][] sandboxToolSettings = [
+    ["UV_PYTHON_DOWNLOADS", "never"],
+    ["DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"], ["DOTNET_NOLOGO", "1"],
 ];
 
 /// The variables to add to a sandboxed command's environment so toolchain
 /// caches land under `root` (a writable per-run directory): each
-/// `redirectedCaches` entry not already in `current`, plus
-/// `UV_PYTHON_DOWNLOADS=never` so uv uses the host Python instead of
-/// downloading one into `$HOME`. Pure: the caller creates the directories.
-string[string] toolCacheEnv(string root, const string[string] current) pure nothrow
+/// `redirectedCaches` entry not already in `current`, plus each
+/// `sandboxToolSettings` entry not already in `current`. Pure: nothing is created.
+/// With `home`, `DOTNET_CLI_HOME` gets a subdirectory keyed by it: the root
+/// is shared by every session of the user with the same temp directory, and
+/// the NuGet links `nugetConfigSetup` makes there must not hand one `HOME`'s
+/// feeds and credentials to a session running with another.
+string[string] toolCacheEnv(string root, const string[string] current, string home = null) pure nothrow
 {
     string[string] env;
     foreach (e; redirectedCaches)
         if (e[0] !in current) env[e[0]] = joinPath(root, e[1]);
-    if ("UV_PYTHON_DOWNLOADS" !in current) env["UV_PYTHON_DOWNLOADS"] = "never";
+    if (home.length)
+        if (auto d = "DOTNET_CLI_HOME" in env) *d = joinPath(*d, homeKey(home));
+    foreach (e; sandboxToolSettings)
+        if (e[0] !in current) env[e[0]] = e[1];
     return env;
+}
+
+/// A short, stable, path-safe key for `home` (hex of its SHA-256 prefix).
+string homeKey(string home) pure nothrow
+{
+    import std.digest.sha : sha256Of;
+    import std.ascii : lowerHexDigits;
+    auto h = sha256Of(home);
+    char[16] k;
+    foreach (i; 0 .. 8) { k[2 * i] = lowerHexDigits[h[i] >> 4]; k[2 * i + 1] = lowerHexDigits[h[i] & 15]; }
+    return k.idup;
 }
 
 /// `toolCacheEnv` for the current process, rooted in a private per-user
@@ -225,7 +253,8 @@ string[string] sandboxCacheEnv()
     string[string] current;
     foreach (e; redirectedCaches)
         if (auto v = environment.get(e[0])) current[e[0]] = v;
-    if (auto v = environment.get("UV_PYTHON_DOWNLOADS")) current["UV_PYTHON_DOWNLOADS"] = v;
+    foreach (e; sandboxToolSettings)
+        if (auto v = environment.get(e[0])) current[e[0]] = v;
     immutable uid = getuid();
     import std.path : absolutePath, isAbsolute;
     import nano.safeio : realPath;
@@ -241,8 +270,138 @@ string[string] sandboxCacheEnv()
     auto root = joinPath(tmp, "nano-toolcache-" ~ uid.to!string);
     if (!privateDir(root, uid))
         foreach (e; redirectedCaches) current[e[0]] = ""; // keep them unset: no trusted root
-    auto env = toolCacheEnv(root, current);
+    auto env = toolCacheEnv(root, current, homeDir());
     return env;
+}
+
+/// What `nugetConfigSetup` puts before the command: makes the links from its
+/// three arguments in a subshell, then execs the rest. It runs as `bash -p`,
+/// which neither runs `BASH_ENV` nor imports functions or shell options, yet
+/// leaves them in the environment: the command's own `bash` gets exactly what
+/// the launcher gave, and a value withheld as a secret is never read here.
+/// Not `/bin/sh`: dash drops every variable whose name is no shell identifier,
+/// exported functions included.
+private enum nugetSetupScript = `(` ~ nugetLinkScript ~ `) >/dev/null 2>&1 || :; shift 3; exec "$@"`;
+
+/// The variables one more `bash` before the command would change for it, even
+/// with `-p`: it replaces the shell options with its own, warns on stderr
+/// about a bad locale, compatibility level, trace descriptor or shell level,
+/// and exports its own `_`, `SHLVL` and `BASH_ARGV0`. The setup's `bash` runs
+/// without them and the command gets them back (see `shellHandover`). Found
+/// by comparing the command's environment with and without an extra `bash`
+/// for every variable bash knows; the others it resets the same way each time.
+private immutable string[] shellStartupVars = ["SHELLOPTS", "BASHOPTS", "LC_ALL", "BASH_COMPAT", "BASH_XTRACEFD",
+    "SHLVL", "BASH_ARGV0", "_"];
+
+/// The `env` prefix that gives the command its own `shellStartupVars`: the
+/// value in `env` (what the launcher sets), else the one in `inherited` unless
+/// `strip` names it, since a launcher withholds those (issue #491). Any other
+/// is unset.
+private string[] shellHandover(const string[string] env, const string[string] inherited, const string[] strip) pure
+{
+    import std.algorithm : canFind;
+    string[] unset, set;
+    foreach (k; shellStartupVars)
+    {
+        auto v = k in env;
+        if (v is null && !strip.canFind(k)) v = k in inherited;
+        if (v is null) unset ~= ["-u", k];
+        else set ~= k ~ "=" ~ *v;
+    }
+    return ["/usr/bin/env"] ~ unset ~ set;
+}
+
+unittest // issue #696: a withheld variable is never handed back to the command
+{
+    string[string] none;
+    auto inherited = ["SHELLOPTS": "xtrace", "LC_ALL": "C", "BASH_ENV": "/secret"];
+    assert(shellHandover(none, inherited, ["SHELLOPTS"]) == ["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS",
+        "-u", "BASH_COMPAT", "-u", "BASH_XTRACEFD", "-u", "SHLVL", "-u", "BASH_ARGV0", "-u", "_", "LC_ALL=C"]);
+    // What the launcher sets itself wins over both.
+    assert(shellHandover(["SHELLOPTS": ""], inherited, ["SHELLOPTS"])[$ - 2 .. $] == ["SHELLOPTS=", "LC_ALL=C"]);
+}
+
+/// The script that makes the links in the sandboxed child. `$1` is the
+/// user's `~/.nuget`, `$2` the relocated `.nuget`, `$3` what the parent found:
+/// `main` (a `NuGet.Config`) or `extra` (only a `config` directory of
+/// additional user-wide configs). The `NuGet` entry is linked by name, never
+/// found by listing `$1`, so a child that may not read `~/.nuget` still gets
+/// the link and NuGet fails on it instead of silently using the public feed.
+/// In `extra` mode `NuGet` is a real directory, so dotnet can write its
+/// default config there, with `NuGet/config` linked by name and then the
+/// entries next to it, except a `NuGet.Config` added since the parent looked.
+/// The other entries of `~/.nuget` (`plugins`, `offline`, …) are linked too.
+/// Linking siblings keeps relative config paths (`../offline` in
+/// `NuGet.Config`, `../feed` in a file below `config`) resolving where they
+/// did, since NuGet normalises `..` before following links.
+///
+/// The script only ever adds what is missing and never replaces or removes
+/// anything: each mode has its own home, so there is no transition that a
+/// concurrent command could see half done. When two commands race, `mkdir`
+/// and `ln` let one win, and the loser finds the same entry in place. `ln -n`
+/// keeps the winner's link from being followed into the user's directory.
+/// Every failure is ignored and silent, so the command always runs.
+///
+/// Silent is also why `mkdir` and `ln` come from the system directories first:
+/// a toolchain `PATH` may lack them or have its own, and the config would be
+/// lost without a word. The user's `PATH` stays as the fallback for systems
+/// that keep them elsewhere (NixOS). Only the setup's subshell sees this.
+private enum nugetLinkScript = `PATH=/usr/bin:/bin${PATH:+:$PATH}; from=$1 into=$2 mode=$3; n=$into/NuGet; `
+    // add <source> <destination>: links it unless something is there.
+    ~ `add() { [ -e "$2" ] || [ -L "$2" ] || ln -s -n "$1" "$2"; }; `
+    // all <source directory> <destination directory> <name to skip>: every entry, dotfiles included.
+    ~ `all() { for e in "$1"/* "$1"/.[!.]* "$1"/..?*; do `
+    ~ `[ -e "$e" ] || [ -L "$e" ] || continue; m=${e##*/}; [ "$m" = "$3" ] || add "$e" "$2/$m"; done; }; `
+    ~ `mkdir -p "$into" && { if [ "$mode" = main ]; then add "$from/NuGet" "$n"; `
+    ~ `else `
+    ~ `[ -e "$n" ] || [ -L "$n" ] || mkdir "$n"; `
+    ~ `[ ! -L "$n" ] && [ -d "$n" ] && { add "$from/NuGet/config" "$n/config"; all "$from/NuGet" "$n" NuGet.Config; }; `
+    ~ `fi; all "$from" "$into" NuGet; }`;
+
+/// The argv prefix (for `SandboxConfig.command`'s `setup`) that keeps the
+/// user's NuGet configuration in effect under a redirected `DOTNET_CLI_HOME`,
+/// or null when there is nothing to do. NuGet looks for its user config below
+/// that variable too, so without this a command would silently lose the
+/// user's private feeds, source restrictions and package source mapping.
+///
+/// The links are made by the sandboxed child, never here in the unsandboxed
+/// parent, which a planted symlink could make write elsewhere (#434). They
+/// are links, not copies, because the config can hold feed credentials, and
+/// they grant nothing: when reads of `~/.nuget` are denied, NuGet fails as it
+/// would without the redirect instead of falling back to the public feed.
+///
+/// `env` is what `sandboxCacheEnv` returned: it has no `DOTNET_CLI_HOME` when
+/// the user set one. With a user config, its `DOTNET_CLI_HOME` is changed to a
+/// sibling for the layout found (`…-main` or `…-extra`), so a `NuGet`
+/// directory dotnet filled with defaults before the user added a config is
+/// never in the way of the link, and no command has to swap one for the other
+/// while another is using it. `strip` names the variables the launcher
+/// withholds from the command.
+string[] nugetConfigSetup(ref string[string] env, string home, const string[] strip = null)
+{
+    import std.file : exists;
+    import std.process : environment;
+    auto cliHome = "DOTNET_CLI_HOME" in env;
+    if (cliHome is null || !home.length) return null;
+    auto from = joinPath(home, ".nuget");
+    // No user config (main or additional): nothing to keep.
+    // The parent can read what the child may not, so it names the mode.
+    string mode = exists(joinPath(from, "NuGet/NuGet.Config")) ? "main"
+        : exists(joinPath(from, "NuGet/config")) ? "extra" : null;
+    if (mode is null) return null;
+    *cliHome ~= "-" ~ mode;
+    auto into = joinPath(*cliHome, ".nuget");
+    string[string] inherited;
+    string[] unset;
+    foreach (k; shellStartupVars)
+    {
+        unset ~= ["-u", k];
+        // By presence: a variable set to nothing is handed over too.
+        if (k in environment) inherited[k] = environment.get(k, "");
+    }
+    // `LC_ALL=C` also keeps `bash` from trying (and warning about) LC_CTYPE and LANG.
+    return ["/usr/bin/env"] ~ unset ~ ["LC_ALL=C", "bash", "-p", "-c", nugetSetupScript, "bash", from, into, mode]
+        ~ shellHandover(env, inherited, strip);
 }
 
 private struct PinnedTmp { string raw; string canon; }
@@ -334,8 +493,21 @@ unittest // issue #434: caches are redirected under the run's root, user setting
     assert(env["UV_PYTHON_DOWNLOADS"] == "never");
     assert("UV_CACHE_DIR" !in env);
     foreach (k, v; env)
-        if (k != "UV_PYTHON_DOWNLOADS") assert(within(v, "/run/x/tmp/nano-toolcache"));
+        if (k == "NUGET_PACKAGES" || k == "NUGET_HTTP_CACHE_PATH" || k == "GOOSE_HOME") assert(within(v, "/run/x/tmp/nano-toolcache"));
     assert("UV_PYTHON_DOWNLOADS" !in toolCacheEnv("/r", ["UV_PYTHON_DOWNLOADS": "automatic"]));
+}
+
+unittest // issue #696: the dotnet CLI home is redirected, user settings win
+{
+    string[string] none;
+    auto env = toolCacheEnv("/run/x/tmp/nano-toolcache", none);
+    assert(env["DOTNET_CLI_HOME"] == "/run/x/tmp/nano-toolcache/dotnet");
+    assert(env["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] == "1");
+    assert(env["DOTNET_NOLOGO"] == "1");
+    auto mine = toolCacheEnv("/r", ["DOTNET_CLI_HOME": "/home/me", "DOTNET_NOLOGO": "0"]);
+    assert("DOTNET_CLI_HOME" !in mine);
+    assert("DOTNET_NOLOGO" !in mine);
+    assert(mine["DOTNET_SKIP_FIRST_TIME_EXPERIENCE"] == "1");
 }
 
 /// Cache *files* under `$HOME` that build tools write to: cargo's lock files.
@@ -1357,15 +1529,18 @@ struct SandboxConfig
     /// The argv that runs `shell -c script` inside the sandbox; throws when the
     /// sandbox can't be applied here (fail closed). Grants come from `cwd`;
     /// `execCwd` (when the command runs elsewhere) adds its credential denials.
-    string[] command(string shell, string script, string cwd, string execCwd = null) const
+    /// `setup` is an argv prefix that runs first, inside the sandbox, and execs
+    /// the shell (see `nugetConfigSetup`).
+    string[] command(string shell, string script, string cwd, string execCwd = null, const string[] setup = null) const
     {
+        auto run = setup ~ [shell, "-c", script];
         version (OSX)
         {
             enum sandboxExec = "/usr/bin/sandbox-exec";
             import std.file : exists;
             if (!exists(sandboxExec)) throw new Exception("sandbox unavailable: " ~ sandboxExec ~ " not found");
             auto roots = writableRoots(cwd);
-            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots, execCwd)), shell, "-c", script];
+            return [sandboxExec, "-p", profile(roots, readPlanWith(cwd, () => roots, execCwd))] ~ run;
         }
         else version (linux)
         {
@@ -1384,7 +1559,7 @@ struct SandboxConfig
             auto writes = plan.confine == ReadConfine.off ? roots
                 : landlockWriteRoots(roots, plan.denied, (string d) => listDir(d),
                     (string d) => isDir(d), (string d) => isSymlink(d));
-            return argv(networkOpen, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, shell, script,
+            return argv(networkOpen, privateShm ? shmSize : 0, writes, plan.confine != ReadConfine.off, reads, run,
                 egressPort);
         }
         else
@@ -2169,6 +2344,291 @@ version (HasOsSandbox) unittest // redirected toolchain caches are writable in t
         return;
     }
     assert(r.status == 0 && r.output.canFind("cache-writes-ok"), r.output);
+}
+
+unittest // issue #696: the user's NuGet config stays in effect under a redirected DOTNET_CLI_HOME
+{
+    import std.algorithm : endsWith;
+    import std.file : write, exists, mkdirRecurse, readLink, symlink, remove, dirEntries, SpanMode;
+    import std.process : execute, Config;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto home = joinPath(base, "ho me"), root = joinPath(base, "cache");
+    auto real_ = joinPath(home, ".nuget/NuGet");
+    mkdirRecurse(real_);
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    auto env = toolCacheEnv(root, none);
+    assert(nugetConfigSetup(env, home) is null, "no user config: nothing to link");
+    write(joinPath(real_, "NuGet.Config"), "private-feed");
+    auto mine = toolCacheEnv(root, ["DOTNET_CLI_HOME": "/mine"]);
+    assert(nugetConfigSetup(mine, home) is null && "DOTNET_CLI_HOME" !in mine,
+        "a DOTNET_CLI_HOME the user set is left alone");
+    assert(nugetConfigSetup(env, null) is null);
+    auto setup = nugetConfigSetup(env, home);
+    assert(setup.length);
+
+    enum show = `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"; echo "[$0]"; exit 3`;
+    SandboxConfig c = { mode: SandboxMode.workspace, toolCaches: false, writable: [root] };
+    version (HasOsSandbox)
+    {
+        import nano.safeio : processIsSandboxed;
+        if (unavailableReason(true) is null)
+        {
+            auto argv = c.command("bash", show, base, null, setup);
+            assert(argv.endsWith(setup ~ ["bash", "-c", show]), "the link is made behind the sandbox launcher");
+            assert(dirEntries(root, SpanMode.shallow).empty, "the parent creates nothing below the cache root");
+            import std.process : environment;
+            if (!processIsSandboxed() && environment.get("NANO_SKIP_UNAVAILABLE_SANDBOX_TESTS") is null)
+            {
+                auto r = execute(argv, env, Config.none, size_t.max, base);
+                assert(r.status == 3 && r.output == "private-feed[bash]\n", r.output);
+                rmTree(joinPath(root, "dotnet-main"));
+            }
+        }
+    }
+    // The same stage without the launcher, so it is covered where a sandbox can't nest.
+    auto link = joinPath(root, "dotnet-main/.nuget/NuGet");
+    auto stage(const string[] s) { return execute(s ~ ["bash", "-c", show], env, Config.none, size_t.max, base); }
+    foreach (i; 0 .. 2) // the second run finds the link and leaves it
+    {
+        auto r = stage(setup);
+        assert(r.status == 3 && r.output == "private-feed[bash]\n", r.output);
+        assert(readLink(link) == real_);
+    }
+    assert(!exists(joinPath(real_, "NuGet")), "an existing link is not followed");
+    // Anything already there stays: a directory, or a dangling link.
+    remove(link);
+    mkdirRecurse(link);
+    write(joinPath(link, "NuGet.Config"), "own");
+    assert(stage(setup).output == "own[bash]\n");
+    rmTree(link);
+    symlink("/nonexistent/nuget", link);
+    assert(stage(setup).status == 3 && readLink(link) == "/nonexistent/nuget");
+    // A link that can't be made neither fails the command nor adds output.
+    remove(link);
+    rmTree(joinPath(root, "dotnet-main"));
+    write(joinPath(root, "dotnet-main"), "a file");
+    auto blocked = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
+    assert(blocked.status == 0 && blocked.output == "ran\n", blocked.output);
+}
+
+unittest // issue #696: the dotnet home is per HOME, so sessions never share NuGet links
+{
+    string[string] none;
+    auto a = toolCacheEnv("/r", none, "/home/a"), b = toolCacheEnv("/r", none, "/home/b");
+    assert(a["DOTNET_CLI_HOME"] == "/r/dotnet/" ~ homeKey("/home/a"));
+    assert(a["DOTNET_CLI_HOME"] != b["DOTNET_CLI_HOME"]);
+    assert(homeKey("/home/a") == homeKey("/home/a") && homeKey("/home/a").length == 16);
+    assert(a["NUGET_PACKAGES"] == b["NUGET_PACKAGES"]);
+    assert("DOTNET_CLI_HOME" !in toolCacheEnv("/r", ["DOTNET_CLI_HOME": "/mine"], "/home/a"));
+}
+
+unittest // issue #696: parent-relative config paths and additional user-wide configs survive the redirect
+{
+    import std.file : write, exists, mkdirRecurse, readLink, isDir, isSymlink, remove;
+    import std.process : execute, Config;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto root = joinPath(base, "cache");
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    string cliHome; // of the last run
+    auto run(string home, string script)
+    {
+        auto env = toolCacheEnv(root, none, home);
+        auto setup = nugetConfigSetup(env, home);
+        cliHome = env["DOTNET_CLI_HOME"];
+        return execute(setup ~ ["bash", "-c", script], env, Config.none, size_t.max, base);
+    }
+    // `../offline` from NuGet.Config resolves to ~/.nuget/offline through the relocated home.
+    auto homeA = joinPath(base, "a");
+    mkdirRecurse(joinPath(homeA, ".nuget/NuGet"));
+    mkdirRecurse(joinPath(homeA, ".nuget/offline"));
+    write(joinPath(homeA, ".nuget/NuGet/NuGet.Config"), "feed-a");
+    write(joinPath(homeA, ".nuget/offline/pkg"), "offline-pkg");
+    auto r = run(homeA,
+        `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config" "$DOTNET_CLI_HOME/.nuget/NuGet/../offline/pkg"`);
+    assert(r.status == 0 && r.output == "feed-aoffline-pkg", r.output);
+    // A second HOME sharing the cache root sees its own config, not A's.
+    auto homeB = joinPath(base, "b");
+    mkdirRecurse(joinPath(homeB, ".nuget/NuGet"));
+    write(joinPath(homeB, ".nuget/NuGet/NuGet.Config"), "feed-b");
+    r = run(homeB, `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`);
+    assert(r.output == "feed-b", r.output);
+    // No config yet: dotnet writes its defaults in the relocated home.
+    auto homeC = joinPath(base, "c");
+    auto userNuget = joinPath(homeC, ".nuget/NuGet");
+    mkdirRecurse(userNuget);
+    enum writeDefault = `mkdir -p "$DOTNET_CLI_HOME/.nuget/NuGet" && echo default > "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`;
+    enum showMain = `cat "$DOTNET_CLI_HOME/.nuget/NuGet/NuGet.Config"`;
+    enum showExtra = `cat "$DOTNET_CLI_HOME/.nuget/NuGet/config/company.config"`;
+    r = run(homeC, writeDefault);
+    assert(r.status == 0, r.output);
+    // Only additional configs: they are linked and NuGet stays a writable directory.
+    mkdirRecurse(joinPath(userNuget, "config"));
+    write(joinPath(userNuget, "config/company.config"), "company");
+    // The entries next to `config` are linked too: a config there can name them as `../feed`.
+    mkdirRecurse(joinPath(userNuget, "feed"));
+    write(joinPath(userNuget, "feed/pkg"), "-pkg");
+    mkdirRecurse(joinPath(userNuget, ".feed"));
+    write(joinPath(userNuget, ".feed/pkg"), "-hidden");
+    r = run(homeC, showExtra ~ ` "$DOTNET_CLI_HOME/.nuget/NuGet/feed/pkg" "$DOTNET_CLI_HOME/.nuget/NuGet/.feed/pkg" && `
+        ~ writeDefault);
+    assert(r.status == 0 && r.output == "company-pkg-hidden", r.output);
+    auto extraNuget = joinPath(cliHome, ".nuget/NuGet");
+    assert(isDir(extraNuget) && !isSymlink(extraNuget));
+    assert(!exists(joinPath(userNuget, "NuGet.Config")), "the default config lands in the relocated home");
+    // The user adds a NuGet.Config: neither directory of defaults is in the way, and
+    // commands that start together all see the new config, never the cached defaults.
+    write(joinPath(userNuget, "NuGet.Config"), "feed-c");
+    {
+        import std.process : pipeProcess, Redirect, wait;
+        auto env = toolCacheEnv(root, none, homeC);
+        auto setup = nugetConfigSetup(env, homeC);
+        typeof(pipeProcess("")) [8] ps;
+        foreach (ref p; ps) p = pipeProcess(setup ~ ["bash", "-c", showMain], Redirect.stdout, env);
+        foreach (ref p; ps)
+        {
+            string got;
+            foreach (line; p.stdout.byLineCopy) got ~= line;
+            assert(wait(p.pid) == 0 && got == "feed-c", got);
+        }
+        assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == userNuget);
+    }
+    // A command still running with the earlier layout keeps its home untouched.
+    assert(isDir(extraNuget) && !isSymlink(extraNuget) && exists(joinPath(extraNuget, "NuGet.Config")));
+    assert(!exists(joinPath(userNuget, "NuGet")), "a racing link never lands in the user's directory");
+    // And back: with the main config gone, the additional ones are still seen.
+    remove(joinPath(userNuget, "NuGet.Config"));
+    r = run(homeC, showExtra);
+    assert(r.output == "company" && joinPath(cliHome, ".nuget/NuGet") == extraNuget, r.output);
+}
+
+unittest // issue #696: a child that can't list ~/.nuget still links NuGet, so it can't silently lose the config
+{
+    import std.file : write, mkdirRecurse, readLink, setAttributes;
+    import std.conv : octal;
+    import std.process : execute, Config;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    auto root = joinPath(base, "cache"), home = joinPath(base, "h");
+    auto dotNuget = joinPath(home, ".nuget");
+    mkdirRecurse(joinPath(dotNuget, "NuGet"));
+    write(joinPath(dotNuget, "NuGet/NuGet.Config"), "feed");
+    scope (exit) { setAttributes(dotNuget, octal!755); rmTree(base); }
+    assert(privateDir(root, getuid()));
+    string[string] none;
+    auto env = toolCacheEnv(root, none, home);
+    auto setup = nugetConfigSetup(env, home);
+    setAttributes(dotNuget, octal!311); // listing denied, as under read_confine
+    auto r = execute(setup ~ ["bash", "-c", "echo ran"], env, Config.none, size_t.max, base);
+    assert(r.status == 0 && r.output == "ran\n", r.output);
+    assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == joinPath(dotNuget, "NuGet"));
+}
+
+unittest // issue #696: the links don't depend on the command's PATH, which it still gets unchanged
+{
+    import std.file : write, mkdirRecurse, readLink, symlink, remove;
+    import std.process : execute, Config;
+    import std.string : strip;
+    import core.sys.posix.unistd : getuid;
+    import nano.safeio : chmodPath;
+    import std.conv : octal;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto root = joinPath(base, "cache"), home = joinPath(base, "h"), bin = joinPath(base, "bin");
+    auto userNuget = joinPath(home, ".nuget/NuGet");
+    mkdirRecurse(joinPath(userNuget, "config"));
+    mkdirRecurse(bin);
+    assert(privateDir(root, getuid()));
+    auto bash = execute(["/usr/bin/env", "bash", "-c", "command -v bash"]).output.strip;
+    symlink(bash, joinPath(bin, "bash"));
+    string[string] none;
+    void linked(string entry)
+    {
+        auto env = toolCacheEnv(root, none, home);
+        env["PATH"] = bin;
+        auto setup = nugetConfigSetup(env, home);
+        auto r = execute(setup ~ ["bash", "-c", `echo "$PATH"`], env, Config.none, size_t.max, base);
+        assert(r.status == 0 && r.output == bin ~ "\n", r.output);
+        auto link = joinPath(env["DOTNET_CLI_HOME"], ".nuget/" ~ entry);
+        assert(readLink(link) == joinPath(home, ".nuget/" ~ entry));
+        rmTree(env["DOTNET_CLI_HOME"]);
+    }
+    void bothLayouts()
+    {
+        linked("NuGet/config");
+        write(joinPath(userNuget, "NuGet.Config"), "feed");
+        linked("NuGet");
+        remove(joinPath(userNuget, "NuGet.Config"));
+    }
+    bothLayouts(); // a toolchain PATH without mkdir and ln
+    foreach (tool; ["mkdir", "ln"]) // and one whose own versions do something else
+    {
+        write(joinPath(bin, tool), "#!/bin/sh\nexit 0\n");
+        chmodPath(joinPath(bin, tool), octal!755);
+    }
+    bothLayouts();
+}
+
+unittest // issue #696: the setup passes the user's environment on unchanged and adds no output
+{
+    import std.algorithm : canFind, sort;
+    import std.file : write, mkdirRecurse, readLink;
+    import std.process : execute, Config, environment;
+    import std.string : splitLines;
+    import core.sys.posix.unistd : getuid;
+    auto base = outsideDir();
+    scope (exit) rmTree(base);
+    auto root = joinPath(base, "cache"), home = joinPath(base, "h");
+    mkdirRecurse(joinPath(home, ".nuget/NuGet"));
+    write(joinPath(home, ".nuget/NuGet/NuGet.Config"), "feed");
+    assert(privateDir(root, getuid()));
+    auto startup = joinPath(base, "bash env");
+    write(startup, "echo startup\n");
+    string[string] none;
+    enum show = `echo "$_ $from $into $mode $n $e $m $SHLVL"; fn; printf '%s\n' "$BASH_ENV"; exec /usr/bin/env`;
+    // Runs `show` with and without the setup, given `extra` and nothing inherited.
+    void same(string[string] extra, string expect = null)
+    {
+        // Names the link script uses, an exported bash function, a name that is no
+        // shell identifier, and a startup file, which must run once.
+        auto env = toolCacheEnv(root, none, home);
+        foreach (k, v; ["from": "u1", "into": "u2", "mode": "u3", "n": "u4", "e": "u5", "m": "u6",
+            "BASH_FUNC_fn%%": "() { echo function; }", "A-B": "dash", "BASH_ENV": startup,
+            "PATH": environment.get("PATH", "/usr/bin:/bin")]) env[k] = v;
+        foreach (k, v; extra) env[k] = v;
+        auto setup = nugetConfigSetup(env, home, shellStartupVars);
+        // By name, as the sandbox launcher does: bash's warnings start with its argv[0].
+        auto plain = execute(["/usr/bin/env", "bash", "-c", show], env, Config.newEnv, size_t.max, base);
+        auto r = execute(setup ~ ["bash", "-c", show], env, Config.newEnv, size_t.max, base);
+        assert(plain.status == r.status, r.output);
+        assert(plain.output.canFind(expect), plain.output);
+        auto want = plain.output.splitLines, got = r.output.splitLines;
+        sort(want);
+        sort(got);
+        assert(got == want, r.output ~ "\n--- without the setup:\n" ~ plain.output);
+        // The links are there whatever the shell options say.
+        assert(readLink(joinPath(env["DOTNET_CLI_HOME"], ".nuget/NuGet")) == joinPath(home, ".nuget/NuGet"));
+        rmTree(joinPath(root, "dotnet"));
+    }
+    same(none, "startup");
+    same(["SHELLOPTS": "xtrace"], "+ ");
+    same(["SHELLOPTS": "verbose:noglob:noexec"]);
+    same(["SHELLOPTS": "", "BASHOPTS": "failglob"]);
+    same(["CDPATH": "/", "GLOBIGNORE": "*", "POSIXLY_CORRECT": "1"]);
+    // Each bash may warn about these on stderr: only the command's own does.
+    same(["LC_ALL": "xx_XX.bad"]);
+    same(["LC_CTYPE": "xx_XX.bad", "LANG": "xx_XX.bad"]);
+    same(["BASH_COMPAT": "bad", "BASH_XTRACEFD": "99"]);
+    // What every bash rewrites for its children, even without a warning.
+    same(["_": "/usr/bin/nano-coder", "SHLVL": "-1", "BASH_ARGV0": "mine"]);
+    same(["_": "", "SHLVL": "", "BASH_ARGV0": "", "LC_ALL": ""]);
+    // Not 999: at a level of exactly 1000 bash 3.2 (macOS) exports an uninitialised buffer.
+    same(["SHLVL": "1000"]);
 }
 
 // rust: sandbox.rs::read_only_mode_blocks_workspace_writes
