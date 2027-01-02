@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.84.7", "date": "2027-01-02", "items": [
+      {"type":"fix","scope":"sandbox","title":"redirect DOTNET_CLI_HOME so dotnet doesn't fail writing ~/.dotnet","pr":697}
+    ]},
     {"version": "1.84.6", "date": "2027-01-02", "items": [
       {"type":"fix","scope":"process","title":"start background processes after an upgrade deleted the binary","pr":695}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.43.0", "date": "2026-12-07", "items": [
       {"type":"feat","scope":"plan","title":"roll completed items of a live plan to the session log","pr":430}
-    ]},
-    {"version": "1.42.0", "date": "2026-12-07", "items": [
-      {"type":"feat","scope":"permissions","title":"give every block message a rule-specific rewrite hint","pr":428}
     ]}
   ]
 }
