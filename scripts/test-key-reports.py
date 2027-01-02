@@ -140,16 +140,30 @@ def main():
         term.until(lambda: "Ctrl-Enter queues" in term.out, "hint")
         term.type("a steer")
         term.enter()
-        term.until(lambda: "steer #" in term.out, "steer note")
+        term.until(lambda: "steer #1:" in term.out, "steer note")
         term.type("for later")
         term.ctrl_enter()
-        time.sleep(0.5)
+        term.until(lambda: "queued #2 (1 waiting)" in term.out, "queued note")
         reply.set()
         term.until(lambda: any(t == "for later" for t, _ in messages(sessions)), "the queued message")
         got = messages(sessions)
         assert ("a steer", True) in got and ("for later", False) in got, got
 
         term.until(lambda: term.out.rfind("ready") > term.out.rfind("working"), "idle prompt")
+
+        # Nothing is waiting any more, so the next queued message is #1 again.
+        asked.clear()
+        reply.clear()
+        term.type("second")
+        term.enter()
+        term.until(asked.is_set, "second model call")
+        term.type("once more")
+        term.ctrl_enter()
+        term.until(lambda: "queued #1 (1 waiting)" in term.out, "queued note that starts again at 1")
+        reply.set()
+        term.until(lambda: any(t == "once more" for t, _ in messages(sessions)), "the second queued message")
+        term.until(lambda: term.out.rfind("ready") > term.out.rfind("working"), "idle prompt")
+
         term.type("/trajectory")
         term.enter()
         term.until(lambda: "PAGER-UP" in term.out, "pager")

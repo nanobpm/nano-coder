@@ -3,8 +3,10 @@
 /// per turn, in order. Port of `queue.rs`.
 ///
 /// `/queue` lists, edits and removes entries while a turn runs; edits apply
-/// at once, so a removed message is never sent. Ids are monotonic, so an id
-/// read off `/queue` mid-turn still names the same message later.
+/// at once, so a removed message is never sent. Ids only go up while anything
+/// is pending, so an id read off `/queue` still names the same message later;
+/// once nothing is, they start at 1 again, so they don't read as a count
+/// that never goes down.
 ///
 /// Steers (plain Enter mid-turn) share the same id space and the same
 /// `/queue` surface: until the agent reads a steer at its next step it is
@@ -21,7 +23,7 @@ import std.format : format;
 import std.string : strip, indexOf;
 import std.conv : to, ConvException;
 import std.array : join, split, replicate;
-import nano.control : SteerEdit, TurnControl;
+import nano.control : Steer, SteerEdit, TurnControl;
 import core.atomic : atomicLoad;
 
 struct QueuedMessage
@@ -38,32 +40,53 @@ struct MessageQueue
     private static struct State
     {
         immutable(QueuedMessage)[] entries;
-        size_t nextId;
+        size_t nextId = 1;
+
+        /// The next id: 1 when nothing is queued and no steer is unread.
+        /// Runs under the queue's lock, and `steer` adds its steer under
+        /// it too, so two threads can't both start again at 1.
+        size_t takeId(shared TurnControl steers)
+        {
+            if (!entries.length && !steers.pendingSteers.length) nextId = 1;
+            return nextId++;
+        }
     }
     private Shared!State state;
 
     /// A new, empty queue.
     static MessageQueue make() { return MessageQueue(Shared!State.make); }
 
-    /// Add a message; returns its id.
-    size_t push(string text)
+    /// Add a message; returns its id. `steers` is the agent's turn controls,
+    /// whose unread steers share the ids.
+    size_t push(string text, shared TurnControl steers)
     {
         return state.update!size_t((ref State s) {
-            auto id = s.nextId++;
+            auto id = s.takeId(atomicLoad(steers));
             s.entries ~= QueuedMessage(id, text);
             return id;
         });
     }
 
-    /// Take an id without queueing anything (for a steer, so steers and
-    /// queued messages never share an id).
-    size_t reserveId() { return state.update!size_t((ref State s) => s.nextId++); }
+    /// Steer the running turn with `m` under an id of its own, so steers and
+    /// queued messages never share one; returns the id.
+    size_t steer(shared TurnControl steers, Steer m)
+    {
+        return state.update!size_t((ref State s) {
+            auto id = s.takeId(atomicLoad(steers));
+            m.id = id;
+            steers.steer(m);
+            return id;
+        });
+    }
 
-    /// Queue a message under an id taken earlier with `reserveId` (a steer
-    /// the turn ended before reading keeps its id).
+    /// Queue a message under the id it had as a steer (one the turn ended
+    /// before reading keeps its id).
     void pushWithId(size_t id, string text)
     {
-        state.update((ref State s) { s.entries ~= QueuedMessage(id, text); });
+        state.update((ref State s) {
+            s.entries ~= QueuedMessage(id, text);
+            if (s.nextId <= id) s.nextId = id + 1;
+        });
     }
 
     /// The next message to run, if any.
@@ -234,7 +257,7 @@ string apply(MessageQueue queue, shared TurnControl steers, const QueueOp op)
             return format!"No pending message with id %s (%s)"(e.id, summary(queue, atomicLoad(steers)));
         },
         (const AddOp a) {
-            auto id = queue.push(a.text);
+            auto id = queue.push(a.text, atomicLoad(steers));
             return format!"↧ queued #%s (%s) — /queue remove %s to drop"(id, summary(queue, atomicLoad(steers)), id);
         },
         (const ClearOp _) {
@@ -294,24 +317,63 @@ string preview(string text, size_t max) pure
 }
 
 // rust: queue.rs::push_assigns_monotonic_ids_that_survive_removal_and_clear
-unittest // push assigns monotonic ids that survive removal and clear
+unittest // ids survive removal, and start again once nothing is pending
 {
     auto q = MessageQueue.make;
-    assert(q.push("first") == 0 && q.push("second") == 1 && q.push("third") == 2);
-    assert(q.remove([1]) == 1);
+    auto idle = new shared TurnControl;
+    size_t push(string text) { return q.push(text, atomicLoad(idle)); }
+    assert(push("first") == 1 && push("second") == 2 && push("third") == 3);
+    assert(q.remove([2]) == 1);
     auto l = q.list;
-    assert(l.length == 2 && l[0].id == 0 && l[1].id == 2);
+    assert(l.length == 2 && l[0].id == 1 && l[1].id == 3);
+    QueuedMessage m;
+    assert(q.pop(m) && m.id == 1);
+    assert(push("fourth") == 4, "one still waits, so the ids go on");
     assert(q.clear() == 2 && q.empty);
-    assert(q.push("fourth") == 3);
+    assert(push("fifth") == 1);
+    assert(q.pop(m) && m.id == 1 && push("sixth") == 1, "the same after the last one ran");
+}
+
+unittest // an unread steer keeps the ids going; once read, they start again
+{
+    auto q = MessageQueue.make;
+    auto control = new shared TurnControl;
+    assert(q.steer(atomicLoad(control), Steer("one")) == 1);
+    assert(q.push("two", atomicLoad(control)) == 2);
+    QueuedMessage m;
+    assert(q.pop(m) && q.empty);
+    assert(q.steer(atomicLoad(control), Steer("three")) == 3, "steer #1 is unread");
+    assert(control.takePending.length == 2);
+    assert(q.steer(atomicLoad(control), Steer("four")) == 1);
+    assert(control.pendingSteers.length == 1 && control.pendingSteers[0].id == 1);
+}
+
+unittest // threads that add at once never get the same id
+{
+    import nano.safeio : spawn;
+    static void add(MessageQueue q, shared TurnControl control)
+    {
+        foreach (_; 0 .. 50) q.steer(atomicLoad(control), Steer("s"));
+    }
+    auto q = MessageQueue.make;
+    auto control = new shared TurnControl;
+    auto a = spawn(&add, q, atomicLoad(control));
+    auto b = spawn(&add, q, atomicLoad(control));
+    a.join();
+    b.join();
+    bool[size_t] seen;
+    foreach (s; control.pendingSteers) seen[s.id] = true;
+    assert(seen.length == 100);
 }
 
 // rust: queue.rs::pop_is_fifo_and_edit_rewrites_in_place
 unittest // pop is FIFO and edit rewrites in place
 {
     auto q = MessageQueue.make;
-    q.push("one");
-    q.push("two");
-    assert(q.edit(1, "TWO") && !q.edit(9, "nope"));
+    auto idle = new shared TurnControl;
+    q.push("one", atomicLoad(idle));
+    q.push("two", atomicLoad(idle));
+    assert(q.edit(2, "TWO") && !q.edit(9, "nope"));
     QueuedMessage m;
     assert(q.pop(m) && m.text == "one");
     assert(q.pop(m) && m.text == "TWO");
@@ -340,21 +402,21 @@ unittest // apply reports what happened
     import std.algorithm : canFind, startsWith;
     auto q = MessageQueue.make;
     auto idle = new shared TurnControl; // between turns: no unread steers
-    q.push("alpha");
-    q.push("beta");
-    q.push("gamma");
+    q.push("alpha", atomicLoad(idle));
+    q.push("beta", atomicLoad(idle));
+    q.push("gamma", atomicLoad(idle));
     auto listed = apply(q, atomicLoad(idle), QueueOp(ListOp()));
-    assert(listed.canFind("Pending (3):") && listed.canFind("  0  queued  alpha") && listed.canFind("  2  queued  gamma"),
+    assert(listed.canFind("Pending (3):") && listed.canFind("  1  queued  alpha") && listed.canFind("  3  queued  gamma"),
         listed);
-    auto removed = apply(q, atomicLoad(idle), QueueOp(RemoveOp([1, 9])));
+    auto removed = apply(q, atomicLoad(idle), QueueOp(RemoveOp([2, 9])));
     assert(removed.canFind("Removed 1 queued message") && removed.canFind("(2 queued)"), removed);
-    assert(apply(q, atomicLoad(idle), QueueOp(EditOp(2, "GAMMA"))).canFind("#2"));
+    assert(apply(q, atomicLoad(idle), QueueOp(EditOp(3, "GAMMA"))).canFind("#3"));
     assert(q.list[1].text == "GAMMA");
     assert(apply(q, atomicLoad(idle), QueueOp(RemoveOp([7]))).canFind("No pending message with id 7"));
     assert(apply(q, atomicLoad(idle), QueueOp(ClearOp())).canFind("Cleared 2"));
     assert(apply(q, atomicLoad(idle), QueueOp(ListOp())) == emptyQueue);
     auto note = apply(q, atomicLoad(idle), QueueOp(AddOp("later")));
-    assert(note.startsWith("↧ queued #") && note.canFind("/queue remove") && q.length == 1, note);
+    assert(note.startsWith("↧ queued #1 (1 queued)") && note.canFind("/queue remove") && q.length == 1, note);
 }
 
 // rust: queue.rs::edits_reach_unread_steers_and_share_ids_with_the_queue
@@ -362,36 +424,33 @@ unittest // edits reach unread steers and share ids with the queue (Rust edits_r
 {
     import std.algorithm : canFind, startsWith;
     import std.json : JSONValue;
-    import nano.control : Steer;
     auto control = new shared TurnControl;
     auto q = MessageQueue.make;
-    auto s0 = q.reserveId();
-    control.steerWithId("use the old api", s0);
-    auto q1 = q.push("then write docs");
-    auto s2 = q.reserveId();
-    control.steerWithId("skip the tests", s2);
+    auto s1 = q.steer(atomicLoad(control), Steer("use the old api"));
+    auto q2 = q.push("then write docs", atomicLoad(control));
+    auto s3 = q.steer(atomicLoad(control), Steer("skip the tests"));
     control.steer(Steer("acp steer, not listed", JSONValue(7)));
-    assert(s0 == 0 && q1 == 1 && s2 == 2);
+    assert(s1 == 1 && q2 == 2 && s3 == 3);
 
     auto listed = apply(q, atomicLoad(control), QueueOp(ListOp()));
     assert(listed.startsWith("Pending (3):"), listed);
-    assert(listed.canFind("  0  steer   use the old api") && listed.canFind("  1  queued  then write docs"), listed);
+    assert(listed.canFind("  1  steer   use the old api") && listed.canFind("  2  queued  then write docs"), listed);
     assert(!listed.canFind("acp steer"), listed);
 
-    auto edited = apply(q, atomicLoad(control), QueueOp(EditOp(0, "use the new api")));
-    assert(edited.startsWith("Steer #0 updated"), edited);
+    auto edited = apply(q, atomicLoad(control), QueueOp(EditOp(1, "use the new api")));
+    assert(edited.startsWith("Steer #1 updated"), edited);
     assert(control.pendingSteers[0].text == "use the new api");
 
-    auto removed = apply(q, atomicLoad(control), QueueOp(RemoveOp([2, 1])));
+    auto removed = apply(q, atomicLoad(control), QueueOp(RemoveOp([3, 2])));
     assert(removed.canFind("Withdrew 1 steer and removed 1 queued message") && removed.canFind("(1 steer pending)"), removed);
 
     // Once the agent reads a steer it is no longer editable.
     auto read = control.takePending;
     assert(read.length == 2 && read[0].text == "use the new api", "the edited steer and the untracked one are delivered");
-    auto late = apply(q, atomicLoad(control), QueueOp(EditOp(0, "too late")));
-    assert(late.startsWith("No pending message with id 0"), late);
+    auto late = apply(q, atomicLoad(control), QueueOp(EditOp(1, "too late")));
+    assert(late.startsWith("No pending message with id 1"), late);
 
-    control.steerWithId("one more", q.reserveId());
+    q.steer(atomicLoad(control), Steer("one more"));
     control.steer("untracked");
     auto cleared = apply(q, atomicLoad(control), QueueOp(ClearOp()));
     assert(cleared.canFind("withdrew 1 steer"), cleared);
@@ -399,7 +458,7 @@ unittest // edits reach unread steers and share ids with the queue (Rust edits_r
 
     // A steer left unread keeps its id in the queue.
     q.pushWithId(3, "kept");
-    assert(q.list == [QueuedMessage(3, "kept")] && q.push("next") == 4);
+    assert(q.list == [QueuedMessage(3, "kept")] && q.push("next", atomicLoad(control)) == 4);
 }
 
 // rust: queue.rs::preview_flattens_and_truncates
