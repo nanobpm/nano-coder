@@ -1,5 +1,8 @@
 {
   "releases": [
+    {"version": "1.84.8", "date": "2027-01-02", "items": [
+      {"type":"fix","scope":"queue","title":"start message ids at 1 again once nothing is waiting","pr":701}
+    ]},
     {"version": "1.84.7", "date": "2027-01-02", "items": [
       {"type":"fix","scope":"sandbox","title":"redirect DOTNET_CLI_HOME so dotnet doesn't fail writing ~/.dotnet","pr":697}
     ]},
@@ -302,9 +305,6 @@
     ]},
     {"version": "1.44.0", "date": "2026-12-07", "items": [
       {"type":"feat","scope":"question","title":"type a custom answer in place in the question picker","pr":433}
-    ]},
-    {"version": "1.43.0", "date": "2026-12-07", "items": [
-      {"type":"feat","scope":"plan","title":"roll completed items of a live plan to the session log","pr":430}
     ]}
   ]
 }
