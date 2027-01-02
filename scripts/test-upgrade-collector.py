@@ -17,13 +17,14 @@ import os
 import re
 import shutil
 import socket
-import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from fakeserver import FakeServer
 
 
 def collected(result, wait=20):
@@ -81,16 +82,6 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-class Server(ThreadingHTTPServer):
-    """The fake model's server, bound without a reverse DNS lookup."""
-
-    def server_bind(self):
-        # HTTPServer.server_bind calls socket.getfqdn, which can take over 30 s
-        # on the macOS Intel CI runner.
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
-
-
 def install(root, version, binary):
     """Put `binary` in the Cellar as `version` and point the `bin` link at it."""
     keg = os.path.join(root, "Cellar", "nano-coder", version, "bin")
@@ -107,7 +98,7 @@ def install(root, version, binary):
 def run(binary, case):
     """One session, upgraded as `case` says; the `process` tool's result and the collected output."""
     work = os.path.realpath(tempfile.mkdtemp(prefix="nano-upgrade."))
-    server = Server(("127.0.0.1", 0), Handler)
+    server = FakeServer(("127.0.0.1", 0), Handler)
     server.result, server.output = None, ""
     started = False
     try:

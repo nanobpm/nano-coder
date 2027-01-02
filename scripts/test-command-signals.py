@@ -16,7 +16,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from fakeserver import FakeServer
 
 # A shell that sends itself a signal dies of it (128 + n) unless it is ignored or blocked.
 # (A script file, since the bash tool's guard rejects an inline loop.)
@@ -65,7 +67,7 @@ def like_node():
 
 def main():
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./nano-coder")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = FakeServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     work = tempfile.mkdtemp(prefix="nano-command-signals.")
     try:

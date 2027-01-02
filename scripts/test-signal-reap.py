@@ -32,7 +32,9 @@ import sys
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from fakeserver import FakeServer
 
 STARTUP_TIMEOUT = 30  # seconds for nano-coder to start the command
 REAP_TIMEOUT = 10  # seconds for the processes to be gone after the stop
@@ -299,7 +301,7 @@ def run_case(binary, base_url, root, stop, name, command, expect):
 
 def main():
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./nano-coder")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = FakeServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
     # Not under the checkout: a temp dir of its own per run.
