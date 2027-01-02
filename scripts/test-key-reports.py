@@ -14,12 +14,19 @@ from http.server import BaseHTTPRequestHandler
 from fakeserver import FakeServer
 
 TIMEOUT = 30
-reply = threading.Event()  # the model answers once this is set
-asked = threading.Event()  # the model has been asked
+PROMPTS = ["first prompt", "a steer", "for later", "once more"]  # in the order the model sees them
+asked = {p: threading.Event() for p in PROMPTS}  # the model has been asked this
+reply = {p: threading.Event() for p in PROMPTS}  # the model answers this once set
+
+
+def newest_prompt(request):
+    """The last of PROMPTS that a chat completions request holds."""
+    said = [json.dumps(m["content"]) for m in request["messages"] if m["role"] == "user"]
+    return [p for p in PROMPTS if any(p in text for text in said)][-1]
 
 
 class Handler(BaseHTTPRequestHandler):
-    """Fake chat completions that hold each answer until `reply`."""
+    """Fake chat completions that hold each answer until its prompt's `reply`."""
 
     def log_message(self, *args):
         pass
@@ -29,12 +36,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        asked.set()
-        reply.wait(TIMEOUT)
+        prompt = newest_prompt(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        asked[prompt].set()
+        reply[prompt].wait(TIMEOUT)
         payload = json.dumps({
             "id": "fake", "object": "chat.completion", "model": "fake",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "answer to " + prompt}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }).encode()
         self.send_response(200)
@@ -134,22 +141,32 @@ def main():
     term = Terminal(argv, root, env)
     try:
         term.until(lambda: term.depth() == 1, "request for key reports")
-        term.type("first")
+        term.type("first prompt")
         term.enter()
-        term.until(asked.is_set, "model call")
+        term.until(asked["first prompt"].is_set, "model call")
         term.until(lambda: "Ctrl-Enter queues" in term.out, "hint")
         term.type("a steer")
         term.enter()
-        term.until(lambda: "steer #" in term.out, "steer note")
+        term.until(lambda: "steer #1:" in term.out, "steer note")
         term.type("for later")
         term.ctrl_enter()
-        time.sleep(0.5)
-        reply.set()
-        term.until(lambda: any(t == "for later" for t, _ in messages(sessions)), "the queued message")
+        term.until(lambda: "queued #2 (1 waiting)" in term.out, "queued note")
+        reply["first prompt"].set()
+        reply["a steer"].set()
+        term.until(asked["for later"].is_set, "model call for the queued message")
         got = messages(sessions)
         assert ("a steer", True) in got and ("for later", False) in got, got
 
-        term.until(lambda: term.out.rfind("ready") > term.out.rfind("working"), "idle prompt")
+        # Its turn is held, so nothing is waiting: the next queued message is #1 again.
+        term.type("once more")
+        term.ctrl_enter()
+        term.until(lambda: "queued #1 (1 waiting)" in term.out, "queued note that starts again at 1")
+        reply["for later"].set()
+        reply["once more"].set()
+        # Only a prompt drawn after the last answer shows that the last turn is
+        # over: `ready` from an earlier turn may still be the newest one read.
+        term.until(lambda: "ready" in term.out.partition("answer to once more")[2], "idle prompt")
+
         term.type("/trajectory")
         term.enter()
         term.until(lambda: "PAGER-UP" in term.out, "pager")
@@ -162,7 +179,8 @@ def main():
         assert term.status == 0, term.status
         assert term.depth() == 0 and term.out.rfind("\x1b[>4;0m") > term.out.rfind("\x1b[>4;1m"), "key reports left on"
     finally:
-        reply.set()
+        for held in reply.values():
+            held.set()
         term.close()
         server.shutdown()
         shutil.rmtree(root, ignore_errors=True)

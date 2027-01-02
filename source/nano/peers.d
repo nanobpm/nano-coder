@@ -1892,8 +1892,13 @@ struct PeerRouter
         import core.atomic : atomicLoad;
         if (midTurn && !confirm)
         {
-            auto id = queue.reserveId();
-            atomicLoad(control).steerWithId(a.labelled, id, true, a.pm.senderId, a.pm.hop, a.pm.thread, a.pm.taken);
+            auto m = imported!"nano.control".Steer(a.labelled);
+            m.fromPeer = true;
+            m.sender = a.pm.senderId;
+            m.hop = a.pm.hop;
+            m.thread = a.pm.thread;
+            m.taken = a.pm.taken;
+            queue.steer(atomicLoad(control), m);
             return;
         }
         immutable bytes = retainedBytes(a.pm, a.labelled);
@@ -3194,7 +3199,7 @@ unittest // mid-turn, outcomes wait on disk while unread steers fill the budget
     auto queue = MessageQueue.make;
     router.confirm(false);
     router.midTurn(true);
-    control.steerWithId("x".replicate(maxQueuedBytes - 100), queue.reserveId(), true, "sess-b");
+    control.steerWithId("x".replicate(maxQueuedBytes - 100), 1, true, "sess-b");
     void tell()
     {
         router.requests.put(PeerRequest(PeerMessage("sess-a"), Shared!ReplyCell.make, null, root, "sess-a", true));

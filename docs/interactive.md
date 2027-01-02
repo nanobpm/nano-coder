@@ -36,7 +36,8 @@ elsewhere press **Ctrl-J** or use `/queue add message`. The status
 line shows how many are waiting. Edit the queue at any time
 (even mid-turn) with `/queue`: `/queue` lists the waiting messages, `/queue remove N`
 drops one (or several, `/queue remove N M`), `/queue edit N new text` rewrites one, and
-`/queue clear` empties the queue. Steers you have sent but the agent has not read yet
+`/queue clear` empties the queue. The `#N` in the `↧ queued #N` note is the message's id for
+these commands, not a count; ids start at 1 again once nothing is waiting. Steers you have sent but the agent has not read yet
 show in the same list (marked `steer`, with the id from the `↪ steer #N` note), and
 `remove`/`edit`/`clear` apply to them too — so a steer the running turn has made stale can
 be withdrawn or rewritten before the agent's next step. A queued message is never injected while the agent is

@@ -1263,7 +1263,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
         }
         else if (outcome == Outcome.queue)
         {
-            auto id = queue.push(text);
+            auto id = queue.push(text, gControl);
             stdErr.writeln(console.dim(format("↧ queued #%s (%s waiting) — /queue remove %s to drop",
                 id, queue.length, id)));
         }
@@ -1271,8 +1271,7 @@ private void readTurnKeys(LineEditor editor, ConsoleLink console, shared(bool)* 
         {
             // `//…` steers with a message that starts with `/`.
             if (auto unescaped = unescapePrompt(text)) text = unescaped;
-            auto id = queue.reserveId();
-            gControl.steerWithId(text, id);
+            auto id = queue.steer(gControl, imported!"nano.control".Steer(text));
             // The frame shows the steer as a user message once the
             // agent reads it, so the note needn't repeat the text.
             stdErr.writeln(console.dim(format("↪ steer #%s: the agent reads this at its next step — "
